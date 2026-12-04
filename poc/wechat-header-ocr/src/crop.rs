@@ -545,6 +545,7 @@ pub fn detect_header_content_top_y(scan_pixels: &[u8], width: i32, height: i32, 
 
 struct ColumnStats {
     bgr: [u8; 3],
+    luma: u8,
     uniform_percent: usize,
 }
 
@@ -610,6 +611,7 @@ impl<'a> SplitterScan<'a> {
                 .count();
             ColumnStats {
                 bgr: [b, g, r],
+                luma,
                 uniform_percent: uniform * 100 / count,
             }
         })
@@ -682,6 +684,15 @@ pub fn detect_sidebar_splitter_x(
 
         let is_full_step = step_strength >= 6 && full_steps * 100 >= rows.len() * 80;
         if is_line || is_step || is_full_step {
+            // A dark chat can brighten at the right pane, past the usual sidebar.
+            if !is_line
+                && scan.scan_left + col as i64 > dip_to_px(380, dpi) as i64
+                && left_margin.luma < 90
+                && right.luma < 90
+                && right.luma > left_margin.luma + 4
+            {
+                continue;
+            }
             // Rank with margin colors so the + button cannot boost a nearby column's score.
             let line_score = if is_line {
                 u16::from(left_margin_contrast) + u16::from(max_rgb_diff(&center.bgr, &right.bgr))
@@ -709,8 +720,8 @@ pub fn detect_right_pane_splitter_x(
 ) -> Option<i32> {
     let scan = SplitterScan::new(scan_pixels, scan_rect, window_bounds, dpi)?;
     let (start, end) = scan.columns(
-        i64::from(left_offset_px) + i64::from(dip_to_px_i32(260, dpi)),
-        scan.window_width - i64::from(dip_to_px_i32(180, dpi)),
+        i64::from(left_offset_px) + i64::from(dip_to_px_i32(200, dpi)),
+        scan.window_width - i64::from(dip_to_px_i32(120, dpi)),
     )?;
     let rows = scan.rows.clone();
     let first = start - 3;
@@ -799,12 +810,7 @@ pub fn detect_narrow_header_anchor(
             break;
         }
     }
-    if !(px(8) as usize..=px(44) as usize).contains(&(end - start))
-        || contrast[start..end]
-            .iter()
-            .filter(|&&contrast| contrast >= 45)
-            .count()
-            < 2
+    if !(px(4) as usize..=px(44) as usize).contains(&(end - start))
         || !contrast
             .get(end..end + clean_width)?
             .iter()
@@ -812,9 +818,28 @@ pub fn detect_narrow_header_anchor(
     {
         return None;
     }
+    let mut strokes = contrast[start..end]
+        .iter()
+        .enumerate()
+        .filter_map(|(col, &contrast)| (contrast >= 45).then_some(col));
+    let (first_stroke, last_stroke) = (strokes.next()?, strokes.next_back()?);
+    if last_stroke - first_stroke + 1 > px(16) as usize {
+        return None;
+    }
+    let mut title_start = end + clean_width;
+    if end - start <= px(16) as usize {
+        // A bare arrow leaves a wider gap before the title than the hovered button.
+        let title_search_end = (title_start + px(16) as usize).min(contrast.len());
+        if let Some(gap) = contrast[title_start..title_search_end]
+            .iter()
+            .position(|&contrast| contrast >= 6)
+        {
+            title_start += gap;
+        }
+    }
     Some(NarrowHeaderAnchor {
         chat_left_px: scan.offset(rail)?,
-        title_left_px: scan.offset(first_col + end + clean_width)?,
+        title_left_px: scan.offset(first_col + title_start)?,
     })
 }
 
@@ -1480,7 +1505,7 @@ pub(crate) mod tests {
                 for x in scan.left..scan.right {
                     let x = x - window.bounds.left;
                     let gray = match x {
-                        840 | 1700 => 30, // Before the search range or after the chat boundary.
+                        770 | 1700 => 30, // Before the search range or after the chat boundary.
                         1100 if (15..60).contains(&y) => 35,
                         x if x == divider && !pure_step => 43,
                         x if x >= divider && pure_step => 50,
@@ -1492,6 +1517,136 @@ pub(crate) mod tests {
             assert_eq!(
                 detect_right_pane_splitter_x(&pixels, scan, window.bounds, dpi, 477),
                 Some(divider)
+            );
+        }
+    }
+
+    #[test]
+    fn right_pane_splitter_can_be_200_dip_from_the_title_or_120_dip_from_the_right() {
+        let dpi = 144;
+        let window = window(1204, 1400);
+        let scan = HeaderCropConfig::default()
+            .compute_header_scan_rect(window, dpi)
+            .unwrap();
+        let title_left = 150;
+        for splitter in [450, 1024] {
+            let row: Vec<_> = (0..scan.width().unwrap())
+                .flat_map(|x| {
+                    let gray = if x < splitter { 30 } else { 44 };
+                    [gray, gray, gray, 255]
+                })
+                .collect();
+            let pixels = row.repeat(scan.height().unwrap() as usize);
+            assert_eq!(
+                detect_right_pane_splitter_x(&pixels, scan, window.bounds, dpi, title_left),
+                Some(splitter)
+            );
+        }
+    }
+
+    pub(crate) fn wechat_narrow_article_header() -> (WindowRect, Rect, Vec<u8>) {
+        // The window bounds and DPI from the inspect capture, with the bare arrow from the JPEG.
+        let window = WindowRect {
+            bounds: Rect {
+                left: 484,
+                top: 102,
+                right: 1688,
+                bottom: 1502,
+            },
+            minimized: false,
+        };
+        let dpi = 144;
+        let rect = HeaderCropConfig::default()
+            .compute_header_scan_rect(window, dpi)
+            .unwrap();
+        let (width, height) = (rect.width().unwrap(), rect.height().unwrap());
+        let splitter = dip_to_px_i32(431, dpi);
+        let arrow_width = dip_to_px_i32(7, dpi);
+        let title_start = 114 + arrow_width + dip_to_px_i32(16, dpi);
+        let mut pixels = Vec::with_capacity(bgra_len(width, height).unwrap());
+        for y in 0..height {
+            let arrow_x = 114 + (y - 73).abs() / 2;
+            for x in 0..width {
+                let color = if y < 48 || x < 84 {
+                    [41, 39, 39]
+                } else if (57..=89).contains(&y) && (arrow_x..arrow_x + 2).contains(&x) {
+                    [173; 3]
+                } else if (62..83).contains(&y)
+                    && (title_start..title_start + 132).contains(&x)
+                    && ((x - title_start) % 22 < 2 || y % 7 < 2)
+                {
+                    [225; 3]
+                } else if (62..83).contains(&y)
+                    && (splitter + 40..splitter + 180).contains(&x)
+                    && (x % 20 < 3 || y % 6 == 0)
+                {
+                    [196; 3]
+                } else if x >= splitter {
+                    [44; 3]
+                } else {
+                    [32, 30, 30]
+                };
+                pixels.extend_from_slice(&[color[0], color[1], color[2], 255]);
+            }
+        }
+        (window, rect, pixels)
+    }
+
+    #[test]
+    fn detects_the_bare_arrow_and_article_splitter_in_the_inspected_narrow_window() {
+        let (window, rect, pixels) = wechat_narrow_article_header();
+        let dpi = 144;
+        let anchor = detect_narrow_header_anchor(&pixels, rect, window.bounds, dpi).unwrap();
+        assert_eq!(
+            anchor,
+            NarrowHeaderAnchor {
+                chat_left_px: 84,
+                title_left_px: 148,
+            }
+        );
+        let splitter =
+            detect_right_pane_splitter_x(&pixels, rect, window.bounds, dpi, anchor.title_left_px);
+        assert_eq!(splitter, Some(dip_to_px_i32(431, dpi)));
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels, rect, window.bounds, dpi),
+            None
+        );
+    }
+
+    #[test]
+    fn sidebar_direction_guard_only_rejects_late_dark_brightening_steps() {
+        let dpi = 144;
+        let window = window(1204, 1400);
+        let rect = HeaderCropConfig::default()
+            .compute_header_scan_rect(window, dpi)
+            .unwrap();
+        let late = dip_to_px_i32(431, dpi);
+        let early = dip_to_px_i32(380, dpi);
+        for (splitter, left, right, line, expected) in [
+            (late, 30, 44, None, None),
+            (early, 30, 44, None, Some(early)),
+            (late, 59, 30, None, Some(late)),
+            (late, 30, 34, None, Some(late)),
+            (late, 30, 44, Some(20), Some(late)),
+            (late, 222, 250, None, Some(late)),
+        ] {
+            let row: Vec<_> = (0..rect.width().unwrap())
+                .flat_map(|x| {
+                    let gray = if x < splitter {
+                        left
+                    } else if x == splitter {
+                        line.unwrap_or(right)
+                    } else {
+                        right
+                    };
+                    [gray, gray, gray, 255]
+                })
+                .collect();
+            let pixels = row.repeat(rect.height().unwrap() as usize);
+            assert_eq!(
+                detect_sidebar_splitter_x(&pixels, rect, window.bounds, dpi),
+                expected,
+                "splitter={splitter}, left={left}, right={right}, line={line:?}"
             );
         }
     }
@@ -1691,6 +1846,50 @@ pub(crate) mod tests {
             assert_eq!(
                 detect_narrow_header_anchor(&missing_button, clipped, window.bounds, 144),
                 None
+            );
+        }
+    }
+
+    #[test]
+    fn wide_light_and_dark_search_boxes_are_not_narrow_anchors() {
+        let dpi = 144;
+        let window = window(1204, 1400);
+        let rect = HeaderCropConfig::default()
+            .compute_header_scan_rect(window, dpi)
+            .unwrap();
+        for (light, search_width) in [(false, 300), (true, 300), (false, 56), (true, 56)] {
+            let mut pixels = wechat_header_pixels(rect, true, light, None);
+            let (button, ink) = if light { (232, 72) } else { (46, 169) };
+            let stride = rect.width().unwrap() as usize * 4;
+            for (y, row) in pixels
+                .chunks_exact_mut(stride)
+                .enumerate()
+                .skip(44)
+                .take(32)
+            {
+                for (x, pixel) in row
+                    .chunks_exact_mut(4)
+                    .enumerate()
+                    .skip(90)
+                    .take(search_width)
+                {
+                    let lens = (102..115).contains(&x)
+                        && (50..63).contains(&y)
+                        && ((x as i32 - 108).pow(2) + (y as i32 - 56).pow(2) >= 19);
+                    let handle = (111..120).contains(&x)
+                        && (60..66).contains(&y)
+                        && (x as i32 - y as i32 - 52).abs() <= 1;
+                    let label = (123..143).contains(&x)
+                        && (52..69).contains(&y)
+                        && (y % 6 == 0 || x % 9 < 2);
+                    let gray = if lens || handle || label { ink } else { button };
+                    pixel.copy_from_slice(&[gray, gray, gray, 255]);
+                }
+            }
+            assert_eq!(
+                detect_narrow_header_anchor(&pixels, rect, window.bounds, dpi),
+                None,
+                "light={light}, search_width={search_width}"
             );
         }
     }

@@ -410,19 +410,20 @@ fn auto_header_geometry(
     let px = |dip| dip_to_px_i32(dip, dpi);
     let content_top =
         detect_header_content_top_y(&scan.pixels, scan.rect.width()?, scan.rect.height()?, dpi);
-    let splitter_x = detect_sidebar_splitter_x(&scan.pixels, scan.rect, bounds, dpi);
-    let (layout_mode, chat_left_px, title_left_px) = if let Some(x) = splitter_x {
-        (HeaderLayoutMode::Wide, x, x.checked_add(px(10))?)
-    } else if let Some(anchor) = detect_narrow_header_anchor(&scan.pixels, scan.rect, bounds, dpi) {
-        (
-            HeaderLayoutMode::Narrow,
-            anchor.chat_left_px,
-            anchor.title_left_px,
-        )
-    } else {
-        let left = fallback_left_offset_px(width, dpi, fallback_dip);
-        (HeaderLayoutMode::Fallback, left, left)
-    };
+    let (layout_mode, chat_left_px, title_left_px, splitter_x) =
+        if let Some(anchor) = detect_narrow_header_anchor(&scan.pixels, scan.rect, bounds, dpi) {
+            (
+                HeaderLayoutMode::Narrow,
+                anchor.chat_left_px,
+                anchor.title_left_px,
+                None,
+            )
+        } else if let Some(x) = detect_sidebar_splitter_x(&scan.pixels, scan.rect, bounds, dpi) {
+            (HeaderLayoutMode::Wide, x, x.checked_add(px(10))?, Some(x))
+        } else {
+            let left = fallback_left_offset_px(width, dpi, fallback_dip);
+            (HeaderLayoutMode::Fallback, left, left, None)
+        };
     let right_splitter_x =
         detect_right_pane_splitter_x(&scan.pixels, scan.rect, bounds, dpi, title_left_px);
     let mut right = (width - px(config.right_inset_dip.unwrap_or(0)))
@@ -631,7 +632,7 @@ pub fn invert_dark_bgra(pixels: &[u8]) -> Option<Vec<u8>> {
             .unwrap_or(255) as u8
     };
     let hi = percentile(count - count / 10).clamp(160, 255);
-    let lo = percentile(count.div_ceil(20)).min(hi.saturating_sub(32));
+    let lo = percentile(count.div_ceil(500)).min(hi.saturating_sub(32));
     let range = hi - lo;
     if range >= 32 && (lo > 8 || hi < 248) {
         for pixel in inverted.chunks_exact_mut(4) {
@@ -1014,6 +1015,25 @@ mod tests {
     }
 
     #[test]
+    fn preserves_antialiasing_for_sparse_dark_wechat_text() {
+        let pixels = [
+            [30, 30, 30, 255].repeat(96),
+            [140, 140, 140, 255].repeat(2),
+            [225, 225, 225, 255].repeat(2),
+        ]
+        .concat();
+        let inverted = invert_dark_bgra(&pixels).unwrap();
+        for (index, pixel) in inverted.chunks_exact(4).enumerate() {
+            let expected = match index {
+                0..96 => 245..=255,
+                96..98 => 80..=180,
+                _ => 0..=15,
+            };
+            assert!(pixel[..3].iter().all(|value| expected.contains(value)));
+        }
+    }
+
+    #[test]
     fn leaves_light_and_invalid_bgra_unchanged() {
         for pixels in [&[128, 128, 128, 0][..], &[245; 8], &[], &[20; 3], &[20; 5]] {
             assert_eq!(invert_dark_bgra(pixels), None);
@@ -1164,6 +1184,111 @@ mod tests {
             .unwrap();
         assert_eq!(card, None);
         assert_eq!(input.right, band.rect.right);
+    }
+
+    #[test]
+    fn narrow_article_pane_keeps_the_header_and_input_in_the_left_chat() {
+        use crate::crop::tests::{wechat_input_pixels, wechat_narrow_article_header};
+
+        let (position, rect, pixels) = wechat_narrow_article_header();
+        let dpi = 144;
+        let bounds = position.bounds;
+        let window = (position, dpi);
+        let scan = Band { rect, pixels };
+        let (header, geometry) =
+            crop_auto_header(scan, HeaderCropConfig::default(), window, 305).unwrap();
+        assert_eq!(geometry.layout_mode, HeaderLayoutMode::Narrow);
+        assert_eq!(geometry.splitter_x, None);
+        assert_eq!(
+            geometry.right_splitter_x.map(|x| px_to_dip_rounded(x, dpi)),
+            Some(431)
+        );
+        let splitter = bounds.left + dip_to_px_i32(431, dpi);
+        let chat_right = splitter - 18;
+        assert_eq!(
+            header.rect,
+            Rect {
+                left: bounds.left + 148,
+                top: bounds.top + 51,
+                right: chat_right,
+                bottom: bounds.top + 108,
+            }
+        );
+        let mut title_pixels = header.pixels.chunks_exact(4);
+        assert!(title_pixels.clone().any(|p| p == [225, 225, 225, 255]));
+        assert!(title_pixels.all(|p| p == [32, 30, 30, 255] || p == [225, 225, 225, 255]));
+
+        let chat_scan = Rect {
+            left: bounds.left + 84,
+            top: bounds.bottom - 339,
+            right: chat_right,
+            bottom: bounds.bottom - 12,
+        };
+        let article_scan = Rect {
+            left: splitter,
+            right: bounds.right,
+            ..chat_scan
+        };
+        let (chat_pixels, card) = wechat_input_pixels(chat_scan, false);
+        let (article_pixels, _) = wechat_input_pixels(article_scan, true);
+        let gap = [32, 30, 30, 255].repeat((splitter - chat_right) as usize);
+        let mut pixels = Vec::new();
+        for (chat_row, article_row) in chat_pixels
+            .chunks_exact(chat_scan.width().unwrap() as usize * 4)
+            .zip(article_pixels.chunks_exact(article_scan.width().unwrap() as usize * 4))
+        {
+            pixels.extend_from_slice(chat_row);
+            pixels.extend_from_slice(&gap);
+            pixels.extend_from_slice(article_row);
+        }
+        let full_input = Band {
+            rect: Rect {
+                right: bounds.right,
+                ..chat_scan
+            },
+            pixels,
+        };
+        let scan_rect = geometry.input_scan_rect(window).unwrap();
+        assert_eq!(scan_rect, chat_scan);
+        let input_scan = full_input.crop(scan_rect).unwrap();
+        let (input_rect, detected_card) = geometry
+            .input_rect(InputCropConfig::default(), window, Some(&input_scan))
+            .unwrap();
+        assert_eq!(detected_card, Some(card));
+        assert_eq!(
+            input_rect,
+            Rect {
+                left: card.left + 12,
+                top: card.top + 9,
+                right: card.right - 12,
+                bottom: card.bottom - 63,
+            }
+        );
+        let input = input_scan.crop(input_rect).unwrap();
+        let mut pixels = input.pixels.chunks_exact(4);
+        assert!(pixels.clone().any(|p| p == [221, 221, 221, 255]));
+        assert!(pixels.all(|p| p == [31, 30, 30, 255] || p == [221, 221, 221, 255]));
+    }
+
+    #[test]
+    fn narrow_arrow_takes_priority_over_an_article_pane_divider_line() {
+        let (position, rect, mut pixels) = crate::crop::tests::wechat_narrow_article_header();
+        let dpi = 144;
+        let splitter = dip_to_px_i32(431, dpi);
+        let divider_byte = splitter as usize * 4;
+        for row in pixels.chunks_exact_mut(rect.width().unwrap() as usize * 4) {
+            row[divider_byte..divider_byte + 3].fill(20);
+        }
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels, rect, position.bounds, dpi),
+            Some(splitter)
+        );
+        let scan = Band { rect, pixels };
+        let geometry =
+            auto_header_geometry(&scan, HeaderCropConfig::default(), (position, dpi), 305).unwrap();
+        assert_eq!(geometry.layout_mode, HeaderLayoutMode::Narrow);
+        assert_eq!(geometry.splitter_x, None);
+        assert_eq!(geometry.right_splitter_x, Some(splitter));
     }
 
     #[test]
