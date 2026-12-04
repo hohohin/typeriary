@@ -3,9 +3,13 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -13,6 +17,7 @@ use serde_json::{Value, json};
 use typeriary_poc_privacy_gateway::{
     compiler::{Compilation, Perspective, PreparedCompilation},
     gateway::{BackendResult, InferenceBackend, MockBackend, OpenAiCompatBackend},
+    ingest::read_ndjson_file,
     queue::{JobState, Queue},
     scrubber::RuleSource,
     vault::{EntityKind, Vault},
@@ -109,14 +114,159 @@ impl TestDir {
     fn queue(&self) -> PathBuf {
         self.0.join("queue.sqlite3")
     }
+    fn capture_log(&self) -> PathBuf {
+        self.0.join("capture.jsonl")
+    }
 }
 
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.vault());
         let _ = fs::remove_file(self.queue());
+        let _ = fs::remove_file(self.capture_log());
         let _ = fs::remove_dir(&self.0);
     }
+}
+
+#[test]
+fn ndjson_cli_reads_a_shared_log_and_restores_markdown_through_the_vault() -> Result<()> {
+    let dir = TestDir::new()?;
+    let key = Vault::generate_key();
+    let mut vault = Vault::open(dir.vault(), &key)?;
+    fixture(&mut vault)?;
+    let cli = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_typeriary-poc-privacy-gateway"));
+        command.env("TYPERIARY_VAULT_KEY", hex::encode(key.as_ref()));
+        command.arg("--state-dir").arg(&dir.0);
+        command
+    };
+
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).append(true);
+    #[cfg(windows)]
+    options.share_mode(0x7);
+    let path = dir.capture_log();
+    let mut writer = options.open(&path)?;
+    let editor = json!({
+        "timestamp_ms": 1, "type": "commit",
+        "data": {"text": "Update the notes", "reason": "SendClear", "session_id": 20,
+            "context": {"process_name": "antigravity.exe", "window_title": "Editor"}}
+    });
+    writeln!(writer, "{editor}")?;
+    writer.flush()?;
+    assert_eq!(read_ndjson_file(&path)?.len(), 1);
+
+    let chat = |timestamp_ms: u64, session_id: u64, reason: &str, text: &str| {
+        json!({"timestamp_ms": timestamp_ms, "type": "commit",
+            "data": {"text": text, "reason": reason, "session_id": session_id,
+                "context": {"process_name": "Weixin.exe", "window_title": "微信", "peer_name": "Captain North"}}})
+    };
+    let sent = format!(
+        "I will send Captain North the Project Atlas draft. {}",
+        SECRETS[0]
+    );
+    for record in [
+        chat(
+            2,
+            21,
+            "IdleTimeout",
+            "I will send Captain North the Project Atlas draft",
+        ),
+        chat(3, 21, "IdleTimeout", "t"),
+        chat(4, 21, "SendClear", &sent),
+        chat(5, 22, "SendClear", &sent),
+    ] {
+        writeln!(writer, "{record}")?;
+    }
+    writer.flush()?;
+
+    let compiled = cli()
+        .arg("--input-ndjson")
+        .arg(&path)
+        .args(["--format", "markdown", "--audit"])
+        .output()?;
+    drop(writer);
+    let stderr = String::from_utf8(compiled.stderr)?;
+    assert!(compiled.status.success(), "{stderr}");
+    assert!(stderr.contains("Ingested NDJSON: 5 raw commits -> 2 coalesced -> 2 sessions"));
+    assert!(stderr.contains("Outbound Privacy Diff (local)"));
+    assert!(stderr.contains("[credential hidden]"));
+    assert!(!stderr.contains(SECRETS[0]));
+    let markdown = String::from_utf8(compiled.stdout)?;
+    assert!(markdown.starts_with("# Daily Report\n"));
+    assert!(markdown.contains("Compiled 2 work sessions."));
+    assert!(markdown.contains("[Weixin.exe | Alice Morgan]"));
+    assert!(markdown.contains("- I will send Alice Morgan the 核心项目X draft. [SECRET]"));
+    assert!(!markdown.contains(SECRETS[0]));
+    assert!(!markdown.contains("Captain North"));
+
+    let payload: String = Connection::open(dir.queue())?.query_row(
+        "SELECT payload FROM jobs WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_no_leak(payload.as_bytes());
+    assert_eq!(
+        serde_json::from_str::<Value>(&payload)?,
+        json!({"perspective": "daily", "sessions": [
+            "[antigravity.exe | Editor]\n- Update the notes",
+            "[Weixin.exe | [P4]]\n- I will send [P4] the [PROJ_1] draft. [SECRET]"
+        ]})
+    );
+    assert_no_leak(&fs::read(dir.queue())?);
+
+    let restored = cli()
+        .args(["--result", "1", "--format", "markdown"])
+        .output()?;
+    assert!(restored.status.success());
+    assert_eq!(String::from_utf8(restored.stdout)?, markdown);
+
+    let mut from_stdin = cli()
+        .args(["--input-ndjson", "-", "--perspective", "weekly"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    from_stdin
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&fs::read(&path)?)?;
+    let from_stdin = from_stdin.wait_with_output()?;
+    assert!(
+        from_stdin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_stdin.stderr)
+    );
+    let json_output = serde_json::Deserializer::from_slice(&from_stdin.stdout)
+        .into_iter::<Value>()
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(json_output.len(), 2);
+    assert_eq!(json_output[0]["state"], "DONE");
+    assert_eq!(json_output[1]["perspective"], "weekly");
+    assert!(
+        json_output[1]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Alice Morgan")
+    );
+
+    let (pending, _) = PreparedCompilation::prepare(
+        &vault,
+        Perspective::Handoff,
+        &["I will send Captain North the notes.".into()],
+    )?;
+    let pending_id = Queue::open(dir.queue())?.enqueue(&pending)?;
+    let drained = cli().args(["--drain", "--format", "markdown"]).output()?;
+    assert!(drained.status.success());
+    let drained_markdown = String::from_utf8(drained.stdout)?;
+    assert!(drained_markdown.starts_with("# Handoff\n"));
+    assert!(drained_markdown.contains("## Next Steps\n\n- I will send Alice Morgan the notes."));
+    assert_eq!(
+        Queue::open(dir.queue())?.job(pending_id)?.unwrap().state,
+        JobState::Done
+    );
+    Ok(())
 }
 
 #[test]

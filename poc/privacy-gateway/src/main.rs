@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -10,6 +10,10 @@ use serde::Serialize;
 use typeriary_poc_privacy_gateway::{
     compiler::{Compilation, Perspective, PreparedCompilation, SessionDiff},
     gateway::{BackendError, BackendResult, InferenceBackend, MockBackend, OpenAiCompatBackend},
+    ingest::{
+        coalesce_commits, format_sessions, read_ndjson, read_ndjson_file,
+        render_compilation_markdown,
+    },
     queue::{JobState, Queue},
     vault::{EntityKind, Vault},
 };
@@ -23,13 +27,16 @@ Operations
   --register <person|project> <name> [--alias <alias> ...]
   --forget <token|name|alias>  Delete a mapping and all its aliases
   --input <path|->            Compile a UTF-8 JSON array of session strings (or stdin)
+  --input-ndjson <path|->     Compile commits from a UTF-8 capture log (or stdin)
   --drain                     Retry queued work and print locally restored results
   --result <job-id>           Read the state and any locally restored result
 
 Options
   --state-dir <dir>           SQLite directory, defaults to .privacy-gateway
   --perspective <daily|weekly|handoff>  Defaults to daily, or all three in demo
-  --audit                     Print the local diff and prepared payload for --input
+  --audit                     Print the local diff and prepared payload for either input operation
+  --format <json|markdown>    Result format for --input, --input-ndjson, --drain, and --result
+                              Default: json. Markdown writes status and audit to stderr
   --endpoint <base-url>       Enable an OpenAI-compatible backend, including its API prefix
   --model <model>             Model ID for --endpoint
   --api-key <token>           Authorization override (default: TYPERIARY_API_KEY)
@@ -43,8 +50,25 @@ enum Operation {
     Register(EntityKind, String),
     Forget(String),
     Input(String),
+    InputNdjson(String),
     Drain,
     Result(i64),
+}
+
+#[derive(Clone, Copy, Default)]
+enum OutputFormat {
+    #[default]
+    Json,
+    Markdown,
+}
+
+impl OutputFormat {
+    fn metadata_output(self) -> Box<dyn Write> {
+        match self {
+            Self::Json => Box::new(io::stdout().lock()),
+            Self::Markdown => Box::new(io::stderr().lock()),
+        }
+    }
 }
 
 struct Options {
@@ -53,6 +77,7 @@ struct Options {
     perspective: Option<Perspective>,
     aliases: Vec<String>,
     audit: bool,
+    format: OutputFormat,
     endpoint: Option<String>,
     api_key: Option<Zeroizing<String>>,
     model: Option<String>,
@@ -67,6 +92,7 @@ impl Options {
         let mut perspective = None;
         let mut aliases = Vec::new();
         let mut audit = false;
+        let mut format = None;
         let mut endpoint = None;
         let mut api_key = None;
         let mut model = None;
@@ -92,6 +118,7 @@ impl Options {
                 }
                 "--forget" => Operation::Forget(value()?),
                 "--input" => Operation::Input(value()?),
+                "--input-ndjson" => Operation::InputNdjson(value()?),
                 "--drain" => Operation::Drain,
                 "--result" => Operation::Result(value()?.parse()?),
                 "--state-dir" => {
@@ -108,6 +135,14 @@ impl Options {
                 }
                 "--audit" => {
                     audit = true;
+                    continue;
+                }
+                "--format" => {
+                    format = Some(match value()?.as_str() {
+                        "json" => OutputFormat::Json,
+                        "markdown" => OutputFormat::Markdown,
+                        _ => bail!("--format expects json or markdown"),
+                    });
                     continue;
                 }
                 "--endpoint" => {
@@ -141,22 +176,29 @@ impl Options {
         let Some(operation) = operation else {
             return Ok(None);
         };
+        let is_input = matches!(operation, Operation::Input(_) | Operation::InputNdjson(_));
         ensure!(
             aliases.is_empty() || matches!(operation, Operation::Register(..)),
             "--alias requires --register"
         );
         ensure!(
-            !audit || matches!(operation, Operation::Input(_)),
-            "--audit requires --input"
+            !audit || is_input,
+            "--audit requires --input or --input-ndjson"
         );
         ensure!(
-            perspective.is_none() || matches!(operation, Operation::Input(_) | Operation::Demo),
-            "--perspective requires --input or --demo"
+            perspective.is_none() || is_input || matches!(operation, Operation::Demo),
+            "--perspective requires --input, --input-ndjson, or --demo"
+        );
+        ensure!(
+            format.is_none()
+                || is_input
+                || matches!(operation, Operation::Drain | Operation::Result(_)),
+            "--format requires --input, --input-ndjson, --drain, or --result"
         );
         if endpoint.is_some() {
             ensure!(
-                matches!(operation, Operation::Input(_) | Operation::Drain),
-                "--endpoint requires --input or --drain"
+                is_input || matches!(operation, Operation::Drain),
+                "--endpoint requires --input, --input-ndjson, or --drain"
             );
             ensure!(model.is_some(), "--endpoint requires --model");
         } else {
@@ -171,6 +213,7 @@ impl Options {
             perspective,
             aliases,
             audit,
+            format: format.unwrap_or_default(),
             endpoint,
             api_key,
             model,
@@ -231,33 +274,43 @@ fn main() -> Result<()> {
             ensure!(vault.forget(entity)?, "mapping not found");
             println!("Mapping deleted.");
         }
-        Operation::Input(path) => {
+        Operation::Input(path) | Operation::InputNdjson(path) => {
             let backend = options.backend()?;
-            let input = read_input(path)?;
+            let input = if matches!(options.operation, Operation::InputNdjson(_)) {
+                read_captured_sessions(path)?
+            } else {
+                read_input(path)?
+            };
             let (request, diff) = PreparedCompilation::prepare(
                 &vault,
                 options.perspective.unwrap_or_default(),
                 &input,
             )?;
             if options.audit {
-                show_audit(&diff)?;
-                print_json(&request)?;
+                let mut output = options.format.metadata_output();
+                show_audit(output.as_mut(), &diff)?;
+                write_json(output.as_mut(), &request)?;
             }
             let mut queue = open_queue(&options.state_dir)?;
             let id = queue.enqueue(&request)?;
             queue.drain(&vault, backend.as_ref())?;
-            show_job(&queue, &vault, id)?;
+            show_job(&queue, &vault, id, options.format)?;
         }
         Operation::Drain => {
             let backend = options.backend()?;
             let mut queue = open_queue(&options.state_dir)?;
             let report = queue.drain(&vault, backend.as_ref())?;
-            print_json(&report)?;
+            write_json(options.format.metadata_output().as_mut(), &report)?;
             for id in report.completed {
-                show_job(&queue, &vault, id)?;
+                show_job(&queue, &vault, id, options.format)?;
             }
         }
-        Operation::Result(id) => show_job(&open_queue(&options.state_dir)?, &vault, *id)?,
+        Operation::Result(id) => show_job(
+            &open_queue(&options.state_dir)?,
+            &vault,
+            *id,
+            options.format,
+        )?,
         Operation::Demo | Operation::GenerateKey => unreachable!(),
     }
     Ok(())
@@ -276,29 +329,56 @@ fn read_input(path: &str) -> Result<Zeroizing<Vec<String>>> {
     Ok(Zeroizing::new(input))
 }
 
+fn read_captured_sessions(path: &str) -> Result<Zeroizing<Vec<String>>> {
+    let commits = if path == "-" {
+        read_ndjson(io::stdin().lock())?
+    } else {
+        read_ndjson_file(Path::new(path))?
+    };
+    let report = coalesce_commits(commits);
+    let sessions = Zeroizing::new(format_sessions(&report.coalesced));
+    eprintln!(
+        "Ingested NDJSON: {} raw commits -> {} coalesced -> {} sessions",
+        report.raw_count,
+        report.coalesced.len(),
+        sessions.len()
+    );
+    Ok(sessions)
+}
+
 fn open_queue(state_dir: &Path) -> Result<Queue> {
     Queue::open(state_dir.join("queue.sqlite3"))
 }
 
-fn show_job(queue: &Queue, vault: &Vault, id: i64) -> Result<()> {
+fn show_job(queue: &Queue, vault: &Vault, id: i64, format: OutputFormat) -> Result<()> {
     let job = queue
         .job(id)?
         .ok_or_else(|| anyhow!("job {id} not found"))?;
-    print_json(&job)?;
+    write_json(format.metadata_output().as_mut(), &job)?;
     if let Some(result) = queue.result(id, vault)? {
-        print_json(&result)?;
+        match format {
+            OutputFormat::Json => print_json(&result)?,
+            OutputFormat::Markdown => println!("{}", render_compilation_markdown(&result)),
+        }
     }
     Ok(())
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    write_json(&mut io::stdout().lock(), value)
+}
+
+fn write_json(output: &mut dyn Write, value: &impl Serialize) -> Result<()> {
+    writeln!(output, "{}", serde_json::to_string_pretty(value)?)?;
     Ok(())
 }
 
-fn show_audit(diff: &[SessionDiff]) -> Result<()> {
-    println!("Outbound Privacy Diff (local)");
-    println!("session\tbytes\toriginal_span\tmasked_token\trule_source");
+fn show_audit(output: &mut dyn Write, diff: &[SessionDiff]) -> Result<()> {
+    writeln!(output, "Outbound Privacy Diff (local)")?;
+    writeln!(
+        output,
+        "session\tbytes\toriginal_span\tmasked_token\trule_source"
+    )?;
     for row in diff {
         let hit = &row.hit;
         let original = if hit.rule_source.is_secret() {
@@ -307,7 +387,8 @@ fn show_audit(diff: &[SessionDiff]) -> Result<()> {
             &hit.original_span
         };
         let source = serde_json::to_string(&hit.rule_source)?;
-        println!(
+        writeln!(
+            output,
             "{}\t{}..{}\t{}\t{}\t{}",
             row.session_index,
             hit.start_byte,
@@ -315,7 +396,7 @@ fn show_audit(diff: &[SessionDiff]) -> Result<()> {
             serde_json::to_string(original)?,
             hit.masked_token,
             source.trim_matches('"')
-        );
+        )?;
     }
     Ok(())
 }
@@ -358,7 +439,7 @@ fn demo(perspective: Option<Perspective>) -> Result<()> {
     for perspective in perspectives {
         let (request, diff) = PreparedCompilation::prepare(&vault, perspective, &sessions)?;
         if ids.is_empty() {
-            show_audit(&diff)?;
+            show_audit(&mut io::stdout().lock(), &diff)?;
         }
         ids.push(queue.enqueue(&request)?);
     }
@@ -388,7 +469,7 @@ fn demo(perspective: Option<Perspective>) -> Result<()> {
     print_json(&report)?;
     println!("\nLocally restored output");
     for id in ids {
-        show_job(&queue, &vault, id)?;
+        show_job(&queue, &vault, id, OutputFormat::Json)?;
     }
     Ok(())
 }
