@@ -1,0 +1,389 @@
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+
+use crate::{
+    compiler::{Compilation, PreparedCompilation},
+    gateway::{BackendError, InferenceBackend},
+    vault::Vault,
+};
+
+const RUNNING_LEASE_MS: i64 = 5 * 60 * 1000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum JobState {
+    Pending,
+    Running,
+    Done,
+    RetryWait,
+    Failed,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub state: JobState,
+    pub attempts: i64,
+    pub retry_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+pub struct DrainReport {
+    pub completed: Vec<i64>,
+    pub retry_wait: Vec<i64>,
+    pub failed: Vec<i64>,
+}
+
+pub struct Queue {
+    db: Connection,
+}
+
+struct Claim {
+    id: i64,
+    payload: String,
+    attempt: i64,
+}
+
+impl Queue {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::initialize(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::initialize(Connection::open_in_memory()?)
+    }
+
+    fn initialize(db: Connection) -> Result<Self> {
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA secure_delete = ON;
+            CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('PENDING', 'RUNNING', 'DONE', 'RETRY_WAIT', 'FAILED')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                due_at INTEGER NOT NULL DEFAULT 0,
+                lease_until INTEGER,
+                result TEXT,
+                last_error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS queue_health (
+                id INTEGER PRIMARY KEY CHECK (id = 1), offline INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO queue_health VALUES (1, 0);",
+        )?;
+        Ok(Self { db })
+    }
+
+    pub fn enqueue(&self, request: &PreparedCompilation) -> Result<i64> {
+        let payload = serde_json::to_string(request)?;
+        let id = self.db.query_row(
+            "INSERT INTO jobs (payload, state) VALUES (?1, 'PENDING') RETURNING id",
+            [payload],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn job(&self, id: i64) -> Result<Option<Job>> {
+        let row: Option<(String, i64, i64, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT state, attempts, due_at, last_error FROM jobs WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        row.map(|(state, attempts, due_at, last_error)| {
+            let state = match state.as_str() {
+                "PENDING" => JobState::Pending,
+                "RUNNING" => JobState::Running,
+                "DONE" => JobState::Done,
+                "RETRY_WAIT" => JobState::RetryWait,
+                "FAILED" => JobState::Failed,
+                _ => return Err(anyhow!("unknown job state")),
+            };
+            Ok(Job {
+                id,
+                state,
+                attempts,
+                retry_at_ms: (state == JobState::RetryWait).then_some(due_at),
+                last_error,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn result(&self, id: i64, vault: &Vault) -> Result<Option<Compilation>> {
+        let stored: Option<String> = self
+            .db
+            .query_row(
+                "SELECT result FROM jobs WHERE id = ?1 AND state = 'DONE'",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        stored
+            .map(|json| {
+                let mut result: Compilation = serde_json::from_str(&json)?;
+                result.rehydrate(vault)?;
+                Ok(result)
+            })
+            .transpose()
+    }
+
+    pub fn drain(&mut self, vault: &Vault, backend: &dyn InferenceBackend) -> Result<DrainReport> {
+        self.drain_with_clock(vault, backend, unix_ms)
+    }
+
+    fn drain_with_clock(
+        &mut self,
+        vault: &Vault,
+        backend: &dyn InferenceBackend,
+        now: impl Fn() -> i64,
+    ) -> Result<DrainReport> {
+        let health = backend.health_check();
+        let cutoff = now();
+        self.record_health(health, cutoff)?;
+        let last_id: i64 =
+            self.db
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM jobs", [], |row| {
+                    row.get(0)
+                })?;
+        let mut report = DrainReport::default();
+
+        while let Some(claim) = self.claim(cutoff, last_id, now())? {
+            let payload;
+            let outcome = match health {
+                Err(error) => {
+                    payload = claim.payload.clone();
+                    Err(error)
+                }
+                Ok(()) => {
+                    // Use the current vault, including any aliases registered since enqueue.
+                    let request = PreparedCompilation::load(vault, &claim.payload)?;
+                    payload = serde_json::to_string(&request)?;
+                    match backend.compile(&request) {
+                        Ok(mut result) if result.perspective() == request.perspective() => {
+                            result.protect(vault)?;
+                            Ok(serde_json::to_string(&result)?)
+                        }
+                        Ok(_) => Err(BackendError::InvalidResponse),
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            let (state, due_at, result, error, ids) = match outcome {
+                Ok(result) => ("DONE", 0, Some(result), None, &mut report.completed),
+                Err(error) if error.retryable() => (
+                    "RETRY_WAIT",
+                    now() + backoff_ms(claim.attempt),
+                    None,
+                    Some(error.to_string()),
+                    &mut report.retry_wait,
+                ),
+                Err(error) => (
+                    "FAILED",
+                    0,
+                    None,
+                    Some(error.to_string()),
+                    &mut report.failed,
+                ),
+            };
+            let saved = self.db.execute(
+                "UPDATE jobs SET state = ?1, due_at = ?2, result = ?3, last_error = ?4,
+                     payload = ?5, lease_until = NULL
+                 WHERE id = ?6 AND state = 'RUNNING' AND attempts = ?7",
+                params![
+                    state,
+                    due_at,
+                    result,
+                    error,
+                    payload,
+                    claim.id,
+                    claim.attempt
+                ],
+            )?;
+            if saved != 0 {
+                ids.push(claim.id);
+            }
+        }
+        Ok(report)
+    }
+
+    fn record_health(
+        &mut self,
+        health: std::result::Result<(), BackendError>,
+        now: i64,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match health {
+            Ok(()) => {
+                if tx.execute(
+                    "UPDATE queue_health SET offline = 0 WHERE id = 1 AND offline = 1",
+                    [],
+                )? != 0
+                {
+                    tx.execute(
+                        "UPDATE jobs SET due_at = ?1 WHERE state = 'RETRY_WAIT' AND due_at > ?1",
+                        [now],
+                    )?;
+                }
+            }
+            Err(error) if error.retryable() => {
+                tx.execute("UPDATE queue_health SET offline = 1 WHERE id = 1", [])?;
+            }
+            Err(_) => {}
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn claim(&self, cutoff: i64, last_id: i64, now: i64) -> Result<Option<Claim>> {
+        // One UPDATE acts as a compare-and-set across processes. Expired leases are
+        // reclaimed after a crash. The attempt counter fences late completions.
+        let claim = self
+            .db
+            .query_row(
+                "UPDATE jobs SET state = 'RUNNING', attempts = attempts + 1, lease_until = ?1
+             WHERE id = (
+                 SELECT id FROM jobs WHERE id <= ?2 AND (
+                     (state IN ('PENDING', 'RETRY_WAIT') AND due_at <= ?3)
+                     OR (state = 'RUNNING' AND lease_until <= ?3)
+                 ) ORDER BY id LIMIT 1
+             )
+             RETURNING id, payload, attempts",
+                params![now + RUNNING_LEASE_MS, last_id, cutoff],
+                |row| {
+                    Ok(Claim {
+                        id: row.get(0)?,
+                        payload: row.get(1)?,
+                        attempt: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(claim)
+    }
+}
+
+fn backoff_ms(attempt: i64) -> i64 {
+    (1_000 << (attempt - 1).min(9)).min(300_000)
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        compiler::Perspective,
+        gateway::{BackendResult, MockBackend},
+    };
+
+    #[test]
+    fn exponential_delays_and_early_recovery_after_failed_health_check() -> Result<()> {
+        let vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut queue = Queue::in_memory()?;
+        let (request, _) =
+            PreparedCompilation::prepare(&vault, Perspective::Daily, &["work".into()])?;
+        let id = queue.enqueue(&request)?;
+        let backend = MockBackend::new(false);
+        assert_eq!(queue.job(id)?.unwrap().state, JobState::Pending);
+        assert_eq!(
+            queue.drain_with_clock(&vault, &backend, || 100)?.retry_wait,
+            [id]
+        );
+        assert_eq!(queue.job(id)?.unwrap().retry_at_ms, Some(1100));
+        assert!(
+            queue
+                .drain_with_clock(&vault, &backend, || 1099)?
+                .retry_wait
+                .is_empty()
+        );
+        assert_eq!(
+            queue
+                .drain_with_clock(&vault, &backend, || 1100)?
+                .retry_wait,
+            [id]
+        );
+        assert_eq!(queue.job(id)?.unwrap().retry_at_ms, Some(3100));
+        assert_eq!(
+            queue
+                .drain_with_clock(&vault, &backend, || 3100)?
+                .retry_wait,
+            [id]
+        );
+        assert_eq!(queue.job(id)?.unwrap().retry_at_ms, Some(7100));
+        assert_eq!(backoff_ms(100), 300_000);
+        backend.set_online(true);
+        assert_eq!(
+            queue.drain_with_clock(&vault, &backend, || 3101)?.completed,
+            [id]
+        );
+        assert_eq!(queue.job(id)?.unwrap().state, JobState::Done);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_running_job_is_reclaimed_and_permanent_error_is_terminal() -> Result<()> {
+        struct Unauthorized;
+
+        impl InferenceBackend for Unauthorized {
+            fn health_check(&self) -> BackendResult<()> {
+                Ok(())
+            }
+            fn compile(&self, _: &PreparedCompilation) -> BackendResult<Compilation> {
+                Err(BackendError::Http(401))
+            }
+        }
+
+        let vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut queue = Queue::in_memory()?;
+        let (request, _) =
+            PreparedCompilation::prepare(&vault, Perspective::Handoff, &["work".into()])?;
+        let id = queue.enqueue(&request)?;
+        let claim = queue.claim(200, id, 200)?.unwrap();
+        assert_eq!(claim.attempt, 1);
+        assert_eq!(queue.job(id)?.unwrap().state, JobState::Running);
+        assert!(
+            queue
+                .drain_with_clock(&vault, &Unauthorized, || 201)?
+                .failed
+                .is_empty()
+        );
+        let expired = 200 + RUNNING_LEASE_MS;
+        assert_eq!(
+            queue
+                .drain_with_clock(&vault, &Unauthorized, || expired)?
+                .failed,
+            [id]
+        );
+        let job = queue.job(id)?.unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(job.attempts, 2);
+        assert_eq!(job.last_error.as_deref(), Some("backend HTTP 401"));
+        assert!(
+            queue
+                .drain_with_clock(&vault, &MockBackend::default(), || expired + 1)?
+                .completed
+                .is_empty()
+        );
+        assert!(queue.result(id, &vault)?.is_none());
+        Ok(())
+    }
+}
