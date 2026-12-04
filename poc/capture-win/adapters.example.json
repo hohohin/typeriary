@@ -1,0 +1,61 @@
+{
+  "blocked_processes": [],
+  "rules": [
+    {
+      "process_names": ["WeChat.exe", "Weixin.exe"],
+      "target": "peer_name",
+      "title_regex": "^(?P<name>.+?) [—–-] (?:微信|WeChat|Weixin)$",
+      "title_bar_paths": [
+        [
+          {"role": "title_bar"},
+          {"role": "text", "automation_id": "ChatTitle"}
+        ]
+      ]
+    },
+    {
+      "process_names": ["Feishu.exe", "Lark.exe"],
+      "target": "peer_name",
+      "title_regex": "^(?P<name>.+?) [—–-] (?:飞书|Feishu|Lark)$",
+      "title_bar_paths": [
+        [
+          {"role": "title_bar"},
+          {"role": "group", "automation_id": "ChatHeader"},
+          {"role": "text", "automation_id": "ConversationTitle"}
+        ]
+      ]
+    },
+    {
+      "process_names": ["DingTalk.exe", "DingTalkLauncher.exe"],
+      "target": "peer_name",
+      "title_regex": "^(?P<name>.+?) [—–-] (?:钉钉|DingTalk)$",
+      "title_bar_paths": [
+        [
+          {"role": "title_bar"},
+          {"role": "text", "automation_id": "ConversationTitle"}
+        ]
+      ]
+    },
+    {
+      "process_names": ["Code.exe", "Code - Insiders.exe", "Cursor.exe"],
+      "target": "file_name",
+      "title_regex": "^(?:[●•] )?(?P<name>.+?)(?: [—–-] .+)? [—–-] (?:Visual Studio Code(?: - Insiders)?|Cursor)(?: \\[.*\\])?$",
+      "title_bar_paths": [
+        [
+          {"role": "title_bar"},
+          {"role": "text", "automation_id": "WindowTitle"}
+        ]
+      ]
+    },
+    {
+      "process_names": ["chrome.exe", "msedge.exe"],
+      "target": "tab_title",
+      "title_regex": "^(?P<name>.+?) [—–-] (?:Google Chrome|Microsoft Edge)$",
+      "title_bar_paths": [
+        [
+          {"role": "title_bar"},
+          {"role": "text", "automation_id": "WindowTitle"}
+        ]
+      ]
+    }
+  ]
+}
