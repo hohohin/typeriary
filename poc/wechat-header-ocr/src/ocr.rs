@@ -8,12 +8,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetWindowDC, HBITMAP, HDC, HGDIOBJ,
-    IntersectClipRect, NOMIRRORBITMAP, NULLREGION, ReleaseDC, RestoreDC, SRCCOPY, SaveDC,
-    SelectObject, SetViewportOrgEx,
+    NOMIRRORBITMAP, ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, PW_RENDERFULLCONTENT};
 use windows::core::{Error, HSTRING};
 
 use crate::Result;
@@ -78,8 +75,13 @@ impl Ocr {
         window: &Window,
         header_config: HeaderCropConfig,
         input_config: InputCropConfig,
+        mode: WeChatCaptureMode,
     ) -> Result<Option<WeChatFrame>> {
-        let Some(geometry @ (position, dpi)) = window.foreground_geometry() else {
+        let window_geometry = || match mode {
+            WeChatCaptureMode::Watch => window.foreground_geometry(),
+            WeChatCaptureMode::Inspect => window.geometry(),
+        };
+        let Some(geometry @ (position, dpi)) = window_geometry() else {
             return Ok(None);
         };
         let Some(header_rect) = header_config.compute_header_rect(position, dpi) else {
@@ -89,7 +91,7 @@ impl Ocr {
             return Ok(None);
         };
         let capture = |rect| {
-            if window.foreground_geometry() != Some(geometry) {
+            if window_geometry() != Some(geometry) {
                 return Ok(None);
             }
             self.capture_band(window, position.bounds, rect)
@@ -100,17 +102,23 @@ impl Ocr {
         let Some(input) = capture(input_rect)? else {
             return Ok(None);
         };
-        // A conversation can change between the two GDI reads. Verify the header on both sides.
-        let Some(confirmation) = capture(header_rect)? else {
-            return Ok(None);
-        };
-        if confirmation.pixels != header.pixels || window.foreground_geometry() != Some(geometry) {
+        if matches!(mode, WeChatCaptureMode::Watch) {
+            // A conversation can change between GDI reads. Verify the header before committing.
+            let Some(confirmation) = capture(header_rect)? else {
+                return Ok(None);
+            };
+            if confirmation.pixels != header.pixels {
+                return Ok(None);
+            }
+        }
+        if window_geometry() != Some(geometry) {
             return Ok(None);
         }
 
         Ok(Some(WeChatFrame {
             geometry,
             header,
+            input_rect,
             input: DraftFrame {
                 pixels: input.pixels,
                 width: input_rect.width().ok_or("Invalid input width")?,
@@ -180,9 +188,15 @@ pub struct Band {
     pub pixels: Vec<u8>,
 }
 
+pub enum WeChatCaptureMode {
+    Watch,
+    Inspect,
+}
+
 pub struct WeChatFrame {
     pub geometry: (WindowRect, u32),
     pub header: Band,
+    pub input_rect: Rect,
     pub input: DraftFrame,
 }
 
@@ -300,13 +314,6 @@ impl BandDib {
         unsafe { self.bits.write_bytes(0xa5, self.len) };
     }
 
-    fn set_crop_origin(&self, x: i32, y: i32, width: i32, height: i32) -> bool {
-        unsafe {
-            SetViewportOrgEx(self.dc, -x, -y, None).as_bool()
-                && IntersectClipRect(self.dc, x, y, x + width, y + height).0 > NULLREGION.0
-        }
-    }
-
     fn copy_pixels(&self) -> Option<Vec<u8>> {
         // The caller has flushed GDI before inspecting the selected bitmap.
         let pixels = unsafe { slice::from_raw_parts(self.bits, self.len) };
@@ -340,33 +347,18 @@ impl Drop for BandDib {
 
 fn capture_pixels(
     hwnd: HWND,
-    (x, y): (i32, i32),
+    origin: (i32, i32),
     width: i32,
     height: i32,
 ) -> Result<Option<Vec<u8>>> {
     let source = WindowDc::new(hwnd)?;
-    // The backing bitmap has room for just one crop, including on the PrintWindow path.
-    let mut dib = BandDib::new(Some(source.dc), width, height)?;
+    copy_band(source.dc, origin, width, height)
+}
+
+fn copy_band(source: HDC, (x, y): (i32, i32), width: i32, height: i32) -> Result<Option<Vec<u8>>> {
+    // PrintWindow can ignore the destination viewport. Blit only the requested source rectangle.
+    let mut dib = BandDib::new(Some(source), width, height)?;
     dib.clear();
-
-    if !unsafe { IsHungAppWindow(hwnd).as_bool() } {
-        let saved = unsafe { SaveDC(dib.dc) };
-        if saved != 0 {
-            let printed = dib.set_crop_origin(x, y, width, height)
-                && unsafe {
-                    PrintWindow(hwnd, dib.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
-                };
-            unsafe {
-                RestoreDC(dib.dc, saved).ok()?;
-                GdiFlush().ok()?;
-            }
-            if printed && let Some(pixels) = dib.copy_pixels() {
-                return Ok(Some(pixels));
-            }
-            dib.clear();
-        }
-    }
-
     unsafe {
         BitBlt(
             dib.dc,
@@ -374,7 +366,7 @@ fn capture_pixels(
             0,
             width,
             height,
-            Some(source.dc),
+            Some(source),
             x,
             y,
             SRCCOPY | NOMIRRORBITMAP,
@@ -433,16 +425,18 @@ mod tests {
     #[test]
     fn gdi_destination_clips_to_the_in_memory_header() {
         let (x, y, width, height) = (32, 8, 48, 16);
-        let mut dib = BandDib::new(None, width, height).unwrap();
-        dib.clear();
-        assert!(dib.set_crop_origin(x, y, width, height));
+        let source = BandDib::new(None, 120, 240).unwrap();
         unsafe {
             // Draw a synthetic window with a white header and black surroundings.
-            PatBlt(dib.dc, 0, 0, 120, 240, BLACKNESS).ok().unwrap();
-            PatBlt(dib.dc, x, y, width, height, WHITENESS).ok().unwrap();
+            PatBlt(source.dc, 0, 0, 120, 240, BLACKNESS).ok().unwrap();
+            PatBlt(source.dc, x, y, width, height, WHITENESS)
+                .ok()
+                .unwrap();
             GdiFlush().ok().unwrap();
         }
-        let pixels = dib.copy_pixels().unwrap();
+        let pixels = copy_band(source.dc, (x, y), width, height)
+            .unwrap()
+            .unwrap();
         assert_eq!(pixels.len(), (width * height * 4) as usize);
         assert!(pixels.iter().all(|&byte| byte == 255));
     }

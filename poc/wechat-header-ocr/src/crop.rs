@@ -8,9 +8,7 @@ const MIN_WINDOW_HEIGHT_DIP: u32 = 240;
 const MIN_HEADER_WIDTH_DIP: u32 = 48;
 const MIN_INPUT_WIDTH_DIP: u32 = 48;
 const MIN_HEADER_INPUT_GAP_DIP: u32 = 80;
-const DEFAULT_INPUT_BOTTOM_INSET_DIP: u32 = 46;
-const MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP: u32 =
-    DEFAULT_INPUT_BOTTOM_INSET_DIP + MAX_INPUT_HEIGHT_DIP;
+const MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP: u32 = 226;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Rect {
@@ -113,8 +111,8 @@ impl Default for InputCropConfig {
         Self {
             left_ratio: 0.30,
             right_inset_dip: 24,
-            bottom_inset_dip: DEFAULT_INPUT_BOTTOM_INSET_DIP,
-            height_dip: 110,
+            bottom_inset_dip: 54,
+            height_dip: 80,
         }
     }
 }
@@ -321,8 +319,8 @@ mod tests {
             let input = config.compute_input_rect(window, dpi, header).unwrap();
             assert_eq!(input.left, window.bounds.left + 600);
             assert_eq!(window.bounds.right - input.right, (24 * dpi / 96) as i32);
-            assert_eq!(window.bounds.bottom - input.bottom, (46 * dpi / 96) as i32);
-            assert_eq!(input.height().unwrap(), (110 * dpi / 96) as i32);
+            assert_eq!(window.bounds.bottom - input.bottom, (54 * dpi / 96) as i32);
+            assert_eq!(input.height().unwrap(), (80 * dpi / 96) as i32);
             assert!(input.top - header.bottom >= (80 * dpi / 96) as i32);
         }
     }
@@ -339,6 +337,9 @@ mod tests {
             ..Default::default()
         };
         let input = config.compute_input_rect(window, dpi, header).unwrap();
+        assert_eq!(input.height(), Some(215));
+        config.bottom_inset_dip = 46;
+        let input = config.compute_input_rect(window, dpi, header).unwrap();
         assert_eq!(input.height(), Some(225));
         config.bottom_inset_dip = 126;
         let input = config.compute_input_rect(window, dpi, header).unwrap();
@@ -351,14 +352,14 @@ mod tests {
     #[test]
     fn input_requires_an_eighty_dip_gap_and_a_usable_window() {
         let config = InputCropConfig::default();
-        // 64 DIP header + 80 DIP gap + 110 DIP input + 46 DIP bottom inset.
+        // 64 DIP header + 80 DIP gap + 80 DIP input + 54 DIP bottom inset.
         for (width, height, dpi, minimized, valid) in [
-            (480, 300, 96, false, true),
-            (480, 299, 96, false, false),
-            (479, 300, 96, false, false),
-            (480, 300, 96, true, false),
-            (720, 450, 144, false, true),
-            (720, 449, 144, false, false),
+            (480, 278, 96, false, true),
+            (480, 277, 96, false, false),
+            (479, 278, 96, false, false),
+            (480, 278, 96, true, false),
+            (720, 417, 144, false, true),
+            (720, 416, 144, false, false),
         ] {
             let mut window = window(width, height);
             let header = Rect {

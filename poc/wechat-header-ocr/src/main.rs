@@ -22,8 +22,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::core::Error;
 
 use crate::crop::{HeaderCropConfig, InputCropConfig, Rect, WindowRect, hash_bgra};
-use crate::input_watcher::VisualSendClear;
-use crate::ocr::{Band, Ocr, normalize_peer_name};
+use crate::input_watcher::{VisualSendClear, measure_input_ink};
+use crate::ocr::{Band, Ocr, WeChatCaptureMode, normalize_peer_name};
 use crate::window::{DEFAULT_PROCESS, Window, find_window, foreground_wechat};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -31,16 +31,19 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "typeriary-poc-wechat-ocr
   --probe-msaa [--process weixin.exe]
   --once [--process weixin.exe] [--left-ratio 0.30] [--height-dip 64] [--right-inset-dip 140]
+  --inspect-input [--process weixin.exe] [--left-ratio 0.30] [--height-dip 64]
+                  [--right-inset-dip 140] [--input-height-dip 80] [--input-bottom-inset-dip 54]
   --watch-header [--process weixin.exe] [--interval-ms 400] [--out FILE]
   --watch-wechat [--process weixin.exe] [--interval-ms 250] [--left-ratio 0.30]
-                 [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 110]
-                 [--input-bottom-inset-dip 46] [--out FILE] [--quiet]
+                 [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 80]
+                 [--input-bottom-inset-dip 54] [--out FILE] [--quiet]
   --help";
 
 #[derive(PartialEq)]
 enum Mode {
     Probe,
     Once,
+    InspectInput,
     WatchHeader,
     WatchWeChat,
 }
@@ -59,12 +62,14 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
     let mode = match mode {
         "--probe-msaa" => Mode::Probe,
         "--once" => Mode::Once,
+        "--inspect-input" => Mode::InspectInput,
         "--watch-header" => Mode::WatchHeader,
         "--watch-wechat" => Mode::WatchWeChat,
         _ => return Err(format!("Unknown mode {mode:?}\n{USAGE}").into()),
     };
     let watch_wechat = mode == Mode::WatchWeChat;
-    let crop_options = mode == Mode::Once || watch_wechat;
+    let input_options = matches!(mode, Mode::InspectInput | Mode::WatchWeChat);
+    let crop_options = mode == Mode::Once || input_options;
     let watch_options = matches!(mode, Mode::WatchHeader | Mode::WatchWeChat);
     let mut args = Args {
         mode,
@@ -125,13 +130,13 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
             "--right-inset-dip" if crop_options => {
                 args.config.right_inset_dip = as_text()?.parse()?
             }
-            "--input-height-dip" if watch_wechat => {
+            "--input-height-dip" if input_options => {
                 args.input_config.height_dip = as_text()?.parse()?;
                 if args.input_config.height_dip == 0 {
                     return Err("--input-height-dip must be positive".into());
                 }
             }
-            "--input-bottom-inset-dip" if watch_wechat => {
+            "--input-bottom-inset-dip" if input_options => {
                 args.input_config.bottom_inset_dip = as_text()?.parse()?
             }
             "--interval-ms" if watch_options => {
@@ -220,6 +225,48 @@ fn once(process: &str, config: HeaderCropConfig) -> Result<()> {
         &mut io::stdout().lock(),
         &read_header(&ocr, window, &header)?,
     )
+}
+
+#[derive(Serialize)]
+struct InputInspection {
+    window_rect: Rect,
+    dpi: u32,
+    header_rect: Rect,
+    input_rect: Rect,
+    header_ocr: String,
+    input_ink_pixels: usize,
+    input_ink_span_x: usize,
+    input_has_text: bool,
+    input_ocr: String,
+}
+
+fn inspect_input(args: Args) -> Result<()> {
+    let window = find_window(&args.process, true)?
+        .ok_or_else(|| format!("No visible WeChat Qt main window for {}", args.process))?;
+    let ocr = Ocr::new()?;
+    let frame = ocr
+        .capture_wechat(
+            &window,
+            args.config,
+            args.input_config,
+            WeChatCaptureMode::Inspect,
+        )?
+        .ok_or("Header or input crop unavailable")?;
+    let (position, dpi) = frame.geometry;
+    let input = frame.input;
+    let ink = measure_input_ink(&input.pixels, input.width, input.height, dpi);
+    let record = InputInspection {
+        window_rect: position.bounds,
+        dpi,
+        header_rect: frame.header.rect,
+        input_rect: frame.input_rect,
+        header_ocr: recognize_header(&ocr, &frame.header)?,
+        input_ink_pixels: ink.ink_pixels,
+        input_ink_span_x: ink.span_x,
+        input_has_text: ink.has_change,
+        input_ocr: ocr.recognize(&input.pixels, input.width, input.height)?,
+    };
+    write_json_line(&mut io::stdout().lock(), &record)
 }
 
 #[derive(PartialEq)]
@@ -362,7 +409,13 @@ impl WeChatTracker {
         let Some(window) = foreground_wechat(&args.process) else {
             return Ok(None);
         };
-        let Some(frame) = ocr.capture_wechat(&window, args.config, args.input_config)? else {
+        let Some(frame) = ocr.capture_wechat(
+            &window,
+            args.config,
+            args.input_config,
+            WeChatCaptureMode::Watch,
+        )?
+        else {
             return Ok(None);
         };
         let (position, dpi) = frame.geometry;
@@ -398,6 +451,11 @@ impl WeChatTracker {
             context: WeChatContext::new(window, peer_name),
             commit,
         }))
+    }
+
+    fn reset(&mut self) {
+        self.window = None;
+        self.visual.reset();
     }
 }
 
@@ -462,11 +520,11 @@ fn watch_wechat(args: Args) -> Result<()> {
                 last_error = None;
             }
             Ok(None) => {
-                tracker = WeChatTracker::default();
+                tracker.reset();
                 last_error = None;
             }
             Err(error) => {
-                tracker = WeChatTracker::default();
+                tracker.reset();
                 let error = error.to_string();
                 if last_error.as_deref() != Some(error.as_str()) {
                     eprintln!("WeChat watch: {error}");
@@ -513,6 +571,7 @@ fn run() -> Result<()> {
     match args.mode {
         Mode::Probe => probe::run(&args.process),
         Mode::Once => once(&args.process, args.config),
+        Mode::InspectInput => inspect_input(args),
         Mode::WatchHeader => watch_header(args),
         Mode::WatchWeChat => watch_wechat(args),
     }
@@ -542,8 +601,8 @@ mod tests {
     fn wechat_mode_parses_defaults_and_overrides() {
         let defaults = parse_args("--watch-wechat", std::iter::empty()).unwrap();
         assert_eq!(defaults.interval, Duration::from_millis(250));
-        assert_eq!(defaults.input_config.height_dip, 110);
-        assert_eq!(defaults.input_config.bottom_inset_dip, 46);
+        assert_eq!(defaults.input_config.height_dip, 80);
+        assert_eq!(defaults.input_config.bottom_inset_dip, 54);
         assert!(!defaults.quiet);
 
         let args = parse_args(
@@ -568,6 +627,49 @@ mod tests {
         assert_eq!(args.input_config.height_dip, 180);
         let legacy = parse_args("--watch-header", std::iter::empty()).unwrap();
         assert_eq!(legacy.interval, Duration::from_millis(400));
+    }
+
+    #[test]
+    fn inspect_input_accepts_header_and_input_crop_overrides() {
+        let defaults = parse_args("--inspect-input", std::iter::empty()).unwrap();
+        assert!(defaults.mode == Mode::InspectInput);
+        assert_eq!(defaults.process, "weixin.exe");
+        assert_eq!(defaults.input_config.height_dip, 80);
+        assert_eq!(defaults.input_config.bottom_inset_dip, 54);
+
+        let args = parse_args(
+            "--inspect-input",
+            [
+                "--process",
+                "WeChat.exe",
+                "--left-ratio",
+                "0.4",
+                "--height-dip",
+                "72",
+                "--right-inset-dip",
+                "155",
+                "--input-height-dip",
+                "105",
+                "--input-bottom-inset-dip",
+                "62",
+            ]
+            .map(OsString::from)
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.process, "WeChat.exe");
+        assert_eq!(args.config.left_ratio, 0.4);
+        assert_eq!(args.config.height_dip, 72);
+        assert_eq!(args.config.right_inset_dip, 155);
+        assert_eq!(args.input_config.left_ratio, 0.4);
+        assert_eq!(args.input_config.height_dip, 105);
+        assert_eq!(args.input_config.bottom_inset_dip, 62);
+
+        for invalid in [["--out", "capture.jsonl"], ["--input-height-dip", "0"]] {
+            assert!(
+                parse_args("--inspect-input", invalid.map(OsString::from).into_iter()).is_err()
+            );
+        }
     }
 
     #[test]

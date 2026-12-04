@@ -4,9 +4,24 @@ const INK_CHANNEL_DELTA: u8 = 24;
 const MIN_INK_PIXELS_AT_96_DPI: u64 = 12;
 const MIN_INK_SPAN_DIP: u64 = 14;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InkMetrics {
+    pub ink_pixels: usize,
+    pub span_x: usize,
+    pub has_change: bool,
+}
+
+#[allow(
+    dead_code,
+    reason = "Retain the boolean input-text predicate alongside the metrics API"
+)]
 pub fn has_input_text(pixels: &[u8], width: i32, height: i32, dpi: u32) -> bool {
-    if width < 4 || height < 4 || dpi == 0 || bgra_len(width, height) != Some(pixels.len()) {
-        return false;
+    measure_input_ink(pixels, width, height, dpi).has_change
+}
+
+pub fn measure_input_ink(pixels: &[u8], width: i32, height: i32, dpi: u32) -> InkMetrics {
+    if !valid_ink_frame(pixels, width, height, dpi) {
+        return InkMetrics::default();
     }
     let width = width as usize;
     let height = height as usize;
@@ -40,31 +55,69 @@ pub fn has_input_text(pixels: &[u8], width: i32, height: i32, dpi: u32) -> bool 
             .expect("inner perimeter has pixels") as u8
     });
 
-    let dpi = u64::from(dpi);
-    let min_ink = dpi
+    measure_changed_pixels(pixels, width, height, dpi, |_| &background)
+}
+
+pub fn input_diff_metrics(
+    current: &[u8],
+    baseline: &[u8],
+    width: i32,
+    height: i32,
+    dpi: u32,
+) -> InkMetrics {
+    if !valid_ink_frame(current, width, height, dpi) || current.len() != baseline.len() {
+        return InkMetrics::default();
+    }
+    measure_changed_pixels(current, width as usize, height as usize, dpi, |offset| {
+        &baseline[offset..offset + 3]
+    })
+}
+
+fn valid_ink_frame(pixels: &[u8], width: i32, height: i32, dpi: u32) -> bool {
+    width >= 4 && height >= 4 && dpi != 0 && bgra_len(width, height) == Some(pixels.len())
+}
+
+fn min_ink_pixels(dpi: u32) -> u64 {
+    u64::from(dpi)
         .pow(2)
         .saturating_mul(MIN_INK_PIXELS_AT_96_DPI)
-        .div_ceil(96 * 96);
-    let min_span = (MIN_INK_SPAN_DIP * dpi).div_ceil(96);
-    let mut ink = 0;
+        .div_ceil(96 * 96)
+}
+
+fn measure_changed_pixels<'a>(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    dpi: u32,
+    reference_pixel: impl Fn(usize) -> &'a [u8],
+) -> InkMetrics {
+    let mut ink_pixels = 0;
     let mut min_x = width;
-    let mut max_x = 0;
-    for row in pixels.chunks_exact(stride).skip(1).take(height - 2) {
-        for (x, pixel) in row.chunks_exact(4).enumerate().skip(1).take(width - 2) {
-            if pixel[0].abs_diff(background[0]) >= INK_CHANNEL_DELTA
-                || pixel[1].abs_diff(background[1]) >= INK_CHANNEL_DELTA
-                || pixel[2].abs_diff(background[2]) >= INK_CHANNEL_DELTA
+    let mut max_x = 0usize;
+    let stride = width * 4;
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let offset = y * stride + x * 4;
+            let pixel = &pixels[offset..offset + 3];
+            let reference = reference_pixel(offset);
+            if pixel[0].abs_diff(reference[0]) >= INK_CHANNEL_DELTA
+                || pixel[1].abs_diff(reference[1]) >= INK_CHANNEL_DELTA
+                || pixel[2].abs_diff(reference[2]) >= INK_CHANNEL_DELTA
             {
-                ink += 1;
+                ink_pixels += 1;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
-                if ink >= min_ink && (max_x - min_x) as u64 >= min_span {
-                    return true;
-                }
             }
         }
     }
-    false
+
+    let span_x = max_x.saturating_sub(min_x);
+    let min_span = (MIN_INK_SPAN_DIP * u64::from(dpi)).div_ceil(96);
+    InkMetrics {
+        ink_pixels,
+        span_x,
+        has_change: ink_pixels as u64 >= min_ink_pixels(dpi) && span_x as u64 >= min_span,
+    }
 }
 
 pub struct DraftFrame {
@@ -82,6 +135,7 @@ pub struct SendClear {
 pub struct VisualSendClear {
     last_header_hash: Option<u64>,
     last_peer_name: Option<String>,
+    baseline_frame: Option<DraftFrame>,
     draft_frame: Option<DraftFrame>,
 }
 
@@ -102,25 +156,69 @@ impl VisualSendClear {
         dpi: u32,
     ) -> Option<SendClear> {
         if self.header_changed(header_hash) {
-            self.draft_frame = None;
+            self.baseline_frame = None;
             self.last_header_hash = Some(header_hash);
             self.last_peer_name = recognized_peer;
         }
 
-        if has_input_text(&frame.pixels, frame.width, frame.height, dpi) {
+        let (width, height) = (frame.width, frame.height);
+        if !valid_ink_frame(&frame.pixels, width, height, dpi) {
+            self.baseline_frame = None;
+            self.draft_frame = None;
+            return None;
+        }
+        let Some(baseline) = self
+            .baseline_frame
+            .as_ref()
+            .filter(|baseline| (baseline.width, baseline.height) == (width, height))
+        else {
+            self.baseline_frame = Some(frame);
+            self.draft_frame = None;
+            return None;
+        };
+
+        let draft = if !input_diff_metrics(&frame.pixels, &baseline.pixels, width, height, dpi)
+            .has_change
+        {
+            self.draft_frame.take()
+        } else if significant_ink_loss(&frame, baseline, dpi, self.draft_frame.is_some()) {
+            // The first frame can already contain an unsent draft.
+            let old_baseline = self.baseline_frame.replace(frame);
+            self.draft_frame.take().or(old_baseline)
+        } else {
             self.draft_frame = Some(frame);
             None
-        } else {
-            self.draft_frame.take().map(|draft| SendClear {
-                draft,
-                peer_name: self.last_peer_name.clone(),
-            })
-        }
+        };
+        draft.map(|draft| SendClear {
+            draft,
+            peer_name: self.last_peer_name.clone(),
+        })
     }
 
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+fn significant_ink_loss(
+    current: &DraftFrame,
+    baseline: &DraftFrame,
+    dpi: u32,
+    has_draft: bool,
+) -> bool {
+    let (width, height) = (baseline.width, baseline.height);
+    let baseline_ink = measure_input_ink(&baseline.pixels, width, height, dpi);
+    if !baseline_ink.has_change && !has_draft {
+        return false;
+    }
+
+    let current_ink = measure_input_ink(&current.pixels, width, height, dpi);
+    let lost_ink = baseline_ink
+        .ink_pixels
+        .saturating_sub(current_ink.ink_pixels);
+    (baseline_ink.has_change && !current_ink.has_change)
+        || (lost_ink as u64 >= min_ink_pixels(dpi)
+            && lost_ink >= (baseline_ink.ink_pixels * 3).div_ceil(5))
 }
 
 #[cfg(test)]
@@ -145,9 +243,28 @@ mod tests {
 
     fn text_frame(background: u8, color: [u8; 3]) -> DraftFrame {
         let mut frame = frame(background);
+        paint_text(&mut frame, color);
+        frame
+    }
+
+    fn paint_text(frame: &mut DraftFrame, color: [u8; 3]) {
         for x in [5, 6, 12, 13, 24, 25, 33, 34] {
             for y in 6..21 {
-                paint(&mut frame, x, y, color);
+                paint(frame, x, y, color);
+            }
+        }
+    }
+
+    fn frame_with_static_chrome() -> DraftFrame {
+        let mut frame = frame(245);
+        for x in [5, 6, 12, 13] {
+            for y in 2..5 {
+                paint(&mut frame, x, y, [32; 3]);
+            }
+        }
+        for x in [56, 57, 63, 64, 70, 71] {
+            for y in 32..37 {
+                paint(&mut frame, x, y, [32; 3]);
             }
         }
         frame
@@ -212,6 +329,46 @@ mod tests {
     }
 
     #[test]
+    fn metrics_count_inner_rgb_changes_and_report_pixel_span() {
+        let baseline = frame(245);
+        let mut current = frame(245);
+        for x in [5, 19] {
+            for y in 6..12 {
+                paint(&mut current, x, y, [245, 245, 221]);
+            }
+        }
+        for x in 0..WIDTH {
+            paint(&mut current, x, 0, [20; 3]);
+        }
+        paint(&mut current, 50, 7, [222; 3]);
+        current.pixels[((7 * WIDTH + 60) * 4 + 3) as usize] = 0;
+        let expected = InkMetrics {
+            ink_pixels: 12,
+            span_x: 14,
+            has_change: true,
+        };
+        assert_eq!(
+            measure_input_ink(&current.pixels, WIDTH, HEIGHT, 96),
+            expected
+        );
+        assert_eq!(
+            input_diff_metrics(&current.pixels, &baseline.pixels, WIDTH, HEIGHT, 96),
+            expected
+        );
+        assert_eq!(
+            input_diff_metrics(&current.pixels, &baseline.pixels, WIDTH, HEIGHT, 144),
+            InkMetrics {
+                has_change: false,
+                ..expected
+            }
+        );
+        assert_eq!(
+            input_diff_metrics(&current.pixels, &[], WIDTH, HEIGHT, 96),
+            InkMetrics::default()
+        );
+    }
+
+    #[test]
     fn clearing_the_same_conversation_submits_only_the_latest_draft_once() {
         let mut watcher = VisualSendClear::default();
         assert!(
@@ -219,7 +376,12 @@ mod tests {
                 .observe(1, Some("张三".into()), text_frame(245, [20; 3]), 96)
                 .is_none()
         );
-        let latest = text_frame(245, [40; 3]);
+        let mut latest = text_frame(245, [20; 3]);
+        for x in [40, 41, 54, 55] {
+            for y in 6..21 {
+                paint(&mut latest, x, y, [20; 3]);
+            }
+        }
         let expected = latest.pixels.clone();
         assert!(watcher.observe(1, None, latest, 96).is_none());
         let clear = watcher.observe(1, None, frame(245), 96).unwrap();
@@ -231,7 +393,9 @@ mod tests {
     #[test]
     fn switching_conversations_while_clearing_discards_the_draft() {
         let mut watcher = VisualSendClear::default();
-        watcher.observe(1, Some("张三".into()), text_frame(245, [20; 3]), 96);
+        watcher.observe(1, Some("张三".into()), frame(245), 96);
+        watcher.observe(1, None, text_frame(245, [20; 3]), 96);
+        assert!(watcher.draft_frame.is_some());
         assert!(
             watcher
                 .observe(2, Some("李四".into()), frame(245), 96)
@@ -244,14 +408,109 @@ mod tests {
     #[test]
     fn losing_focus_clears_the_peer_and_draft() {
         let mut watcher = VisualSendClear::default();
-        watcher.observe(1, Some("张三".into()), text_frame(245, [20; 3]), 96);
+        watcher.observe(1, Some("张三".into()), frame(245), 96);
+        watcher.observe(1, None, text_frame(245, [20; 3]), 96);
         watcher.reset();
         assert!(watcher.header_changed(1));
         assert_eq!(watcher.peer_name(), None);
+        assert!(watcher.baseline_frame.is_none());
+        assert!(watcher.draft_frame.is_none());
         assert!(
             watcher
                 .observe(1, Some("张三".into()), frame(245), 96)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn static_toolbar_and_send_button_do_not_prevent_send_clear() {
+        let mut watcher = VisualSendClear::default();
+        let empty = frame_with_static_chrome;
+        assert!(has_text(&empty(), 96));
+        assert!(
+            watcher
+                .observe(1, Some("张三".into()), empty(), 96)
+                .is_none()
+        );
+        assert!(watcher.observe(1, None, empty(), 96).is_none());
+        assert!(watcher.draft_frame.is_none());
+
+        let mut typed = empty();
+        paint_text(&mut typed, [20; 3]);
+        assert!(has_text(&typed, 96));
+        let expected = typed.pixels.clone();
+        assert!(watcher.observe(1, None, typed, 96).is_none());
+        assert!(watcher.draft_frame.is_some());
+
+        let clear = watcher.observe(1, None, empty(), 96).unwrap();
+        assert_eq!(clear.peer_name.as_deref(), Some("张三"));
+        assert_eq!(clear.draft.pixels, expected);
+        assert!(watcher.draft_frame.is_none());
+        assert!(watcher.observe(1, None, empty(), 96).is_none());
+    }
+
+    #[test]
+    fn blinking_caret_on_static_chrome_never_queues_a_draft_or_commit() {
+        let with_caret = || {
+            let mut frame = frame_with_static_chrome();
+            for x in 44..47 {
+                for y in 4..30 {
+                    paint(&mut frame, x, y, [20; 3]);
+                }
+            }
+            frame
+        };
+        for initial in [frame_with_static_chrome(), with_caret()] {
+            let mut watcher = VisualSendClear::default();
+            watcher.observe(1, None, initial, 96);
+            for current in [with_caret(), frame_with_static_chrome(), with_caret()] {
+                assert!(watcher.observe(1, None, current, 96).is_none());
+                assert!(watcher.draft_frame.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_a_preexisting_draft_submits_the_baseline_and_rearms() {
+        for empty in [|| frame(245), frame_with_static_chrome] {
+            let mut watcher = VisualSendClear::default();
+            let mut draft = empty();
+            paint_text(&mut draft, [20; 3]);
+            let expected = draft.pixels.clone();
+            assert!(watcher.observe(1, Some("李四".into()), draft, 96).is_none());
+            assert!(watcher.draft_frame.is_none());
+
+            let clear = watcher.observe(1, None, empty(), 96).unwrap();
+            assert_eq!(clear.peer_name.as_deref(), Some("李四"));
+            assert_eq!(clear.draft.pixels, expected);
+            assert_eq!(
+                watcher.baseline_frame.as_ref().unwrap().pixels,
+                empty().pixels
+            );
+            assert!(watcher.observe(1, None, empty(), 96).is_none());
+
+            let mut next_draft = empty();
+            paint_text(&mut next_draft, [30; 3]);
+            assert!(watcher.observe(1, None, next_draft, 96).is_none());
+            assert!(watcher.observe(1, None, empty(), 96).is_some());
+        }
+    }
+
+    #[test]
+    fn changing_frame_dimensions_replaces_the_baseline_and_discards_the_draft() {
+        let mut watcher = VisualSendClear::default();
+        watcher.observe(1, Some("张三".into()), frame(245), 96);
+        watcher.observe(1, None, text_frame(245, [20; 3]), 96);
+        assert!(watcher.draft_frame.is_some());
+
+        let resized = DraftFrame {
+            pixels: [245, 245, 245, 255].repeat(((WIDTH + 1) * HEIGHT) as usize),
+            width: WIDTH + 1,
+            height: HEIGHT,
+        };
+        assert!(watcher.observe(1, None, resized, 96).is_none());
+        assert_eq!(watcher.baseline_frame.as_ref().unwrap().width, WIDTH + 1);
+        assert!(watcher.draft_frame.is_none());
+        assert_eq!(watcher.peer_name(), Some("张三"));
     }
 }
