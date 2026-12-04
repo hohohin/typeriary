@@ -29,7 +29,8 @@ use crate::crop::{
 use crate::hud::{Hud, HudShared, HudState, load_crop_override, spawn_hud};
 use crate::input_watcher::{VisualSendClear, isolate_draft_changes, measure_input_ink};
 use crate::ocr::{
-    Band, Ocr, WeChatCaptureMode, mean_luma, normalize_peer_name, preview_wechat_rects,
+    Band, HeaderLayoutMode, Ocr, WeChatCaptureMode, mean_luma, normalize_peer_name,
+    preview_wechat_rects,
 };
 use crate::window::{DEFAULT_PROCESS, Window, find_window, foreground_wechat};
 
@@ -37,14 +38,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "typeriary-poc-wechat-ocr
   --probe-msaa [--process weixin.exe]
-  --once [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 64]
-         [--right-inset-dip 140] [--header-max-width-dip 380] [--delay-ms 0]
-  --inspect-input [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 64]
-                  [--right-inset-dip 140] [--input-height-dip 96] [--input-bottom-inset-dip 44]
+  --once [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 72]
+         [--right-inset-dip N] [--header-max-width-dip 380] [--delay-ms 0]
+  --inspect-input [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 72]
+                  [--right-inset-dip N] [--input-height-dip 96] [--input-bottom-inset-dip 44]
                   [--header-max-width-dip 380] [--crop-config FILE] [--delay-ms 0]
   --watch-header [--process weixin.exe] [--interval-ms 400] [--out FILE]
   --watch-wechat [--process weixin.exe] [--interval-ms 250] [--left-ratio R | --left-dip N]
-                 [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 96]
+                 [--height-dip 72] [--right-inset-dip N] [--input-height-dip 96]
                  [--input-bottom-inset-dip 44] [--header-max-width-dip 380]
                  [--hud] [--crop-config FILE] [--out FILE] [--quiet]
   --preview-hud [--process weixin.exe] [--crop-config FILE] [--header-max-width-dip 380]
@@ -183,7 +184,7 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
                 }
             }
             "--right-inset-dip" if crop_options => {
-                args.config.right_inset_dip = as_text()?.parse()?
+                args.config.right_inset_dip = Some(as_text()?.parse()?)
             }
             "--header-max-width-dip" if crop_options => {
                 args.config.max_width_dip = as_text()?.parse()?
@@ -294,6 +295,8 @@ struct InputInspection {
     is_foreground: bool,
     header_rect: Rect,
     input_rect: Rect,
+    header_layout_mode: HeaderLayoutMode,
+    detected_input_card: Option<Rect>,
     detected_splitter_dip: Option<u32>,
     detected_right_splitter_dip: Option<u32>,
     effective_left_dip: u32,
@@ -330,6 +333,8 @@ fn inspect_input(args: Args) -> Result<()> {
         is_foreground,
         header_rect: frame.header.rect,
         input_rect: frame.input_rect,
+        header_layout_mode: frame.header_layout_mode,
+        detected_input_card: frame.detected_input_card,
         detected_splitter_dip: frame.detected_splitter_dip,
         detected_right_splitter_dip: frame.detected_right_splitter_dip,
         effective_left_dip: frame.effective_left_dip,
@@ -761,6 +766,7 @@ mod tests {
             LeftAnchor::AutoSplitter { fallback_dip: 305 }
         );
         assert_eq!(defaults.input_config.left, defaults.config.left);
+        assert_eq!(defaults.config.height_dip, 72);
         assert_eq!(defaults.input_config.height_dip, 96);
         assert_eq!(defaults.input_config.bottom_inset_dip, 44);
         assert_eq!(defaults.config.max_width_dip, 380);
@@ -870,6 +876,7 @@ mod tests {
         let defaults = parse_args("--inspect-input", std::iter::empty()).unwrap();
         assert!(defaults.mode == Mode::InspectInput);
         assert_eq!(defaults.process, "weixin.exe");
+        assert_eq!(defaults.config.height_dip, 72);
         assert_eq!(defaults.input_config.height_dip, 96);
         assert_eq!(defaults.input_config.bottom_inset_dip, 44);
 
@@ -896,7 +903,7 @@ mod tests {
         assert_eq!(args.process, "WeChat.exe");
         assert_eq!(args.config.left, LeftAnchor::Ratio(0.4));
         assert_eq!(args.config.height_dip, 72);
-        assert_eq!(args.config.right_inset_dip, 155);
+        assert_eq!(args.config.right_inset_dip, Some(155));
         assert_eq!(args.input_config.left, args.config.left);
         assert_eq!(args.input_config.height_dip, 105);
         assert_eq!(args.input_config.bottom_inset_dip, 62);

@@ -1,5 +1,6 @@
 use std::{ffi::c_void, ptr, slice};
 
+use serde::Serialize;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
@@ -17,9 +18,12 @@ use windows::core::{Error, HSTRING};
 
 use crate::Result;
 use crate::crop::{
-    HeaderCropConfig, InputCropConfig, LeftAnchor, ManualCropOverride, Rect, WindowRect, bgra_len,
-    crop_bgra_x, detect_right_pane_splitter_x, detect_sidebar_splitter_x, dip_to_px_i32,
-    fallback_left_offset_px, px_to_dip_rounded,
+    HeaderCropConfig, InputCropConfig, LeftAnchor, MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP,
+    MIN_HEADER_INPUT_GAP_DIP, MIN_HEADER_WIDTH_DIP, ManualCropOverride, Rect, WindowRect, bgra_len,
+    crop_bgra_rect, detect_header_content_top_y, detect_input_card_rect,
+    detect_narrow_header_anchor, detect_right_pane_splitter_x, detect_sidebar_splitter_x,
+    dip_to_px_i32, fallback_left_offset_px, input_text_rect_from_card, median_bgr,
+    px_to_dip_rounded,
 };
 use crate::input_watcher::DraftFrame;
 use crate::window::Window;
@@ -85,14 +89,15 @@ impl Ocr {
             }
             self.capture_band(rect)
         };
-        let (header, input_rect, header_geometry) = if let Some(cfg) = manual_override {
+        let (header, header_geometry, manual_input) = if let Some(cfg) = manual_override {
             let Some((header_rect, input_rect)) = cfg.compute_rects(position, dpi) else {
                 return Ok(None);
             };
             let Some(header) = capture(header_rect)? else {
                 return Ok(None);
             };
-            (header, input_rect, HeaderGeometry::fixed(header_rect))
+            let header_geometry = HeaderGeometry::fixed(header_rect);
+            (header, header_geometry, Some(input_rect))
         } else {
             if window_geometry() != Some(geometry) {
                 return Ok(None);
@@ -101,15 +106,33 @@ impl Ocr {
             else {
                 return Ok(None);
             };
-            let Some(input_rect) =
-                header_geometry.input_rect(header_config, input_config, geometry)
+            (header, header_geometry, None)
+        };
+        if window_geometry() != Some(geometry) {
+            return Ok(None);
+        }
+        let input_scan = read_input_scan(&header_geometry, geometry)?;
+        let (input_rect, detected_input_card) = if let Some(rect) = manual_input {
+            (rect, None)
+        } else {
+            let Some(input) =
+                header_geometry.input_rect(input_config, geometry, input_scan.as_ref())
             else {
                 return Ok(None);
             };
-            (header, input_rect, header_geometry)
+            input
         };
-        let Some(input) = capture(input_rect)? else {
-            return Ok(None);
+        let input = match input_scan.and_then(|scan| scan.crop(input_rect)) {
+            Some(band) => {
+                self.validate_crop_dimensions(band.rect)?;
+                band
+            }
+            None => {
+                let Some(band) = capture(input_rect)? else {
+                    return Ok(None);
+                };
+                band
+            }
         };
         if matches!(mode, WeChatCaptureMode::Watch) {
             // A conversation can change between GDI reads. Verify the header before committing.
@@ -128,6 +151,8 @@ impl Ocr {
         Ok(Some(WeChatFrame {
             geometry,
             header,
+            header_layout_mode: header_geometry.layout_mode,
+            detected_input_card,
             detected_splitter_dip: header_geometry
                 .splitter_x
                 .map(|x| px_to_dip_rounded(x, dpi)),
@@ -221,6 +246,17 @@ impl Ocr {
         }
         let inverted = invert_dark_bgra(pixels);
         let pixels = inverted.as_deref().unwrap_or(pixels);
+        let max_side = width.max(height) as u32;
+        let upscale_pad = (self.max_dimension / 2).saturating_sub(max_side) / 2;
+        let native_pad = (self.max_dimension - max_side) / 2;
+        let pad_px = if upscale_pad > 0 {
+            upscale_pad
+        } else {
+            native_pad
+        }
+        .min(12) as i32;
+        let (padded, width, height) = pad_bgra_border(pixels, width, height, pad_px);
+        let pixels = padded.as_slice();
         let upscaled;
         let (pixels, width, height) =
             if width as u32 <= self.max_dimension / 2 && height as u32 <= self.max_dimension / 2 {
@@ -243,8 +279,26 @@ pub struct Band {
     pub pixels: Vec<u8>,
 }
 
+impl Band {
+    fn crop(self, rect: Rect) -> Option<Self> {
+        let pixels = crop_bgra_rect(&self.pixels, self.rect, rect)?;
+        Some(Self { rect, pixels })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderLayoutMode {
+    Wide,
+    Narrow,
+    Fallback,
+    Manual,
+}
+
 struct HeaderGeometry {
     crop_rect: Rect,
+    layout_mode: HeaderLayoutMode,
+    chat_left_px: i32,
     splitter_x: Option<i32>,
     right_splitter_x: Option<i32>,
 }
@@ -253,6 +307,8 @@ impl HeaderGeometry {
     fn fixed(crop_rect: Rect) -> Self {
         Self {
             crop_rect,
+            layout_mode: HeaderLayoutMode::Manual,
+            chat_left_px: 0,
             splitter_x: None,
             right_splitter_x: None,
         }
@@ -260,21 +316,63 @@ impl HeaderGeometry {
 
     fn input_rect(
         &self,
-        header_config: HeaderCropConfig,
         input_config: InputCropConfig,
         (position, dpi): (WindowRect, u32),
-    ) -> Option<Rect> {
-        if matches!(header_config.left, LeftAnchor::AutoSplitter { .. }) {
+        scan: Option<&Band>,
+    ) -> Option<(Rect, Option<Rect>)> {
+        if self.layout_mode == HeaderLayoutMode::Manual {
+            return Some((
+                input_config.compute_input_rect(position, dpi, self.crop_rect)?,
+                None,
+            ));
+        }
+        if let Some(card) =
+            scan.and_then(|scan| detect_input_card_rect(&scan.pixels, scan.rect, dpi))
+        {
+            let text = input_text_rect_from_card(card, position, dpi, self.crop_rect)?;
+            return Some((text, Some(card)));
+        }
+        let left = if self.layout_mode == HeaderLayoutMode::Wide {
+            self.chat_left_px.checked_add(dip_to_px_i32(8, dpi))?
+        } else {
+            self.chat_left_px
+        };
+        Some((
             input_config.compute_input_rect_with_bounds(
                 position,
                 dpi,
                 self.crop_rect,
-                self.crop_rect.left - position.bounds.left,
+                left,
                 right_crop_limit(self.right_splitter_x, dpi),
-            )
-        } else {
-            input_config.compute_input_rect(position, dpi, self.crop_rect)
+            )?,
+            None,
+        ))
+    }
+
+    fn input_scan_rect(&self, (position, dpi): (WindowRect, u32)) -> Option<Rect> {
+        if self.layout_mode == HeaderLayoutMode::Manual {
+            return None;
         }
+        let bounds = position.bounds;
+        let px = |dip| dip_to_px_i32(dip, dpi);
+        let width = bounds.width()?;
+        let rect = Rect {
+            left: bounds.left.checked_add(self.chat_left_px)?,
+            top: bounds
+                .bottom
+                .saturating_sub(px(MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP))
+                .max(
+                    self.crop_rect
+                        .bottom
+                        .saturating_add(px(MIN_HEADER_INPUT_GAP_DIP)),
+                ),
+            right: bounds.left
+                + right_crop_limit(self.right_splitter_x, dpi)
+                    .unwrap_or(width)
+                    .min(width),
+            bottom: bounds.bottom.saturating_sub(px(8)),
+        };
+        rect.intersect(bounds)
     }
 }
 
@@ -286,6 +384,8 @@ pub enum WeChatCaptureMode {
 pub struct WeChatFrame {
     pub geometry: (WindowRect, u32),
     pub header: Band,
+    pub header_layout_mode: HeaderLayoutMode,
+    pub detected_input_card: Option<Rect>,
     pub detected_splitter_dip: Option<u32>,
     pub detected_right_splitter_dip: Option<u32>,
     pub effective_left_dip: u32,
@@ -306,20 +406,52 @@ fn auto_header_geometry(
     fallback_dip: u32,
 ) -> Option<HeaderGeometry> {
     let bounds = position.bounds;
+    let width = bounds.width()?;
+    let px = |dip| dip_to_px_i32(dip, dpi);
+    let content_top =
+        detect_header_content_top_y(&scan.pixels, scan.rect.width()?, scan.rect.height()?, dpi);
     let splitter_x = detect_sidebar_splitter_x(&scan.pixels, scan.rect, bounds, dpi);
-    let left = match splitter_x {
-        Some(x) => x.checked_add(dip_to_px_i32(8, dpi))?,
-        None => fallback_left_offset_px(bounds.width()?, dpi, fallback_dip),
+    let (layout_mode, chat_left_px, title_left_px) = if let Some(x) = splitter_x {
+        (HeaderLayoutMode::Wide, x, x.checked_add(px(10))?)
+    } else if let Some(anchor) = detect_narrow_header_anchor(&scan.pixels, scan.rect, bounds, dpi) {
+        (
+            HeaderLayoutMode::Narrow,
+            anchor.chat_left_px,
+            anchor.title_left_px,
+        )
+    } else {
+        let left = fallback_left_offset_px(width, dpi, fallback_dip);
+        (HeaderLayoutMode::Fallback, left, left)
     };
-    let right_splitter_x = detect_right_pane_splitter_x(&scan.pixels, scan.rect, bounds, dpi, left);
-    let crop_rect = config.compute_header_rect_with_bounds(
-        position,
-        dpi,
-        left,
-        right_crop_limit(right_splitter_x, dpi),
-    )?;
+    let right_splitter_x =
+        detect_right_pane_splitter_x(&scan.pixels, scan.rect, bounds, dpi, title_left_px);
+    let mut right = (width - px(config.right_inset_dip.unwrap_or(0)))
+        .min(right_crop_limit(right_splitter_x, dpi).unwrap_or(width));
+    if config.max_width_dip > 0 {
+        right = right.min(title_left_px.saturating_add(px(config.max_width_dip)));
+    }
+    let mut crop_rect = Rect {
+        left: bounds.left.checked_add(title_left_px)?,
+        right: bounds.left.checked_add(right)?,
+        ..scan.rect
+    }
+    .intersect(scan.rect)?;
+    if crop_rect.width()? < px(MIN_HEADER_WIDTH_DIP) {
+        return None;
+    }
+    if content_top > 0 {
+        let top = crop_rect
+            .top
+            .saturating_add(content_top)
+            .saturating_add(px(2));
+        if crop_rect.bottom - top >= px(24) {
+            crop_rect.top = top;
+        }
+    }
     Some(HeaderGeometry {
         crop_rect,
+        layout_mode,
+        chat_left_px,
         splitter_x,
         right_splitter_x,
     })
@@ -332,19 +464,7 @@ fn crop_auto_header(
     fallback_dip: u32,
 ) -> Option<(Band, HeaderGeometry)> {
     let header = auto_header_geometry(&scan, config, geometry, fallback_dip)?;
-    let crop_rect = header.crop_rect;
-    let rect = clip_rect_to_bounds(crop_rect, scan.rect)?;
-    if (rect.top, rect.bottom) != (scan.rect.top, scan.rect.bottom) {
-        return None;
-    }
-    let pixels = crop_bgra_x(
-        &scan.pixels,
-        scan.rect.width()?,
-        scan.rect.height()?,
-        rect.left - scan.rect.left,
-        rect.right - scan.rect.left,
-    )?;
-    Some((Band { rect, pixels }, header))
+    Some((scan.crop(header.crop_rect)?, header))
 }
 
 fn read_auto_scan(
@@ -353,6 +473,14 @@ fn read_auto_scan(
 ) -> Result<Option<Band>> {
     config
         .compute_header_scan_rect(position, dpi)
+        .and_then(|rect| rect.intersect(virtual_screen_rect()))
+        .map(read_screen_band)
+        .transpose()
+}
+
+fn read_input_scan(header: &HeaderGeometry, geometry: (WindowRect, u32)) -> Result<Option<Band>> {
+    header
+        .input_scan_rect(geometry)
         .and_then(|rect| rect.intersect(virtual_screen_rect()))
         .map(read_screen_band)
         .transpose()
@@ -378,12 +506,17 @@ pub fn preview_wechat_rects(
                 .compute_header_rect(position, dpi)
                 .map(HeaderGeometry::fixed)
         };
-        header.and_then(|header| {
-            Some((
-                header.crop_rect,
-                header.input_rect(header_config, input_config, geometry)?,
-            ))
-        })
+        if let Some(header) = header {
+            if window.foreground_geometry() != Some(geometry) {
+                return Ok(None);
+            }
+            let scan = read_input_scan(&header, geometry)?;
+            header
+                .input_rect(input_config, geometry, scan.as_ref())
+                .map(|(input, _)| (header.crop_rect, input))
+        } else {
+            None
+        }
     };
     let desktop = virtual_screen_rect();
     Ok(rects.and_then(|(header, input)| {
@@ -431,6 +564,48 @@ pub fn mean_luma(pixels: &[u8]) -> u8 {
         .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
         .sum();
     (rgb_sum / (3 * (pixels.len() / 4) as u64)) as u8
+}
+
+pub fn pad_bgra_border(pixels: &[u8], width: i32, height: i32, pad_px: i32) -> (Vec<u8>, i32, i32) {
+    let dimensions = || {
+        let added = pad_px.checked_mul(2)?;
+        let padded_width = width.checked_add(added)?;
+        let padded_height = height.checked_add(added)?;
+        Some((
+            padded_width,
+            padded_height,
+            bgra_len(padded_width, padded_height)?,
+        ))
+    };
+    if pad_px <= 0 || bgra_len(width, height) != Some(pixels.len()) {
+        return (pixels.to_vec(), width, height);
+    }
+    let Some((padded_width, padded_height, len)) = dimensions() else {
+        return (pixels.to_vec(), width, height);
+    };
+    let row_bytes = width as usize * 4;
+    let last_row = pixels.len() - row_bytes;
+    let top = pixels[..row_bytes].chunks_exact(4);
+    let rest = &pixels[row_bytes..];
+    let (middle, bottom) = rest.split_at(last_row.saturating_sub(row_bytes));
+    let sides = middle.chunks_exact(row_bytes).flat_map(|row| {
+        let first = &row[..4];
+        let last = (width > 1).then(|| &row[row_bytes - 4..]);
+        std::iter::once(first).chain(last)
+    });
+    let edges = top.chain(bottom.chunks_exact(4)).chain(sides);
+    let [b, g, r] = median_bgr(edges.filter(|pixel| pixel[3] == 255)).unwrap_or([255; 3]);
+    let mut padded = Vec::with_capacity(len);
+    for _ in 0..len / 4 {
+        padded.extend_from_slice(&[b, g, r, 255]);
+    }
+    let padded_stride = padded_width as usize * 4;
+    let pad = pad_px as usize;
+    for (y, row) in pixels.chunks_exact(row_bytes).enumerate() {
+        let start = (y + pad) * padded_stride + pad * 4;
+        padded[start..start + row_bytes].copy_from_slice(row);
+    }
+    (padded, padded_width, padded_height)
 }
 
 pub fn invert_dark_bgra(pixels: &[u8]) -> Option<Vec<u8>> {
@@ -846,6 +1021,43 @@ mod tests {
     }
 
     #[test]
+    fn pads_all_four_edges_with_the_opaque_per_channel_median() {
+        let pixels = [
+            [8, 30, 60, 255],
+            [255, 255, 255, 0],
+            [30, 60, 8, 255],
+            [60, 8, 30, 255],
+            [0, 0, 0, 255],
+            [7, 25, 90, 255],
+            [240, 240, 240, 0],
+            [20, 40, 50, 255],
+            [250, 250, 250, 0],
+        ]
+        .concat();
+        let (padded, width, height) = pad_bgra_border(&pixels, 3, 3, 2);
+        assert_eq!((width, height), (7, 7));
+        for (index, pixel) in padded.chunks_exact(4).enumerate() {
+            let (x, y) = (index % 7, index / 7);
+            if (2..5).contains(&x) && (2..5).contains(&y) {
+                let offset = ((y - 2) * 3 + x - 2) * 4;
+                assert_eq!(pixel, &pixels[offset..offset + 4]);
+            } else {
+                assert_eq!(pixel, [20, 30, 50, 255]);
+            }
+        }
+        assert_eq!(pad_bgra_border(&pixels, 3, 3, 0), (pixels.clone(), 3, 3));
+        assert_eq!(
+            pad_bgra_border(&pixels, 3, 3, i32::MAX),
+            (pixels.clone(), 3, 3)
+        );
+        assert_eq!(pad_bgra_border(&pixels, 3, 2, 12), (pixels, 3, 2));
+        assert_eq!(
+            pad_bgra_border(&[9, 8, 7, 255], 1, 1, 1),
+            ([9, 8, 7, 255].repeat(9), 3, 3)
+        );
+    }
+
+    #[test]
     fn auto_header_passes_only_the_cropped_columns_from_a_clipped_scan() {
         let position = WindowRect {
             bounds: Rect {
@@ -865,7 +1077,7 @@ mod tests {
         };
         let height = scan_rect.height().unwrap();
         let width = scan_rect.width().unwrap();
-        for (splitter, effective_left) in [(Some(465), 477), (None, 457)] {
+        for (splitter, effective_left) in [(Some(465), 480), (None, 457)] {
             let mut pixels = Vec::with_capacity(bgra_len(width, height).unwrap());
             for x in scan_rect.left..scan_rect.right {
                 let offset = x - position.bounds.left;
@@ -882,6 +1094,14 @@ mod tests {
             };
             let (band, header) = crop_auto_header(scan, config, (position, dpi), 305).unwrap();
             assert_eq!(header.splitter_x, splitter);
+            assert_eq!(
+                header.layout_mode,
+                if splitter.is_some() {
+                    HeaderLayoutMode::Wide
+                } else {
+                    HeaderLayoutMode::Fallback
+                }
+            );
             assert_eq!(header.crop_rect.left, position.bounds.left + effective_left);
             assert_eq!(
                 band.rect,
@@ -939,10 +1159,168 @@ mod tests {
                 .chunks_exact(4)
                 .all(|pixel| pixel == [46, 46, 46, 255])
         );
-        let input = geometry
-            .input_rect(config, InputCropConfig::default(), (position, dpi))
+        let (input, card) = geometry
+            .input_rect(InputCropConfig::default(), (position, dpi), None)
             .unwrap();
+        assert_eq!(card, None);
         assert_eq!(input.right, band.rect.right);
+    }
+
+    #[test]
+    fn auto_layout_crops_wide_and_narrow_titles_and_only_the_card_text() {
+        use crate::crop::tests::{wechat_header_pixels, wechat_input_pixels};
+
+        let dpi = 144;
+        let config = HeaderCropConfig::default();
+        for (wide, window_width, chat_left, title_left, pane) in [
+            (true, 950, 465, 480, None),
+            (true, 2305, 465, 480, Some(920)),
+            (false, 355, 66, 126, None),
+        ] {
+            let bounds = Rect {
+                left: -200,
+                top: 100,
+                right: -200 + window_width,
+                bottom: 950,
+            };
+            let position = WindowRect {
+                bounds,
+                minimized: false,
+            };
+            let scan_rect = config.compute_header_scan_rect(position, dpi).unwrap();
+            assert_eq!(scan_rect.height(), Some(108));
+            let scan = Band {
+                rect: scan_rect,
+                pixels: wechat_header_pixels(scan_rect, wide, false, pane),
+            };
+            let (header, geometry) = crop_auto_header(scan, config, (position, dpi), 305).unwrap();
+            let expected_mode = if wide {
+                HeaderLayoutMode::Wide
+            } else {
+                HeaderLayoutMode::Narrow
+            };
+            assert_eq!(geometry.layout_mode, expected_mode);
+            assert_eq!(geometry.chat_left_px, chat_left);
+            assert_eq!(geometry.right_splitter_x, pane);
+            let right = bounds.left + pane.map(|x| x - 18).unwrap_or(window_width);
+            assert_eq!(
+                header.rect,
+                Rect {
+                    left: bounds.left + title_left,
+                    top: bounds.top + 33,
+                    right,
+                    bottom: bounds.top + 108,
+                }
+            );
+            assert!(
+                header
+                    .pixels
+                    .chunks_exact(4)
+                    .any(|p| p == [170, 169, 169, 255])
+            );
+            assert!(
+                header
+                    .pixels
+                    .chunks_exact(4)
+                    .all(|p| p == [31, 30, 30, 255] || p == [170, 169, 169, 255])
+            );
+
+            let input_scan = geometry.input_scan_rect((position, dpi)).unwrap();
+            assert_eq!(
+                input_scan,
+                Rect {
+                    left: bounds.left + chat_left,
+                    top: bounds.bottom - 339,
+                    right,
+                    bottom: bounds.bottom - 12,
+                }
+            );
+            let (pixels, card) = wechat_input_pixels(input_scan, false);
+            let scan = Band {
+                rect: input_scan,
+                pixels,
+            };
+            let (text_rect, detected_card) = geometry
+                .input_rect(InputCropConfig::default(), (position, dpi), Some(&scan))
+                .unwrap();
+            assert_eq!(detected_card, Some(card));
+            assert_eq!(
+                text_rect,
+                Rect {
+                    left: card.left + 12,
+                    right: card.right - 12,
+                    top: card.top + 9,
+                    bottom: card.bottom - 63,
+                }
+            );
+            let input = scan.crop(text_rect).unwrap();
+            assert_eq!(
+                input.pixels.len(),
+                bgra_len(text_rect.width().unwrap(), text_rect.height().unwrap()).unwrap()
+            );
+            assert!(
+                input
+                    .pixels
+                    .chunks_exact(4)
+                    .any(|p| p == [221, 221, 221, 255])
+            );
+            assert!(
+                input
+                    .pixels
+                    .chunks_exact(4)
+                    .all(|p| p == [31, 30, 30, 255] || p == [221, 221, 221, 255])
+            );
+            assert_eq!(
+                serde_json::to_value(geometry.layout_mode).unwrap(),
+                if wide { "wide" } else { "narrow" }
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_mode_without_a_card_uses_the_configured_input_band() {
+        let bounds = Rect {
+            left: -200,
+            top: 100,
+            right: 155,
+            bottom: 950,
+        };
+        let position = WindowRect {
+            bounds,
+            minimized: false,
+        };
+        let dpi = 144;
+        let header = HeaderGeometry {
+            crop_rect: Rect {
+                left: bounds.left + 126,
+                top: 133,
+                bottom: 208,
+                ..bounds
+            },
+            layout_mode: HeaderLayoutMode::Narrow,
+            chat_left_px: 66,
+            splitter_x: None,
+            right_splitter_x: None,
+        };
+        let scan = header.input_scan_rect((position, dpi)).unwrap();
+        let scan = Band {
+            rect: scan,
+            pixels: vec![0; bgra_len(scan.width().unwrap(), scan.height().unwrap()).unwrap()],
+        };
+        let (input, card) = header
+            .input_rect(InputCropConfig::default(), (position, dpi), Some(&scan))
+            .unwrap();
+        assert_eq!(card, None);
+        assert_eq!(
+            input,
+            Rect {
+                left: bounds.left + 66,
+                top: 740,
+                right: bounds.right - 36,
+                bottom: 884
+            }
+        );
+        assert!(scan.crop(input).is_some());
     }
 
     #[test]
