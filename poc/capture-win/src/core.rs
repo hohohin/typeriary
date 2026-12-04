@@ -139,6 +139,8 @@ pub struct FocusNode {
     pub control_type_id: i32,
     pub name: Option<String>,
     pub automation_id: Option<String>,
+    pub class_name: Option<String>,
+    pub writable_pattern: Option<String>,
     pub is_password: bool,
 }
 

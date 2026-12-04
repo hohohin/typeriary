@@ -13,13 +13,13 @@ cargo run -- --inspect-focus --watch
 
 `--live` 以 JSON Lines 输出 `context` 和 `commit`。上下文变化时输出 `ContextSnapshot`，提交时输出 `CapturedCommit`。运行后切到目标输入框，等采样建立基线再输入。可以在记事本或测试网页输入框中逐字输入、退格、插入整句、清空或切换焦点。测试 Win+H 时，可对着同一个输入框口述，观察整句进入缓冲区后产生的 `VoiceOrBulkInsert`。
 
-`--inspect-focus` 默认输出一份焦点报告，`--watch` 持续输出变化。报告包括控件类型、名称、AutomationId、IsPassword 和到前台窗口根节点的祖先链。可读的名称限于确认可编辑的输入框标签和窗口标题。受保护的焦点显示占位符和适用的 IsPassword 状态。
+`--inspect-focus` 默认输出一份焦点报告，`--watch` 持续输出变化。报告包括控件类型、名称、AutomationId、`class_name`、IsPassword 和到前台窗口根节点的祖先链。`writable_pattern` 在焦点节点上显示选中的 `"value"` 或 `"text"`，没有可写模式时为 `null`。可读的名称限于确认可编辑的 Edit 输入框标签和窗口标题。受保护的焦点显示占位符和适用的 IsPassword 状态。
 
 ## 提交规则
 
 - 传感器约每 100ms 检查焦点控件的缓冲区。首次观测的已有内容作为基线，后续提交只包含从快照变化中识别的新字符。删改按 Unicode 标量计数。`backspace_like_chars` 表示纯尾部删除。
 - 一次观测到的多字符插入归为 `VoiceOrBulkInsert`，包括语音上屏、中文输入法整词上屏、快照间成批输入和粘贴。`Paste` 保留给能提供明确证据的传感器。
-- 同一控件和语境中至少两个字符的缓冲区突然变空，归为 `SendClear`。全选删除和发送可能产生相同快照，单字符清空按删除处理。控件标识或已知语境改变时使用 `FocusSwitch`，同一输入框停顿 2 秒时使用 `IdleTimeout`。每份未变的草稿只提交一次，观察到清空后可再次提交同样的内容。
+- 同一控件和语境中，含至少两个有效字符的缓冲区突然只剩空白或 U+200B、U+FEFF 时，归为 `SendClear`。全选删除和发送可能产生相同快照，单个有效字符清空按删除处理。提交文本会滤掉 U+200B 和 U+FEFF，保留空格。控件标识或已知语境改变时使用 `FocusSwitch`，同一输入框停顿 2 秒时使用 `IdleTimeout`。每份未变的草稿只提交一次，观察到清空后可再次提交同样的内容。
 - 会话按进程名和联系人、文件、标签页或窗口标题归组。静默 5 分钟后下次输入获得新的会话 ID。
 
 ## 应用规则和隐私边界
@@ -28,6 +28,6 @@ cargo run -- --inspect-focus --watch
 
 标题栏路径查询在独立的 UIA MTA 工作线程运行。调用方在 50ms 到期时结束等待，过期结果被丢弃。结果按 HWND 缓存 500ms，并核对 PID 和窗口标题。节点失效、超时或结果不唯一时使用 `[App-Session]`。
 
-文本读取限于当前前台窗口里通过隐私检查的可编辑焦点，优先使用 ValuePattern，也支持能确认可写的 TextPattern。通用编辑角色使用 `Edit`，记事本的原生编辑区支持已知类名的 `Document`。消息集合、只读控件和未通过可写性检查的控件进入跳过路径。自绘输入框是否能采集取决于应用提供的 UIA 控件和模式。
+文本读取限于当前前台窗口里通过隐私检查且处于启用状态的 `Edit`、`ComboBox` 和 `Document` 焦点。`Edit` 和 `ComboBox` 优先检查 ValuePattern，明确只读时跳过。缺少 ValuePattern 时，允许未明确标记只读的 TextPattern。`Document` 必须有明确可写的 ValuePattern 或 TextPattern，并排除 AutomationId 为 `RootWebArea` 的节点。消息集合中的焦点始终跳过。自绘输入框是否能采集取决于应用提供的 UIA 控件和模式。
 
 进程黑名单可以通过 JSON 的 `blocked_processes` 扩展。密码框和黑名单进程只提供 `[BLOCKED:PASSWORD]` 占位信息。目标进程完整性级别更高或 UIA 报访问拒绝时，窗口降级为 `[Elevated-App]`。采集结果通过本机 stdout 返回。

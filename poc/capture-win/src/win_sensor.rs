@@ -4,6 +4,7 @@ use crate::{
         Access, ContextSnapshot, FocusInspection, FocusNode, InputSample, InputSensor,
         PrivacyGuard, SensorError, SensorEvent,
     },
+    diff::is_meaningful,
     privacy::{LocalPrivacyGuard, process_basename, window_access},
 };
 use std::{
@@ -338,13 +339,10 @@ impl Worker {
         if !path.in_window {
             return Ok(window.restricted(Access::Unavailable));
         }
-        let source = if !path.in_collection
-            && eligible_role(&process, path.control_type, &element)?
-            && unsafe { element.CurrentIsEnabled()? }.as_bool()
-        {
-            writable_source(&element)?
-        } else {
+        let source = if path.in_collection {
             None
+        } else {
+            writable_source(&element, path.control_type)?
         };
         if let Err(access) = still_focused(window, &element)? {
             return Ok(window.restricted(access));
@@ -364,7 +362,7 @@ impl Worker {
                     &context.window_title,
                     &element,
                     &path,
-                    source.is_some(),
+                    source.as_ref(),
                 ));
                 InputSample::Inspection
             }
@@ -381,8 +379,9 @@ impl Worker {
                         && unsafe { self.client.CompareElements(&focus.element, &element) }
                             .is_ok_and(|equal| equal.as_bool())
                 });
+                let text_nonempty = text.chars().any(is_meaningful);
                 let verify_clear =
-                    previous.is_some_and(|focus| focus.text_nonempty && text.is_empty());
+                    previous.is_some_and(|focus| focus.text_nonempty && !text_nonempty);
                 let id = previous.map(|focus| focus.id).unwrap_or_else(|| {
                     let id = self.next_id;
                     self.next_id += 1;
@@ -396,7 +395,7 @@ impl Worker {
                     window,
                     element,
                     id,
-                    text_nonempty: !text.is_empty(),
+                    text_nonempty,
                 });
                 return Ok(SensorEvent {
                     observed_at: Instant::now(),
@@ -491,21 +490,37 @@ fn collection_role(role: UIA_CONTROLTYPE_ID) -> bool {
     )
 }
 
-fn eligible_role(
-    process: &str,
-    role: UIA_CONTROLTYPE_ID,
-    element: &IUIAutomationElement,
-) -> WinResult<bool> {
-    // A generic Document may represent a page or a chat transcript. The
-    // native Notepad editor is the dedicated Document exception.
-    if role == UIA_DocumentControlTypeId && process == "notepad.exe" {
-        let class = unsafe { element.CurrentClassName()? }.to_string();
-        return Ok(matches!(
-            class.as_str(),
-            "RichEditD2DPT" | "RichEditD2D" | "RichEdit20W" | "Edit"
-        ));
+#[allow(non_upper_case_globals)] // Windows SDK constant names.
+fn eligible_role(role: UIA_CONTROLTYPE_ID, automation_id: &str) -> bool {
+    match role {
+        UIA_EditControlTypeId | UIA_ComboBoxControlTypeId => true,
+        UIA_DocumentControlTypeId => automation_id != "RootWebArea",
+        _ => false,
     }
-    Ok(role == UIA_EditControlTypeId)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ValueDecision {
+    UseValue,
+    CheckText,
+    Reject,
+}
+
+fn value_decision(role: UIA_CONTROLTYPE_ID, read_only: bool) -> ValueDecision {
+    if !read_only {
+        ValueDecision::UseValue
+    } else if role == UIA_DocumentControlTypeId {
+        ValueDecision::CheckText
+    } else {
+        ValueDecision::Reject
+    }
+}
+
+fn text_is_writable(role: UIA_CONTROLTYPE_ID, read_only: Option<bool>) -> bool {
+    match read_only {
+        Some(read_only) => !read_only,
+        None => role != UIA_DocumentControlTypeId,
+    }
 }
 
 enum TextSource {
@@ -514,6 +529,13 @@ enum TextSource {
 }
 
 impl TextSource {
+    fn pattern_name(&self) -> &'static str {
+        match self {
+            Self::Value(_) => "value",
+            Self::Range(_) => "text",
+        }
+    }
+
     fn read(self) -> WinResult<Option<String>> {
         let data = unsafe {
             match self {
@@ -525,16 +547,35 @@ impl TextSource {
     }
 }
 
-fn writable_source(element: &IUIAutomationElement) -> WinResult<Option<TextSource>> {
+fn writable_source(
+    element: &IUIAutomationElement,
+    role: UIA_CONTROLTYPE_ID,
+) -> WinResult<Option<TextSource>> {
     unsafe {
+        let automation_id = if role == UIA_DocumentControlTypeId {
+            element.CurrentAutomationId()?.to_string()
+        } else {
+            String::new()
+        };
+        if !eligible_role(role, &automation_id) || !element.CurrentIsEnabled()?.as_bool() {
+            return Ok(None);
+        }
+
         match element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-            Ok(value) => {
-                return Ok(
-                    (!value.CurrentIsReadOnly()?.as_bool()).then_some(TextSource::Value(value))
-                );
-            }
+            Ok(value) => match value_decision(role, value.CurrentIsReadOnly()?.as_bool()) {
+                ValueDecision::UseValue => return Ok(Some(TextSource::Value(value))),
+                ValueDecision::Reject => return Ok(None),
+                ValueDecision::CheckText => {}
+            },
             Err(error) if error.code() == E_ACCESSDENIED => return Err(error),
-            Err(_) => {}
+            Err(error) => {
+                // Confirm absence before falling back from a failed pattern query.
+                let available =
+                    element.GetCurrentPropertyValue(UIA_IsValuePatternAvailablePropertyId)?;
+                if strict_bool(&available) != Some(false) {
+                    return Err(error);
+                }
+            }
         }
         let pattern =
             match element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
@@ -544,7 +585,7 @@ fn writable_source(element: &IUIAutomationElement) -> WinResult<Option<TextSourc
             };
         let range = pattern.DocumentRange()?;
         let read_only = range.GetAttributeValue(UIA_IsReadOnlyAttributeId)?;
-        Ok((strict_bool(&read_only) == Some(false)).then_some(TextSource::Range(range)))
+        Ok(text_is_writable(role, strict_bool(&read_only)).then_some(TextSource::Range(range)))
     }
 }
 
@@ -552,14 +593,15 @@ fn inspect(
     window_title: &str,
     element: &IUIAutomationElement,
     path: &FocusPath,
-    writable: bool,
+    source: Option<&TextSource>,
 ) -> FocusInspection {
     let mut focus = describe(
         element,
         path.control_type,
-        writable && path.control_type == UIA_EditControlTypeId,
+        source.is_some() && path.control_type == UIA_EditControlTypeId,
         !path.in_collection,
     );
+    focus.writable_pattern = source.map(|source| source.pattern_name().to_owned());
     let mut ancestors: Vec<_> = path
         .ancestors
         .iter()
@@ -574,7 +616,7 @@ fn describe(
     element: &IUIAutomationElement,
     role: UIA_CONTROLTYPE_ID,
     name: bool,
-    id: bool,
+    metadata: bool,
 ) -> FocusNode {
     let control_type = match role {
         UIA_ButtonControlTypeId => "Button",
@@ -605,13 +647,21 @@ fn describe(
         name: name
             .then(|| unsafe { element.CurrentName() }.ok().map(|s| s.to_string()))
             .flatten(),
-        automation_id: id
+        automation_id: metadata
             .then(|| {
                 unsafe { element.CurrentAutomationId() }
                     .ok()
                     .map(|s| s.to_string())
             })
             .flatten(),
+        class_name: metadata
+            .then(|| {
+                unsafe { element.CurrentClassName() }
+                    .ok()
+                    .map(|s| s.to_string())
+            })
+            .flatten(),
+        writable_pattern: None,
         is_password: false,
     }
 }
@@ -685,6 +735,58 @@ fn within<T>(deadline: Instant, operation: impl FnOnce() -> WinResult<T>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eligible_roles_include_edit_combo_box_and_non_root_document() {
+        for (role, automation_id, eligible) in [
+            (UIA_EditControlTypeId, "editor", true),
+            (UIA_ComboBoxControlTypeId, "search", true),
+            (UIA_DocumentControlTypeId, "editor", true),
+            (UIA_DocumentControlTypeId, "", true),
+            (UIA_DocumentControlTypeId, "RootWebArea", false),
+            (UIA_TextControlTypeId, "transcript", false),
+            (UIA_ListControlTypeId, "messages", false),
+        ] {
+            assert_eq!(
+                eligible_role(role, automation_id),
+                eligible,
+                "{role:?} {automation_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_pattern_writability_and_text_fallback_matrix() {
+        for (role, read_only_result) in [
+            (UIA_EditControlTypeId, ValueDecision::Reject),
+            (UIA_ComboBoxControlTypeId, ValueDecision::Reject),
+            (UIA_DocumentControlTypeId, ValueDecision::CheckText),
+        ] {
+            assert_eq!(
+                value_decision(role, false),
+                ValueDecision::UseValue,
+                "{role:?}"
+            );
+            assert_eq!(value_decision(role, true), read_only_result, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn text_pattern_requires_explicit_writability_for_documents() {
+        for (role, accepts_missing_attribute) in [
+            (UIA_EditControlTypeId, true),
+            (UIA_ComboBoxControlTypeId, true),
+            (UIA_DocumentControlTypeId, false),
+        ] {
+            assert!(text_is_writable(role, Some(false)), "{role:?}");
+            assert!(!text_is_writable(role, Some(true)), "{role:?}");
+            assert_eq!(
+                text_is_writable(role, None),
+                accepts_missing_attribute,
+                "{role:?}"
+            );
+        }
+    }
 
     #[test]
     fn uia_access_denied_maps_to_elevated_placeholder() {

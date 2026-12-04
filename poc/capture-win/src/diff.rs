@@ -31,6 +31,22 @@ fn diff(previous: &[char], next: &[char]) -> Edit {
     }
 }
 
+fn is_zero_width_placeholder(ch: char) -> bool {
+    matches!(ch, '\u{200b}' | '\u{feff}')
+}
+
+pub(crate) fn is_meaningful(ch: char) -> bool {
+    !ch.is_whitespace() && !is_zero_width_placeholder(ch)
+}
+
+fn is_effectively_empty(chars: &[char]) -> bool {
+    !chars.iter().copied().any(is_meaningful)
+}
+
+fn meaningful_len(chars: &[char]) -> usize {
+    chars.iter().filter(|&&ch| is_meaningful(ch)).count()
+}
+
 struct Draft {
     control_id: u64,
     context: ContextSnapshot,
@@ -95,7 +111,9 @@ impl Draft {
         let mut text = String::new();
         let mut origin = InputOrigin::Unknown;
         for (&ch, &source) in self.buffer.iter().zip(&self.origins) {
-            if let Some(source) = source {
+            if let Some(source) = source
+                && !is_zero_width_placeholder(ch)
+            {
                 text.push(ch);
                 if origin_priority(source) > origin_priority(origin) {
                     origin = source;
@@ -197,24 +215,18 @@ impl CommitEngine {
                 None
             };
         }
-        // A single remaining scalar can disappear with one backspace. A wholesale
-        // clear of a longer buffer is only inferred while focus and context agree.
-        if next.is_empty() && draft.buffer.len() > 1 {
-            let commit = draft.flush(FlushReason::SendClear);
-            self.draft = Some(Draft::baseline(
-                control_id,
-                draft.context.clone(),
-                next,
-                now,
-            ));
+        if is_effectively_empty(&next) {
+            // One meaningful character can disappear with a single backspace.
+            let commit = if meaningful_len(&draft.buffer) > 1 {
+                draft.flush(FlushReason::SendClear)
+            } else {
+                None
+            };
+            *draft = Draft::baseline(control_id, draft.context.clone(), next, now);
             return commit;
         }
         draft.apply(next, hint, now);
-        if draft.buffer.is_empty() {
-            *draft = Draft::baseline(control_id, draft.context.clone(), Vec::new(), now);
-        } else {
-            draft.session_id = Some(self.sessions.record_input(&draft.context, now));
-        }
+        draft.session_id = Some(self.sessions.record_input(&draft.context, now));
         None
     }
 
@@ -305,6 +317,43 @@ mod tests {
         assert!(line.sample(300, 1, "").is_none());
         line.sample(400, 1, text);
         assert_eq!(line.sample(500, 1, "").unwrap().text, text);
+    }
+
+    #[test]
+    fn contenteditable_placeholders_trigger_send_clear_and_keep_spaces() {
+        for residue in [
+            "\n",
+            "\r\n",
+            "\u{200b}",
+            "\u{feff}",
+            "\t\r\n\u{200b}\u{feff}",
+        ] {
+            let mut line = Timeline::new();
+            let text = format!(" \u{200b}hello\u{feff} world {residue}");
+            assert!(line.sample(0, 1, residue).is_none());
+            assert!(line.sample(100, 1, &text).is_none());
+            let first = line.sample(200, 1, residue).unwrap();
+            assert_eq!(first.reason, FlushReason::SendClear);
+            assert_eq!(first.text, " hello world ");
+            assert_eq!(first.deleted_chars, 0);
+            assert!(line.sample(300, 1, residue).is_none());
+            assert!(line.sample(400, 1, &text).is_none());
+            let second = line.sample(500, 1, residue).unwrap();
+            assert_eq!(second.reason, FlushReason::SendClear);
+            assert_eq!(second.text, first.text);
+        }
+    }
+
+    #[test]
+    fn contenteditable_single_character_erasure_does_not_commit() {
+        for residue in ["", "\n", "\r\n", "\u{200b}", "\u{feff}"] {
+            let mut line = Timeline::new();
+            assert!(line.sample(0, 1, residue).is_none());
+            assert!(line.sample(100, 1, " x\u{200b}\u{feff}\n").is_none());
+            assert!(line.sample(200, 1, residue).is_none());
+            assert!(line.sample(2300, 1, residue).is_none());
+            assert!(line.event(2400, InputSample::OtherFocus).is_none());
+        }
     }
 
     #[test]
