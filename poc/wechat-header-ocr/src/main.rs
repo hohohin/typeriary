@@ -1,4 +1,5 @@
 mod crop;
+mod input_watcher;
 mod ocr;
 mod probe;
 mod window;
@@ -20,9 +21,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::Error;
 
-use crate::crop::{HeaderCropConfig, Rect, hash_bgra};
-use crate::ocr::{Header, Ocr, normalize_peer_name};
-use crate::window::{DEFAULT_PROCESS, Window, find_window};
+use crate::crop::{HeaderCropConfig, InputCropConfig, Rect, WindowRect, hash_bgra};
+use crate::input_watcher::VisualSendClear;
+use crate::ocr::{Band, Ocr, normalize_peer_name};
+use crate::window::{DEFAULT_PROCESS, Window, find_window, foreground_wechat};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -30,36 +32,48 @@ const USAGE: &str = "typeriary-poc-wechat-ocr
   --probe-msaa [--process weixin.exe]
   --once [--process weixin.exe] [--left-ratio 0.30] [--height-dip 64] [--right-inset-dip 140]
   --watch-header [--process weixin.exe] [--interval-ms 400] [--out FILE]
+  --watch-wechat [--process weixin.exe] [--interval-ms 250] [--left-ratio 0.30]
+                 [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 110]
+                 [--input-bottom-inset-dip 46] [--out FILE] [--quiet]
   --help";
 
 #[derive(PartialEq)]
 enum Mode {
     Probe,
     Once,
-    Watch,
+    WatchHeader,
+    WatchWeChat,
 }
 
 struct Args {
     mode: Mode,
     process: String,
     config: HeaderCropConfig,
+    input_config: InputCropConfig,
     interval: Duration,
     out: Option<PathBuf>,
+    quiet: bool,
 }
 
 fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<Args> {
     let mode = match mode {
         "--probe-msaa" => Mode::Probe,
         "--once" => Mode::Once,
-        "--watch-header" => Mode::Watch,
+        "--watch-header" => Mode::WatchHeader,
+        "--watch-wechat" => Mode::WatchWeChat,
         _ => return Err(format!("Unknown mode {mode:?}\n{USAGE}").into()),
     };
+    let watch_wechat = mode == Mode::WatchWeChat;
+    let crop_options = mode == Mode::Once || watch_wechat;
+    let watch_options = matches!(mode, Mode::WatchHeader | Mode::WatchWeChat);
     let mut args = Args {
         mode,
         process: DEFAULT_PROCESS.to_owned(),
         config: HeaderCropConfig::default(),
-        interval: Duration::from_millis(400),
+        input_config: InputCropConfig::default(),
+        interval: Duration::from_millis(if watch_wechat { 250 } else { 400 }),
         out: None,
+        quiet: false,
     };
     let mut seen = Vec::new();
     while let Some(flag) = values.next() {
@@ -68,6 +82,11 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
             .map_err(|_| "Option names must be Unicode")?;
         if seen.contains(&flag) {
             return Err(format!("Duplicate option {flag}").into());
+        }
+        if flag == "--quiet" && watch_wechat {
+            args.quiet = true;
+            seen.push(flag);
+            continue;
         }
         let value = values
             .next()
@@ -89,30 +108,40 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
                 }
                 args.process = process.to_owned();
             }
-            "--left-ratio" if args.mode == Mode::Once => {
+            "--left-ratio" if crop_options => {
                 let ratio = as_text()?.parse()?;
                 if !(0.0..1.0).contains(&ratio) {
                     return Err("--left-ratio must be at least 0 and less than 1".into());
                 }
                 args.config.left_ratio = ratio;
+                args.input_config.left_ratio = ratio;
             }
-            "--height-dip" if args.mode == Mode::Once => {
+            "--height-dip" if crop_options => {
                 args.config.height_dip = as_text()?.parse()?;
                 if args.config.height_dip == 0 {
                     return Err("--height-dip must be positive".into());
                 }
             }
-            "--right-inset-dip" if args.mode == Mode::Once => {
+            "--right-inset-dip" if crop_options => {
                 args.config.right_inset_dip = as_text()?.parse()?
             }
-            "--interval-ms" if args.mode == Mode::Watch => {
+            "--input-height-dip" if watch_wechat => {
+                args.input_config.height_dip = as_text()?.parse()?;
+                if args.input_config.height_dip == 0 {
+                    return Err("--input-height-dip must be positive".into());
+                }
+            }
+            "--input-bottom-inset-dip" if watch_wechat => {
+                args.input_config.bottom_inset_dip = as_text()?.parse()?
+            }
+            "--interval-ms" if watch_options => {
                 let ms = as_text()?.parse()?;
                 if ms == 0 {
                     return Err("--interval-ms must be positive".into());
                 }
                 args.interval = Duration::from_millis(ms);
             }
-            "--out" if args.mode == Mode::Watch => args.out = Some(PathBuf::from(value)),
+            "--out" if watch_options => args.out = Some(PathBuf::from(value)),
             _ => return Err(format!("Unexpected option {flag}\n{USAGE}").into()),
         }
         seen.push(flag);
@@ -124,11 +153,19 @@ pub(crate) fn write_json_line(
     writer: &mut (impl Write + ?Sized),
     record: &impl Serialize,
 ) -> Result<()> {
+    write_flushed_line(writer, &json_line(record)?)?;
+    Ok(())
+}
+
+fn json_line(record: &impl Serialize) -> serde_json::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
-    writer.write_all(&line)?;
-    writer.flush()?;
-    Ok(())
+    Ok(line)
+}
+
+fn write_flushed_line(writer: &mut (impl Write + ?Sized), line: &[u8]) -> io::Result<()> {
+    writer.write_all(line)?;
+    writer.flush()
 }
 
 fn open_output(path: &Path) -> io::Result<File> {
@@ -150,12 +187,16 @@ struct HeaderRecord {
     crop_rect: Rect,
 }
 
-fn read_header(ocr: &Ocr, window: Window, header: &Header) -> Result<HeaderRecord> {
+fn recognize_header(ocr: &Ocr, header: &Band) -> Result<String> {
     let width = header.rect.width().ok_or("Invalid OCR width")?;
     let height = header.rect.height().ok_or("Invalid OCR height")?;
+    ocr.recognize(&header.pixels, width, height)
+}
+
+fn read_header(ocr: &Ocr, window: Window, header: &Band) -> Result<HeaderRecord> {
     let timestamp_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let started = Instant::now();
-    let raw_ocr = ocr.recognize(&header.pixels, width, height)?;
+    let raw_ocr = recognize_header(ocr, header)?;
     let ocr_ms = started.elapsed().as_millis();
     Ok(HeaderRecord {
         timestamp_ms,
@@ -190,7 +231,7 @@ struct FrameKey {
     hash: u64,
 }
 
-fn watch(args: Args) -> Result<()> {
+fn watch_header(args: Args) -> Result<()> {
     let ocr = Ocr::new()?;
     let mut out = args.out.as_deref().map(open_output).transpose()?;
     let mut last_frame = None;
@@ -243,6 +284,200 @@ fn watch(args: Args) -> Result<()> {
     }
 }
 
+#[derive(PartialEq, Eq, Serialize)]
+struct WeChatContext {
+    window_id: u64,
+    process_id: u32,
+    process_name: String,
+    window_title: &'static str,
+    peer_name: Option<String>,
+    file_name: Option<String>,
+    tab_title: Option<String>,
+    session_label: String,
+    access: &'static str,
+}
+
+impl WeChatContext {
+    fn new(window: Window, peer_name: Option<String>) -> Self {
+        let session_label = peer_name.as_deref().unwrap_or("[App-Session]").to_owned();
+        Self {
+            window_id: window.hwnd.0 as u64,
+            process_id: window.pid,
+            process_name: window.process_name,
+            window_title: "微信",
+            peer_name,
+            file_name: None,
+            tab_title: None,
+            session_label,
+            access: "normal",
+        }
+    }
+}
+
+struct RecognizedDraft {
+    text: String,
+    ocr_ms: u128,
+}
+
+#[derive(Serialize)]
+struct WeChatCommit<'a> {
+    text: &'a str,
+    origin: &'static str,
+    deleted_chars: usize,
+    backspace_like_chars: usize,
+    reason: &'static str,
+    session_id: u64,
+    ocr_ms: u128,
+    context: &'a WeChatContext,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum WeChatEvent<'a> {
+    Context(&'a WeChatContext),
+    Commit(WeChatCommit<'a>),
+}
+
+#[derive(Serialize)]
+struct WeChatRecord<'a> {
+    timestamp_ms: u128,
+    #[serde(flatten)]
+    event: WeChatEvent<'a>,
+}
+
+struct WeChatSample {
+    timestamp_ms: u128,
+    context: WeChatContext,
+    commit: Option<RecognizedDraft>,
+}
+
+#[derive(Default)]
+struct WeChatTracker {
+    window: Option<(u32, usize, WindowRect, u32)>,
+    visual: VisualSendClear,
+}
+
+impl WeChatTracker {
+    fn sample(&mut self, ocr: &Ocr, args: &Args) -> Result<Option<WeChatSample>> {
+        let Some(window) = foreground_wechat(&args.process) else {
+            return Ok(None);
+        };
+        let Some(frame) = ocr.capture_wechat(&window, args.config, args.input_config)? else {
+            return Ok(None);
+        };
+        let (position, dpi) = frame.geometry;
+        let window_key = (window.pid, window.hwnd.0 as usize, position, dpi);
+        if self.window != Some(window_key) {
+            self.visual.reset();
+            self.window = Some(window_key);
+        }
+
+        let timestamp_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let header_hash = hash_bgra(&frame.header.pixels);
+        let recognized_peer = if self.visual.header_changed(header_hash) {
+            normalize_peer_name(&recognize_header(ocr, &frame.header)?)
+        } else {
+            None
+        };
+        let clear = self
+            .visual
+            .observe(header_hash, recognized_peer, frame.input, dpi);
+        let (peer_name, commit) = if let Some(clear) = clear {
+            let started = Instant::now();
+            let text = ocr.recognize_input(clear.draft)?;
+            let ocr_ms = started.elapsed().as_millis();
+            (
+                clear.peer_name,
+                text.map(|text| RecognizedDraft { text, ocr_ms }),
+            )
+        } else {
+            (self.visual.peer_name().map(str::to_owned), None)
+        };
+        Ok(Some(WeChatSample {
+            timestamp_ms,
+            context: WeChatContext::new(window, peer_name),
+            commit,
+        }))
+    }
+}
+
+fn write_wechat_record(
+    file: Option<&mut File>,
+    quiet: bool,
+    timestamp_ms: u128,
+    event: WeChatEvent<'_>,
+) -> Result<()> {
+    let line = json_line(&WeChatRecord {
+        timestamp_ms,
+        event,
+    })?;
+    if let Some(file) = file {
+        write_flushed_line(file, &line)?;
+    }
+    if !quiet {
+        write_flushed_line(&mut io::stdout().lock(), &line)?;
+    }
+    Ok(())
+}
+
+fn watch_wechat(args: Args) -> Result<()> {
+    let ocr = Ocr::new()?;
+    let mut out = args.out.as_deref().map(open_output).transpose()?;
+    let mut tracker = WeChatTracker::default();
+    let mut last_context = None;
+    let mut last_error = None;
+    // Give the watcher its own session ID range in a file shared with capture-win.
+    let mut session_id = u64::from(std::process::id()) << 32;
+    loop {
+        let started = Instant::now();
+        match tracker.sample(&ocr, &args) {
+            Ok(Some(sample)) => {
+                if last_context.as_ref() != Some(&sample.context) {
+                    write_wechat_record(
+                        out.as_mut(),
+                        args.quiet,
+                        sample.timestamp_ms,
+                        WeChatEvent::Context(&sample.context),
+                    )?;
+                    session_id += 1;
+                }
+                if let Some(commit) = sample.commit {
+                    write_wechat_record(
+                        out.as_mut(),
+                        args.quiet,
+                        sample.timestamp_ms,
+                        WeChatEvent::Commit(WeChatCommit {
+                            text: &commit.text,
+                            origin: "VisualOcr",
+                            deleted_chars: 0,
+                            backspace_like_chars: 0,
+                            reason: "SendClear",
+                            session_id,
+                            ocr_ms: commit.ocr_ms,
+                            context: &sample.context,
+                        }),
+                    )?;
+                }
+                last_context = Some(sample.context);
+                last_error = None;
+            }
+            Ok(None) => {
+                tracker = WeChatTracker::default();
+                last_error = None;
+            }
+            Err(error) => {
+                tracker = WeChatTracker::default();
+                let error = error.to_string();
+                if last_error.as_deref() != Some(error.as_str()) {
+                    eprintln!("WeChat watch: {error}");
+                    last_error = Some(error);
+                }
+            }
+        }
+        thread::sleep(args.interval.saturating_sub(started.elapsed()));
+    }
+}
+
 fn run() -> Result<()> {
     let mut values = env::args_os().skip(1);
     let mode = match values.next() {
@@ -278,7 +513,8 @@ fn run() -> Result<()> {
     match args.mode {
         Mode::Probe => probe::run(&args.process),
         Mode::Once => once(&args.process, args.config),
-        Mode::Watch => watch(args),
+        Mode::WatchHeader => watch_header(args),
+        Mode::WatchWeChat => watch_wechat(args),
     }
 }
 
@@ -299,6 +535,92 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+    use serde_json::{Value, json};
+    use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn wechat_mode_parses_defaults_and_overrides() {
+        let defaults = parse_args("--watch-wechat", std::iter::empty()).unwrap();
+        assert_eq!(defaults.interval, Duration::from_millis(250));
+        assert_eq!(defaults.input_config.height_dip, 110);
+        assert_eq!(defaults.input_config.bottom_inset_dip, 46);
+        assert!(!defaults.quiet);
+
+        let args = parse_args(
+            "--watch-wechat",
+            [
+                "--quiet",
+                "--out",
+                "capture-test.jsonl",
+                "--left-ratio",
+                "0.4",
+                "--input-height-dip",
+                "180",
+            ]
+            .map(OsString::from)
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(args.quiet);
+        assert_eq!(args.out.as_deref(), Some(Path::new("capture-test.jsonl")));
+        assert_eq!(args.config.left_ratio, 0.4);
+        assert_eq!(args.input_config.left_ratio, 0.4);
+        assert_eq!(args.input_config.height_dip, 180);
+        let legacy = parse_args("--watch-header", std::iter::empty()).unwrap();
+        assert_eq!(legacy.interval, Duration::from_millis(400));
+    }
+
+    #[test]
+    fn wechat_records_match_the_shared_ndjson_schema() {
+        let context = WeChatContext::new(
+            Window {
+                hwnd: HWND(10usize as *mut _),
+                pid: 42,
+                process_name: "weixin.exe".into(),
+                class_name: String::new(),
+            },
+            Some("张三".into()),
+        );
+        let expected = json!({
+            "window_id": 10, "process_id": 42, "process_name": "weixin.exe",
+            "window_title": "微信", "peer_name": "张三", "file_name": null,
+            "tab_title": null, "session_label": "张三", "access": "normal"
+        });
+        let output = |event| {
+            let line = json_line(&WeChatRecord {
+                timestamp_ms: 123,
+                event,
+            })
+            .unwrap();
+            assert_eq!(line.split(|&byte| byte == b'\n').count(), 2);
+            serde_json::from_slice::<Value>(&line).unwrap()
+        };
+        assert_eq!(
+            output(WeChatEvent::Context(&context)),
+            json!({
+                "timestamp_ms": 123, "type": "context", "data": expected,
+            })
+        );
+        assert_eq!(
+            output(WeChatEvent::Commit(WeChatCommit {
+                text: "你好\nHello world",
+                origin: "VisualOcr",
+                deleted_chars: 0,
+                backspace_like_chars: 0,
+                reason: "SendClear",
+                session_id: 7,
+                ocr_ms: 12,
+                context: &context,
+            })),
+            json!({
+                "timestamp_ms": 123, "type": "commit", "data": {
+                    "text": "你好\nHello world", "origin": "VisualOcr", "deleted_chars": 0,
+                    "backspace_like_chars": 0, "reason": "SendClear", "session_id": 7,
+                    "ocr_ms": 12, "context": expected,
+                },
+            })
+        );
+    }
 
     #[test]
     fn output_supports_concurrent_append_read_and_delete_sharing() {
@@ -325,7 +647,14 @@ mod tests {
         }
         let _cleanup = Cleanup([&path, &renamed]);
         let mut first = open_output(&path).unwrap();
-        let mut second = open_output(&path).unwrap();
+        // Match capture-win's OpenOptions so the test covers both writers sharing a file.
+        let mut second = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .write(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(&path)
+            .unwrap();
         let mut reader = BufReader::new(File::open(&path).unwrap());
 
         let barrier = Barrier::new(2);

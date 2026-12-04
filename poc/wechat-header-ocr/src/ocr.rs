@@ -2,7 +2,7 @@ use std::{ffi::c_void, ptr, slice};
 
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-use windows::Media::Ocr::OcrEngine;
+use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -17,7 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, PW_RENDERFULLCONT
 use windows::core::{Error, HSTRING};
 
 use crate::Result;
-use crate::crop::{HeaderCropConfig, Rect};
+use crate::crop::{HeaderCropConfig, InputCropConfig, Rect, WindowRect, bgra_len};
+use crate::input_watcher::DraftFrame;
 use crate::window::Window;
 
 struct WinRtApartment;
@@ -49,24 +50,14 @@ impl Ocr {
         })
     }
 
-    pub fn capture(&self, window: &Window, config: HeaderCropConfig) -> Result<Option<Header>> {
+    pub fn capture(&self, window: &Window, config: HeaderCropConfig) -> Result<Option<Band>> {
         let Some((position, dpi)) = window.geometry() else {
             return Ok(None);
         };
         let Some(rect) = config.compute_header_rect(position, dpi) else {
             return Ok(None);
         };
-        let width = rect.width().ok_or("Invalid crop width")?;
-        let height = rect.height().ok_or("Invalid crop height")?;
-        if width as u32 > self.max_dimension || height as u32 > self.max_dimension {
-            return Err("Header crop exceeds the Windows OCR image dimension limit".into());
-        }
-
-        let origin = (
-            rect.left - position.bounds.left,
-            rect.top - position.bounds.top,
-        );
-        let Some(pixels) = capture_pixels(window.hwnd, origin, width, height)? else {
+        let Some(header) = self.capture_band(window, position.bounds, rect)? else {
             return Ok(None);
         };
         // A window can move, resize, change DPI or disappear while the GDI call is in flight.
@@ -76,26 +67,160 @@ impl Ocr {
                     && current.bounds == position.bounds
                     && current_dpi == dpi =>
             {
-                Ok(Some(Header { rect, pixels }))
+                Ok(Some(header))
             }
             _ => Ok(None),
         }
     }
 
+    pub fn capture_wechat(
+        &self,
+        window: &Window,
+        header_config: HeaderCropConfig,
+        input_config: InputCropConfig,
+    ) -> Result<Option<WeChatFrame>> {
+        let Some(geometry @ (position, dpi)) = window.foreground_geometry() else {
+            return Ok(None);
+        };
+        let Some(header_rect) = header_config.compute_header_rect(position, dpi) else {
+            return Ok(None);
+        };
+        let Some(input_rect) = input_config.compute_input_rect(position, dpi, header_rect) else {
+            return Ok(None);
+        };
+        let capture = |rect| {
+            if window.foreground_geometry() != Some(geometry) {
+                return Ok(None);
+            }
+            self.capture_band(window, position.bounds, rect)
+        };
+        let Some(header) = capture(header_rect)? else {
+            return Ok(None);
+        };
+        let Some(input) = capture(input_rect)? else {
+            return Ok(None);
+        };
+        // A conversation can change between the two GDI reads. Verify the header on both sides.
+        let Some(confirmation) = capture(header_rect)? else {
+            return Ok(None);
+        };
+        if confirmation.pixels != header.pixels || window.foreground_geometry() != Some(geometry) {
+            return Ok(None);
+        }
+
+        Ok(Some(WeChatFrame {
+            geometry,
+            header,
+            input: DraftFrame {
+                pixels: input.pixels,
+                width: input_rect.width().ok_or("Invalid input width")?,
+                height: input_rect.height().ok_or("Invalid input height")?,
+            },
+        }))
+    }
+
+    fn capture_band(&self, window: &Window, bounds: Rect, rect: Rect) -> Result<Option<Band>> {
+        let width = rect.width().ok_or("Invalid crop width")?;
+        let height = rect.height().ok_or("Invalid crop height")?;
+        if width as u32 > self.max_dimension || height as u32 > self.max_dimension {
+            return Err("Crop exceeds the Windows OCR image dimension limit".into());
+        }
+        let origin = (rect.left - bounds.left, rect.top - bounds.top);
+        Ok(capture_pixels(window.hwnd, origin, width, height)?.map(|pixels| Band { rect, pixels }))
+    }
+
     pub fn recognize(&self, pixels: &[u8], width: i32, height: i32) -> Result<String> {
+        Ok(self
+            .recognize_bitmap(pixels, width, height)?
+            .Text()?
+            .to_string_lossy())
+    }
+
+    pub fn recognize_input(&self, draft: DraftFrame) -> Result<Option<String>> {
+        let result = self.recognize_bitmap(&draft.pixels, draft.width, draft.height)?;
+        drop(draft);
+        let mut text = String::new();
+        for line in result.Lines()? {
+            if let Some(line) = normalize_input_line(&line.Text()?.to_string_lossy()) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&line);
+            }
+        }
+        Ok((!text.is_empty()).then_some(text))
+    }
+
+    fn recognize_bitmap(&self, pixels: &[u8], width: i32, height: i32) -> Result<OcrResult> {
+        if bgra_len(width, height) != Some(pixels.len()) {
+            return Err("Invalid BGRA buffer for OCR".into());
+        }
+        if width as u32 > self.max_dimension || height as u32 > self.max_dimension {
+            return Err("Bitmap exceeds the Windows OCR image dimension limit".into());
+        }
+        let upscaled;
+        let (pixels, width, height) =
+            if width as u32 <= self.max_dimension / 2 && height as u32 <= self.max_dimension / 2 {
+                upscaled = upscale_bgra_2x(pixels, width, height);
+                (upscaled.0.as_slice(), upscaled.1, upscaled.2)
+            } else {
+                (pixels, width, height)
+            };
         let writer = DataWriter::new()?;
         writer.WriteBytes(pixels)?;
         let buffer = writer.DetachBuffer()?;
         let bitmap =
             SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, width, height)?;
-        let result = self.engine.RecognizeAsync(&bitmap)?.get()?;
-        Ok(result.Text()?.to_string_lossy())
+        Ok(self.engine.RecognizeAsync(&bitmap)?.get()?)
     }
 }
 
-pub struct Header {
+pub struct Band {
     pub rect: Rect,
     pub pixels: Vec<u8>,
+}
+
+pub struct WeChatFrame {
+    pub geometry: (WindowRect, u32),
+    pub header: Band,
+    pub input: DraftFrame,
+}
+
+pub fn upscale_bgra_2x(pixels: &[u8], width: i32, height: i32) -> (Vec<u8>, i32, i32) {
+    let Some((out_width, out_height)) = width.checked_mul(2).zip(height.checked_mul(2)) else {
+        return (Vec::new(), 0, 0);
+    };
+    let Some(out_len) = bgra_len(out_width, out_height) else {
+        return (Vec::new(), 0, 0);
+    };
+    if bgra_len(width, height) != Some(pixels.len()) {
+        return (Vec::new(), 0, 0);
+    }
+
+    let stride = width as usize * 4;
+    let out_stride = out_width as usize * 4;
+    let mut output = vec![0; out_len];
+    // Place the source pixels on even coordinates and interpolate halfway between them.
+    for (y, rows) in output.chunks_exact_mut(2 * out_stride).enumerate() {
+        let (upper, lower) = rows.split_at_mut(out_stride);
+        let top = y * stride;
+        let bottom = (y + 1).min(height as usize - 1) * stride;
+        for x in (0..stride).step_by(4) {
+            let right = (x + 4).min(stride - 4);
+            for channel in 0..4 {
+                let nw = u16::from(pixels[top + x + channel]);
+                let ne = u16::from(pixels[top + right + channel]);
+                let sw = u16::from(pixels[bottom + x + channel]);
+                let se = u16::from(pixels[bottom + right + channel]);
+                let offset = 2 * x + channel;
+                upper[offset] = nw as u8;
+                upper[offset + 4] = (nw + ne).div_ceil(2) as u8;
+                lower[offset] = (nw + sw).div_ceil(2) as u8;
+                lower[offset + 4] = ((nw + ne + sw + se + 2) / 4) as u8;
+            }
+        }
+    }
+    (output, out_width, out_height)
 }
 
 struct WindowDc {
@@ -122,7 +247,7 @@ impl Drop for WindowDc {
     }
 }
 
-struct HeaderDib {
+struct BandDib {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
@@ -130,13 +255,9 @@ struct HeaderDib {
     len: usize,
 }
 
-impl HeaderDib {
+impl BandDib {
     fn new(source: Option<HDC>, width: i32, height: i32) -> Result<Self> {
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .filter(|bytes| *bytes <= isize::MAX as usize)
-            .ok_or("Invalid header buffer length")?;
+        let len = bgra_len(width, height).ok_or("Invalid crop buffer length")?;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -201,7 +322,7 @@ impl HeaderDib {
     }
 }
 
-impl Drop for HeaderDib {
+impl Drop for BandDib {
     fn drop(&mut self) {
         unsafe {
             if !self.previous.is_invalid() {
@@ -224,8 +345,8 @@ fn capture_pixels(
     height: i32,
 ) -> Result<Option<Vec<u8>>> {
     let source = WindowDc::new(hwnd)?;
-    // The backing bitmap has room for just the header crop, including on the PrintWindow path.
-    let mut dib = HeaderDib::new(Some(source.dc), width, height)?;
+    // The backing bitmap has room for just one crop, including on the PrintWindow path.
+    let mut dib = BandDib::new(Some(source.dc), width, height)?;
     dib.clear();
 
     if !unsafe { IsHungAppWindow(hwnd).as_bool() } {
@@ -290,6 +411,20 @@ pub fn normalize_peer_name(input: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+fn normalize_input_line(input: &str) -> Option<String> {
+    let visible: String = input
+        .chars()
+        .filter(|&ch| {
+            !matches!(
+                ch,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            )
+        })
+        .collect();
+    normalize_peer_name(&visible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,7 +433,7 @@ mod tests {
     #[test]
     fn gdi_destination_clips_to_the_in_memory_header() {
         let (x, y, width, height) = (32, 8, 48, 16);
-        let mut dib = HeaderDib::new(None, width, height).unwrap();
+        let mut dib = BandDib::new(None, width, height).unwrap();
         dib.clear();
         assert!(dib.set_crop_origin(x, y, width, height));
         unsafe {
@@ -338,5 +473,37 @@ mod tests {
             .recognize(&white, width, height)
             .expect("recognize blank bitmap");
         assert_eq!(normalize_peer_name(&text), None);
+    }
+
+    #[test]
+    fn upscales_bgra_with_bilinear_samples_and_replicates_edges() {
+        let input = [0, 4, 8, 0, 3, 12, 40, 64, 9, 20, 56, 128, 31, 28, 72, 255];
+        let (output, width, height) = upscale_bgra_2x(&input, 2, 2);
+        assert_eq!((width, height, output.len()), (4, 4, 64));
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * 4 + x) * 4;
+            &output[offset..offset + 4]
+        };
+        assert_eq!(pixel(0, 0), &input[0..4]);
+        assert_eq!(pixel(1, 0), &[2, 8, 24, 32]);
+        assert_eq!(pixel(0, 1), &[5, 12, 32, 64]);
+        assert_eq!(pixel(1, 1), &[11, 16, 44, 112]);
+        assert_eq!(pixel(3, 1), &[17, 20, 56, 160]);
+        assert_eq!(pixel(1, 3), &[20, 24, 64, 192]);
+        assert_eq!(pixel(3, 3), &input[12..16]);
+        assert_eq!(
+            upscale_bgra_2x(&[1, 2, 3, 255], 1, 1),
+            ([1, 2, 3, 255].repeat(4), 2, 2)
+        );
+    }
+
+    #[test]
+    fn cleans_winrt_spaces_and_invisible_chars_in_input_lines() {
+        assert_eq!(
+            normalize_input_line(" \u{feff}今 \u{200d}天\u{0007}  Hello\t  world\u{2060} ")
+                .as_deref(),
+            Some("今天 Hello world")
+        );
+        assert_eq!(normalize_input_line(" \u{200b}\u{200c}\u{0000} "), None);
     }
 }

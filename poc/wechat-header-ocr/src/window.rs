@@ -37,6 +37,14 @@ impl Window {
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
         (dpi != 0).then_some((WindowRect { bounds, minimized }, dpi))
     }
+
+    pub fn foreground_geometry(&self) -> Option<(WindowRect, u32)> {
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            return None;
+        }
+        let geometry = self.geometry()?;
+        (!geometry.0.minimized && unsafe { GetForegroundWindow() } == self.hwnd).then_some(geometry)
+    }
 }
 
 pub fn window_pid(hwnd: HWND) -> u32 {
@@ -102,6 +110,28 @@ fn process_name(pid: u32) -> Option<String> {
         .file_name()
         .and_then(OsStr::to_str)
         .map(str::to_owned)
+}
+
+pub fn foreground_wechat(process: &str) -> Option<Window> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let class_name = class_name(hwnd);
+    if class_name != WECHAT_CLASS || !eligible(hwnd) {
+        return None;
+    }
+    let pid = window_pid(hwnd);
+    let process_name = process_name(pid)?;
+    if !process_name.eq_ignore_ascii_case(process) {
+        return None;
+    }
+    Some(Window {
+        hwnd,
+        pid,
+        process_name,
+        class_name,
+    })
 }
 
 pub fn find_window(

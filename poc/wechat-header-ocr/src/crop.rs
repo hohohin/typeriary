@@ -1,10 +1,16 @@
 use serde::Serialize;
 
 pub const MAX_HEADER_DIP: u32 = 96;
+pub const MAX_INPUT_HEIGHT_DIP: u32 = 180;
 const BASE_DPI: u64 = 96;
 const MIN_WINDOW_WIDTH_DIP: u32 = 480;
 const MIN_WINDOW_HEIGHT_DIP: u32 = 240;
 const MIN_HEADER_WIDTH_DIP: u32 = 48;
+const MIN_INPUT_WIDTH_DIP: u32 = 48;
+const MIN_HEADER_INPUT_GAP_DIP: u32 = 80;
+const DEFAULT_INPUT_BOTTOM_INSET_DIP: u32 = 46;
+const MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP: u32 =
+    DEFAULT_INPUT_BOTTOM_INSET_DIP + MAX_INPUT_HEIGHT_DIP;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Rect {
@@ -24,7 +30,7 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct WindowRect {
     pub bounds: Rect,
     pub minimized: bool,
@@ -92,6 +98,91 @@ impl HeaderCropConfig {
             bottom: bounds.top + bottom,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InputCropConfig {
+    pub left_ratio: f64,
+    pub right_inset_dip: u32,
+    pub bottom_inset_dip: u32,
+    pub height_dip: u32,
+}
+
+impl Default for InputCropConfig {
+    fn default() -> Self {
+        Self {
+            left_ratio: 0.30,
+            right_inset_dip: 24,
+            bottom_inset_dip: DEFAULT_INPUT_BOTTOM_INSET_DIP,
+            height_dip: 110,
+        }
+    }
+}
+
+impl InputCropConfig {
+    pub fn compute_input_rect(
+        self,
+        window_rect: WindowRect,
+        dpi: u32,
+        header_rect: Rect,
+    ) -> Option<Rect> {
+        if window_rect.minimized || dpi == 0 || !(0.0..1.0).contains(&self.left_ratio) {
+            return None;
+        }
+
+        let bounds = window_rect.bounds;
+        let width = bounds.width()?;
+        let height = bounds.height()?;
+        if (width as u64) < dip_to_px(MIN_WINDOW_WIDTH_DIP, dpi)
+            || (height as u64) < dip_to_px(MIN_WINDOW_HEIGHT_DIP, dpi)
+            || header_rect.top < bounds.top
+            || header_rect.bottom > bounds.bottom
+        {
+            return None;
+        }
+        header_rect.height()?;
+
+        let left = (f64::from(width) * self.left_ratio).floor() as i32;
+        let right = width - dip_to_px(self.right_inset_dip, dpi).min(width as u64) as i32;
+        if right <= left || ((right - left) as u64) < dip_to_px(MIN_INPUT_WIDTH_DIP, dpi) {
+            return None;
+        }
+
+        // Keep the whole band near the bottom even with a custom bottom inset.
+        let height_dip = self
+            .height_dip
+            .min(MAX_INPUT_HEIGHT_DIP)
+            .min(MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP.saturating_sub(self.bottom_inset_dip));
+        let inset = dip_to_px(self.bottom_inset_dip, dpi);
+        let band_height = dip_to_px(height_dip, dpi);
+        if band_height == 0 || inset + band_height > height as u64 {
+            return None;
+        }
+        let bottom = bounds.bottom - inset as i32;
+        let top = bottom - band_height as i32;
+        if i64::from(top) - i64::from(header_rect.bottom)
+            < dip_to_px(MIN_HEADER_INPUT_GAP_DIP, dpi) as i64
+        {
+            return None;
+        }
+
+        Some(Rect {
+            left: bounds.left + left,
+            top,
+            right: bounds.left + right,
+            bottom,
+        })
+    }
+}
+
+pub fn bgra_len(width: i32, height: i32) -> Option<usize> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+        .filter(|&len| len <= isize::MAX as usize)
 }
 
 pub fn hash_bgra(pixels: &[u8]) -> u64 {
@@ -216,6 +307,70 @@ mod tests {
             },
         ] {
             assert!(config.compute_header_rect(window, 96).is_none());
+        }
+    }
+
+    #[test]
+    fn input_crop_leaves_bottom_and_right_insets_at_each_dpi() {
+        let config = InputCropConfig::default();
+        for dpi in [96, 120, 144, 157, 192] {
+            let window = window(2000, 1200);
+            let header = HeaderCropConfig::default()
+                .compute_header_rect(window, dpi)
+                .unwrap();
+            let input = config.compute_input_rect(window, dpi, header).unwrap();
+            assert_eq!(input.left, window.bounds.left + 600);
+            assert_eq!(window.bounds.right - input.right, (24 * dpi / 96) as i32);
+            assert_eq!(window.bounds.bottom - input.bottom, (46 * dpi / 96) as i32);
+            assert_eq!(input.height().unwrap(), (110 * dpi / 96) as i32);
+            assert!(input.top - header.bottom >= (80 * dpi / 96) as i32);
+        }
+    }
+
+    #[test]
+    fn input_height_and_distance_from_bottom_are_capped() {
+        let window = window(1400, 900);
+        let dpi = 120;
+        let header = HeaderCropConfig::default()
+            .compute_header_rect(window, dpi)
+            .unwrap();
+        let mut config = InputCropConfig {
+            height_dip: u32::MAX,
+            ..Default::default()
+        };
+        let input = config.compute_input_rect(window, dpi, header).unwrap();
+        assert_eq!(input.height(), Some(225));
+        config.bottom_inset_dip = 126;
+        let input = config.compute_input_rect(window, dpi, header).unwrap();
+        assert_eq!(input.height(), Some(125));
+        assert!(window.bounds.bottom - input.top <= (226 * dpi / 96) as i32);
+        config.bottom_inset_dip = u32::MAX;
+        assert!(config.compute_input_rect(window, dpi, header).is_none());
+    }
+
+    #[test]
+    fn input_requires_an_eighty_dip_gap_and_a_usable_window() {
+        let config = InputCropConfig::default();
+        // 64 DIP header + 80 DIP gap + 110 DIP input + 46 DIP bottom inset.
+        for (width, height, dpi, minimized, valid) in [
+            (480, 300, 96, false, true),
+            (480, 299, 96, false, false),
+            (479, 300, 96, false, false),
+            (480, 300, 96, true, false),
+            (720, 450, 144, false, true),
+            (720, 449, 144, false, false),
+        ] {
+            let mut window = window(width, height);
+            let header = Rect {
+                bottom: window.bounds.top + (64 * dpi / 96) as i32,
+                ..window.bounds
+            };
+            window.minimized = minimized;
+            let input = config.compute_input_rect(window, dpi, header);
+            assert_eq!(input.is_some(), valid);
+            if let Some(input) = input {
+                assert_eq!(input.top - header.bottom, (80 * dpi / 96) as i32);
+            }
         }
     }
 
