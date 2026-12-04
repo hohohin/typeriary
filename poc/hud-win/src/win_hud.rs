@@ -7,7 +7,10 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, CloseHandle, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{
+            COLORREF, CloseHandle, E_FAIL, ERROR_ACCESS_DENIED, HINSTANCE, HWND, LPARAM, LRESULT,
+            WPARAM,
+        },
         Graphics::Gdi::{self, HFONT, HGDIOBJ},
         System::{
             Console::*,
@@ -57,13 +60,34 @@ pub fn run(args: impl Iterator<Item = String>) -> RunResult {
     let Some((mode, hotkey)) = parse_args(args)? else {
         return Ok(());
     };
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.or_else(
-        |_| unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) },
-    )?;
+    set_process_dpi_awareness()?;
     match mode {
         Mode::CheckCaret => self_check_caret(),
         Mode::DemoWhisper => demo_whisper(),
-        Mode::Daemon => daemon(hotkey),
+        Mode::Daemon => daemon(hotkey, RecallStore::default()),
+    }
+}
+
+/// Runs the Windows HUD message loop with the caller's memories until the daemon exits.
+pub fn run_daemon_with_store(hotkey_chord: &str, store: RecallStore) -> RunResult {
+    let hotkey = parse_hotkey(hotkey_chord)?;
+    set_process_dpi_awareness()?;
+    daemon(hotkey, store)
+}
+
+fn set_process_dpi_awareness() -> windows::core::Result<()> {
+    let already_set = ERROR_ACCESS_DENIED.to_hresult();
+    let result = match unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    } {
+        Err(error) if error.code() != already_set => unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
+        },
+        result => result,
+    };
+    match result {
+        Err(error) if error.code() == already_set => Ok(()),
+        result => result,
     }
 }
 
@@ -234,18 +258,17 @@ fn demo_whisper() -> RunResult {
     Ok(())
 }
 
-fn daemon(hotkey: Hotkey) -> RunResult {
+fn daemon(hotkey: Hotkey, store: RecallStore) -> RunResult {
     let instance = instance()?;
     register_class(instance, TOAST_CLASS, toast_proc)?;
     register_class(instance, PANEL_CLASS, panel_proc)?;
     let mut toast = Toast::new(instance)?;
-    let mut panel = Panel::new(instance)?;
+    let mut panel = Panel::new(instance, &store)?;
     let _hotkey = RegisteredHotkey::new(panel.window.0, hotkey)?;
     let _hook = ForegroundHook::new()?;
     let _timer = Timer::new(panel.window.0)?;
     let _console = ConsoleExit::new()?;
     let probe = AnchorProbe::new()?;
-    let store = RecallStore::default();
     let mut whisper = Whisper::default();
     let mut foreground = Foreground::default();
     let mut injector = ClipboardInjector::new(Clipboard::new(panel.window.0));
@@ -261,7 +284,7 @@ fn daemon(hotkey: Hotkey) -> RunResult {
         match msg.message {
             WM_HOTKEY if msg.hwnd == panel.window.0 && msg.wParam.0 == HOTKEY_ID as usize => {
                 if panel.session.is_none() {
-                    if let Err(err) = panel.show(&probe, &store) {
+                    if let Err(err) = panel.show(&probe) {
                         eprintln!("/recall: {err}");
                     }
                     if panel.session.is_some() {
@@ -295,14 +318,9 @@ fn daemon(hotkey: Hotkey) -> RunResult {
                     eprintln!("Whisper: {err}");
                 }
             }
-            FILTER_EVENT if msg.hwnd == panel.window.0 => panel.refresh(&store),
+            FILTER_EVENT if msg.hwnd == panel.window.0 => panel.refresh(),
             ACCEPT_EVENT | CANCEL_EVENT if msg.hwnd == panel.window.0 => {
-                finish_panel(
-                    &mut panel,
-                    &store,
-                    &mut injector,
-                    msg.message == ACCEPT_EVENT,
-                );
+                finish_panel(&mut panel, &mut injector, msg.message == ACCEPT_EVENT);
             }
             RELAYOUT_EVENT if msg.hwnd == panel.window.0 => {
                 if let Some(anchor) = panel.session.as_ref().map(|session| session.anchor)
@@ -312,7 +330,7 @@ fn daemon(hotkey: Hotkey) -> RunResult {
                 }
             }
             WM_KEYDOWN | WM_KEYUP if panel.owns_key(&msg) => {
-                if !panel.key_message(&msg, &store) {
+                if !panel.key_message(&msg) {
                     dispatch(&msg);
                 }
             }
@@ -331,17 +349,12 @@ fn daemon(hotkey: Hotkey) -> RunResult {
     message_loop_result.map_err(Into::into)
 }
 
-fn finish_panel(
-    panel: &mut Panel,
-    store: &RecallStore,
-    injector: &mut ClipboardInjector<Clipboard>,
-    accept: bool,
-) {
+fn finish_panel(panel: &mut Panel<'_>, injector: &mut ClipboardInjector<Clipboard>, accept: bool) {
     if unsafe { GetForegroundWindow() } != panel.window.0 {
         panel.hide();
         return;
     }
-    panel.refresh(store);
+    panel.refresh();
     let Some(session) = &panel.session else {
         return;
     };
@@ -354,7 +367,7 @@ fn finish_panel(
             original,
             panel: panel.window.0,
         };
-        if let Err(err) = injector.inject(target, memory.text) {
+        if let Err(err) = injector.inject(target, &memory.text) {
             eprintln!("/recall paste: {err}");
         }
     }
@@ -419,26 +432,27 @@ fn process_name(pid: u32) -> Option<String> {
     image.rsplit(['\\', '/']).next().map(str::to_owned)
 }
 
-struct Session {
+struct Session<'store> {
     target: FocusTarget,
     anchor: Rect,
     query: Option<String>,
-    results: Vec<&'static Memory>,
+    results: Vec<&'store Memory>,
 }
 
-struct Panel {
+struct Panel<'store> {
+    store: &'store RecallStore,
     window: Window,
     heading: HWND,
     edit: HWND,
     list: HWND,
     help: HWND,
     fonts: Option<Fonts>,
-    session: Option<Session>,
+    session: Option<Session<'store>>,
     action_key: Option<VIRTUAL_KEY>,
 }
 
-impl Panel {
-    fn new(instance: HINSTANCE) -> RunResult<Self> {
+impl<'store> Panel<'store> {
+    fn new(instance: HINSTANCE, store: &'store RecallStore) -> RunResult<Self> {
         let window = Window::new(
             instance,
             PANEL_CLASS,
@@ -479,6 +493,7 @@ impl Panel {
         )?;
         send(edit, EM_SETLIMITTEXT, 256, 0);
         Ok(Self {
+            store,
             window,
             heading,
             edit,
@@ -490,7 +505,7 @@ impl Panel {
         })
     }
 
-    fn show(&mut self, probe: &AnchorProbe, store: &RecallStore) -> RunResult {
+    fn show(&mut self, probe: &AnchorProbe) -> RunResult {
         let target = FocusTarget::capture().ok_or("No active window to return to")?;
         let (source, anchor) = probe
             .read(target)
@@ -507,7 +522,7 @@ impl Panel {
             query: None,
             results: Vec::new(),
         });
-        self.refresh(store);
+        self.refresh();
         if unsafe { GetForegroundWindow() } != target.window {
             self.hide();
             return Err("Foreground changed before /recall opened".into());
@@ -583,7 +598,7 @@ impl Panel {
         let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
     }
 
-    fn refresh(&mut self, store: &RecallStore) {
+    fn refresh(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };
@@ -591,7 +606,7 @@ impl Panel {
         if session.query.as_ref() == Some(&query) {
             return;
         }
-        session.results = store.search(&query);
+        session.results = self.store.search(&query);
         session.query = Some(query);
         send(self.list, WM_SETREDRAW, 0, 0);
         send(self.list, LB_RESETCONTENT, 0, 0);
@@ -618,7 +633,7 @@ impl Panel {
         let _ = set_text(self.help, help);
     }
 
-    fn selected(&self) -> Option<&'static Memory> {
+    fn selected(&self) -> Option<&Memory> {
         let index = usize::try_from(send(self.list, LB_GETCURSEL, 0, 0)).ok()?;
         self.session.as_ref()?.results.get(index).copied()
     }
@@ -627,7 +642,7 @@ impl Panel {
         self.session.is_some() && [self.edit, self.list, self.window.0].contains(&msg.hwnd)
     }
 
-    fn key_message(&mut self, msg: &MSG, store: &RecallStore) -> bool {
+    fn key_message(&mut self, msg: &MSG) -> bool {
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
         match (msg.message, key) {
             (WM_KEYUP, VK_RETURN | VK_ESCAPE) if self.action_key == Some(key) => {
@@ -648,7 +663,7 @@ impl Panel {
                     // On key-up the originating app cannot receive an auto-repeated Enter.
                     self.action_key = Some(key);
                 } else {
-                    self.refresh(store);
+                    self.refresh();
                     let count = self
                         .session
                         .as_ref()
@@ -802,7 +817,7 @@ impl Toast {
             layout::scale(20, dpi),
         )?;
         set_text(self.heading, &card.heading)?;
-        set_text(self.body, card.last_discussion)?;
+        set_text(self.body, &card.last_discussion)?;
         let commitment = card
             .commitment
             .map(|(status, title)| format!("{status}  ·  {title}"))
@@ -1218,6 +1233,12 @@ unsafe extern "system" fn exit_console(event: u32) -> BOOL {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_preconfigured_process_dpi_awareness() {
+        set_process_dpi_awareness().unwrap();
+        set_process_dpi_awareness().unwrap();
+    }
 
     #[test]
     fn parses_default_and_custom_hotkeys() {

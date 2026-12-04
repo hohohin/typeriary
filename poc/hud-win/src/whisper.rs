@@ -11,8 +11,8 @@ struct Context {
 #[derive(Debug)]
 pub struct Card {
     pub heading: String,
-    pub last_discussion: &'static str,
-    pub commitment: Option<(&'static str, &'static str)>,
+    pub last_discussion: String,
+    pub commitment: Option<(&'static str, String)>,
 }
 
 impl Card {
@@ -20,7 +20,8 @@ impl Card {
         let last_discussion = store
             .for_peer(peer)
             .find(|entry| entry.status == Status::Memory)?
-            .text;
+            .text
+            .clone();
         let commitment = store
             .for_peer(peer)
             .find(|entry| entry.status == Status::Overdue)
@@ -29,7 +30,7 @@ impl Card {
                     .for_peer(peer)
                     .find(|entry| entry.status == Status::Open)
             })
-            .map(|entry| (entry.status.label(), entry.title));
+            .map(|entry| (entry.status.label(), entry.title.clone()));
         Some(Self {
             heading: peer.to_owned(),
             last_discussion,

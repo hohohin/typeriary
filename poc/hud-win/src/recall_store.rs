@@ -23,15 +23,34 @@ impl Status {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Memory {
-    pub peer: &'static str,
-    pub title: &'static str,
-    pub tags: &'static str,
+    pub peer: String,
+    pub title: String,
+    pub tags: String,
     pub status: Status,
-    pub text: &'static str,
+    pub text: String,
     // Pinyin initials for the Chinese titles and keywords in the simulated corpus.
-    initials: &'static str,
+    initials: String,
+}
+
+impl Memory {
+    pub fn new(
+        peer: impl Into<String>,
+        title: impl Into<String>,
+        tags: impl Into<String>,
+        status: Status,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            peer: peer.into(),
+            title: title.into(),
+            tags: tags.into(),
+            status,
+            text: text.into(),
+            initials: String::new(),
+        }
+    }
 }
 
 pub const ALICE: &str = "王晓 Alice";
@@ -39,107 +58,22 @@ pub const MARK: &str = "李明 Mark";
 pub const MIA: &str = "陈雨 Mia";
 pub const DANIEL: &str = "Daniel Park";
 
-static MEMORIES: &[Memory] = &[
+fn demo_memory(
+    peer: &str,
+    title: &str,
+    tags: &str,
+    status: Status,
+    text: &str,
+    initials: &str,
+) -> Memory {
     Memory {
-        peer: ALICE,
-        title: "结算接口回滚方案",
-        tags: "payments rollback API 支付",
-        status: Status::Memory,
-        text: "上次与王晓确认：结算接口先保留 v1 路由。错误率连续 5 分钟超过 1% 时，关闭 v2 开关并切回 v1。",
-        initials: "jsjkhgfa jk hg fa",
-    },
-    Memory {
-        peer: ALICE,
-        title: "发送结算灰度指标",
-        tags: "payments canary SLA 支付",
-        status: Status::Overdue,
-        text: "我会补发结算灰度的 P95 延迟、成功率和回滚阈值，再和王晓确认上线窗口。",
-        initials: "fsjshdzb js hd zb",
-    },
-    Memory {
-        peer: ALICE,
-        title: "对账差异处理",
-        tags: "ledger reconciliation 对账",
-        status: Status::Open,
-        text: "王晓负责确认跨日退款的对账口径。我在周五前提供三笔差异样例。",
-        initials: "dzcycl dz",
-    },
-    Memory {
-        peer: MARK,
-        title: "Windows HUD DPI validation",
-        tags: "windows caret DPI 多显示器",
-        status: Status::Open,
-        text: "跟李明确认双屏测试矩阵。覆盖 100% 与 150% 混合缩放、左侧副屏和底部任务栏。",
-        initials: "dxsq rwb",
-    },
-    Memory {
-        peer: MARK,
-        title: "剪贴板恢复决策",
-        tags: "windows clipboard formats 剪贴板",
-        status: Status::Memory,
-        text: "剪贴板临时写入前保留原格式。发现序列号变化时，保留用户后来复制的新内容。",
-        initials: "jtbhfjc jtb hf",
-    },
-    Memory {
-        peer: MARK,
-        title: "Document keyboard smoke tests",
-        tags: "windows smoke test 热键",
-        status: Status::Overdue,
-        text: "I owe Mark a Windows smoke-test log for Alt+Shift+Space, Escape and Unicode paste in Notepad.",
-        initials: "rj",
-    },
-    Memory {
-        peer: MIA,
-        title: "中文检索排序",
-        tags: "search relevance 拼音",
-        status: Status::Memory,
-        text: "陈雨建议标题精确匹配优先。同分时按承诺紧急程度排序，再保留稳定输入顺序。",
-        initials: "zwjspx js px py",
-    },
-    Memory {
-        peer: MIA,
-        title: "提交用户访谈摘要",
-        tags: "research onboarding 访谈",
-        status: Status::Open,
-        text: "我会汇总三次用户访谈的主要问题，并发给陈雨确认引导页措辞。",
-        initials: "tjyhftzy ft zy",
-    },
-    Memory {
-        peer: MIA,
-        title: "Search query examples",
-        tags: "search accessibility 搜索",
-        status: Status::Memory,
-        text: "Mia prefers short bilingual search examples that include a contact, a tag, and an exact phrase.",
-        initials: "ss",
-    },
-    Memory {
-        peer: DANIEL,
-        title: "Review API retry budget",
-        tags: "api networking retry 限流",
-        status: Status::Memory,
-        text: "Daniel agreed to cap retries at two with exponential backoff and honor Retry-After for HTTP 429.",
-        initials: "xl",
-    },
-    Memory {
-        peer: DANIEL,
-        title: "Share incident timeline",
-        tags: "incident API deadlines 事故",
-        status: Status::Overdue,
-        text: "Send Daniel the timeline with UTC timestamps and the first customer-visible impact by Thursday.",
-        initials: "sg",
-    },
-    Memory {
-        peer: DANIEL,
-        title: "Decide audit log retention",
-        tags: "security storage 审计",
-        status: Status::Open,
-        text: "Ask Daniel to confirm 90 days for audit events and owner approval for any retention extension.",
-        initials: "sj",
-    },
-];
+        initials: initials.to_owned(),
+        ..Memory::new(peer, title, tags, status, text)
+    }
+}
 
 struct IndexedMemory {
-    memory: &'static Memory,
+    memory: Memory,
     title: String,
     peer: String,
     tags: String,
@@ -152,24 +86,133 @@ pub struct RecallStore {
 
 impl Default for RecallStore {
     fn default() -> Self {
-        Self {
-            entries: MEMORIES
-                .iter()
-                .map(|memory| IndexedMemory {
-                    memory,
-                    title: memory.title.to_lowercase(),
-                    peer: memory.peer.to_lowercase(),
-                    tags: memory.tags.to_lowercase(),
-                    text: memory.text.to_lowercase(),
-                })
-                .collect(),
-        }
+        Self::from_memories(vec![
+            demo_memory(
+                ALICE,
+                "结算接口回滚方案",
+                "payments rollback API 支付",
+                Status::Memory,
+                "上次与王晓确认：结算接口先保留 v1 路由。错误率连续 5 分钟超过 1% 时，关闭 v2 开关并切回 v1。",
+                "jsjkhgfa jk hg fa",
+            ),
+            demo_memory(
+                ALICE,
+                "发送结算灰度指标",
+                "payments canary SLA 支付",
+                Status::Overdue,
+                "我会补发结算灰度的 P95 延迟、成功率和回滚阈值，再和王晓确认上线窗口。",
+                "fsjshdzb js hd zb",
+            ),
+            demo_memory(
+                ALICE,
+                "对账差异处理",
+                "ledger reconciliation 对账",
+                Status::Open,
+                "王晓负责确认跨日退款的对账口径。我在周五前提供三笔差异样例。",
+                "dzcycl dz",
+            ),
+            demo_memory(
+                MARK,
+                "Windows HUD DPI validation",
+                "windows caret DPI 多显示器",
+                Status::Open,
+                "跟李明确认双屏测试矩阵。覆盖 100% 与 150% 混合缩放、左侧副屏和底部任务栏。",
+                "dxsq rwb",
+            ),
+            demo_memory(
+                MARK,
+                "剪贴板恢复决策",
+                "windows clipboard formats 剪贴板",
+                Status::Memory,
+                "剪贴板临时写入前保留原格式。发现序列号变化时，保留用户后来复制的新内容。",
+                "jtbhfjc jtb hf",
+            ),
+            demo_memory(
+                MARK,
+                "Document keyboard smoke tests",
+                "windows smoke test 热键",
+                Status::Overdue,
+                "I owe Mark a Windows smoke-test log for Alt+Shift+Space, Escape and Unicode paste in Notepad.",
+                "rj",
+            ),
+            demo_memory(
+                MIA,
+                "中文检索排序",
+                "search relevance 拼音",
+                Status::Memory,
+                "陈雨建议标题精确匹配优先。同分时按承诺紧急程度排序，再保留稳定输入顺序。",
+                "zwjspx js px py",
+            ),
+            demo_memory(
+                MIA,
+                "提交用户访谈摘要",
+                "research onboarding 访谈",
+                Status::Open,
+                "我会汇总三次用户访谈的主要问题，并发给陈雨确认引导页措辞。",
+                "tjyhftzy ft zy",
+            ),
+            demo_memory(
+                MIA,
+                "Search query examples",
+                "search accessibility 搜索",
+                Status::Memory,
+                "Mia prefers short bilingual search examples that include a contact, a tag, and an exact phrase.",
+                "ss",
+            ),
+            demo_memory(
+                DANIEL,
+                "Review API retry budget",
+                "api networking retry 限流",
+                Status::Memory,
+                "Daniel agreed to cap retries at two with exponential backoff and honor Retry-After for HTTP 429.",
+                "xl",
+            ),
+            demo_memory(
+                DANIEL,
+                "Share incident timeline",
+                "incident API deadlines 事故",
+                Status::Overdue,
+                "Send Daniel the timeline with UTC timestamps and the first customer-visible impact by Thursday.",
+                "sg",
+            ),
+            demo_memory(
+                DANIEL,
+                "Decide audit log retention",
+                "security storage 审计",
+                Status::Open,
+                "Ask Daniel to confirm 90 days for audit events and owner approval for any retention extension.",
+                "sj",
+            ),
+        ])
     }
 }
 
 impl RecallStore {
+    pub fn from_memories(memories: Vec<Memory>) -> Self {
+        Self {
+            entries: memories
+                .into_iter()
+                .map(|memory| IndexedMemory {
+                    title: memory.title.to_lowercase(),
+                    peer: memory.peer.to_lowercase(),
+                    tags: memory.tags.to_lowercase(),
+                    text: memory.text.to_lowercase(),
+                    memory,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// All terms must match. `peer:`, `tag:`, and `status:` restrict individual terms.
-    pub fn search(&self, query: &str) -> Vec<&'static Memory> {
+    pub fn search(&self, query: &str) -> Vec<&Memory> {
         let query = query.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().map(Term::parse).collect();
         let mut results: Vec<_> = self
@@ -184,7 +227,7 @@ impl RecallStore {
                     std::cmp::Reverse(score),
                     std::cmp::Reverse(entry.memory.status.urgency()),
                     index,
-                    entry.memory,
+                    &entry.memory,
                 ))
             })
             .collect();
@@ -195,10 +238,10 @@ impl RecallStore {
             .collect()
     }
 
-    pub fn for_peer<'a>(&'a self, peer: &'a str) -> impl Iterator<Item = &'static Memory> + 'a {
+    pub fn for_peer<'a>(&'a self, peer: &'a str) -> impl Iterator<Item = &'a Memory> + 'a {
         self.entries
             .iter()
-            .map(|entry| entry.memory)
+            .map(|entry| &entry.memory)
             .filter(move |memory| memory.peer == peer)
     }
 }
@@ -223,7 +266,7 @@ impl<'a> Term<'a> {
 
 impl IndexedMemory {
     fn score(&self, term: &Term<'_>) -> Option<u32> {
-        let initials = peer_initials(self.memory.peer);
+        let initials = peer_initials(&self.memory.peer);
         match *term {
             Term::Peer(term) => best([
                 substring(&self.peer, term, 90),
@@ -246,7 +289,7 @@ impl IndexedMemory {
                     .label()
                     .eq_ignore_ascii_case(term)
                     .then_some(40),
-                initials_score(self.memory.initials, term),
+                initials_score(&self.memory.initials, term),
                 initials_score(initials, term),
             ])
             .or_else(|| {
@@ -332,8 +375,76 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn searches_and_ranks_dynamically_loaded_memories() {
+        let store = RecallStore::from_memories(vec![
+            Memory::new(
+                String::from("Weixin.exe"),
+                "Confirm rollout window",
+                "release 发布",
+                Status::Open,
+                "群里说灰度发布安排在周四，具体时间待定。",
+            ),
+            Memory::new(
+                "antigravity.exe",
+                "Review rollback metrics",
+                "metrics 回滚",
+                Status::Overdue,
+                "Please attach the dashboard for 灰度发布.",
+            ),
+            Memory::new(
+                "Weixin.exe",
+                "灰度发布",
+                "release 发布",
+                Status::Memory,
+                "先让 10% 的用户使用新版。",
+            ),
+            Memory::new(
+                "Weixin.exe",
+                "Share dashboards",
+                "metrics 发布",
+                Status::Open,
+                "把灰度发布的 dashboard 链接发给群里。",
+            ),
+        ]);
+
+        assert_eq!(store.len(), 4);
+        assert!(!store.is_empty());
+        let titles = |query| {
+            store
+                .search(query)
+                .into_iter()
+                .map(|memory| memory.title.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles("灰度发布"),
+            [
+                "灰度发布",
+                "Review rollback metrics",
+                "Confirm rollout window",
+                "Share dashboards",
+            ]
+        );
+        assert_eq!(
+            titles("peer:WEIXIN.exe 灰度发布"),
+            ["灰度发布", "Confirm rollout window", "Share dashboards"]
+        );
+        assert_eq!(
+            titles("peer:antigravity.exe 灰度发布"),
+            ["Review rollback metrics"]
+        );
+        assert_eq!(store.for_peer("Weixin.exe").count(), 3);
+
+        let empty = RecallStore::from_memories(Vec::new());
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert!(empty.search("").is_empty());
+    }
+
+    #[test]
     fn ranks_exact_titles_before_body_hits_and_breaks_ties_by_status() {
         let store = RecallStore::default();
+        assert_eq!(store.len(), 12);
         assert_eq!(store.search("剪贴板恢复决策")[0].title, "剪贴板恢复决策");
         assert_eq!(store.search("api")[0].title, "Review API retry budget");
         let results = store.search("peer:ALICE");
