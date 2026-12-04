@@ -1,0 +1,19 @@
+[package]
+name = "typeriary"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+typeriary-poc-capture-win = { path = "../poc/capture-win" }
+typeriary-poc-privacy-gateway = { path = "../poc/privacy-gateway" }
+typeriary-poc-hud-win = { path = "../poc/hud-win" }
+anyhow = "1.0"
+hex = "0.4"
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zeroize = "1.8"
+
+[target.'cfg(windows)'.dependencies]
+typeriary-poc-wechat-ocr = { path = "../poc/wechat-header-ocr" }

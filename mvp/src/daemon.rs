@@ -1,0 +1,331 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+#[derive(Default)]
+pub struct DaemonOptions {
+    pub ndjson_log: Option<PathBuf>,
+    pub wechat_hud: bool,
+    pub crop_config: Option<PathBuf>,
+    pub disable_wechat: bool,
+}
+
+#[cfg(not(windows))]
+pub fn run(_: &Path, _: DaemonOptions) -> Result<()> {
+    anyhow::bail!("daemon is available only on Windows");
+}
+
+#[cfg(windows)]
+pub use windows::run;
+
+#[cfg(windows)]
+mod windows {
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::Write,
+        os::windows::fs::OpenOptionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        },
+        thread::{self, Scope, ScopedJoinHandle},
+        time::Duration,
+    };
+
+    use anyhow::{Context, anyhow};
+    use serde_json::json;
+    use typeriary_poc_capture_win::{
+        adapter::Adapters,
+        core::InputSensor,
+        diff::CommitEngine,
+        win_sensor::{SensorMode, WindowsSensor},
+    };
+    use typeriary_poc_wechat_ocr::{WeChatWatchConfig, WeChatWatchEvent, run_watch_loop};
+
+    use super::*;
+    use crate::{
+        store::{InsertOutcome, MemoryStore, NewCommit},
+        unix_time_ms,
+    };
+
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+    const WECHAT_PROCESS: &str = "weixin.exe";
+
+    pub fn run(data_dir: &Path, options: DaemonOptions) -> Result<()> {
+        let mut store = MemoryStore::open(data_dir)?;
+        let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
+        let _console = ConsoleStop::install()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let _stop_on_exit = StopOnDrop(&stop);
+            let (send, receive) = mpsc::channel();
+            let uia = spawn_capture(scope, "Windows UIA", &stop, send.clone(), capture_uia)?;
+            let wechat = if options.disable_wechat {
+                None
+            } else {
+                let config = WeChatWatchConfig {
+                    enable_hud: options.wechat_hud,
+                    crop_config: options.crop_config,
+                    ..Default::default()
+                };
+                Some(spawn_capture(
+                    scope,
+                    "WeChat OCR",
+                    &stop,
+                    send.clone(),
+                    move |stop, send| capture_wechat(config, stop, send),
+                )?)
+            };
+            drop(send);
+            let writes = write_commits(&mut store, log.as_mut(), receive, &stop);
+            stop.store(true, Ordering::Relaxed);
+            let uia_result = join_capture(uia, "Windows UIA");
+            let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
+            writes?;
+            uia_result?;
+            wechat_result.transpose()?;
+            Ok(())
+        })
+    }
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_capture<'scope>(
+        scope: &'scope Scope<'scope, '_>,
+        name: &'static str,
+        stop: &Arc<AtomicBool>,
+        send: Sender<NewCommit>,
+        capture: impl FnOnce(Arc<AtomicBool>, Sender<NewCommit>) -> Result<()> + Send + 'scope,
+    ) -> Result<ScopedJoinHandle<'scope, Result<()>>> {
+        let stop = Arc::clone(stop);
+        thread::Builder::new()
+            .name(name.into())
+            .spawn_scoped(scope, move || {
+                let _stop_on_exit = StopOnDrop(&stop);
+                capture(Arc::clone(&stop), send).with_context(|| format!("{name} capture stopped"))
+            })
+            .with_context(|| format!("start {name} capture thread"))
+    }
+
+    fn join_capture(handle: ScopedJoinHandle<'_, Result<()>>, name: &str) -> Result<()> {
+        handle
+            .join()
+            .map_err(|_| anyhow!("{name} capture thread panicked"))?
+    }
+
+    fn capture_uia(stop: Arc<AtomicBool>, send: Sender<NewCommit>) -> Result<()> {
+        let mut adapters = Adapters::built_in().map_err(anyhow::Error::from_boxed)?;
+        // Apply the exclusion before the sensor reads editable values.
+        adapters.blocked_processes.push(WECHAT_PROCESS.into());
+        let sensor =
+            WindowsSensor::start(SensorMode::Live, adapters).map_err(anyhow::Error::from_boxed)?;
+        let mut engine = CommitEngine::new(Duration::from_secs(2), Duration::from_secs(300));
+        let session_prefix = u64::from(std::process::id()) << 32;
+        while !stop.load(Ordering::Relaxed) {
+            let Some(event) = sensor
+                .recv_timeout(POLL_INTERVAL)
+                .map_err(anyhow::Error::from_boxed)?
+            else {
+                continue;
+            };
+            if event
+                .context
+                .process_name
+                .eq_ignore_ascii_case(WECHAT_PROCESS)
+            {
+                continue;
+            }
+            let Some(commit) = engine.ingest(event) else {
+                continue;
+            };
+            send.send(NewCommit {
+                timestamp_ms: unix_time_ms(),
+                app: commit.context.process_name,
+                window_title: commit.context.window_title,
+                peer_name: commit.context.peer_name,
+                session_id: session_prefix + commit.session_id,
+                origin: format!("{:?}", commit.origin),
+                reason: format!("{:?}", commit.reason),
+                text: commit.text,
+            })
+            .map_err(|_| anyhow!("memory writer stopped"))?;
+        }
+        Ok(())
+    }
+
+    fn capture_wechat(
+        config: WeChatWatchConfig,
+        stop: Arc<AtomicBool>,
+        send: Sender<NewCommit>,
+    ) -> Result<()> {
+        run_watch_loop(config, stop, |record| {
+            if let WeChatWatchEvent::Commit(commit) = record.event {
+                send.send(NewCommit {
+                    timestamp_ms: u64::try_from(record.timestamp_ms)?,
+                    app: commit.context.process_name,
+                    window_title: commit.context.window_title.into(),
+                    peer_name: commit.context.peer_name,
+                    session_id: commit.session_id,
+                    origin: commit.origin.into(),
+                    reason: commit.reason.into(),
+                    text: commit.text,
+                })
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "memory writer stopped")
+                })?;
+            }
+            Ok(())
+        })
+        .map_err(|error| anyhow!("{error}"))
+    }
+
+    fn write_commits(
+        store: &mut MemoryStore,
+        mut log: Option<&mut File>,
+        receive: Receiver<NewCommit>,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        loop {
+            if CONSOLE_STOP.load(Ordering::Relaxed) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            match receive.recv_timeout(POLL_INTERVAL) {
+                Ok(commit) => {
+                    let inserted = store
+                        .insert_commit(&commit)
+                        .context("write captured commit")?;
+                    if let Some(file) = log.as_deref_mut()
+                        && inserted != InsertOutcome::Noise
+                    {
+                        write_record(file, &commit).context("append to capture NDJSON")?;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    fn open_log(path: &Path) -> Result<File> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .share_mode(0x7)
+            .open(path)
+            .with_context(|| format!("open shared NDJSON log {}", path.display()))
+    }
+
+    fn write_record(file: &mut impl Write, commit: &NewCommit) -> Result<()> {
+        let record = json!({
+            "timestamp_ms": commit.timestamp_ms,
+            "type": "commit",
+            "data": {
+                "text": commit.text,
+                "origin": commit.origin,
+                "reason": commit.reason,
+                "session_id": commit.session_id,
+                "context": {
+                    "process_name": commit.app,
+                    "window_title": commit.window_title,
+                    "peer_name": commit.peer_name,
+                },
+            },
+        });
+        let mut line = serde_json::to_vec(&record)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        file.flush()?;
+        Ok(())
+    }
+
+    static CONSOLE_STOP: AtomicBool = AtomicBool::new(false);
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+
+    extern "system" fn notify_console_stop(event: u32) -> i32 {
+        if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+            CONSOLE_STOP.store(true, Ordering::Relaxed);
+            return 1;
+        }
+        0
+    }
+
+    struct ConsoleStop;
+
+    impl ConsoleStop {
+        fn install() -> Result<Self> {
+            CONSOLE_STOP.store(false, Ordering::Relaxed);
+            // The callback only updates a static atomic and never unwinds.
+            if unsafe { SetConsoleCtrlHandler(notify_console_stop, 1) } == 0 {
+                return Err(std::io::Error::last_os_error()).context("install Ctrl+C handler");
+            }
+            Ok(Self)
+        }
+    }
+
+    impl Drop for ConsoleStop {
+        fn drop(&mut self) {
+            // Remove the same callback that was registered during installation.
+            unsafe { SetConsoleCtrlHandler(notify_console_stop, 0) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::test_support::ScratchDir;
+        use typeriary_poc_privacy_gateway::ingest;
+
+        #[test]
+        fn shutdown_drains_pending_commits_into_sqlite_and_shared_ndjson() -> Result<()> {
+            let data = ScratchDir::new()?;
+            let mut store = MemoryStore::open(data.path())?;
+            let path = data.path().join("capture.ndjson");
+            let mut log = open_log(&path)?;
+            let (send, receive) = mpsc::channel();
+            let commit = NewCommit {
+                timestamp_ms: 1500,
+                app: "Weixin.exe".into(),
+                window_title: "微信".into(),
+                peer_name: Some("张三".into()),
+                session_id: 12,
+                origin: "VisualOcr".into(),
+                reason: "SendClear".into(),
+                text: "确认交付\n周一发送".into(),
+            };
+            send.send(commit)?;
+            drop(send);
+
+            let stop = AtomicBool::new(false);
+            assert_eq!(notify_console_stop(CTRL_C_EVENT), 1);
+            let result = write_commits(&mut store, Some(&mut log), receive, &stop);
+            CONSOLE_STOP.store(false, Ordering::Relaxed);
+            result?;
+            assert!(stop.load(Ordering::Relaxed));
+
+            let records = ingest::read_ndjson_file(&path)?;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].text, "确认交付\n周一发送");
+            assert_eq!(records[0].peer_name.as_deref(), Some("张三"));
+            assert_eq!(records[0].origin, "VisualOcr");
+            assert_eq!(store.active_commits(None)?[0].timestamp_ms, 1500);
+            assert_eq!(store.import_ndjson(&path)?.duplicates, 1);
+            Ok(())
+        }
+    }
+}
