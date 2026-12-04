@@ -1,4 +1,5 @@
 mod crop;
+mod hud;
 mod input_watcher;
 mod ocr;
 mod probe;
@@ -11,6 +12,7 @@ use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,9 +23,14 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::Error;
 
-use crate::crop::{HeaderCropConfig, InputCropConfig, LeftAnchor, Rect, WindowRect, hash_bgra};
+use crate::crop::{
+    HeaderCropConfig, InputCropConfig, LeftAnchor, ManualCropOverride, Rect, WindowRect, hash_bgra,
+};
+use crate::hud::{Hud, HudShared, HudState, load_crop_override, spawn_hud};
 use crate::input_watcher::{VisualSendClear, isolate_draft_changes, measure_input_ink};
-use crate::ocr::{Band, Ocr, WeChatCaptureMode, mean_luma, normalize_peer_name};
+use crate::ocr::{
+    Band, Ocr, WeChatCaptureMode, mean_luma, normalize_peer_name, preview_wechat_rects,
+};
 use crate::window::{DEFAULT_PROCESS, Window, find_window, foreground_wechat};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -31,17 +38,20 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "typeriary-poc-wechat-ocr
   --probe-msaa [--process weixin.exe]
   --once [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 64]
-         [--right-inset-dip 140] [--delay-ms 0]
+         [--right-inset-dip 140] [--header-max-width-dip 380] [--delay-ms 0]
   --inspect-input [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 64]
                   [--right-inset-dip 140] [--input-height-dip 96] [--input-bottom-inset-dip 44]
-                  [--delay-ms 0]
+                  [--header-max-width-dip 380] [--crop-config FILE] [--delay-ms 0]
   --watch-header [--process weixin.exe] [--interval-ms 400] [--out FILE]
   --watch-wechat [--process weixin.exe] [--interval-ms 250] [--left-ratio R | --left-dip N]
                  [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 96]
-                 [--input-bottom-inset-dip 44] [--out FILE] [--quiet]
+                 [--input-bottom-inset-dip 44] [--header-max-width-dip 380]
+                 [--hud] [--crop-config FILE] [--out FILE] [--quiet]
+  --preview-hud [--process weixin.exe] [--crop-config FILE] [--header-max-width-dip 380]
   --help
 
-The left edge defaults to automatic splitter detection with a 305 DIP fallback.";
+The left edge defaults to automatic splitter detection with a 305 DIP fallback.
+Use --header-max-width-dip 0 to remove the automatic title width cap.";
 
 #[derive(PartialEq)]
 enum Mode {
@@ -50,6 +60,7 @@ enum Mode {
     InspectInput,
     WatchHeader,
     WatchWeChat,
+    PreviewHud,
 }
 
 struct Args {
@@ -61,6 +72,21 @@ struct Args {
     interval: Duration,
     out: Option<PathBuf>,
     quiet: bool,
+    hud: bool,
+    crop_config: Option<PathBuf>,
+}
+
+impl Args {
+    fn manual_override(&self) -> Option<ManualCropOverride> {
+        self.crop_config.as_deref().and_then(load_crop_override)
+    }
+
+    fn start_hud(&self, manual_override: Option<ManualCropOverride>) -> Result<Hud> {
+        spawn_hud(Arc::new(Mutex::new(HudState::new(
+            self.crop_config.clone(),
+            manual_override,
+        ))))
+    }
 }
 
 fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<Args> {
@@ -70,10 +96,14 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
         "--inspect-input" => Mode::InspectInput,
         "--watch-header" => Mode::WatchHeader,
         "--watch-wechat" => Mode::WatchWeChat,
+        "--preview-hud" => Mode::PreviewHud,
         _ => return Err(format!("Unknown mode {mode:?}\n{USAGE}").into()),
     };
     let watch_wechat = mode == Mode::WatchWeChat;
-    let input_options = matches!(mode, Mode::InspectInput | Mode::WatchWeChat);
+    let input_options = matches!(
+        mode,
+        Mode::InspectInput | Mode::WatchWeChat | Mode::PreviewHud
+    );
     let crop_options = mode == Mode::Once || input_options;
     let delay_options = matches!(mode, Mode::Once | Mode::InspectInput);
     let watch_options = matches!(mode, Mode::WatchHeader | Mode::WatchWeChat);
@@ -86,6 +116,8 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
         interval: Duration::from_millis(if watch_wechat { 250 } else { 400 }),
         out: None,
         quiet: false,
+        hud: false,
+        crop_config: None,
     };
     let mut seen = Vec::new();
     while let Some(flag) = values.next() {
@@ -95,8 +127,12 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
         if seen.contains(&flag) {
             return Err(format!("Duplicate option {flag}").into());
         }
-        if flag == "--quiet" && watch_wechat {
-            args.quiet = true;
+        if matches!(flag.as_str(), "--quiet" | "--hud") && watch_wechat {
+            if flag == "--hud" {
+                args.hud = true;
+            } else {
+                args.quiet = true;
+            }
             seen.push(flag);
             continue;
         }
@@ -149,6 +185,10 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
             "--right-inset-dip" if crop_options => {
                 args.config.right_inset_dip = as_text()?.parse()?
             }
+            "--header-max-width-dip" if crop_options => {
+                args.config.max_width_dip = as_text()?.parse()?
+            }
+            "--crop-config" if input_options => args.crop_config = Some(PathBuf::from(value)),
             "--input-height-dip" if input_options => {
                 args.input_config.height_dip = as_text()?.parse()?;
                 if args.input_config.height_dip == 0 {
@@ -255,7 +295,9 @@ struct InputInspection {
     header_rect: Rect,
     input_rect: Rect,
     detected_splitter_dip: Option<u32>,
+    detected_right_splitter_dip: Option<u32>,
     effective_left_dip: u32,
+    effective_right_dip: u32,
     header_mean_luma: u8,
     input_mean_luma: u8,
     header_ocr: String,
@@ -275,6 +317,7 @@ fn inspect_input(args: Args) -> Result<()> {
             args.config,
             args.input_config,
             WeChatCaptureMode::Inspect,
+            args.manual_override(),
         )?
         .ok_or("Header or input crop unavailable")?;
     let is_foreground = window.is_foreground();
@@ -288,7 +331,9 @@ fn inspect_input(args: Args) -> Result<()> {
         header_rect: frame.header.rect,
         input_rect: frame.input_rect,
         detected_splitter_dip: frame.detected_splitter_dip,
+        detected_right_splitter_dip: frame.detected_right_splitter_dip,
         effective_left_dip: frame.effective_left_dip,
+        effective_right_dip: frame.effective_right_dip,
         header_mean_luma: mean_luma(&frame.header.pixels),
         input_mean_luma: mean_luma(&input.pixels),
         header_ocr: recognize_header(&ocr, &frame.header)?,
@@ -431,29 +476,55 @@ struct WeChatSample {
 
 #[derive(Default)]
 struct WeChatTracker {
-    window: Option<(u32, usize, WindowRect, u32)>,
+    frame_key: Option<(u32, usize, WindowRect, u32, Rect, Rect)>,
     visual: VisualSendClear,
+    hud: Option<HudShared>,
+    manual_override: Option<ManualCropOverride>,
 }
 
 impl WeChatTracker {
     fn sample(&mut self, ocr: &Ocr, args: &Args) -> Result<Option<WeChatSample>> {
         let Some(window) = foreground_wechat(&args.process) else {
+            self.hide_hud();
             return Ok(None);
         };
+        let manual_override = self.hud.as_ref().map_or(self.manual_override, |hud| {
+            hud.lock().unwrap().manual_override
+        });
         let Some(frame) = ocr.capture_wechat(
             &window,
             args.config,
             args.input_config,
             WeChatCaptureMode::Watch,
+            manual_override,
         )?
         else {
+            self.hide_hud();
             return Ok(None);
         };
         let (position, dpi) = frame.geometry;
-        let window_key = (window.pid, window.hwnd.0 as usize, position, dpi);
-        if self.window != Some(window_key) {
+        if let Some(hud) = &self.hud {
+            let mut state = hud.lock().unwrap();
+            if !state.publish(
+                window.hwnd,
+                (position, dpi, frame.header.rect, frame.input_rect),
+                manual_override,
+            ) {
+                return Ok(None);
+            }
+        }
+        // Retain the send baseline only while both physical crop regions are the same.
+        let frame_key = (
+            window.pid,
+            window.hwnd.0 as usize,
+            position,
+            dpi,
+            frame.header.rect,
+            frame.input_rect,
+        );
+        if self.frame_key != Some(frame_key) {
             self.visual.reset();
-            self.window = Some(window_key);
+            self.frame_key = Some(frame_key);
         }
 
         let timestamp_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
@@ -486,8 +557,14 @@ impl WeChatTracker {
     }
 
     fn reset(&mut self) {
-        self.window = None;
+        self.frame_key = None;
         self.visual.reset();
+    }
+
+    fn hide_hud(&self) {
+        if let Some(hud) = &self.hud {
+            hud.lock().unwrap().visible = false;
+        }
     }
 }
 
@@ -511,15 +588,27 @@ fn write_wechat_record(
 }
 
 fn watch_wechat(args: Args) -> Result<()> {
+    let manual_override = args.manual_override();
+    let mut hud = args
+        .hud
+        .then(|| args.start_hud(manual_override))
+        .transpose()?;
     let ocr = Ocr::new()?;
     let mut out = args.out.as_deref().map(open_output).transpose()?;
-    let mut tracker = WeChatTracker::default();
+    let mut tracker = WeChatTracker {
+        hud: hud.as_ref().map(|hud| Arc::clone(&hud.shared)),
+        manual_override,
+        ..Default::default()
+    };
     let mut last_context = None;
     let mut last_error = None;
     // Give the watcher its own session ID range in a file shared with capture-win.
     let mut session_id = u64::from(std::process::id()) << 32;
     loop {
         let started = Instant::now();
+        if let Some(hud) = &mut hud {
+            hud.check()?;
+        }
         match tracker.sample(&ocr, &args) {
             Ok(Some(sample)) => {
                 if last_context.as_ref() != Some(&sample.context) {
@@ -557,6 +646,7 @@ fn watch_wechat(args: Args) -> Result<()> {
                 last_error = None;
             }
             Err(error) => {
+                tracker.hide_hud();
                 tracker.reset();
                 last_context = None;
                 let error = error.to_string();
@@ -567,6 +657,33 @@ fn watch_wechat(args: Args) -> Result<()> {
             }
         }
         thread::sleep(args.interval.saturating_sub(started.elapsed()));
+    }
+}
+
+fn preview_hud(args: Args) -> Result<()> {
+    let mut hud = args.start_hud(args.manual_override())?;
+    let interval = Duration::from_millis(100);
+    loop {
+        let started = Instant::now();
+        hud.check()?;
+        let window = foreground_wechat(&args.process);
+        let manual_override = hud.shared.lock().unwrap().manual_override;
+        let frame = match window {
+            Some(window) => {
+                preview_wechat_rects(&window, args.config, args.input_config, manual_override)?
+                    .map(|rects| (window.hwnd, rects))
+            }
+            None => None,
+        };
+        {
+            let mut state = hud.shared.lock().unwrap();
+            if let Some((window, rects)) = frame {
+                state.publish(window, rects, manual_override);
+            } else if state.manual_override == manual_override {
+                state.visible = false;
+            }
+        }
+        thread::sleep(interval.saturating_sub(started.elapsed()));
     }
 }
 
@@ -611,6 +728,7 @@ fn run() -> Result<()> {
         Mode::InspectInput => inspect_input(args),
         Mode::WatchHeader => watch_header(args),
         Mode::WatchWeChat => watch_wechat(args),
+        Mode::PreviewHud => preview_hud(args),
     }
 }
 
@@ -645,7 +763,10 @@ mod tests {
         assert_eq!(defaults.input_config.left, defaults.config.left);
         assert_eq!(defaults.input_config.height_dip, 96);
         assert_eq!(defaults.input_config.bottom_inset_dip, 44);
+        assert_eq!(defaults.config.max_width_dip, 380);
         assert!(!defaults.quiet);
+        assert!(!defaults.hud);
+        assert!(defaults.crop_config.is_none());
 
         let args = parse_args(
             "--watch-wechat",
@@ -669,6 +790,79 @@ mod tests {
         assert_eq!(args.input_config.height_dip, 180);
         let legacy = parse_args("--watch-header", std::iter::empty()).unwrap();
         assert_eq!(legacy.interval, Duration::from_millis(400));
+    }
+
+    #[test]
+    fn hud_flags_and_crop_config_are_limited_to_their_modes() {
+        let parse = |mode, values: &[&str]| parse_args(mode, values.iter().map(OsString::from));
+        let watch = parse(
+            "--watch-wechat",
+            &["--hud", "--crop-config", "crop file.json"],
+        )
+        .unwrap();
+        assert!(watch.hud);
+        assert_eq!(
+            watch.crop_config.as_deref(),
+            Some(Path::new("crop file.json"))
+        );
+        let preview = parse(
+            "--preview-hud",
+            &["--process", "WeChat.exe", "--crop-config", "preview.json"],
+        )
+        .unwrap();
+        assert!(preview.mode == Mode::PreviewHud);
+        assert_eq!(preview.process, "WeChat.exe");
+        assert_eq!(
+            preview.crop_config.as_deref(),
+            Some(Path::new("preview.json"))
+        );
+        let inspect = parse("--inspect-input", &["--crop-config", "preview.json"]).unwrap();
+        assert_eq!(inspect.crop_config, preview.crop_config);
+        for mode in [
+            "--once",
+            "--inspect-input",
+            "--watch-header",
+            "--preview-hud",
+            "--probe-msaa",
+        ] {
+            assert!(parse(mode, &["--hud"]).is_err());
+        }
+        assert!(parse("--watch-wechat", &["--hud", "--hud"]).is_err());
+        assert!(parse("--preview-hud", &["--out", "capture.jsonl"]).is_err());
+        assert!(parse("--preview-hud", &["--crop-config"]).is_err());
+        assert!(parse("--once", &["--crop-config", "preview.json"]).is_err());
+    }
+
+    #[test]
+    fn header_max_width_accepts_zero_and_rejects_invalid_values() {
+        for mode in [
+            "--once",
+            "--inspect-input",
+            "--watch-wechat",
+            "--preview-hud",
+        ] {
+            for (value, expected) in [("0", 0), ("342", 342)] {
+                let args = parse_args(
+                    mode,
+                    ["--header-max-width-dip", value]
+                        .map(OsString::from)
+                        .into_iter(),
+                )
+                .unwrap();
+                assert_eq!(args.config.max_width_dip, expected);
+            }
+            for value in ["-1", "1.5", "4294967296"] {
+                assert!(
+                    parse_args(
+                        mode,
+                        ["--header-max-width-dip", value]
+                            .map(OsString::from)
+                            .into_iter()
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 
     #[test]
