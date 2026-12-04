@@ -7,6 +7,7 @@ cd poc/capture-win
 cargo check --all-targets
 cargo test
 cargo run -- --live --delay-ms 3000
+cargo run -- --live --out .\logs\capture.ndjson --quiet --delay-ms 3000
 cargo run -- --inspect-focus --delay-ms 3000
 cargo run -- --inspect-focus --watch
 ```
@@ -14,6 +15,8 @@ cargo run -- --inspect-focus --watch
 `--live` 以 JSON Lines 输出 `context` 和 `commit`。上下文变化时输出 `ContextSnapshot`，提交时输出 `CapturedCommit`。运行后切到目标输入框，等采样建立基线再输入。可以在记事本或测试网页输入框中逐字输入、退格、插入整句、清空或切换焦点。测试 Win+H 时，可对着同一个输入框口述，观察整句进入缓冲区后产生的 `VoiceOrBulkInsert`。
 
 `--inspect-focus` 默认输出一份焦点报告，`--watch` 持续输出变化。报告包括控件类型、名称、AutomationId、`class_name`、IsPassword 和到前台窗口根节点的祖先链。`writable_pattern` 在焦点节点上显示选中的 `"value"` 或 `"text"`，没有可写模式时为 `null`。可读的名称限于确认可编辑的 Edit 输入框标签和窗口标题。受保护的焦点显示占位符和适用的 IsPassword 状态。
+
+两种模式默认向 stdout 输出。传入 `--out <FILE>` 后，还会创建缺失的父目录，并将 UTF-8 NDJSON 逐行追加到文件，每行写入后立即刷新。录制期间，监控工具可通过允许共享写入的只读句柄读取日志。`--quiet` 需要与 `--out` 一起使用，此时只写入文件。每条记录的顶层 `timestamp_ms` 是程序收到对应采样时的 Unix 毫秒时间戳。
 
 ## 提交规则
 
@@ -30,4 +33,4 @@ cargo run -- --inspect-focus --watch
 
 文本读取限于当前前台窗口里通过隐私检查且处于启用状态的 `Edit`、`ComboBox` 和 `Document` 焦点。`Edit` 和 `ComboBox` 优先检查 ValuePattern，明确只读时跳过。缺少 ValuePattern 时，允许未明确标记只读的 TextPattern。`Document` 必须有明确可写的 ValuePattern 或 TextPattern，并排除 AutomationId 为 `RootWebArea` 的节点。消息集合中的焦点始终跳过。自绘输入框是否能采集取决于应用提供的 UIA 控件和模式。
 
-进程黑名单可以通过 JSON 的 `blocked_processes` 扩展。密码框和黑名单进程只提供 `[BLOCKED:PASSWORD]` 占位信息。目标进程完整性级别更高或 UIA 报访问拒绝时，窗口降级为 `[Elevated-App]`。采集结果通过本机 stdout 返回。
+进程黑名单可以通过 JSON 的 `blocked_processes` 扩展。密码框和黑名单进程只提供 `[BLOCKED:PASSWORD]` 占位信息。目标进程完整性级别更高或 UIA 报访问拒绝时，窗口降级为 `[Elevated-App]`。
