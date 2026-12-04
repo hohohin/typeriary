@@ -16,7 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, HSTRING};
 
 use crate::Result;
-use crate::crop::{HeaderCropConfig, InputCropConfig, Rect, WindowRect, bgra_len};
+use crate::crop::{
+    HeaderCropConfig, InputCropConfig, LeftAnchor, Rect, WindowRect, bgra_len, crop_bgra_x,
+    detect_sidebar_splitter_x, dip_to_px_i32, fallback_left_offset_px, px_to_dip_rounded,
+};
 use crate::input_watcher::DraftFrame;
 use crate::window::Window;
 
@@ -53,23 +56,11 @@ impl Ocr {
         let Some((position, dpi)) = window.geometry() else {
             return Ok(None);
         };
-        let Some(rect) = config.compute_header_rect(position, dpi) else {
-            return Ok(None);
-        };
-        let Some(header) = self.capture_band(rect)? else {
+        let Some(header) = self.capture_header(config, (position, dpi))? else {
             return Ok(None);
         };
         // A window can move, resize, change DPI or disappear while the GDI call is in flight.
-        match window.geometry() {
-            Some((current, current_dpi))
-                if !current.minimized
-                    && current.bounds == position.bounds
-                    && current_dpi == dpi =>
-            {
-                Ok(Some(header))
-            }
-            _ => Ok(None),
-        }
+        Ok((window.geometry() == Some((position, dpi))).then_some(header.band))
     }
 
     pub fn capture_wechat(
@@ -86,10 +77,28 @@ impl Ocr {
         let Some(geometry @ (position, dpi)) = window_geometry() else {
             return Ok(None);
         };
-        let Some(header_rect) = header_config.compute_header_rect(position, dpi) else {
+        if window_geometry() != Some(geometry) {
+            return Ok(None);
+        }
+        let Some(HeaderCapture {
+            band: header,
+            crop_rect,
+            splitter_x,
+        }) = self.capture_header(header_config, geometry)?
+        else {
             return Ok(None);
         };
-        let Some(input_rect) = input_config.compute_input_rect(position, dpi, header_rect) else {
+        let effective_left_px = crop_rect.left - position.bounds.left;
+        let input_rect = match header_config.left {
+            LeftAnchor::AutoSplitter { .. } => input_config.compute_input_rect_with_left(
+                position,
+                dpi,
+                crop_rect,
+                effective_left_px,
+            ),
+            _ => input_config.compute_input_rect(position, dpi, crop_rect),
+        };
+        let Some(input_rect) = input_rect else {
             return Ok(None);
         };
         let capture = |rect| {
@@ -98,15 +107,12 @@ impl Ocr {
             }
             self.capture_band(rect)
         };
-        let Some(header) = capture(header_rect)? else {
-            return Ok(None);
-        };
         let Some(input) = capture(input_rect)? else {
             return Ok(None);
         };
         if matches!(mode, WeChatCaptureMode::Watch) {
             // A conversation can change between GDI reads. Verify the header before committing.
-            let Some(confirmation) = capture(header_rect)? else {
+            let Some(confirmation) = capture(header.rect)? else {
                 return Ok(None);
             };
             if confirmation.rect != header.rect || confirmation.pixels != header.pixels {
@@ -121,6 +127,8 @@ impl Ocr {
         Ok(Some(WeChatFrame {
             geometry,
             header,
+            detected_splitter_dip: splitter_x.map(|x| px_to_dip_rounded(x, dpi)),
+            effective_left_dip: px_to_dip_rounded(effective_left_px, dpi),
             input_rect,
             input: DraftFrame {
                 pixels: input.pixels,
@@ -130,21 +138,52 @@ impl Ocr {
         }))
     }
 
+    fn capture_header(
+        &self,
+        config: HeaderCropConfig,
+        geometry: (WindowRect, u32),
+    ) -> Result<Option<HeaderCapture>> {
+        let (position, dpi) = geometry;
+        if let LeftAnchor::AutoSplitter { fallback_dip } = config.left {
+            let Some(scan_rect) = config
+                .compute_header_scan_rect(position, dpi)
+                .and_then(|rect| clip_rect_to_bounds(rect, virtual_screen_rect()))
+            else {
+                return Ok(None);
+            };
+            let scan = read_screen_band(scan_rect)?;
+            let Some(header) = crop_auto_header(scan, config, geometry, fallback_dip) else {
+                return Ok(None);
+            };
+            self.validate_crop_dimensions(header.band.rect)?;
+            return Ok(Some(header));
+        }
+
+        let Some(crop_rect) = config.compute_header_rect(position, dpi) else {
+            return Ok(None);
+        };
+        Ok(self.capture_band(crop_rect)?.map(|band| HeaderCapture {
+            band,
+            crop_rect,
+            splitter_x: None,
+        }))
+    }
+
     fn capture_band(&self, rect: Rect) -> Result<Option<Band>> {
         let Some(clipped) = clip_rect_to_bounds(rect, virtual_screen_rect()) else {
             return Ok(None);
         };
-        let width = clipped.width().ok_or("Invalid crop width")?;
-        let height = clipped.height().ok_or("Invalid crop height")?;
+        self.validate_crop_dimensions(clipped)?;
+        Ok(Some(read_screen_band(clipped)?))
+    }
+
+    fn validate_crop_dimensions(&self, rect: Rect) -> Result<()> {
+        let width = rect.width().ok_or("Invalid crop width")?;
+        let height = rect.height().ok_or("Invalid crop height")?;
         if width as u32 > self.max_dimension || height as u32 > self.max_dimension {
             return Err("Crop exceeds the Windows OCR image dimension limit".into());
         }
-        let screen = ScreenDc::new()?;
-        let pixels = copy_band(screen.dc, (clipped.left, clipped.top), width, height)?;
-        Ok(Some(Band {
-            rect: clipped,
-            pixels,
-        }))
+        Ok(())
     }
 
     pub fn recognize(&self, pixels: &[u8], width: i32, height: i32) -> Result<String> {
@@ -176,6 +215,8 @@ impl Ocr {
         if width as u32 > self.max_dimension || height as u32 > self.max_dimension {
             return Err("Bitmap exceeds the Windows OCR image dimension limit".into());
         }
+        let inverted = invert_dark_bgra(pixels);
+        let pixels = inverted.as_deref().unwrap_or(pixels);
         let upscaled;
         let (pixels, width, height) =
             if width as u32 <= self.max_dimension / 2 && height as u32 <= self.max_dimension / 2 {
@@ -198,6 +239,12 @@ pub struct Band {
     pub pixels: Vec<u8>,
 }
 
+struct HeaderCapture {
+    band: Band,
+    crop_rect: Rect,
+    splitter_x: Option<i32>,
+}
+
 pub enum WeChatCaptureMode {
     Watch,
     Inspect,
@@ -206,8 +253,49 @@ pub enum WeChatCaptureMode {
 pub struct WeChatFrame {
     pub geometry: (WindowRect, u32),
     pub header: Band,
+    pub detected_splitter_dip: Option<u32>,
+    pub effective_left_dip: u32,
     pub input_rect: Rect,
     pub input: DraftFrame,
+}
+
+fn crop_auto_header(
+    scan: Band,
+    config: HeaderCropConfig,
+    (position, dpi): (WindowRect, u32),
+    fallback_dip: u32,
+) -> Option<HeaderCapture> {
+    let bounds = position.bounds;
+    let splitter_x = detect_sidebar_splitter_x(&scan.pixels, scan.rect, bounds, dpi);
+    let left = match splitter_x {
+        Some(x) => x.checked_add(dip_to_px_i32(8, dpi))?,
+        None => fallback_left_offset_px(bounds.width()?, dpi, fallback_dip),
+    };
+    let crop_rect = config.compute_header_rect_with_left(position, dpi, left)?;
+    let rect = clip_rect_to_bounds(crop_rect, scan.rect)?;
+    if (rect.top, rect.bottom) != (scan.rect.top, scan.rect.bottom) {
+        return None;
+    }
+    let pixels = crop_bgra_x(
+        &scan.pixels,
+        scan.rect.width()?,
+        scan.rect.height()?,
+        rect.left - scan.rect.left,
+        rect.right - scan.rect.left,
+    )?;
+    Some(HeaderCapture {
+        band: Band { rect, pixels },
+        crop_rect,
+        splitter_x,
+    })
+}
+
+fn read_screen_band(rect: Rect) -> Result<Band> {
+    let width = rect.width().ok_or("Invalid crop width")?;
+    let height = rect.height().ok_or("Invalid crop height")?;
+    let screen = ScreenDc::new()?;
+    let pixels = copy_band(screen.dc, (rect.left, rect.top), width, height)?;
+    Ok(Band { rect, pixels })
 }
 
 fn virtual_screen_rect() -> Rect {
@@ -244,6 +332,17 @@ pub fn mean_luma(pixels: &[u8]) -> u8 {
         .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
         .sum();
     (rgb_sum / (3 * (pixels.len() / 4) as u64)) as u8
+}
+
+pub fn invert_dark_bgra(pixels: &[u8]) -> Option<Vec<u8>> {
+    if pixels.is_empty() || !pixels.len().is_multiple_of(4) || mean_luma(pixels) >= 128 {
+        return None;
+    }
+    let mut inverted = pixels.to_vec();
+    for pixel in inverted.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[255 - pixel[0], 255 - pixel[1], 255 - pixel[2], 255]);
+    }
+    Some(inverted)
 }
 
 pub fn upscale_bgra_2x(pixels: &[u8], width: i32, height: i32) -> (Vec<u8>, i32, i32) {
@@ -580,6 +679,82 @@ mod tests {
         assert_eq!(mean_luma(&[]), 0);
         assert_eq!(mean_luma(&[255; 3]), 0);
         assert_eq!(mean_luma(&[255; 5]), 0);
+    }
+
+    #[test]
+    fn inverts_dark_bgra_and_makes_every_pixel_opaque() {
+        assert_eq!(
+            invert_dark_bgra(&[22, 34, 46, 0, 185, 215, 245, 32]),
+            Some(vec![233, 221, 209, 255, 70, 40, 10, 255])
+        );
+        assert_eq!(
+            invert_dark_bgra(&[127, 127, 127, 0]),
+            Some(vec![128, 128, 128, 255])
+        );
+    }
+
+    #[test]
+    fn leaves_light_and_invalid_bgra_unchanged() {
+        for pixels in [&[128, 128, 128, 0][..], &[245; 8], &[], &[20; 3], &[20; 5]] {
+            assert_eq!(invert_dark_bgra(pixels), None);
+        }
+    }
+
+    #[test]
+    fn auto_header_passes_only_the_cropped_columns_from_a_clipped_scan() {
+        let position = WindowRect {
+            bounds: Rect {
+                left: -18,
+                top: -8,
+                right: 1182,
+                bottom: 892,
+            },
+            minimized: false,
+        };
+        let dpi = 144;
+        let config = HeaderCropConfig::default();
+        let scan_rect = Rect {
+            left: 0,
+            top: 0,
+            ..config.compute_header_scan_rect(position, dpi).unwrap()
+        };
+        let height = scan_rect.height().unwrap();
+        let width = scan_rect.width().unwrap();
+        for (splitter, effective_left) in [(Some(465), 477), (None, 457)] {
+            let mut pixels = Vec::with_capacity(bgra_len(width, height).unwrap());
+            for x in scan_rect.left..scan_rect.right {
+                let offset = x - position.bounds.left;
+                let color = match splitter {
+                    Some(splitter) if offset < splitter => 34,
+                    Some(splitter) if offset == splitter => 16,
+                    _ => 44,
+                };
+                pixels.extend_from_slice(&[color, color, color, 255]);
+            }
+            let scan = Band {
+                rect: scan_rect,
+                pixels: pixels.repeat(height as usize),
+            };
+            let header = crop_auto_header(scan, config, (position, dpi), 305).unwrap();
+            assert_eq!(header.splitter_x, splitter);
+            assert_eq!(header.crop_rect.left, position.bounds.left + effective_left);
+            assert_eq!(
+                header.band.rect,
+                Rect {
+                    left: header.crop_rect.left,
+                    ..scan_rect
+                }
+            );
+            let len = bgra_len(header.band.rect.width().unwrap(), height).unwrap();
+            assert_eq!(header.band.pixels.len(), len);
+            assert!(
+                header
+                    .band
+                    .pixels
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == [44, 44, 44, 255])
+            );
+        }
     }
 
     #[test]

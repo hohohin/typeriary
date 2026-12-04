@@ -1,6 +1,7 @@
-use crate::crop::bgra_len;
+use crate::crop::{bgra_len, max_rgb_diff};
 
 const INK_CHANNEL_DELTA: u8 = 24;
+const DRAFT_MASK_CHANNEL_DELTA: u8 = 16;
 const MIN_INK_PIXELS_AT_96_DPI: u64 = 12;
 const MIN_INK_SPAN_DIP: u64 = 8;
 
@@ -25,6 +26,11 @@ pub fn measure_input_ink(pixels: &[u8], width: i32, height: i32, dpi: u32) -> In
     }
     let width = width as usize;
     let height = height as usize;
+    let background = estimate_background_rgb(pixels, width, height);
+    measure_changed_pixels(pixels, width, height, dpi, |_| &background)
+}
+
+fn estimate_background_rgb(pixels: &[u8], width: usize, height: usize) -> [u8; 3] {
     let stride = width * 4;
     // Sample the inner perimeter so a contrasting one-pixel frame cannot become the background.
     let mut histograms = [[0usize; 256]; 3];
@@ -44,7 +50,7 @@ pub fn measure_input_ink(pixels: &[u8], width: i32, height: i32, dpi: u32) -> In
         sample(1, y);
         sample(width - 2, y);
     }
-    let background = histograms.map(|histogram| {
+    histograms.map(|histogram| {
         let mut count = 0;
         histogram
             .iter()
@@ -53,9 +59,7 @@ pub fn measure_input_ink(pixels: &[u8], width: i32, height: i32, dpi: u32) -> In
                 count > samples / 2
             })
             .expect("inner perimeter has pixels") as u8
-    });
-
-    measure_changed_pixels(pixels, width, height, dpi, |_| &background)
+    })
 }
 
 pub fn input_diff_metrics(
@@ -100,10 +104,7 @@ fn measure_changed_pixels<'a>(
             let offset = y * stride + x * 4;
             let pixel = &pixels[offset..offset + 3];
             let reference = reference_pixel(offset);
-            if pixel[0].abs_diff(reference[0]) >= INK_CHANNEL_DELTA
-                || pixel[1].abs_diff(reference[1]) >= INK_CHANNEL_DELTA
-                || pixel[2].abs_diff(reference[2]) >= INK_CHANNEL_DELTA
-            {
+            if max_rgb_diff(pixel, reference) >= INK_CHANNEL_DELTA {
                 ink_pixels += 1;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
@@ -120,6 +121,7 @@ fn measure_changed_pixels<'a>(
     }
 }
 
+#[derive(Clone)]
 pub struct DraftFrame {
     pub pixels: Vec<u8>,
     pub width: i32,
@@ -128,7 +130,72 @@ pub struct DraftFrame {
 
 pub struct SendClear {
     pub draft: DraftFrame,
+    pub baseline: DraftFrame,
     pub peer_name: Option<String>,
+}
+
+pub fn isolate_draft_changes(draft: &DraftFrame, baseline: &DraftFrame, dpi: u32) -> DraftFrame {
+    let (width, height) = (draft.width, draft.height);
+    if (baseline.width, baseline.height) != (width, height)
+        || draft.pixels.len() != baseline.pixels.len()
+        || !valid_ink_frame(&draft.pixels, width, height, dpi)
+    {
+        return draft.clone();
+    }
+    let (width, height) = (width as usize, height as usize);
+    let [b, g, r] = estimate_background_rgb(&draft.pixels, width, height);
+    let background = [b, g, r, 255];
+    let mut mask: Vec<_> = draft
+        .pixels
+        .chunks_exact(4)
+        .zip(baseline.pixels.chunks_exact(4))
+        .map(|(pixel, reference)| max_rgb_diff(pixel, reference) >= DRAFT_MASK_CHANNEL_DELTA)
+        .collect();
+    let radius = (3 * u64::from(dpi) / 96).max(2) as usize;
+    let mut horizontal = vec![false; mask.len()];
+    dilate_mask_axis(&mask, &mut horizontal, width, height, radius, true);
+    dilate_mask_axis(&horizontal, &mut mask, width, height, radius, false);
+
+    let mut isolated = draft.clone();
+    for (pixel, keep) in isolated.pixels.chunks_exact_mut(4).zip(mask) {
+        if keep {
+            pixel[3] = 255;
+        } else {
+            pixel.copy_from_slice(&background);
+        }
+    }
+    isolated
+}
+
+fn dilate_mask_axis(
+    source: &[bool],
+    target: &mut [bool],
+    width: usize,
+    height: usize,
+    radius: usize,
+    horizontal: bool,
+) {
+    let (lines, length, line_stride, step) = if horizontal {
+        (height, width, width, 1)
+    } else {
+        (width, height, 1, width)
+    };
+    for line in 0..lines {
+        let offset = line * line_stride;
+        // Slide a clipped window over the row or column, adding and removing one sample at a time.
+        let mut count = (0..radius.min(length))
+            .filter(|&i| source[offset + i * step])
+            .count();
+        for i in 0..length {
+            if i + radius < length {
+                count += usize::from(source[offset + (i + radius) * step]);
+            }
+            target[offset + i * step] = count != 0;
+            if i >= radius {
+                count -= usize::from(source[offset + (i - radius) * step]);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -177,20 +244,27 @@ impl VisualSendClear {
             return None;
         };
 
-        let draft = if !input_diff_metrics(&frame.pixels, &baseline.pixels, width, height, dpi)
-            .has_change
+        let (draft, baseline) = if !input_diff_metrics(
+            &frame.pixels,
+            &baseline.pixels,
+            width,
+            height,
+            dpi,
+        )
+        .has_change
         {
-            self.draft_frame.take()
+            (self.draft_frame.take()?, baseline.clone())
         } else if significant_ink_loss(&frame, baseline, dpi, self.draft_frame.is_some()) {
             // The first frame can already contain an unsent draft.
-            let old_baseline = self.baseline_frame.replace(frame);
-            self.draft_frame.take().or(old_baseline)
+            let old_baseline = self.baseline_frame.replace(frame.clone());
+            (self.draft_frame.take().or(old_baseline)?, frame)
         } else {
             self.draft_frame = Some(frame);
-            None
+            return None;
         };
-        draft.map(|draft| SendClear {
+        Some(SendClear {
             draft,
+            baseline,
             peer_name: self.last_peer_name.clone(),
         })
     }
@@ -378,6 +452,60 @@ mod tests {
     }
 
     #[test]
+    fn isolates_light_and_dark_strokes_and_keeps_antialiased_edges() {
+        for (background, toolbar, stroke, edge) in [(245, 32, 20, 233), (30, 160, 226, 42)] {
+            let mut baseline = frame(background);
+            for x in [5, 6, 12, 13, 20, 21, 28, 29] {
+                for y in 2..6 {
+                    paint(&mut baseline, x, y, [toolbar; 3]);
+                }
+            }
+            for x in 0..WIDTH {
+                paint(&mut baseline, x, 0, [toolbar; 3]);
+            }
+            let mut draft = baseline.clone();
+            let mut expected = frame(background);
+            for (x, y, color) in [
+                (10, 15, [stroke; 3]),
+                (20, 20, [background, background, background.abs_diff(16)]),
+                (24, 24, [edge; 3]),
+                (10, 19, [edge; 3]),
+                (0, HEIGHT - 1, [stroke; 3]),
+            ] {
+                paint(&mut draft, x, y, color);
+                paint(&mut expected, x, y, color);
+            }
+            paint(&mut draft, 25, 25, [edge; 3]);
+            draft.pixels[((15 * WIDTH + 10) * 4 + 3) as usize] = 0;
+            let isolated = isolate_draft_changes(&draft, &baseline, 144);
+            assert_eq!((isolated.width, isolated.height), (WIDTH, HEIGHT));
+            assert_eq!(isolated.pixels, expected.pixels);
+        }
+    }
+
+    #[test]
+    fn isolate_ignores_alpha_only_changes_and_preserves_an_invalid_draft() {
+        let baseline = frame(245);
+        let mut draft = baseline.clone();
+        draft.pixels[3] = 0;
+        assert_eq!(
+            isolate_draft_changes(&draft, &baseline, 96).pixels,
+            baseline.pixels
+        );
+        let mut invalid_baseline = baseline.clone();
+        invalid_baseline.width -= 1;
+        assert_eq!(
+            isolate_draft_changes(&draft, &invalid_baseline, 96).pixels,
+            draft.pixels
+        );
+        draft.pixels.pop();
+        assert_eq!(
+            isolate_draft_changes(&draft, &baseline, 96).pixels,
+            draft.pixels
+        );
+    }
+
+    #[test]
     fn clearing_the_same_conversation_submits_only_the_latest_draft_once() {
         let mut watcher = VisualSendClear::default();
         assert!(
@@ -396,6 +524,7 @@ mod tests {
         let clear = watcher.observe(1, None, frame(245), 96).unwrap();
         assert_eq!(clear.peer_name.as_deref(), Some("张三"));
         assert_eq!(clear.draft.pixels, expected);
+        assert_eq!(clear.baseline.pixels, frame(245).pixels);
         assert!(watcher.observe(1, None, frame(245), 96).is_none());
     }
 
@@ -458,6 +587,7 @@ mod tests {
         let clear = watcher.observe(1, None, empty(), 96).unwrap();
         assert_eq!(clear.peer_name.as_deref(), Some("张三"));
         assert_eq!(clear.draft.pixels, expected);
+        assert_eq!(clear.baseline.pixels, empty().pixels);
         assert!(watcher.draft_frame.is_none());
         assert!(watcher.observe(1, None, empty(), 96).is_none());
     }
@@ -496,6 +626,7 @@ mod tests {
             let clear = watcher.observe(1, None, empty(), 96).unwrap();
             assert_eq!(clear.peer_name.as_deref(), Some("李四"));
             assert_eq!(clear.draft.pixels, expected);
+            assert_eq!(clear.baseline.pixels, empty().pixels);
             assert_eq!(
                 watcher.baseline_frame.as_ref().unwrap().pixels,
                 empty().pixels

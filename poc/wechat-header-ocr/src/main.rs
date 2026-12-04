@@ -21,8 +21,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::Error;
 
-use crate::crop::{HeaderCropConfig, InputCropConfig, Rect, WindowRect, hash_bgra};
-use crate::input_watcher::{VisualSendClear, measure_input_ink};
+use crate::crop::{HeaderCropConfig, InputCropConfig, LeftAnchor, Rect, WindowRect, hash_bgra};
+use crate::input_watcher::{VisualSendClear, isolate_draft_changes, measure_input_ink};
 use crate::ocr::{Band, Ocr, WeChatCaptureMode, mean_luma, normalize_peer_name};
 use crate::window::{DEFAULT_PROCESS, Window, find_window, foreground_wechat};
 
@@ -30,16 +30,18 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "typeriary-poc-wechat-ocr
   --probe-msaa [--process weixin.exe]
-  --once [--process weixin.exe] [--left-ratio 0.30] [--height-dip 64] [--right-inset-dip 140]
-         [--delay-ms 0]
-  --inspect-input [--process weixin.exe] [--left-ratio 0.30] [--height-dip 64]
-                  [--right-inset-dip 140] [--input-height-dip 80] [--input-bottom-inset-dip 54]
+  --once [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 64]
+         [--right-inset-dip 140] [--delay-ms 0]
+  --inspect-input [--process weixin.exe] [--left-ratio R | --left-dip N] [--height-dip 64]
+                  [--right-inset-dip 140] [--input-height-dip 96] [--input-bottom-inset-dip 44]
                   [--delay-ms 0]
   --watch-header [--process weixin.exe] [--interval-ms 400] [--out FILE]
-  --watch-wechat [--process weixin.exe] [--interval-ms 250] [--left-ratio 0.30]
-                 [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 80]
-                 [--input-bottom-inset-dip 54] [--out FILE] [--quiet]
-  --help";
+  --watch-wechat [--process weixin.exe] [--interval-ms 250] [--left-ratio R | --left-dip N]
+                 [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 96]
+                 [--input-bottom-inset-dip 44] [--out FILE] [--quiet]
+  --help
+
+The left edge defaults to automatic splitter detection with a 305 DIP fallback.";
 
 #[derive(PartialEq)]
 enum Mode {
@@ -118,13 +120,25 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
                 }
                 args.process = process.to_owned();
             }
-            "--left-ratio" if crop_options => {
-                let ratio = as_text()?.parse()?;
-                if !(0.0..1.0).contains(&ratio) {
-                    return Err("--left-ratio must be at least 0 and less than 1".into());
+            "--left-ratio" | "--left-dip" if crop_options => {
+                if !matches!(args.config.left, LeftAnchor::AutoSplitter { .. }) {
+                    return Err("--left-ratio and --left-dip are mutually exclusive".into());
                 }
-                args.config.left_ratio = ratio;
-                args.input_config.left_ratio = ratio;
+                let left = if flag == "--left-ratio" {
+                    let ratio = as_text()?.parse()?;
+                    if !(0.0..1.0).contains(&ratio) {
+                        return Err("--left-ratio must be at least 0 and less than 1".into());
+                    }
+                    LeftAnchor::Ratio(ratio)
+                } else {
+                    let dip = as_text()?.parse()?;
+                    if dip == 0 {
+                        return Err("--left-dip must be positive".into());
+                    }
+                    LeftAnchor::FixedDip(dip)
+                };
+                args.config.left = left;
+                args.input_config.left = left;
             }
             "--height-dip" if crop_options => {
                 args.config.height_dip = as_text()?.parse()?;
@@ -240,6 +254,8 @@ struct InputInspection {
     is_foreground: bool,
     header_rect: Rect,
     input_rect: Rect,
+    detected_splitter_dip: Option<u32>,
+    effective_left_dip: u32,
     header_mean_luma: u8,
     input_mean_luma: u8,
     header_ocr: String,
@@ -271,6 +287,8 @@ fn inspect_input(args: Args) -> Result<()> {
         is_foreground,
         header_rect: frame.header.rect,
         input_rect: frame.input_rect,
+        detected_splitter_dip: frame.detected_splitter_dip,
+        effective_left_dip: frame.effective_left_dip,
         header_mean_luma: mean_luma(&frame.header.pixels),
         input_mean_luma: mean_luma(&input.pixels),
         header_ocr: recognize_header(&ocr, &frame.header)?,
@@ -449,8 +467,9 @@ impl WeChatTracker {
             .visual
             .observe(header_hash, recognized_peer, frame.input, dpi);
         let (peer_name, commit) = if let Some(clear) = clear {
+            let isolated = isolate_draft_changes(&clear.draft, &clear.baseline, dpi);
             let started = Instant::now();
-            let text = ocr.recognize_input(clear.draft)?;
+            let text = ocr.recognize_input(isolated)?;
             let ocr_ms = started.elapsed().as_millis();
             (
                 clear.peer_name,
@@ -619,8 +638,13 @@ mod tests {
     fn wechat_mode_parses_defaults_and_overrides() {
         let defaults = parse_args("--watch-wechat", std::iter::empty()).unwrap();
         assert_eq!(defaults.interval, Duration::from_millis(250));
-        assert_eq!(defaults.input_config.height_dip, 80);
-        assert_eq!(defaults.input_config.bottom_inset_dip, 54);
+        assert_eq!(
+            defaults.config.left,
+            LeftAnchor::AutoSplitter { fallback_dip: 305 }
+        );
+        assert_eq!(defaults.input_config.left, defaults.config.left);
+        assert_eq!(defaults.input_config.height_dip, 96);
+        assert_eq!(defaults.input_config.bottom_inset_dip, 44);
         assert!(!defaults.quiet);
 
         let args = parse_args(
@@ -640,8 +664,8 @@ mod tests {
         .unwrap();
         assert!(args.quiet);
         assert_eq!(args.out.as_deref(), Some(Path::new("capture-test.jsonl")));
-        assert_eq!(args.config.left_ratio, 0.4);
-        assert_eq!(args.input_config.left_ratio, 0.4);
+        assert_eq!(args.config.left, LeftAnchor::Ratio(0.4));
+        assert_eq!(args.input_config.left, args.config.left);
         assert_eq!(args.input_config.height_dip, 180);
         let legacy = parse_args("--watch-header", std::iter::empty()).unwrap();
         assert_eq!(legacy.interval, Duration::from_millis(400));
@@ -652,8 +676,8 @@ mod tests {
         let defaults = parse_args("--inspect-input", std::iter::empty()).unwrap();
         assert!(defaults.mode == Mode::InspectInput);
         assert_eq!(defaults.process, "weixin.exe");
-        assert_eq!(defaults.input_config.height_dip, 80);
-        assert_eq!(defaults.input_config.bottom_inset_dip, 54);
+        assert_eq!(defaults.input_config.height_dip, 96);
+        assert_eq!(defaults.input_config.bottom_inset_dip, 44);
 
         let args = parse_args(
             "--inspect-input",
@@ -676,16 +700,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args.process, "WeChat.exe");
-        assert_eq!(args.config.left_ratio, 0.4);
+        assert_eq!(args.config.left, LeftAnchor::Ratio(0.4));
         assert_eq!(args.config.height_dip, 72);
         assert_eq!(args.config.right_inset_dip, 155);
-        assert_eq!(args.input_config.left_ratio, 0.4);
+        assert_eq!(args.input_config.left, args.config.left);
         assert_eq!(args.input_config.height_dip, 105);
         assert_eq!(args.input_config.bottom_inset_dip, 62);
 
         for invalid in [["--out", "capture.jsonl"], ["--input-height-dip", "0"]] {
             assert!(
                 parse_args("--inspect-input", invalid.map(OsString::from).into_iter()).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_dip_override_is_positive_and_exclusive_in_crop_modes() {
+        for mode in ["--once", "--inspect-input", "--watch-wechat"] {
+            let args =
+                parse_args(mode, ["--left-dip", "318"].map(OsString::from).into_iter()).unwrap();
+            assert_eq!(args.config.left, LeftAnchor::FixedDip(318));
+            assert_eq!(args.input_config.left, args.config.left);
+
+            let Err(error) = parse_args(mode, ["--left-dip", "0"].map(OsString::from).into_iter())
+            else {
+                panic!("Accepted a zero left inset");
+            };
+            assert_eq!(error.to_string(), "--left-dip must be positive");
+
+            for flags in [
+                ["--left-dip", "318", "--left-ratio", "0.4"],
+                ["--left-ratio", "0.4", "--left-dip", "318"],
+            ] {
+                let Err(error) = parse_args(mode, flags.map(OsString::from).into_iter()) else {
+                    panic!("Accepted both left overrides");
+                };
+                assert_eq!(
+                    error.to_string(),
+                    "--left-ratio and --left-dip are mutually exclusive"
+                );
+            }
+        }
+        for mode in ["--watch-header", "--probe-msaa"] {
+            assert!(
+                parse_args(mode, ["--left-dip", "318"].map(OsString::from).into_iter()).is_err()
             );
         }
     }

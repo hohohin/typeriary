@@ -36,16 +36,44 @@ pub struct WindowRect {
 
 #[derive(Clone, Copy, Debug)]
 pub struct HeaderCropConfig {
-    pub left_ratio: f64,
+    pub left: LeftAnchor,
     pub right_inset_dip: u32,
     pub top_inset_dip: u32,
     pub height_dip: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LeftAnchor {
+    AutoSplitter { fallback_dip: u32 },
+    Ratio(f64),
+    FixedDip(u32),
+}
+
+impl Default for LeftAnchor {
+    fn default() -> Self {
+        Self::AutoSplitter { fallback_dip: 305 }
+    }
+}
+
+impl LeftAnchor {
+    fn offset_px(self, width: i32, dpi: u32) -> Option<i32> {
+        match self {
+            Self::AutoSplitter { fallback_dip } => {
+                Some(fallback_left_offset_px(width, dpi, fallback_dip))
+            }
+            Self::Ratio(ratio) if (0.0..1.0).contains(&ratio) => {
+                Some((f64::from(width) * ratio).floor() as i32)
+            }
+            Self::Ratio(_) => None,
+            Self::FixedDip(dip) => Some(dip_to_px_i32(dip, dpi)),
+        }
+    }
+}
+
 impl Default for HeaderCropConfig {
     fn default() -> Self {
         Self {
-            left_ratio: 0.30,
+            left: LeftAnchor::default(),
             right_inset_dip: 140,
             top_inset_dip: 0,
             height_dip: 64,
@@ -57,9 +85,45 @@ fn dip_to_px(dip: u32, dpi: u32) -> u64 {
     u64::from(dip) * u64::from(dpi) / BASE_DPI
 }
 
+pub fn dip_to_px_i32(dip: u32, dpi: u32) -> i32 {
+    dip_to_px(dip, dpi).min(i32::MAX as u64) as i32
+}
+
+pub fn px_to_dip_rounded(px: i32, dpi: u32) -> u32 {
+    if px <= 0 || dpi == 0 {
+        return 0;
+    }
+    let dpi = u64::from(dpi);
+    ((px as u64 * BASE_DPI + dpi / 2) / dpi).min(u64::from(u32::MAX)) as u32
+}
+
+pub fn fallback_left_offset_px(window_width: i32, dpi: u32, fallback_dip: u32) -> i32 {
+    if window_width <= 0 || dpi == 0 {
+        return 0;
+    }
+    dip_to_px(fallback_dip, dpi).min(window_width as u64 * 45 / 100) as i32
+}
+
 impl HeaderCropConfig {
     pub fn compute_header_rect(self, window_rect: WindowRect, dpi: u32) -> Option<Rect> {
-        if window_rect.minimized || dpi == 0 || !(0.0..1.0).contains(&self.left_ratio) {
+        let left = self.left.offset_px(window_rect.bounds.width()?, dpi)?;
+        self.compute_header_rect_with_left(window_rect, dpi, left)
+    }
+
+    pub fn compute_header_scan_rect(self, window_rect: WindowRect, dpi: u32) -> Option<Rect> {
+        if !matches!(self.left, LeftAnchor::AutoSplitter { .. }) {
+            return None;
+        }
+        self.compute_header_rect_with_left(window_rect, dpi, 0)
+    }
+
+    pub fn compute_header_rect_with_left(
+        self,
+        window_rect: WindowRect,
+        dpi: u32,
+        left_offset_px: i32,
+    ) -> Option<Rect> {
+        if window_rect.minimized || dpi == 0 || left_offset_px < 0 {
             return None;
         }
 
@@ -72,9 +136,10 @@ impl HeaderCropConfig {
             return None;
         }
 
-        let left = (f64::from(width) * self.left_ratio).floor() as i32;
         let right = width - dip_to_px(self.right_inset_dip, dpi).min(width as u64) as i32;
-        if right <= left || ((right - left) as u64) < dip_to_px(MIN_HEADER_WIDTH_DIP, dpi) {
+        if right <= left_offset_px
+            || ((right - left_offset_px) as u64) < dip_to_px(MIN_HEADER_WIDTH_DIP, dpi)
+        {
             return None;
         }
 
@@ -90,7 +155,7 @@ impl HeaderCropConfig {
         }
 
         Some(Rect {
-            left: bounds.left + left,
+            left: bounds.left + left_offset_px,
             top: bounds.top + top,
             right: bounds.left + right,
             bottom: bounds.top + bottom,
@@ -100,7 +165,7 @@ impl HeaderCropConfig {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InputCropConfig {
-    pub left_ratio: f64,
+    pub left: LeftAnchor,
     pub right_inset_dip: u32,
     pub bottom_inset_dip: u32,
     pub height_dip: u32,
@@ -109,10 +174,10 @@ pub struct InputCropConfig {
 impl Default for InputCropConfig {
     fn default() -> Self {
         Self {
-            left_ratio: 0.30,
+            left: LeftAnchor::default(),
             right_inset_dip: 24,
-            bottom_inset_dip: 54,
-            height_dip: 80,
+            bottom_inset_dip: 44,
+            height_dip: 96,
         }
     }
 }
@@ -124,7 +189,18 @@ impl InputCropConfig {
         dpi: u32,
         header_rect: Rect,
     ) -> Option<Rect> {
-        if window_rect.minimized || dpi == 0 || !(0.0..1.0).contains(&self.left_ratio) {
+        let left = self.left.offset_px(window_rect.bounds.width()?, dpi)?;
+        self.compute_input_rect_with_left(window_rect, dpi, header_rect, left)
+    }
+
+    pub fn compute_input_rect_with_left(
+        self,
+        window_rect: WindowRect,
+        dpi: u32,
+        header_rect: Rect,
+        left_offset_px: i32,
+    ) -> Option<Rect> {
+        if window_rect.minimized || dpi == 0 || left_offset_px < 0 {
             return None;
         }
 
@@ -140,9 +216,10 @@ impl InputCropConfig {
         }
         header_rect.height()?;
 
-        let left = (f64::from(width) * self.left_ratio).floor() as i32;
         let right = width - dip_to_px(self.right_inset_dip, dpi).min(width as u64) as i32;
-        if right <= left || ((right - left) as u64) < dip_to_px(MIN_INPUT_WIDTH_DIP, dpi) {
+        if right <= left_offset_px
+            || ((right - left_offset_px) as u64) < dip_to_px(MIN_INPUT_WIDTH_DIP, dpi)
+        {
             return None;
         }
 
@@ -165,7 +242,7 @@ impl InputCropConfig {
         }
 
         Some(Rect {
-            left: bounds.left + left,
+            left: bounds.left + left_offset_px,
             top,
             right: bounds.left + right,
             bottom,
@@ -181,6 +258,142 @@ pub fn bgra_len(width: i32, height: i32) -> Option<usize> {
         .checked_mul(height as usize)?
         .checked_mul(4)
         .filter(|&len| len <= isize::MAX as usize)
+}
+
+pub fn crop_bgra_x(
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    x_start: i32,
+    x_end: i32,
+) -> Option<Vec<u8>> {
+    if bgra_len(width, height) != Some(pixels.len())
+        || x_start < 0
+        || x_start >= x_end
+        || x_end > width
+    {
+        return None;
+    }
+    let mut cropped = Vec::with_capacity(bgra_len(x_end - x_start, height)?);
+    let byte_range = x_start as usize * 4..x_end as usize * 4;
+    for row in pixels.chunks_exact(width as usize * 4) {
+        cropped.extend_from_slice(&row[byte_range.clone()]);
+    }
+    Some(cropped)
+}
+
+pub(crate) fn max_rgb_diff(a: &[u8], b: &[u8]) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+}
+
+struct ColumnStats {
+    bgr: [u8; 3],
+    uniform: bool,
+}
+
+pub fn detect_sidebar_splitter_x(
+    scan_pixels: &[u8],
+    scan_rect: Rect,
+    window_bounds: Rect,
+    dpi: u32,
+) -> Option<i32> {
+    let (width, height) = (scan_rect.width()?, scan_rect.height()?);
+    if height < 16 || dpi == 0 || bgra_len(width, height) != Some(scan_pixels.len()) {
+        return None;
+    }
+
+    let scan_left = i64::from(scan_rect.left) - i64::from(window_bounds.left);
+    let window_width = i64::from(window_bounds.width()?);
+    let start = (dip_to_px(180, dpi) as i64 - scan_left).max(4);
+    let end = (dip_to_px(520, dpi) as i64).min(window_width * 60 / 100) - scan_left;
+    let end = end.min(i64::from(width) - 16);
+    if start > end {
+        return None;
+    }
+    let (start, end) = (start as usize, end as usize);
+    let stride = width as usize * 4;
+    let rows = 4..height as usize - 4;
+    let row_count = rows.len();
+    let pixel = |col, y| {
+        let offset = y * stride + col * 4;
+        &scan_pixels[offset..offset + 3]
+    };
+
+    let mut samples: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::with_capacity(row_count));
+    let first_column = start - 4;
+    let stats: Vec<_> = (first_column..=end + 4)
+        .map(|col| {
+            for channel in &mut samples {
+                channel.clear();
+            }
+            for y in rows.clone() {
+                let bgr = pixel(col, y);
+                for (channel, &value) in samples.iter_mut().zip(bgr) {
+                    channel.push(value);
+                }
+                let luma = (u16::from(bgr[0]) + u16::from(bgr[1]) + u16::from(bgr[2])) / 3;
+                samples[3].push(luma as u8);
+            }
+            let [b, g, r, luma] = samples
+                .each_mut()
+                .map(|channel| *channel.select_nth_unstable(row_count / 2).1);
+            let uniform_rows = samples[3]
+                .iter()
+                .filter(|&&value| value.abs_diff(luma) <= 6)
+                .count();
+            ColumnStats {
+                bgr: [b, g, r],
+                uniform: uniform_rows * 100 >= row_count * 85,
+            }
+        })
+        .collect();
+    let stats_at = |col: usize| &stats[col - first_column];
+
+    let mut best = None;
+    for col in start..=end {
+        let (center, right) = (stats_at(col), stats_at(col + 4));
+        if !center.uniform || !right.uniform {
+            continue;
+        }
+        let mut left_edges = 0;
+        let mut right_edges = 0;
+        let mut line_contrast = 0u64;
+        for y in rows.clone() {
+            let center = pixel(col, y);
+            let left_delta = max_rgb_diff(center, pixel(col - 3, y));
+            let right_delta = max_rgb_diff(center, pixel(col + 3, y));
+            left_edges += usize::from(left_delta >= 5);
+            right_edges += usize::from(right_delta >= 5);
+            line_contrast += u64::from(left_delta) + u64::from(right_delta);
+        }
+        let is_line = right_edges * 100 >= row_count * 80 && left_edges * 100 >= row_count * 70;
+        let left = stats_at(col - 4);
+        let step_strength = max_rgb_diff(&left.bgr, &right.bgr);
+        let is_step = left.uniform && step_strength >= 4;
+        if !is_line && !is_step {
+            continue;
+        }
+
+        let line_strength = if is_line {
+            line_contrast / row_count as u64
+        } else {
+            0
+        };
+        // The wider probes validate a step. The adjacent contrast locates its first new column.
+        let adjacent_contrast = max_rgb_diff(&stats_at(col - 1).bgr, &center.bgr);
+        let boundary_strength = if is_step {
+            step_strength.min(adjacent_contrast)
+        } else {
+            0
+        };
+        let score = (line_strength.max(u64::from(boundary_strength)), col);
+        best = best.max(Some(score));
+    }
+
+    let (_, col) = best?;
+    i32::try_from(scan_left + col as i64).ok()
 }
 
 pub fn hash_bgra(pixels: &[u8]) -> u64 {
@@ -216,7 +429,7 @@ mod tests {
         assert_eq!(
             rect,
             Rect {
-                left: 100,
+                left: 105,
                 top: 100,
                 right: 660,
                 bottom: 164
@@ -232,7 +445,7 @@ mod tests {
         assert_eq!(
             rect,
             Rect {
-                left: 250,
+                left: 257,
                 top: 100,
                 right: 1090,
                 bottom: 196
@@ -300,12 +513,89 @@ mod tests {
                 ..Default::default()
             },
             HeaderCropConfig {
-                left_ratio: f64::NAN,
+                left: LeftAnchor::Ratio(f64::NAN),
                 ..Default::default()
             },
         ] {
             assert!(config.compute_header_rect(window, 96).is_none());
         }
+    }
+
+    #[test]
+    fn scan_stays_in_the_top_band_and_is_only_available_for_auto_anchors() {
+        let window = window(1500, 900);
+        let config = HeaderCropConfig {
+            top_inset_dip: 12,
+            height_dip: u32::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            config.compute_header_scan_rect(window, 144),
+            Some(Rect {
+                left: window.bounds.left,
+                top: window.bounds.top + 18,
+                right: window.bounds.right - 210,
+                bottom: window.bounds.top + 144,
+            })
+        );
+        for left in [LeftAnchor::Ratio(0.30), LeftAnchor::FixedDip(310)] {
+            let config = HeaderCropConfig { left, ..config };
+            assert!(config.compute_header_scan_rect(window, 144).is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_anchors_and_offsets_use_the_same_width_constraints() {
+        let window = window(1200, 900);
+        let dpi = 144;
+        let header = HeaderCropConfig::default();
+        let input = InputCropConfig::default();
+        for (left, offset) in [
+            (LeftAnchor::Ratio(0.3), 360),
+            (LeftAnchor::FixedDip(310), 465),
+        ] {
+            let header_config = HeaderCropConfig { left, ..header };
+            let input_config = InputCropConfig { left, ..input };
+            let rect = header_config.compute_header_rect(window, dpi).unwrap();
+            assert_eq!(rect.left, window.bounds.left + offset);
+            assert_eq!(
+                input_config
+                    .compute_input_rect(window, dpi, rect)
+                    .unwrap()
+                    .left,
+                rect.left
+            );
+        }
+        let rect = header
+            .compute_header_rect_with_left(window, dpi, 477)
+            .unwrap();
+        assert_eq!(
+            input
+                .compute_input_rect_with_left(window, dpi, rect, 477)
+                .unwrap()
+                .left,
+            rect.left
+        );
+        assert!(
+            header
+                .compute_header_rect_with_left(window, dpi, -1)
+                .is_none()
+        );
+        assert!(
+            input
+                .compute_input_rect_with_left(window, dpi, rect, -1)
+                .is_none()
+        );
+        assert!(
+            header
+                .compute_header_rect_with_left(window, dpi, 919)
+                .is_none()
+        );
+        assert!(
+            input
+                .compute_input_rect_with_left(window, dpi, rect, 1093)
+                .is_none()
+        );
     }
 
     #[test]
@@ -317,10 +607,14 @@ mod tests {
                 .compute_header_rect(window, dpi)
                 .unwrap();
             let input = config.compute_input_rect(window, dpi, header).unwrap();
-            assert_eq!(input.left, window.bounds.left + 600);
+            assert_eq!(input.left, window.bounds.left + (305 * dpi / 96) as i32);
             assert_eq!(window.bounds.right - input.right, (24 * dpi / 96) as i32);
-            assert_eq!(window.bounds.bottom - input.bottom, (54 * dpi / 96) as i32);
-            assert_eq!(input.height().unwrap(), (80 * dpi / 96) as i32);
+            assert_eq!(window.bounds.bottom - input.bottom, (44 * dpi / 96) as i32);
+            assert_eq!(
+                window.bounds.bottom - input.top,
+                ((44 * dpi / 96) + (96 * dpi / 96)) as i32
+            );
+            assert_eq!(input.height().unwrap(), (96 * dpi / 96) as i32);
             assert!(input.top - header.bottom >= (80 * dpi / 96) as i32);
         }
     }
@@ -337,7 +631,7 @@ mod tests {
             ..Default::default()
         };
         let input = config.compute_input_rect(window, dpi, header).unwrap();
-        assert_eq!(input.height(), Some(215));
+        assert_eq!(input.height(), Some(225));
         config.bottom_inset_dip = 46;
         let input = config.compute_input_rect(window, dpi, header).unwrap();
         assert_eq!(input.height(), Some(225));
@@ -352,14 +646,14 @@ mod tests {
     #[test]
     fn input_requires_an_eighty_dip_gap_and_a_usable_window() {
         let config = InputCropConfig::default();
-        // 64 DIP header + 80 DIP gap + 80 DIP input + 54 DIP bottom inset.
+        // 64 DIP header + 80 DIP gap + 96 DIP input + 44 DIP bottom inset.
         for (width, height, dpi, minimized, valid) in [
-            (480, 278, 96, false, true),
-            (480, 277, 96, false, false),
-            (479, 278, 96, false, false),
-            (480, 278, 96, true, false),
-            (720, 417, 144, false, true),
-            (720, 416, 144, false, false),
+            (480, 284, 96, false, true),
+            (480, 283, 96, false, false),
+            (479, 284, 96, false, false),
+            (480, 284, 96, true, false),
+            (720, 426, 144, false, true),
+            (720, 425, 144, false, false),
         ] {
             let mut window = window(width, height);
             let header = Rect {
@@ -373,6 +667,174 @@ mod tests {
                 assert_eq!(input.top - header.bottom, (80 * dpi / 96) as i32);
             }
         }
+    }
+
+    #[test]
+    fn fallback_scales_fixed_dip_and_caps_it_at_narrow_widths() {
+        assert_eq!(fallback_left_offset_px(1200, 144, 305), 457);
+        assert_eq!(fallback_left_offset_px(1800, 144, 305), 457);
+        assert_eq!(fallback_left_offset_px(721, 144, 305), 324);
+        assert_eq!(fallback_left_offset_px(1200, 144, u32::MAX), 540);
+        assert_eq!(fallback_left_offset_px(0, 144, 305), 0);
+        assert_eq!(fallback_left_offset_px(-1, 144, 305), 0);
+        assert_eq!(fallback_left_offset_px(1200, 0, 305), 0);
+        assert_eq!(px_to_dip_rounded(457, 144), 305);
+        assert_eq!(px_to_dip_rounded(477, 144), 318);
+        assert_eq!(px_to_dip_rounded(-1, 144), 0);
+        assert_eq!(px_to_dip_rounded(457, 0), 0);
+    }
+
+    #[test]
+    fn slices_only_requested_bgra_columns_in_each_row() {
+        let pixels: Vec<u8> = (0..32).collect();
+        assert_eq!(
+            crop_bgra_x(&pixels, 4, 2, 1, 3),
+            Some([&pixels[4..12], &pixels[20..28]].concat())
+        );
+        assert_eq!(crop_bgra_x(&pixels, 4, 2, 0, 4), Some(pixels.clone()));
+        for (width, height, start, end) in [
+            (4, 2, -1, 3),
+            (4, 2, 1, 5),
+            (4, 2, 2, 2),
+            (4, 2, 3, 2),
+            (4, 1, 1, 3),
+            (0, 2, 1, 3),
+        ] {
+            assert!(crop_bgra_x(&pixels, width, height, start, end).is_none());
+        }
+    }
+
+    fn synthetic_scan(
+        window: WindowRect,
+        dpi: u32,
+        [sidebar, chat, search, icon_rail]: [[u8; 3]; 4],
+        line: Option<[u8; 3]>,
+    ) -> (Rect, Vec<u8>) {
+        let rect = HeaderCropConfig::default()
+            .compute_header_scan_rect(window, dpi)
+            .unwrap();
+        let height = rect.height().unwrap();
+        let width = rect.width().unwrap();
+        let splitter = dip_to_px_i32(310, dpi);
+        let search_columns = dip_to_px_i32(190, dpi)..dip_to_px_i32(280, dpi);
+        let search_rows = height / 4..height * 7 / 10;
+        let mut pixels = Vec::with_capacity(bgra_len(width, height).unwrap());
+        for y in 0..height {
+            for x in 0..width {
+                let [b, g, r] = if x < dip_to_px_i32(60, dpi) {
+                    icon_rail
+                } else if x == splitter {
+                    line.unwrap_or(chat)
+                } else if x >= splitter {
+                    chat
+                } else if search_rows.contains(&y) && search_columns.contains(&x) {
+                    search
+                } else {
+                    sidebar
+                };
+                pixels.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        (rect, pixels)
+    }
+
+    #[test]
+    fn detects_full_height_splitter_in_narrow_and_wide_light_and_dark_windows() {
+        let dpi = 144;
+        let splitter = dip_to_px_i32(310, dpi);
+        for width_dip in [800, 1200] {
+            let window = window(dip_to_px_i32(width_dip, dpi), 900);
+            for (sidebar, chat, search, rail, line) in [
+                (245, 255, 165, 110, 200),
+                (34, 34, 100, 125, 22),
+                (34, 58, 100, 125, 46),
+            ] {
+                let (rect, pixels) = synthetic_scan(
+                    window,
+                    dpi,
+                    [[sidebar; 3], [chat; 3], [search; 3], [rail; 3]],
+                    Some([line; 3]),
+                );
+                assert_eq!(
+                    detect_sidebar_splitter_x(&pixels, rect, window.bounds, dpi),
+                    Some(splitter)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detects_the_exact_color_step_with_a_clipped_scan_origin() {
+        let dpi = 144;
+        let window = window(1200, 900);
+        let (rect, pixels) = synthetic_scan(
+            window,
+            dpi,
+            [[36, 32, 32], [32, 36, 32], [100; 3], [125; 3]],
+            None,
+        );
+        let skip = dip_to_px_i32(160, dpi);
+        let width = rect.width().unwrap();
+        let pixels = crop_bgra_x(&pixels, width, rect.height().unwrap(), skip, width).unwrap();
+        let clipped = Rect {
+            left: rect.left + skip,
+            ..rect
+        };
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels, clipped, window.bounds, dpi),
+            Some(465)
+        );
+    }
+
+    #[test]
+    fn prefers_the_rightmost_equally_strong_full_height_line() {
+        let window = window(1200, 800);
+        let (rect, mut pixels) = synthetic_scan(
+            window,
+            96,
+            [[245; 3], [245; 3], [160; 3], [110; 3]],
+            Some([220; 3]),
+        );
+        for row in pixels.chunks_exact_mut(rect.width().unwrap() as usize * 4) {
+            row[185 * 4..185 * 4 + 3].fill(220);
+        }
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels, rect, window.bounds, 96),
+            Some(310)
+        );
+    }
+
+    #[test]
+    fn ignores_a_search_box_without_a_splitter_and_rejects_invalid_scans() {
+        let window = window(1200, 900);
+        let (rect, pixels) = synthetic_scan(window, 144, [[34; 3]; 4], None);
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels, rect, window.bounds, 144),
+            None
+        );
+        let (rect, pixels) =
+            synthetic_scan(window, 144, [[34; 3], [34; 3], [100; 3], [125; 3]], None);
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels, rect, window.bounds, 144),
+            None
+        );
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels, rect, window.bounds, 0),
+            None
+        );
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels[..16], rect, window.bounds, 144),
+            None
+        );
+        let short = Rect {
+            bottom: rect.top + 15,
+            ..rect
+        };
+        let len = bgra_len(short.width().unwrap(), 15).unwrap();
+        assert_eq!(
+            detect_sidebar_splitter_x(&pixels[..len], short, window.bounds, 144),
+            None
+        );
     }
 
     #[test]
