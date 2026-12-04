@@ -2,7 +2,7 @@ use crate::crop::bgra_len;
 
 const INK_CHANNEL_DELTA: u8 = 24;
 const MIN_INK_PIXELS_AT_96_DPI: u64 = 12;
-const MIN_INK_SPAN_DIP: u64 = 14;
+const MIN_INK_SPAN_DIP: u64 = 8;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct InkMetrics {
@@ -298,13 +298,15 @@ mod tests {
             paint(&mut blank, 5, 5, [ink; 3]);
             paint(&mut blank, 50, 5, [ink; 3]);
             assert!(!has_text(&blank, 96));
-            let mut caret = frame(background);
-            for x in [5, 6] {
-                for y in 4..30 {
-                    paint(&mut caret, x, y, [ink; 3]);
+            for dpi in [96, 144, 192] {
+                let mut caret = frame(background);
+                let max_caret_width = 4 * dpi as i32 / 96;
+                for x in 5..5 + max_caret_width {
+                    for y in 4..30 {
+                        paint(&mut caret, x, y, [ink; 3]);
+                    }
+                    assert!(!has_text(&caret, dpi));
                 }
-                assert!(!has_text(&caret, 96));
-                assert!(!has_text(&caret, 144));
             }
         }
     }
@@ -318,21 +320,28 @@ mod tests {
 
     #[test]
     fn caret_rejection_span_scales_with_dpi() {
-        let mut narrow = frame(245);
-        for x in [5, 21] {
-            for y in 6..21 {
-                paint(&mut narrow, x, y, [20; 3]);
+        for (span_x, at_96_dpi, at_144_dpi) in [
+            (7, false, false),
+            (8, true, false),
+            (11, true, false),
+            (12, true, true),
+        ] {
+            let mut narrow = frame(245);
+            for x in [5, 5 + span_x] {
+                for y in 6..21 {
+                    paint(&mut narrow, x, y, [20; 3]);
+                }
             }
+            assert_eq!(has_text(&narrow, 96), at_96_dpi);
+            assert_eq!(has_text(&narrow, 144), at_144_dpi);
         }
-        assert!(has_text(&narrow, 96));
-        assert!(!has_text(&narrow, 144));
     }
 
     #[test]
     fn metrics_count_inner_rgb_changes_and_report_pixel_span() {
         let baseline = frame(245);
         let mut current = frame(245);
-        for x in [5, 19] {
+        for x in [5, 13] {
             for y in 6..12 {
                 paint(&mut current, x, y, [245, 245, 221]);
             }
@@ -344,7 +353,7 @@ mod tests {
         current.pixels[((7 * WIDTH + 60) * 4 + 3) as usize] = 0;
         let expected = InkMetrics {
             ink_pixels: 12,
-            span_x: 14,
+            span_x: 8,
             has_change: true,
         };
         assert_eq!(
@@ -436,7 +445,11 @@ mod tests {
         assert!(watcher.draft_frame.is_none());
 
         let mut typed = empty();
-        paint_text(&mut typed, [20; 3]);
+        for x in [5, 13] {
+            for y in 6..21 {
+                paint(&mut typed, x, y, [20; 3]);
+            }
+        }
         assert!(has_text(&typed, 96));
         let expected = typed.pixels.clone();
         assert!(watcher.observe(1, None, typed, 96).is_none());

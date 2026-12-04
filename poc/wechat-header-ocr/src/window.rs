@@ -38,12 +38,16 @@ impl Window {
         (dpi != 0).then_some((WindowRect { bounds, minimized }, dpi))
     }
 
+    pub fn is_foreground(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
     pub fn foreground_geometry(&self) -> Option<(WindowRect, u32)> {
-        if unsafe { GetForegroundWindow() } != self.hwnd {
+        if !self.is_foreground() {
             return None;
         }
         let geometry = self.geometry()?;
-        (!geometry.0.minimized && unsafe { GetForegroundWindow() } == self.hwnd).then_some(geometry)
+        (!geometry.0.minimized && self.is_foreground()).then_some(geometry)
     }
 }
 

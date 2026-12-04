@@ -23,7 +23,7 @@ use windows::core::Error;
 
 use crate::crop::{HeaderCropConfig, InputCropConfig, Rect, WindowRect, hash_bgra};
 use crate::input_watcher::{VisualSendClear, measure_input_ink};
-use crate::ocr::{Band, Ocr, WeChatCaptureMode, normalize_peer_name};
+use crate::ocr::{Band, Ocr, WeChatCaptureMode, mean_luma, normalize_peer_name};
 use crate::window::{DEFAULT_PROCESS, Window, find_window, foreground_wechat};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -31,8 +31,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "typeriary-poc-wechat-ocr
   --probe-msaa [--process weixin.exe]
   --once [--process weixin.exe] [--left-ratio 0.30] [--height-dip 64] [--right-inset-dip 140]
+         [--delay-ms 0]
   --inspect-input [--process weixin.exe] [--left-ratio 0.30] [--height-dip 64]
                   [--right-inset-dip 140] [--input-height-dip 80] [--input-bottom-inset-dip 54]
+                  [--delay-ms 0]
   --watch-header [--process weixin.exe] [--interval-ms 400] [--out FILE]
   --watch-wechat [--process weixin.exe] [--interval-ms 250] [--left-ratio 0.30]
                  [--height-dip 64] [--right-inset-dip 140] [--input-height-dip 80]
@@ -53,6 +55,7 @@ struct Args {
     process: String,
     config: HeaderCropConfig,
     input_config: InputCropConfig,
+    delay_ms: u64,
     interval: Duration,
     out: Option<PathBuf>,
     quiet: bool,
@@ -70,12 +73,14 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
     let watch_wechat = mode == Mode::WatchWeChat;
     let input_options = matches!(mode, Mode::InspectInput | Mode::WatchWeChat);
     let crop_options = mode == Mode::Once || input_options;
+    let delay_options = matches!(mode, Mode::Once | Mode::InspectInput);
     let watch_options = matches!(mode, Mode::WatchHeader | Mode::WatchWeChat);
     let mut args = Args {
         mode,
         process: DEFAULT_PROCESS.to_owned(),
         config: HeaderCropConfig::default(),
         input_config: InputCropConfig::default(),
+        delay_ms: 0,
         interval: Duration::from_millis(if watch_wechat { 250 } else { 400 }),
         out: None,
         quiet: false,
@@ -139,6 +144,7 @@ fn parse_args(mode: &str, mut values: impl Iterator<Item = OsString>) -> Result<
             "--input-bottom-inset-dip" if input_options => {
                 args.input_config.bottom_inset_dip = as_text()?.parse()?
             }
+            "--delay-ms" if delay_options => args.delay_ms = as_text()?.parse()?,
             "--interval-ms" if watch_options => {
                 let ms = as_text()?.parse()?;
                 if ms == 0 {
@@ -231,8 +237,11 @@ fn once(process: &str, config: HeaderCropConfig) -> Result<()> {
 struct InputInspection {
     window_rect: Rect,
     dpi: u32,
+    is_foreground: bool,
     header_rect: Rect,
     input_rect: Rect,
+    header_mean_luma: u8,
+    input_mean_luma: u8,
     header_ocr: String,
     input_ink_pixels: usize,
     input_ink_span_x: usize,
@@ -252,14 +261,18 @@ fn inspect_input(args: Args) -> Result<()> {
             WeChatCaptureMode::Inspect,
         )?
         .ok_or("Header or input crop unavailable")?;
+    let is_foreground = window.is_foreground();
     let (position, dpi) = frame.geometry;
     let input = frame.input;
     let ink = measure_input_ink(&input.pixels, input.width, input.height, dpi);
     let record = InputInspection {
         window_rect: position.bounds,
         dpi,
+        is_foreground,
         header_rect: frame.header.rect,
         input_rect: frame.input_rect,
+        header_mean_luma: mean_luma(&frame.header.pixels),
+        input_mean_luma: mean_luma(&input.pixels),
         header_ocr: recognize_header(&ocr, &frame.header)?,
         input_ink_pixels: ink.ink_pixels,
         input_ink_span_x: ink.span_x,
@@ -521,10 +534,12 @@ fn watch_wechat(args: Args) -> Result<()> {
             }
             Ok(None) => {
                 tracker.reset();
+                last_context = None;
                 last_error = None;
             }
             Err(error) => {
                 tracker.reset();
+                last_context = None;
                 let error = error.to_string();
                 if last_error.as_deref() != Some(error.as_str()) {
                     eprintln!("WeChat watch: {error}");
@@ -561,12 +576,15 @@ fn run() -> Result<()> {
     }
 
     let args = parse_args(&mode, values)?;
-    // GetWindowRect and the window DC must use physical coordinates on every monitor.
+    // GetWindowRect and the desktop DC must use physical coordinates on every monitor.
     if unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         .0
         .is_null()
     {
         return Err(Error::from_win32().into());
+    }
+    if matches!(args.mode, Mode::Once | Mode::InspectInput) {
+        thread::sleep(Duration::from_millis(args.delay_ms));
     }
     match args.mode {
         Mode::Probe => probe::run(&args.process),
@@ -669,6 +687,37 @@ mod tests {
             assert!(
                 parse_args("--inspect-input", invalid.map(OsString::from).into_iter()).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn one_shot_modes_accept_unsigned_capture_delays() {
+        for mode in ["--once", "--inspect-input"] {
+            let defaults = parse_args(mode, std::iter::empty()).unwrap();
+            assert_eq!(defaults.delay_ms, 0);
+            for delay_ms in [0, 1250, u64::MAX] {
+                let values = [
+                    OsString::from("--delay-ms"),
+                    OsString::from(delay_ms.to_string()),
+                ];
+                let args = parse_args(mode, values.into_iter()).unwrap();
+                assert_eq!(args.delay_ms, delay_ms);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_delays_reject_invalid_values_and_other_modes() {
+        for mode in ["--once", "--inspect-input"] {
+            for value in ["-1", "1.5", "soon", "18446744073709551616"] {
+                let values = ["--delay-ms", value].map(OsString::from);
+                assert!(parse_args(mode, values.into_iter()).is_err());
+            }
+            assert!(parse_args(mode, std::iter::once(OsString::from("--delay-ms"))).is_err());
+        }
+        for mode in ["--watch-wechat", "--watch-header", "--probe-msaa"] {
+            let values = ["--delay-ms", "1000"].map(OsString::from);
+            assert!(parse_args(mode, values.into_iter()).is_err());
         }
     }
 

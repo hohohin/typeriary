@@ -4,13 +4,15 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetWindowDC, HBITMAP, HDC, HGDIOBJ,
-    NOMIRRORBITMAP, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, NOMIRRORBITMAP,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 use windows::core::{Error, HSTRING};
 
 use crate::Result;
@@ -54,7 +56,7 @@ impl Ocr {
         let Some(rect) = config.compute_header_rect(position, dpi) else {
             return Ok(None);
         };
-        let Some(header) = self.capture_band(window, position.bounds, rect)? else {
+        let Some(header) = self.capture_band(rect)? else {
             return Ok(None);
         };
         // A window can move, resize, change DPI or disappear while the GDI call is in flight.
@@ -94,7 +96,7 @@ impl Ocr {
             if window_geometry() != Some(geometry) {
                 return Ok(None);
             }
-            self.capture_band(window, position.bounds, rect)
+            self.capture_band(rect)
         };
         let Some(header) = capture(header_rect)? else {
             return Ok(None);
@@ -107,7 +109,7 @@ impl Ocr {
             let Some(confirmation) = capture(header_rect)? else {
                 return Ok(None);
             };
-            if confirmation.pixels != header.pixels {
+            if confirmation.rect != header.rect || confirmation.pixels != header.pixels {
                 return Ok(None);
             }
         }
@@ -115,6 +117,7 @@ impl Ocr {
             return Ok(None);
         }
 
+        let input_rect = input.rect;
         Ok(Some(WeChatFrame {
             geometry,
             header,
@@ -127,14 +130,21 @@ impl Ocr {
         }))
     }
 
-    fn capture_band(&self, window: &Window, bounds: Rect, rect: Rect) -> Result<Option<Band>> {
-        let width = rect.width().ok_or("Invalid crop width")?;
-        let height = rect.height().ok_or("Invalid crop height")?;
+    fn capture_band(&self, rect: Rect) -> Result<Option<Band>> {
+        let Some(clipped) = clip_rect_to_bounds(rect, virtual_screen_rect()) else {
+            return Ok(None);
+        };
+        let width = clipped.width().ok_or("Invalid crop width")?;
+        let height = clipped.height().ok_or("Invalid crop height")?;
         if width as u32 > self.max_dimension || height as u32 > self.max_dimension {
             return Err("Crop exceeds the Windows OCR image dimension limit".into());
         }
-        let origin = (rect.left - bounds.left, rect.top - bounds.top);
-        Ok(capture_pixels(window.hwnd, origin, width, height)?.map(|pixels| Band { rect, pixels }))
+        let screen = ScreenDc::new()?;
+        let pixels = copy_band(screen.dc, (clipped.left, clipped.top), width, height)?;
+        Ok(Some(Band {
+            rect: clipped,
+            pixels,
+        }))
     }
 
     pub fn recognize(&self, pixels: &[u8], width: i32, height: i32) -> Result<String> {
@@ -200,6 +210,42 @@ pub struct WeChatFrame {
     pub input: DraftFrame,
 }
 
+fn virtual_screen_rect() -> Rect {
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        Rect {
+            left,
+            top,
+            right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+fn clip_rect_to_bounds(rect: Rect, bounds: Rect) -> Option<Rect> {
+    let clipped = Rect {
+        left: rect.left.max(bounds.left),
+        top: rect.top.max(bounds.top),
+        right: rect.right.min(bounds.right),
+        bottom: rect.bottom.min(bounds.bottom),
+    };
+    clipped.width()?;
+    clipped.height()?;
+    Some(clipped)
+}
+
+pub fn mean_luma(pixels: &[u8]) -> u8 {
+    if pixels.is_empty() || !pixels.len().is_multiple_of(4) {
+        return 0;
+    }
+    let rgb_sum: u64 = pixels
+        .chunks_exact(4)
+        .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
+        .sum();
+    (rgb_sum / (3 * (pixels.len() / 4) as u64)) as u8
+}
+
 pub fn upscale_bgra_2x(pixels: &[u8], width: i32, height: i32) -> (Vec<u8>, i32, i32) {
     let Some((out_width, out_height)) = width.checked_mul(2).zip(height.checked_mul(2)) else {
         return (Vec::new(), 0, 0);
@@ -237,27 +283,23 @@ pub fn upscale_bgra_2x(pixels: &[u8], width: i32, height: i32) -> (Vec<u8>, i32,
     (output, out_width, out_height)
 }
 
-struct WindowDc {
-    hwnd: HWND,
+struct ScreenDc {
     dc: HDC,
 }
 
-impl WindowDc {
-    fn new(hwnd: HWND) -> Result<Self> {
-        if hwnd.0.is_null() {
-            return Err("A target window is required for capture".into());
-        }
-        let dc = unsafe { GetWindowDC(Some(hwnd)) };
+impl ScreenDc {
+    fn new() -> Result<Self> {
+        let dc = unsafe { GetDC(None) };
         if dc.is_invalid() {
             return Err(Error::from_win32().into());
         }
-        Ok(Self { hwnd, dc })
+        Ok(Self { dc })
     }
 }
 
-impl Drop for WindowDc {
+impl Drop for ScreenDc {
     fn drop(&mut self) {
-        unsafe { ReleaseDC(Some(self.hwnd), self.dc) };
+        unsafe { ReleaseDC(None, self.dc) };
     }
 }
 
@@ -311,21 +353,17 @@ impl BandDib {
     }
 
     fn clear(&mut self) {
-        unsafe { self.bits.write_bytes(0xa5, self.len) };
+        unsafe { self.bits.write_bytes(0, self.len) };
     }
 
-    fn copy_pixels(&self) -> Option<Vec<u8>> {
+    fn copy_pixels(&self) -> Vec<u8> {
         // The caller has flushed GDI before inspecting the selected bitmap.
-        let pixels = unsafe { slice::from_raw_parts(self.bits, self.len) };
-        if pixels.chunks_exact(4).any(|pixel| pixel == [0xa5; 4]) {
-            return None;
-        }
-        let mut pixels = pixels.to_vec();
+        let mut pixels = unsafe { slice::from_raw_parts(self.bits, self.len) }.to_vec();
         // BI_RGB's fourth channel is reserved. Make it opaque and stable for OCR and hashing.
         for alpha in pixels.iter_mut().skip(3).step_by(4) {
             *alpha = 255;
         }
-        Some(pixels)
+        pixels
     }
 }
 
@@ -345,18 +383,8 @@ impl Drop for BandDib {
     }
 }
 
-fn capture_pixels(
-    hwnd: HWND,
-    origin: (i32, i32),
-    width: i32,
-    height: i32,
-) -> Result<Option<Vec<u8>>> {
-    let source = WindowDc::new(hwnd)?;
-    copy_band(source.dc, origin, width, height)
-}
-
-fn copy_band(source: HDC, (x, y): (i32, i32), width: i32, height: i32) -> Result<Option<Vec<u8>>> {
-    // PrintWindow can ignore the destination viewport. Blit only the requested source rectangle.
+fn copy_band(source: HDC, (x, y): (i32, i32), width: i32, height: i32) -> Result<Vec<u8>> {
+    // The source and the in-memory destination are limited to the same clipped band.
     let mut dib = BandDib::new(Some(source), width, height)?;
     dib.clear();
     unsafe {
@@ -433,12 +461,125 @@ mod tests {
                 .ok()
                 .unwrap();
             GdiFlush().ok().unwrap();
+            // RGB A5 is valid image content, regardless of the reserved byte.
+            source
+                .bits
+                .add(((y * 120 + x) * 4) as usize)
+                .write_bytes(0xa5, 4);
         }
-        let pixels = copy_band(source.dc, (x, y), width, height)
-            .unwrap()
-            .unwrap();
+        let pixels = copy_band(source.dc, (x, y), width, height).unwrap();
         assert_eq!(pixels.len(), (width * height * 4) as usize);
-        assert!(pixels.iter().all(|&byte| byte == 255));
+        assert_eq!(&pixels[..4], &[0xa5, 0xa5, 0xa5, 255]);
+        assert!(pixels[4..].iter().all(|&byte| byte == 255));
+    }
+
+    #[test]
+    fn clips_a_maximized_header_to_the_desktop() {
+        let desktop = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let header = Rect {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 56,
+        };
+        let clipped = clip_rect_to_bounds(header, desktop).unwrap();
+        assert_eq!(
+            clipped,
+            Rect {
+                bottom: 56,
+                ..desktop
+            }
+        );
+        assert_eq!((clipped.width(), clipped.height()), (Some(1920), Some(56)));
+    }
+
+    #[test]
+    fn clips_against_a_negative_desktop_origin() {
+        let desktop = Rect {
+            left: -1920,
+            top: -1080,
+            right: 1920,
+            bottom: 1080,
+        };
+        let band = Rect {
+            left: -1600,
+            top: -200,
+            right: -1000,
+            bottom: -120,
+        };
+        assert_eq!(clip_rect_to_bounds(band, desktop), Some(band));
+        assert_eq!(
+            clip_rect_to_bounds(
+                Rect {
+                    bottom: 1100,
+                    top: 1040,
+                    ..band
+                },
+                desktop
+            ),
+            Some(Rect {
+                top: 1040,
+                bottom: 1080,
+                ..band
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_fully_offscreen_or_edge_touching_crops() {
+        let desktop = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let offscreen = Rect {
+            left: -700,
+            top: 100,
+            right: -100,
+            bottom: 164,
+        };
+        assert_eq!(clip_rect_to_bounds(offscreen, desktop), None);
+        assert_eq!(
+            clip_rect_to_bounds(
+                Rect {
+                    right: 0,
+                    ..offscreen
+                },
+                desktop
+            ),
+            None
+        );
+        assert_eq!(
+            clip_rect_to_bounds(
+                Rect {
+                    top: 1080,
+                    bottom: 1144,
+                    ..desktop
+                },
+                desktop
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mean_luma_averages_rgb_and_ignores_alpha() {
+        assert_eq!(mean_luma(&[0, 0, 0, 255]), 0);
+        assert_eq!(mean_luma(&[255, 255, 255, 0]), 255);
+        assert_eq!(mean_luma(&[0, 30, 60, 255, 90, 120, 150, 0]), 75);
+    }
+
+    #[test]
+    fn mean_luma_rejects_empty_and_incomplete_bgra() {
+        assert_eq!(mean_luma(&[]), 0);
+        assert_eq!(mean_luma(&[255; 3]), 0);
+        assert_eq!(mean_luma(&[255; 5]), 0);
     }
 
     #[test]
