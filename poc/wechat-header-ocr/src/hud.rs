@@ -17,9 +17,6 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromRect, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
 };
@@ -45,6 +42,7 @@ use crate::crop::{
     WindowRect, bgra_len, dip_to_px_i32, max_dip_within_px, px_to_dip_rounded,
 };
 use crate::ocr::{BandDib, virtual_screen_rect};
+use crate::window::PerMonitorDpi;
 
 pub type HudShared = Arc<Mutex<HudState>>;
 
@@ -819,12 +817,6 @@ struct HudUi {
 
 impl HudUi {
     fn new(shared: HudShared, stop: mpsc::Receiver<()>) -> Result<Self> {
-        if unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
-            .0
-            .is_null()
-        {
-            return Err(Error::from_win32().into());
-        }
         let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
         let overlay = NativeWindow::new(
             w!("TyperiaryWeChatHudOverlay"),
@@ -1193,6 +1185,7 @@ pub fn spawn_hud(shared: HudShared) -> Result<Hud> {
     let worker = thread::Builder::new()
         .name("wechat-hud".into())
         .spawn(move || {
+            let _dpi = PerMonitorDpi::enter().map_err(|error| error.to_string())?;
             let ui = HudUi::new(thread_state, stopping).map_err(|error| error.to_string())?;
             UI.with(|cell| cell.replace(Some(ui)));
             let result = if ready.send(()).is_ok() {

@@ -7,18 +7,49 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetThreadDpiAwarenessContext,
+    SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WS_EX_TOOLWINDOW,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Error, PWSTR};
 
 use crate::crop::{Rect, WindowRect};
 
 const WECHAT_CLASS: &str = "Qt51514QWindowIcon";
 pub const DEFAULT_PROCESS: &str = "weixin.exe";
+
+/// Uses physical desktop coordinates on the current thread until dropped.
+#[must_use]
+pub struct PerMonitorDpi(Option<DPI_AWARENESS_CONTEXT>);
+
+impl PerMonitorDpi {
+    pub fn enter() -> windows::core::Result<Self> {
+        let target = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+        if unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), target) }.as_bool()
+        {
+            return Ok(Self(None));
+        }
+        let previous = unsafe { SetThreadDpiAwarenessContext(target) };
+        if previous.0.is_null() {
+            return Err(Error::from_win32());
+        }
+        Ok(Self(Some(previous)))
+    }
+}
+
+impl Drop for PerMonitorDpi {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0 {
+            unsafe { SetThreadDpiAwarenessContext(previous) };
+        }
+    }
+}
 
 pub struct Window {
     pub hwnd: HWND,
@@ -94,6 +125,16 @@ fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..len.max(0) as usize])
 }
 
+fn window_title(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+}
+
+pub fn is_main_wechat_title(title: &str) -> bool {
+    matches!(title, "微信" | "WeChat")
+}
+
 fn process_name(pid: u32) -> Option<String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut path = vec![0u16; 32_768];
@@ -122,7 +163,7 @@ pub fn foreground_wechat(process: &str) -> Option<Window> {
         return None;
     }
     let class_name = class_name(hwnd);
-    if class_name != WECHAT_CLASS || !eligible(hwnd) {
+    if class_name != WECHAT_CLASS || !eligible(hwnd) || !is_main_wechat_title(&window_title(hwnd)) {
         return None;
     }
     let pid = window_pid(hwnd);
@@ -168,6 +209,9 @@ pub fn find_window(
             if require_wechat_class && !is_wechat {
                 return None;
             }
+            if is_wechat && !is_main_wechat_title(&window_title(hwnd)) {
+                return None;
+            }
             let pid = window_pid(hwnd);
             let process_name = names
                 .entry(pid)
@@ -191,4 +235,41 @@ pub fn find_window(
         })
         .max_by_key(|(rank, _)| *rank);
     Ok(best.map(|(_, window)| window))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_wechat_title_matches_only_exact_localized_titles() {
+        for title in ["微信", "WeChat"] {
+            assert!(is_main_wechat_title(title));
+        }
+        for title in [
+            "图片和视频",
+            "微信发送给",
+            "Weixin",
+            "",
+            "微信 ",
+            "wechat",
+            "WeChat Preview",
+        ] {
+            assert!(!is_main_wechat_title(title), "accepted {title:?}");
+        }
+    }
+
+    #[test]
+    fn per_monitor_dpi_accepts_an_existing_context_and_restores_it() {
+        let original = unsafe { GetThreadDpiAwarenessContext() };
+        {
+            let _outer = PerMonitorDpi::enter().unwrap();
+            let _inner = PerMonitorDpi::enter().unwrap();
+            let active = unsafe { GetThreadDpiAwarenessContext() };
+            let target = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+            assert!(unsafe { AreDpiAwarenessContextsEqual(active, target) }.as_bool());
+        }
+        let restored = unsafe { GetThreadDpiAwarenessContext() };
+        assert!(unsafe { AreDpiAwarenessContextsEqual(original, restored) }.as_bool());
+    }
 }

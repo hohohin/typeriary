@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use typeriary_poc_wechat_ocr::Result;
+use typeriary_poc_wechat_ocr::window::{Window, eligible, find_window, window_pid};
 use windows::Win32::Foundation::{
     ERROR_SUCCESS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, SetLastError, WAIT_OBJECT_0,
     WAIT_TIMEOUT, WPARAM,
@@ -30,8 +32,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BSTR, Error, Interface};
 
-use crate::Result;
-use crate::window::{Window, eligible, find_window, window_pid};
 use crate::write_json_line;
 
 pub const WORKER_FLAG: &str = "--internal-probe-worker";

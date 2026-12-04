@@ -222,6 +222,12 @@ impl Ocr {
             .to_string_lossy())
     }
 
+    pub fn recognize_header(&self, header: &Band) -> Result<String> {
+        let width = header.rect.width().ok_or("Invalid OCR width")?;
+        let height = header.rect.height().ok_or("Invalid OCR height")?;
+        self.recognize(&header.pixels, width, height)
+    }
+
     pub fn recognize_input(&self, draft: DraftFrame) -> Result<Option<String>> {
         let result = self.recognize_bitmap(&draft.pixels, draft.width, draft.height)?;
         drop(draft);
