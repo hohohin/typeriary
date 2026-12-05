@@ -1,4 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+};
 
 use anyhow::Result;
 
@@ -10,11 +17,102 @@ pub struct DaemonOptions {
     pub disable_wechat: bool,
 }
 
+pub struct DaemonController {
+    #[cfg(windows)]
+    data_dir: PathBuf,
+    hud_enabled: Arc<AtomicBool>,
+    stop: Option<Arc<AtomicBool>>,
+    worker: Option<JoinHandle<()>>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl DaemonController {
+    pub fn new(data_dir: &Path) -> Self {
+        #[cfg(not(windows))]
+        let _ = data_dir;
+        Self {
+            #[cfg(windows)]
+            data_dir: data_dir.to_owned(),
+            hud_enabled: Arc::new(AtomicBool::new(false)),
+            stop: None,
+            worker: None,
+            last_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn start(&mut self, options: DaemonOptions) -> Result<()> {
+        if self.is_running() {
+            return Ok(());
+        }
+        self.stop();
+        self.set_wechat_hud(options.wechat_hud);
+        *self.last_error.lock().unwrap() = None;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let hud = Arc::clone(&self.hud_enabled);
+        let error = Arc::clone(&self.last_error);
+        let data_dir = self.data_dir.clone();
+        let worker = std::thread::Builder::new()
+            .name("GUI capture".into())
+            .spawn(move || {
+                if let Err(failure) = windows::run_capture(&data_dir, options, worker_stop, hud) {
+                    *error.lock().unwrap() = Some(format!("{failure:#}"));
+                }
+            })?;
+        self.stop = Some(stop);
+        self.worker = Some(worker);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn start(&mut self, _: DaemonOptions) -> Result<()> {
+        anyhow::bail!("daemon is available only on Windows");
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            *self.last_error.lock().unwrap() = Some("capture thread panicked".into());
+        }
+    }
+
+    pub fn set_wechat_hud(&self, enabled: bool) {
+        self.hud_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn wechat_hud_enabled(&self) -> bool {
+        self.hud_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+}
+
+impl Drop for DaemonController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: DaemonOptions) -> Result<()> {
     anyhow::bail!("daemon is available only on Windows");
 }
 
+#[cfg(windows)]
+pub(crate) use windows::ConsoleStop;
 #[cfg(windows)]
 pub use windows::run;
 
@@ -57,15 +155,52 @@ mod windows {
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         let _console = ConsoleStop::install()?;
         let stop = Arc::new(AtomicBool::new(false));
+        capture(
+            &mut store,
+            log.as_mut(),
+            options,
+            stop,
+            None,
+            Some(&CONSOLE_STOP),
+        )
+    }
+
+    pub(super) fn run_capture(
+        data_dir: &Path,
+        options: DaemonOptions,
+        stop: Arc<AtomicBool>,
+        hud: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let mut store = MemoryStore::open(data_dir)?;
+        let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
+        capture(&mut store, log.as_mut(), options, stop, Some(hud), None)
+    }
+
+    fn capture(
+        store: &mut MemoryStore,
+        log: Option<&mut File>,
+        options: DaemonOptions,
+        stop: Arc<AtomicBool>,
+        hud: Option<Arc<AtomicBool>>,
+        console_stop: Option<&AtomicBool>,
+    ) -> Result<()> {
         thread::scope(|scope| {
             let _stop_on_exit = StopOnDrop(&stop);
             let (send, receive) = mpsc::channel();
-            let uia = spawn_capture(scope, "Windows UIA", &stop, send.clone(), capture_uia)?;
+            let gui = hud.is_some();
+            let uia = spawn_capture(
+                scope,
+                "Windows UIA",
+                &stop,
+                send.clone(),
+                move |stop, send| capture_uia(stop, send, gui),
+            )?;
             let wechat = if options.disable_wechat {
                 None
             } else {
                 let config = WeChatWatchConfig {
                     enable_hud: options.wechat_hud,
+                    hud_enabled: hud,
                     crop_config: options.crop_config,
                     ..Default::default()
                 };
@@ -78,7 +213,7 @@ mod windows {
                 )?)
             };
             drop(send);
-            let writes = write_commits(&mut store, log.as_mut(), receive, &stop);
+            let writes = write_commits(store, log, receive, &stop, console_stop);
             stop.store(true, Ordering::Relaxed);
             let uia_result = join_capture(uia, "Windows UIA");
             let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
@@ -120,14 +255,26 @@ mod windows {
             .map_err(|_| anyhow!("{name} capture thread panicked"))?
     }
 
-    fn capture_uia(stop: Arc<AtomicBool>, send: Sender<NewCommit>) -> Result<()> {
+    fn capture_uia(stop: Arc<AtomicBool>, send: Sender<NewCommit>, gui: bool) -> Result<()> {
         let mut adapters = Adapters::built_in().map_err(anyhow::Error::from_boxed)?;
         // Apply the exclusion before the sensor reads editable values.
         adapters.blocked_processes.push(WECHAT_PROCESS.into());
+        if gui {
+            if let Some(name) = std::env::current_exe().ok().and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            }) {
+                adapters.blocked_processes.push(name);
+            }
+            adapters.blocked_processes.push("msedgewebview2.exe".into());
+        }
         let sensor =
             WindowsSensor::start(SensorMode::Live, adapters).map_err(anyhow::Error::from_boxed)?;
         let mut engine = CommitEngine::new(Duration::from_secs(2), Duration::from_secs(300));
         let session_prefix = u64::from(std::process::id()) << 32;
+        static NEXT_GUI_SESSION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let mut current_session = (0, 0);
         while !stop.load(Ordering::Relaxed) {
             let Some(event) = sensor
                 .recv_timeout(POLL_INTERVAL)
@@ -145,12 +292,24 @@ mod windows {
             let Some(commit) = engine.ingest(event) else {
                 continue;
             };
+            // The engine emits sessions in order and starts counting again on every GUI restart.
+            let session = if gui {
+                if current_session.0 != commit.session_id {
+                    current_session = (
+                        commit.session_id,
+                        NEXT_GUI_SESSION.fetch_add(1, Ordering::Relaxed),
+                    );
+                }
+                current_session.1
+            } else {
+                commit.session_id
+            };
             send.send(NewCommit {
                 timestamp_ms: unix_time_ms(),
                 app: commit.context.process_name,
                 window_title: commit.context.window_title,
                 peer_name: commit.context.peer_name,
-                session_id: session_prefix + commit.session_id,
+                session_id: session_prefix + session,
                 origin: format!("{:?}", commit.origin),
                 reason: format!("{:?}", commit.reason),
                 text: commit.text,
@@ -191,9 +350,10 @@ mod windows {
         mut log: Option<&mut File>,
         receive: Receiver<NewCommit>,
         stop: &AtomicBool,
+        console_stop: Option<&AtomicBool>,
     ) -> Result<()> {
         loop {
-            if CONSOLE_STOP.load(Ordering::Relaxed) {
+            if console_stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 stop.store(true, Ordering::Relaxed);
             }
             match receive.recv_timeout(POLL_INTERVAL) {
@@ -265,16 +425,20 @@ mod windows {
         0
     }
 
-    struct ConsoleStop;
+    pub(crate) struct ConsoleStop;
 
     impl ConsoleStop {
-        fn install() -> Result<Self> {
+        pub(crate) fn install() -> Result<Self> {
             CONSOLE_STOP.store(false, Ordering::Relaxed);
             // The callback only updates a static atomic and never unwinds.
             if unsafe { SetConsoleCtrlHandler(notify_console_stop, 1) } == 0 {
                 return Err(std::io::Error::last_os_error()).context("install Ctrl+C handler");
             }
             Ok(Self)
+        }
+
+        pub(crate) fn requested(&self) -> bool {
+            CONSOLE_STOP.load(Ordering::Relaxed)
         }
     }
 
@@ -313,7 +477,13 @@ mod windows {
 
             let stop = AtomicBool::new(false);
             assert_eq!(notify_console_stop(CTRL_C_EVENT), 1);
-            let result = write_commits(&mut store, Some(&mut log), receive, &stop);
+            let result = write_commits(
+                &mut store,
+                Some(&mut log),
+                receive,
+                &stop,
+                Some(&CONSOLE_STOP),
+            );
             CONSOLE_STOP.store(false, Ordering::Relaxed);
             result?;
             assert!(stop.load(Ordering::Relaxed));

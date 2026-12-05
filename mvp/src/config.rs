@@ -1,0 +1,421 @@
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
+use typeriary_poc_privacy_gateway::vault::Vault;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendMode {
+    #[default]
+    LocalOllama,
+    CustomApi,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    pub mode: BackendMode,
+    pub local_model: String,
+    pub ollama_base_url: String,
+    pub api_endpoint: String,
+    pub api_model: String,
+    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
+    pub api_key: Option<String>,
+    pub timeout_secs: u64,
+    pub wechat_hud: bool,
+    pub disable_wechat: bool,
+    pub register_peers: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            mode: BackendMode::LocalOllama,
+            local_model: "qwen3.5:9b".into(),
+            ollama_base_url: "http://127.0.0.1:11434".into(),
+            api_endpoint: String::new(),
+            api_model: String::new(),
+            api_key: None,
+            timeout_secs: 180,
+            wechat_hud: false,
+            disable_wechat: false,
+            register_peers: true,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct PublicConfig {
+    pub mode: BackendMode,
+    pub local_model: String,
+    pub ollama_base_url: String,
+    pub api_endpoint: String,
+    pub api_model: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub timeout_secs: u64,
+    pub wechat_hud: bool,
+    pub disable_wechat: bool,
+    pub register_peers: bool,
+}
+
+#[derive(Default, Deserialize)]
+pub struct ConfigUpdate {
+    pub mode: Option<BackendMode>,
+    pub local_model: Option<String>,
+    pub ollama_base_url: Option<String>,
+    pub api_endpoint: Option<String>,
+    pub api_model: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub timeout_secs: Option<u64>,
+    pub wechat_hud: Option<bool>,
+    pub disable_wechat: Option<bool>,
+    pub register_peers: Option<bool>,
+}
+
+impl GuiConfig {
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        let content = match fs::read(data_dir.join("config.json")) {
+            Ok(content) => Zeroizing::new(content),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).context("read GUI configuration"),
+        };
+        // A JSON parsing error may quote a malformed value that contains the credential.
+        let config: Self = serde_json::from_slice(&content)
+            .map_err(|_| anyhow!("invalid GUI configuration JSON"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        self.validate()?;
+        let content = Zeroizing::new(serde_json::to_vec_pretty(self)?);
+        atomic_write(&data_dir.join("config.json"), &content, true)
+            .context("save GUI configuration")
+    }
+
+    pub fn updated(&self, update: ConfigUpdate) -> Result<Self> {
+        let config = Self {
+            mode: update.mode.unwrap_or(self.mode),
+            local_model: update
+                .local_model
+                .unwrap_or_else(|| self.local_model.clone()),
+            ollama_base_url: update
+                .ollama_base_url
+                .unwrap_or_else(|| self.ollama_base_url.clone()),
+            api_endpoint: update
+                .api_endpoint
+                .unwrap_or_else(|| self.api_endpoint.clone()),
+            api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
+            api_key: if let Some(key) = update.api_key {
+                Some(key)
+            } else if update.clear_api_key == Some(true) {
+                None
+            } else {
+                self.api_key.clone()
+            },
+            timeout_secs: update.timeout_secs.unwrap_or(self.timeout_secs),
+            wechat_hud: update.wechat_hud.unwrap_or(self.wechat_hud),
+            disable_wechat: update.disable_wechat.unwrap_or(self.disable_wechat),
+            register_peers: update.register_peers.unwrap_or(self.register_peers),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.timeout_secs > 0
+                && Instant::now()
+                    .checked_add(Duration::from_secs(self.timeout_secs))
+                    .is_some(),
+            "timeout_secs must be a positive, representable duration"
+        );
+        ensure!(
+            !self.local_model.trim().is_empty(),
+            "local model is required"
+        );
+        ensure!(
+            self.api_key.as_deref().is_none_or(|key| {
+                let key = key.strip_prefix("Bearer ").unwrap_or(key);
+                !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
+            }),
+            "invalid API key"
+        );
+        Ok(())
+    }
+
+    pub fn public(&self) -> PublicConfig {
+        let api_key_hint = self.api_key.as_deref().map(|key| {
+            let key = key.strip_prefix("Bearer ").unwrap_or(key);
+            if key.len() >= 12 && key.is_ascii() {
+                format!(
+                    "{}...{}",
+                    if key.starts_with("sk-") { "sk-" } else { "" },
+                    &key[key.len() - 4..]
+                )
+            } else {
+                "[credential hidden]".to_owned()
+            }
+        });
+        PublicConfig {
+            mode: self.mode,
+            local_model: self.local_model.clone(),
+            ollama_base_url: self.ollama_base_url.clone(),
+            api_endpoint: self.api_endpoint.clone(),
+            api_model: self.api_model.clone(),
+            has_api_key: self.api_key.is_some(),
+            api_key_hint,
+            timeout_secs: self.timeout_secs,
+            wechat_hud: self.wechat_hud,
+            disable_wechat: self.disable_wechat,
+            register_peers: self.register_peers,
+        }
+    }
+}
+
+pub fn load_or_create_vault_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    match env::var("TYPERIARY_VAULT_KEY") {
+        Ok(encoded) => decode_key(Zeroizing::new(encoded).as_bytes(), "TYPERIARY_VAULT_KEY"),
+        Err(env::VarError::NotPresent) => load_or_create_key_file(data_dir),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err(anyhow!("TYPERIARY_VAULT_KEY must contain 64 hex digits"))
+        }
+    }
+}
+
+fn decode_key(encoded: &[u8], source: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(encoded, key.as_mut())
+        .map_err(|_| anyhow!("{source} must contain 64 hex digits"))?;
+    Ok(key)
+}
+
+fn load_or_create_key_file(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let path = data_dir.join("vault.key");
+    match fs::read(&path) {
+        Ok(encoded) => return decode_key(&Zeroizing::new(encoded), "vault.key"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("read vault.key"),
+    }
+    let key = Vault::generate_key();
+    let encoded = Zeroizing::new(hex::encode(key.as_ref()));
+    match atomic_write(&path, encoded.as_bytes(), false) {
+        Ok(()) => Ok(key),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let encoded =
+                Zeroizing::new(fs::read(&path).context("read concurrently created vault.key")?);
+            decode_key(&encoded, "vault.key")
+        }
+        Err(error) => Err(error).context("save vault.key"),
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .expect("config and vault key always have a parent");
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".{}.tmp",
+        hex::encode(Vault::generate_key().as_ref())
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| {
+        if replace {
+            fs::rename(&temp, path)
+        } else {
+            // Publish the complete key without replacing a key another process already chose.
+            publish_new_file(&temp, path)
+        }
+    });
+    if !replace || result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn publish_new_file(temp: &Path, path: &Path) -> io::Result<()> {
+    fs::hard_link(temp, path)
+}
+
+#[cfg(windows)]
+fn publish_new_file(temp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
+        core::PCWSTR,
+    };
+
+    let from: Vec<_> = temp.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // With no replace flag, an existing destination wins even across processes.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.code().0 as u16)))
+}
+
+#[cfg(windows)]
+mod protected_api_key {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            Security::Cryptography::{
+                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+            },
+        },
+        core::PCWSTR,
+    };
+    use zeroize::Zeroize;
+
+    const PREFIX: &str = "dpapi:";
+
+    pub fn serialize<S: Serializer>(
+        key: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Some(key) = key else {
+            return serializer.serialize_none();
+        };
+        let protected = transform(key.as_bytes(), true)
+            .map_err(|_| serde::ser::Error::custom("Windows could not protect the API key"))?;
+        Some(format!("{PREFIX}{}", hex::encode(protected))).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        let key = Option::<String>::deserialize(deserializer)?;
+        let Some(encoded) = key.as_deref().and_then(|key| key.strip_prefix(PREFIX)) else {
+            return Ok(key);
+        };
+        let encrypted = hex::decode(encoded).map_err(serde::de::Error::custom)?;
+        let plain = transform(&encrypted, false)
+            .map_err(|_| serde::de::Error::custom("Windows could not unlock the API key"))?;
+        String::from_utf8(plain)
+            .map(Some)
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn transform(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: bytes.len().try_into()?,
+            pbData: bytes.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // DPAPI reads the input and allocates the output, which is freed with LocalFree.
+        unsafe {
+            if encrypt {
+                CryptProtectData(
+                    &input,
+                    PCWSTR::null(),
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )?;
+            } else {
+                CryptUnprotectData(
+                    &input,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )?;
+            }
+            let buffer = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+            let result = buffer.to_vec();
+            buffer.zeroize();
+            let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+            Ok(result)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::ScratchDir;
+
+    #[test]
+    fn configuration_round_trips_and_updates_the_key_privately() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let key = "sk-fixture-1234";
+        let config = GuiConfig::load(dir.path())?.updated(ConfigUpdate {
+            api_key: Some(key.into()),
+            mode: Some(BackendMode::CustomApi),
+            ..Default::default()
+        })?;
+        config.save(dir.path())?;
+        #[cfg(windows)]
+        assert!(!fs::read_to_string(dir.path().join("config.json"))?.contains(key));
+        let config = GuiConfig::load(dir.path())?.updated(ConfigUpdate {
+            timeout_secs: Some(10),
+            ..Default::default()
+        })?;
+        assert!(config.mode == BackendMode::CustomApi);
+        assert_eq!(config.timeout_secs, 10);
+        assert_eq!(config.api_key.as_deref(), Some(key));
+        let public = serde_json::to_value(config.public())?;
+        assert_eq!(public["api_key_hint"], "sk-...1234");
+        assert!(public.get("api_key").is_none());
+        assert!(!public.to_string().contains(key));
+        let cleared = config.updated(ConfigUpdate {
+            clear_api_key: Some(true),
+            ..Default::default()
+        })?;
+        cleared.save(dir.path())?;
+        assert!(!GuiConfig::load(dir.path())?.public().has_api_key);
+        assert!(
+            cleared
+                .updated(ConfigUpdate {
+                    timeout_secs: Some(0),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_vault_key_creation_reuses_one_key() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let path = dir.path();
+        let (key, other) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| load_or_create_key_file(path));
+            (load_or_create_key_file(path), other.join().unwrap())
+        });
+        let key = key?;
+        assert_eq!(*key, *other?);
+        assert_eq!(*key, *load_or_create_key_file(path)?);
+        assert_eq!(fs::read(path.join("vault.key"))?.len(), 64);
+        Ok(())
+    }
+}

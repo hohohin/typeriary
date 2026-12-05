@@ -1,7 +1,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod compile;
+pub mod config;
 pub mod daemon;
+pub mod gui_server;
+#[cfg(windows)]
+pub mod gui_window;
+pub mod ollama;
 pub mod store;
 
 #[cfg(test)]

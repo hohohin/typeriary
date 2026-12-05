@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Typeriary · 本地记忆控制台</title>
+  <style nonce="__TYPERIARY_TOKEN__">
+    :root {
+      color-scheme: dark;
+      --base: #111214; --panel: #1a1c20; --field: #131519; --raised: #24272d;
+      --line: #373b43; --text: #f5f5f6; --muted: #adb3be;
+      --orange: #f97316; --orange-light: #ffad75; --green: #76d8aa; --error: #ffa5a1;
+      --mono: "Cascadia Mono", Consolas, monospace;
+      font: 15px/1.55 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--text); background: var(--base); }
+    [hidden] { display: none !important; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: 1.3rem; line-height: 1.15; }
+    h2 { font-size: 1.15rem; }
+    h3 { font-size: .98rem; }
+    button, input, select { font: inherit; }
+    button, input:not([type=checkbox]), select { min-height: 44px; border-radius: 7px; }
+    button { cursor: pointer; border: 1px solid var(--line); padding: 8px 14px; background: var(--raised); color: var(--text); }
+    button:hover:not(:disabled) { background: #2f333a; border-color: #69717f; }
+    button:active:not(:disabled) { filter: brightness(.88); }
+    button:disabled { cursor: default; opacity: .5; }
+    input:not([type=checkbox]), select { width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--field); padding: 8px 11px; }
+    input[type=checkbox] { accent-color: var(--orange); width: 17px; height: 17px; margin: 0; }
+    #api-key { flex: 1 1 140px; }
+    :focus-visible { outline: 2px solid var(--orange-light); outline-offset: 3px; }
+    ::selection { background: #9e471e; color: white; }
+    .primary { background: #efb38a; color: #231408; border-color: transparent; font-weight: 700; }
+    .primary:hover:not(:disabled) { background: #ffd0ad; border-color: transparent; }
+    .secondary { background: transparent; }
+    .muted { color: var(--muted); }
+    .mono, code, pre { font-family: var(--mono); }
+    .small { font-size: .88rem; }
+    .wrap { overflow-wrap: anywhere; }
+    .stack { display: grid; gap: 16px; }
+    .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .spread { justify-content: space-between; }
+    .controls { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 8px; }
+    .shell { max-width: 1460px; margin: 0 auto; padding: 0 28px; }
+    .app-header { border-bottom: 1px solid var(--line); background: #16181b; }
+    .header-content { min-height: 74px; display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding-block: 12px; }
+    .brand { display: flex; gap: 11px; align-items: center; margin-right: auto; }
+    .mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 9px; background: #332319; color: var(--orange-light); font: bold 1.15rem var(--mono); }
+    .brand p { font-size: .82rem; color: var(--muted); margin-top: 3px; }
+    .capture { display: flex; align-items: center; gap: 7px; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #8a909d; }
+    .dot.on { background: var(--green); }
+    .hud { display: flex; align-items: center; gap: 10px; background: #2e2018; border-color: #a95b32; color: var(--orange-light); font-weight: 650; }
+    .hud:hover:not(:disabled) { background: #422819; border-color: var(--orange); }
+    .switch { width: 33px; height: 18px; border-radius: 12px; background: #654633; padding: 3px; }
+    .switch::after { content: ""; display: block; height: 12px; width: 12px; background: #fff3ea; border-radius: 50%; transition: transform .16s ease; }
+    .hud[aria-checked=true] .switch { background: var(--orange); }
+    .hud[aria-checked=true] .switch::after { transform: translateX(15px); }
+    .data-dir { display: flex; align-items: baseline; gap: 10px; border-bottom: 1px solid var(--line); padding: 9px 0; color: var(--muted); }
+    .data-dir strong { white-space: nowrap; font-weight: 600; }
+    nav { display: flex; gap: 22px; border-bottom: 1px solid var(--line); margin-bottom: 22px; }
+    nav button { border: 0; border-bottom: 2px solid transparent; background: transparent; border-radius: 0; padding: 11px 3px; color: var(--muted); }
+    nav button[aria-selected=true] { border-bottom-color: var(--orange); color: var(--text); font-weight: 650; }
+    .workspace { padding-bottom: 26px; }
+    .columns { display: grid; grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr); align-items: start; gap: 18px; }
+    .memory-columns { grid-template-columns: minmax(0, 1.35fr) minmax(0, .85fr); }
+    .panel { min-width: 0; border: 1px solid var(--line); background: var(--panel); border-radius: 12px; padding: 20px; }
+    .segmented { display: flex; gap: 4px; padding: 4px; background: var(--field); border: 1px solid var(--line); border-radius: 9px; }
+    .segmented button { flex: 1; min-width: 0; padding-inline: 8px; background: transparent; border-color: transparent; color: var(--muted); }
+    .segmented button[aria-pressed=true] { background: var(--raised); color: var(--text); border-color: var(--line); }
+    .status-strip { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 4px; }
+    .good { color: var(--green); }
+    .message { color: var(--muted); overflow-wrap: anywhere; }
+    .message:empty { display: none; }
+    .message.error { color: var(--error); }
+    .model-options { display: grid; gap: 8px; }
+    .model-option { display: grid; grid-template-columns: minmax(0,1fr) auto; column-gap: 8px; text-align: left; padding: 11px 12px; background: var(--field); }
+    .model-option[aria-pressed=true] { border-color: #ba764f; background: #2e231e; }
+    .model-option .model-desc { grid-column: 1/-1; color: var(--muted); font-size: .86rem; margin-top: 4px; }
+    .model-size { color: var(--orange-light); align-self: baseline; font-size: .85rem; }
+    .field { display: grid; gap: 5px; min-width: 0; }
+    .field > label { color: var(--muted); font-weight: 600; font-size: .91rem; }
+    .checkbox { display: flex; gap: 8px; align-items: center; min-height: 44px; cursor: pointer; }
+    progress { accent-color: var(--orange); width: 100%; height: 13px; }
+    details { border-top: 1px solid var(--line); }
+    summary { cursor: pointer; padding-block: 11px; color: var(--muted); }
+    .log { margin: 0; max-height: 180px; overflow: auto; background: var(--field); padding: 10px; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .83rem; }
+    .report { min-height: 175px; border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--field); overflow-wrap: anywhere; }
+    .report > * + * { margin-top: 10px; }
+    .report h1, .report h2, .report h3 { margin-bottom: 8px; }
+    .report h1 { font-size: 1.25rem; }
+    .report h2 { margin-top: 18px; font-size: 1.06rem; color: var(--orange-light); }
+    .report p { white-space: pre-line; }
+    .report ul, .report ol { padding-left: 1.4rem; }
+    .report li { white-space: pre-line; }
+    .report pre, .report code { background: var(--raised); border-radius: 4px; padding: 2px 5px; white-space: pre-wrap; }
+    .report blockquote { border-left: 2px solid var(--line); margin-left: 0; padding-left: 12px; color: var(--muted); }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: .87rem; }
+    th, td { padding: 8px 7px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+    td { max-width: 210px; }
+    th { color: var(--muted); }
+    .stats { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; }
+    .stat { padding: 10px; background: var(--field); border: 1px solid var(--line); border-radius: 7px; }
+    .stat strong { display: block; font-size: 1.35rem; font-variant-numeric: tabular-nums; }
+    .filters { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; }
+    .items { list-style: none; padding: 0; margin: 0; }
+    .items li { border-bottom: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
+    .items li:last-child { border: 0; }
+    .memory-text { margin-top: 5px; white-space: pre-wrap; }
+    .file-info { flex: 1 1 150px; min-width: 0; }
+    @media (max-width: 880px) { .shell { padding-inline: 18px; } .columns { grid-template-columns: minmax(0, 1fr); } }
+    @media (max-width: 460px) { .shell { padding-inline: 12px; } .panel { padding: 14px; } .filters { grid-template-columns: 1fr; } .segmented { flex-direction: column; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="shell header-content">
+      <div class="brand"><span class="mark" aria-hidden="true">T</span><div><h1>Typeriary</h1><p>本地记忆控制台</p></div></div>
+      <div class="row">
+        <span class="capture small"><span id="daemon-dot" class="dot" aria-hidden="true"></span><span id="daemon-state">正在连接</span></span>
+        <button id="daemon" type="button" disabled>启动后台采集</button>
+        <button id="hud" type="button" class="hud" role="switch" aria-checked="false" aria-describedby="hud-state" disabled>
+          <span class="switch" aria-hidden="true"></span>微信橙色调试框<span id="hud-state" class="small">已关闭</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell workspace">
+    <div class="data-dir small"><strong>数据目录</strong><span id="data-dir" class="mono wrap">正在读取…</span></div>
+    <p id="global-message" class="message small" role="status"></p>
+    <nav role="tablist" aria-label="控制台">
+      <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true">模型配置与分析</button>
+      <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1">记忆库与日志导入</button>
+    </nav>
+
+    <section id="page-model" role="tabpanel" aria-labelledby="tab-model" class="columns">
+      <section class="panel stack" aria-labelledby="model-heading">
+        <div class="row spread"><h2 id="model-heading">模型配置</h2><span class="muted small" id="active-model"></span></div>
+        <div class="segmented" role="group" aria-label="推理后端">
+          <button type="button" id="mode-local" aria-pressed="true">本地开源模型（千问）</button>
+          <button type="button" id="mode-api" aria-pressed="false">自定义 API（OpenAI 兼容）</button>
+        </div>
+
+        <section id="local-panel" class="stack">
+          <div class="status-strip">
+            <div class="row spread"><strong>Ollama</strong><span id="ollama-status" class="small muted">正在检测…</span></div>
+            <div id="installed-models" class="small muted wrap"></div>
+          </div>
+          <div id="model-options" class="model-options" aria-label="千问预设"></div>
+          <div class="controls">
+            <div class="field"><label for="local-model">模型标签</label><input id="local-model" class="mono" placeholder="qwen3.5:9b" spellcheck="false"></div>
+            <button type="button" id="select-model" disabled>设为当前模型</button>
+          </div>
+          <details>
+            <summary>Ollama 服务地址</summary>
+            <div class="field"><label for="ollama-url">Base URL</label><input id="ollama-url" class="mono" type="url" spellcheck="false"></div>
+          </details>
+          <button type="button" id="setup" class="primary" disabled>一键安装并拉取模型</button>
+          <p id="local-message" class="message small" role="status"></p>
+          <section id="setup-result" class="stack" aria-label="安装进度" hidden>
+            <div class="row spread small"><span id="setup-state" role="status"></span><span id="setup-percent" class="mono"></span></div>
+            <progress id="setup-progress" max="100" aria-label="模型拉取进度"></progress>
+            <p id="setup-error" class="message error small" role="status"></p>
+            <details><summary>安装日志</summary><pre id="setup-logs" class="log" tabindex="0"></pre></details>
+          </section>
+        </section>
+
+        <form id="api-panel" class="stack" autocomplete="off" hidden>
+          <div class="row" aria-label="API 快捷预设">
+            <button type="button" class="secondary" data-provider="dashscope">阿里云百炼</button>
+            <button type="button" class="secondary" data-provider="deepseek">DeepSeek</button>
+            <button type="button" class="secondary" data-provider="openai">OpenAI</button>
+            <button type="button" class="secondary" data-provider="custom">自定义</button>
+          </div>
+          <div class="field"><label for="api-url">Base URL</label><input id="api-url" class="mono" type="url" required spellcheck="false" placeholder="https://api.openai.com/v1"></div>
+          <div class="field"><label for="api-model">Model</label><input id="api-model" class="mono" required spellcheck="false"></div>
+          <div class="field">
+            <label for="api-key">API Key</label>
+            <div class="row">
+              <input id="api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="key-status">
+              <button type="button" class="secondary" id="key-visibility" aria-pressed="false">显示</button>
+              <button type="button" class="secondary" id="clear-key" aria-pressed="false">清空</button>
+            </div>
+            <p id="key-status" class="muted small"></p>
+          </div>
+          <div class="field"><label for="api-timeout">超时秒数</label><input id="api-timeout" type="number" min="1" step="1" required></div>
+          <div class="row"><button type="button" id="test-api">测试连接</button><button type="submit" id="save-api" class="primary">保存配置</button></div>
+          <p id="api-message" class="message small" role="status"></p>
+        </form>
+      </section>
+
+      <section class="panel stack" aria-labelledby="analysis-heading">
+        <h2 id="analysis-heading">隐私分析</h2>
+        <div class="controls">
+          <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
+          <button type="button" id="compile" class="primary" disabled>开始分析</button>
+        </div>
+        <label class="checkbox"><input id="register-peers" type="checkbox" disabled>自动登记联系人实体</label>
+        <p id="compile-status" class="message small" role="status"></p>
+        <div class="row spread"><div><h3>分析报告</h3><p id="report-meta" class="muted small"></p></div><button type="button" id="copy" class="secondary" disabled>复制 Markdown</button></div>
+        <div id="report" class="report"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
+        <details id="audit-details">
+          <summary id="audit-summary">本地隐私审计 Diff</summary>
+          <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
+          <div id="audit-scroll" class="table-scroll" tabindex="0" hidden>
+            <table><thead><tr><th scope="col">会话</th><th scope="col">字节</th><th scope="col">原文</th><th scope="col">掩码</th><th scope="col">规则</th></tr></thead><tbody id="audit"></tbody></table>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory" class="columns memory-columns" hidden>
+      <section class="panel stack" aria-labelledby="recall-heading">
+        <h2 id="recall-heading">记忆检索</h2>
+        <form id="recall-form" class="stack">
+          <div class="controls">
+            <div class="field"><label for="query">关键词</label><input id="query" type="search" placeholder="搜索记忆内容、联系人或窗口标题"></div>
+            <button id="search" class="primary" type="submit">查询</button>
+          </div>
+          <div class="filters">
+            <div class="field"><label for="peer">联系人</label><select id="peer"><option value="">全部联系人</option></select></div>
+            <div class="field"><label for="app">应用</label><select id="app"><option value="">全部应用</option></select></div>
+          </div>
+        </form>
+        <p id="recall-message" class="message small" role="status"></p>
+        <ol id="memories" class="items"></ol>
+      </section>
+      <div class="stack">
+        <section class="panel stack" aria-labelledby="stats-heading">
+          <h2 id="stats-heading">记忆统计</h2>
+          <div id="stats" class="stats"></div>
+          <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
+          <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
+        </section>
+        <section class="panel stack" aria-labelledby="import-heading">
+          <h2 id="import-heading">日志导入</h2>
+          <div><h3 class="mono">.typeriary-dogfood</h3><ul id="dogfood-files" class="items"></ul></div>
+          <form id="import-form" class="controls">
+            <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
+            <button id="import-custom" type="submit" class="primary">导入</button>
+          </form>
+          <p id="import-message" class="message small" role="status"></p>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <script nonce="__TYPERIARY_TOKEN__">
+    'use strict';
+    const sessionToken = '__TYPERIARY_TOKEN__';
+    const el = id => document.getElementById(id);
+    const listen = (id, event, fn) => el(id).addEventListener(event, fn);
+    const providers = {
+      dashscope: ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'],
+      deepseek: ['https://api.deepseek.com/v1', 'deepseek-chat'],
+      openai: ['https://api.openai.com/v1', 'gpt-4.1-mini'],
+      custom: ['', ''],
+    };
+    const perspectiveLabels = { daily: '每日复盘', weekly: '周报', handoff: '交接文档' };
+    const phases = { installing_ollama: '安装 Ollama', starting_service: '启动服务', pulling_model: '拉取模型', ready: '已就绪', error: '配置失败' };
+    const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
+    let config;
+    let currentTab = 'model';
+    let daemonRunning = false;
+    let hudEnabled = false;
+    let clearKey = false;
+    let latestReport;
+    let reportId;
+    let markdown = '';
+    let setupSignature, compileSignature, statsSignature, filesSignature;
+    let setupPhase = 'idle';
+    let compileRunning = false;
+    let setupRefreshPending = false;
+    let stateRequest = 0;
+    let headerVersion = 0;
+    let recallRequest = 0;
+    let checkingJobs = false;
+
+    async function api(path, data) {
+      const headers = { 'X-Typeriary-Token': sessionToken };
+      const options = { headers, cache: 'no-store' };
+      if (data !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        options.method = 'POST';
+        options.body = JSON.stringify(data);
+      }
+      const response = await fetch(path, options);
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+      return result;
+    }
+
+    // Dynamic text always enters the DOM as a text node, including Markdown, logs and audit data.
+    function node(tag, text, className) {
+      const element = document.createElement(tag);
+      if (text != null) element.textContent = text;
+      if (className) element.className = className;
+      return element;
+    }
+
+    function message(id, text = '', failed = false) {
+      el(id).textContent = text;
+      el(id).classList.toggle('error', failed);
+    }
+
+    async function withButton(button, feedback, action) {
+      if (button.disabled) return;
+      button.disabled = true;
+      button.dataset.busy = 'true';
+      message(feedback);
+      try { await action(); }
+      catch (error) { message(feedback, error.message, true); }
+      finally {
+        delete button.dataset.busy;
+        button.disabled = false;
+        if (button.id === 'setup') button.disabled = isSetupRunning();
+      }
+    }
+
+    function selectTab(name) {
+      currentTab = name;
+      for (const tab of ['model', 'memory']) {
+        el(`page-${tab}`).hidden = name !== tab;
+        el(`tab-${tab}`).setAttribute('aria-selected', String(name === tab));
+        el(`tab-${tab}`).tabIndex = name === tab ? 0 : -1;
+      }
+      if (name === 'memory' && config) loadRecall();
+    }
+    for (const tab of ['model', 'memory']) {
+      listen(`tab-${tab}`, 'click', () => selectTab(tab));
+      listen(`tab-${tab}`, 'keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 'model' : event.key === 'End' ? 'memory' : tab === 'model' ? 'memory' : 'model';
+        selectTab(next);
+        el(`tab-${next}`).focus();
+      });
+    }
+
+    function showMode(mode) {
+      const local = mode === 'local_ollama';
+      el('mode-local').setAttribute('aria-pressed', String(local));
+      el('mode-api').setAttribute('aria-pressed', String(!local));
+      el('local-panel').hidden = !local;
+      el('api-panel').hidden = local;
+    }
+    listen('mode-local', 'click', () => showMode('local_ollama'));
+    listen('mode-api', 'click', () => showMode('custom_api'));
+
+    function renderConfig(saved) {
+      config = saved;
+      const local = saved.mode === 'local_ollama';
+      const model = local ? saved.local_model : saved.api_model;
+      el('active-model').textContent = model ? `当前模型 · ${model}` : '当前模型未配置';
+      el('register-peers').checked = saved.register_peers;
+      for (const button of el('model-options').children) {
+        button.setAttribute('aria-pressed', String(local && button.dataset.tag === saved.local_model));
+      }
+      renderKeyStatus();
+    }
+
+    function loadConfig(saved) {
+      el('local-model').value = saved.local_model;
+      el('ollama-url').value = saved.ollama_base_url;
+      el('api-url').value = saved.api_endpoint;
+      el('api-model').value = saved.api_model;
+      el('api-timeout').value = saved.timeout_secs;
+      renderConfig(saved);
+      showMode(saved.mode);
+      el('select-model').disabled = false;
+    }
+
+    function renderHeader(running, hud, error) {
+      daemonRunning = running;
+      hudEnabled = hud;
+      el('daemon-state').textContent = running ? '采集中' : '采集已停止';
+      el('daemon-dot').classList.toggle('on', running);
+      el('daemon').textContent = running ? '停止后台采集' : '启动后台采集';
+      el('hud').setAttribute('aria-checked', String(hud));
+      el('hud-state').textContent = hud ? (running && !config.disable_wechat ? '已开启' : '等待微信采集') : '已关闭';
+      if (error) message('global-message', error, true);
+      for (const id of ['daemon', 'hud', 'register-peers']) {
+        if (!el(id).dataset.busy) el(id).disabled = false;
+      }
+    }
+    listen('daemon', 'click', () => withButton(el('daemon'), 'global-message', async () => {
+      const { daemon_running: running, daemon_error: error } = await api('/api/daemon', { action: daemonRunning ? 'stop' : 'start' });
+      headerVersion++;
+      renderHeader(running, hudEnabled, error);
+    }));
+    listen('hud', 'click', () => withButton(el('hud'), 'global-message', async () => {
+      const { daemon_running: running, wechat_hud: hud } = await api('/api/wechat-hud', { enabled: !hudEnabled });
+      headerVersion++;
+      renderHeader(running, hud);
+    }));
+    listen('register-peers', 'change', () => withButton(el('register-peers'), 'compile-status', async () => {
+      const enabled = el('register-peers').checked;
+      try { renderConfig(await api('/api/config', { register_peers: enabled })); }
+      catch (error) { el('register-peers').checked = config.register_peers; throw error; }
+    }));
+
+    function localFields(model) {
+      const base = el('ollama-url').value.trim();
+      if (!model) throw new Error('请输入模型标签。');
+      if (!base || !el('ollama-url').checkValidity()) throw new Error('请输入有效的 Ollama 服务地址。');
+      return { model, base };
+    }
+    async function selectLocalModel(model) {
+      const { base } = localFields(model);
+      renderConfig(await api('/api/config', { mode: 'local_ollama', local_model: model, ollama_base_url: base }));
+      el('local-model').value = model;
+      message('local-message', `当前模型已设为 ${model}`);
+    }
+    listen('select-model', 'click', () => withButton(el('select-model'), 'local-message', () => selectLocalModel(el('local-model').value.trim())));
+
+    function renderOllama(status) {
+      const label = status.running ? '服务运行中' : status.installed ? '已安装 · 服务未运行' : '尚未安装';
+      el('ollama-status').textContent = label;
+      el('ollama-status').classList.toggle('good', status.running);
+      el('installed-models').textContent = status.installed_models.length ? `已下载 · ${status.installed_models.join('、')}` : '尚未检测到已下载模型';
+      if (el('model-options').children.length) return;
+      for (const preset of status.presets) {
+        const button = node('button', null, 'model-option');
+        button.type = 'button';
+        button.dataset.tag = preset.tag;
+        const flagship = preset.tag === 'qwen4:35b-a3b';
+        button.append(node('strong', preset.label), node('span', flagship ? '36–37 GB' : preset.size, 'model-size mono'));
+        const description = flagship
+          ? `原预设估算 ${preset.size} · 当前 Ollama 标签约 36–37 GB，实际下载体积以仓库为准。`
+          : preset.description;
+        button.append(node('span', description, 'model-desc'));
+        button.addEventListener('click', () => withButton(button, 'local-message', () => selectLocalModel(preset.tag)));
+        el('model-options').append(button);
+      }
+      renderConfig(config);
+    }
+
+    function isSetupRunning() { return ['installing_ollama', 'starting_service', 'pulling_model'].includes(setupPhase); }
+
+    function renderSetup(job) {
+      const signature = JSON.stringify(job);
+      if (signature === setupSignature) return;
+      setupSignature = signature;
+      setupPhase = job.phase;
+      el('setup').disabled = job.running || !!el('setup').dataset.busy;
+      el('setup-result').hidden = job.phase === 'idle';
+      el('setup-state').textContent = [phases[job.phase], job.status_message].filter(Boolean).join(' · ');
+      if (job.progress_pct == null && job.running) el('setup-progress').removeAttribute('value');
+      else el('setup-progress').value = job.progress_pct ?? 0;
+      el('setup-percent').textContent = job.progress_pct == null ? '' : `${job.progress_pct}%`;
+      message('setup-error', job.error || '', true);
+      const logs = el('setup-logs');
+      const follow = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 8;
+      logs.textContent = job.logs.join('\n');
+      if (follow) logs.scrollTop = logs.scrollHeight;
+      if (job.phase === 'ready') {
+        setupRefreshPending = true;
+        refreshState();
+      }
+    }
+    listen('setup', 'click', () => withButton(el('setup'), 'local-message', async () => {
+      const { model, base } = localFields(el('local-model').value.trim());
+      renderSetup(await api('/api/ollama/setup', { model, base_url: base }));
+    }));
+
+    function origin(value) {
+      try { return new URL(value).origin; } catch { return ''; }
+    }
+    function changedProvider() { return origin(el('api-url').value) !== origin(config.api_endpoint); }
+    function renderKeyStatus() {
+      if (!config) return;
+      el('clear-key').setAttribute('aria-pressed', String(clearKey));
+      el('clear-key').textContent = clearKey ? '撤销清空' : '清空';
+      el('key-status').textContent = clearKey ? '保存后将清空已存密钥。' : !config.has_api_key ? '未保存密钥。' : changedProvider()
+        ? '服务地址的来源已变更，请填写该服务的密钥。'
+        : `已保存 · ${config.api_key_hint}`;
+    }
+    function showKey(show) {
+      // A revealed key is read-only, so the Windows editable-text sensor still excludes it.
+      el('api-key').readOnly = show;
+      el('api-key').type = show ? 'text' : 'password';
+      el('key-visibility').setAttribute('aria-pressed', String(show));
+      el('key-visibility').textContent = show ? '隐藏' : '显示';
+    }
+    listen('key-visibility', 'click', () => showKey(el('key-visibility').getAttribute('aria-pressed') !== 'true'));
+    listen('clear-key', 'click', () => {
+      el('api-key').value = '';
+      showKey(false);
+      clearKey = !clearKey;
+      renderKeyStatus();
+    });
+    listen('api-key', 'input', () => { clearKey = false; renderKeyStatus(); });
+    listen('api-url', 'input', renderKeyStatus);
+    document.querySelectorAll('[data-provider]').forEach(button => button.addEventListener('click', () => {
+      const [url, model] = providers[button.dataset.provider];
+      if (origin(url) !== origin(el('api-url').value)) { el('api-key').value = ''; showKey(false); }
+      el('api-url').value = url;
+      el('api-model').value = model;
+      renderKeyStatus();
+    }));
+    function apiFields() {
+      const data = {
+        mode: 'custom_api', api_endpoint: el('api-url').value.trim(), api_model: el('api-model').value.trim(),
+        timeout_secs: Number(el('api-timeout').value),
+      };
+      const key = el('api-key').value.trim();
+      if (key) data.api_key = key;
+      else if (clearKey || (config.has_api_key && changedProvider())) data.clear_api_key = true;
+      return data;
+    }
+    listen('test-api', 'click', () => {
+      if (!config || !el('api-panel').reportValidity()) return;
+      withButton(el('test-api'), 'api-message', async () => {
+        message('api-message', '正在检查连接…');
+        const result = await api('/api/test-connection', apiFields());
+        message('api-message', `${result.message} · ${result.latency_ms} ms`, !result.ok);
+      });
+    });
+    listen('api-panel', 'submit', event => {
+      event.preventDefault();
+      if (!config) return;
+      withButton(el('save-api'), 'api-message', async () => {
+        const saved = await api('/api/config', apiFields());
+        el('api-key').value = '';
+        clearKey = false;
+        showKey(false);
+        renderConfig(saved);
+        message('api-message', '配置已保存');
+      });
+    });
+
+    function inline(parent, text) {
+      let offset = 0;
+      for (const match of text.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|_([^_]+)_/g)) {
+        parent.append(document.createTextNode(text.slice(offset, match.index)));
+        parent.append(node(match[1] ? 'code' : match[2] ? 'strong' : 'em', match[1] || match[2] || match[3] || match[4]));
+        offset = match.index + match[0].length;
+      }
+      parent.append(document.createTextNode(text.slice(offset)));
+      return parent;
+    }
+    function renderMarkdown(source) {
+      const output = document.createDocumentFragment();
+      let list, paragraph, code;
+      for (const line of source.replace(/\r\n/g, '\n').split('\n')) {
+        if (line.startsWith('```')) {
+          if (code) code = null;
+          else { code = node('code'); const pre = node('pre'); pre.append(code); output.append(pre); }
+          paragraph = list = null;
+          continue;
+        }
+        if (code) { code.append(document.createTextNode(`${line}\n`)); continue; }
+        const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+        const item = /^([-+*]|\d+[.)])\s+(.+)$/.exec(line);
+        if (item) {
+          const tag = /^\d/.test(item[1]) ? 'OL' : 'UL';
+          if (list?.tagName !== tag) { list = node(tag.toLowerCase()); output.append(list); }
+          list.append(inline(node('li'), item[2]));
+          paragraph = null;
+        } else if (list && /^ {2,}\S/.test(line)) {
+          inline(list.lastElementChild, `\n${line.trim()}`);
+        } else {
+          list = null;
+          if (heading) { output.append(inline(node(`h${heading[1].length}`), heading[2])); paragraph = null; }
+          else if (/^>\s?/.test(line)) { output.append(inline(node('blockquote'), line.replace(/^>\s?/, ''))); paragraph = null; }
+          else if (!line.trim()) paragraph = null;
+          else if (paragraph) inline(paragraph, `\n${line}`);
+          else { paragraph = inline(node('p'), line); output.append(paragraph); }
+        }
+      }
+      return output;
+    }
+
+    function renderReport(report) {
+      if (!report || report.id === reportId) return;
+      reportId = report.id;
+      markdown = report.report_markdown;
+      el('report').replaceChildren(renderMarkdown(markdown));
+      el('report-meta').textContent = `${perspectiveLabels[report.perspective]} · ${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`;
+      el('copy').disabled = false;
+    }
+
+    function renderCompile(job) {
+      const signature = JSON.stringify(job);
+      if (signature === compileSignature) return;
+      compileSignature = signature;
+      compileRunning = job.running;
+      el('compile').disabled = job.running;
+      el('compile').textContent = job.running ? '分析中…' : '开始分析';
+      if (job.phase === 'running') message('compile-status', '正在本地脱敏并生成报告…');
+      else if (job.phase === 'error') message('compile-status', job.error, true);
+      else if (job.phase === 'ready') message('compile-status', '分析完成');
+      if (job.report) latestReport = job.report;
+      renderReport(latestReport);
+      el('audit-summary').textContent = job.audit.length ? `本地隐私审计 Diff · ${job.audit.length} 条` : '本地隐私审计 Diff';
+      el('audit-empty').hidden = !!job.audit.length;
+      el('audit-scroll').hidden = !job.audit.length;
+      const table = document.createDocumentFragment();
+      for (const entry of job.audit) {
+        const tr = node('tr');
+        const cells = [entry.session_index + 1, `${entry.start_byte}–${entry.end_byte}`, entry.original_span, entry.masked_token, entry.rule_source];
+        tr.append(...cells.map(value => node('td', value)));
+        table.append(tr);
+      }
+      el('audit').replaceChildren(table);
+    }
+    listen('compile', 'click', async () => {
+      el('compile').disabled = true;
+      try { renderCompile(await api('/api/compile', { perspective: el('perspective').value })); }
+      catch (error) { el('compile').disabled = false; message('compile-status', error.message, true); }
+    });
+    listen('copy', 'click', () => withButton(el('copy'), 'compile-status', async () => {
+      if (navigator.clipboard) {
+        try { await navigator.clipboard.writeText(markdown); }
+        catch { copyFallback(); }
+      } else copyFallback();
+      message('compile-status', '已复制 Markdown');
+    }));
+    function copyFallback() {
+      const area = node('textarea');
+      area.value = markdown;
+      area.readOnly = true;
+      el('report').append(area);
+      try { area.select(); if (!document.execCommand('copy')) throw new Error('剪贴板不可用。'); }
+      finally { area.remove(); }
+    }
+
+    function replaceOptions(id, items, all) {
+      const select = el(id);
+      const previous = select.value;
+      select.replaceChildren(new Option(all, ''), ...items.map(item => new Option(item, item)));
+      select.value = items.includes(previous) ? previous : '';
+    }
+    function renderStats(stats) {
+      const signature = JSON.stringify(stats);
+      if (signature === statsSignature) return;
+      statsSignature = signature;
+      el('stats').replaceChildren(...[['当前记忆', stats.active_commits], ['历史记录', stats.raw_commits], ['联系人', stats.peers.length]].map(([label, value]) => {
+        const card = node('div', null, 'stat');
+        card.append(node('strong', value), node('span', label, 'muted small'));
+        return card;
+      }));
+      el('app-stats').replaceChildren(...stats.by_app.map(item => node('li', `${item.app} · ${item.active_count} 条当前 / ${item.raw_count} 条历史`, 'small')));
+      el('peer-stats').replaceChildren(...stats.peers.map(peer => node('li', peer, 'small')));
+      replaceOptions('peer', stats.peers, '全部联系人');
+      replaceOptions('app', stats.by_app.map(item => item.app), '全部应用');
+    }
+    async function loadRecall() {
+      const request = ++recallRequest;
+      message('recall-message', '正在查询…');
+      const query = new URLSearchParams({ q: el('query').value.trim(), peer: el('peer').value, app: el('app').value, limit: '30' });
+      try {
+        const commits = await api(`/api/recall?${query}`);
+        if (request !== recallRequest) return;
+        message('recall-message', commits.length ? `显示 ${commits.length} 条记忆` : '没有匹配的记忆。');
+        el('memories').replaceChildren(...commits.map(commit => {
+          const li = node('li');
+          const meta = [commit.app, commit.peer_name, commit.window_title, dateFormat.format(commit.timestamp_ms)];
+          li.append(node('p', meta.filter(Boolean).join(' · '), 'muted small'), node('p', commit.text, 'memory-text'));
+          return li;
+        }));
+      } catch (error) { if (request === recallRequest) message('recall-message', error.message, true); }
+    }
+    listen('recall-form', 'submit', event => { event.preventDefault(); loadRecall(); });
+
+    function renderImportFiles(files) {
+      const signature = JSON.stringify(files);
+      if (signature === filesSignature) return;
+      filesSignature = signature;
+      if (!files.length) { el('dogfood-files').replaceChildren(node('li', '未检测到 JSONL 或 NDJSON 日志。', 'muted small')); return; }
+      el('dogfood-files').replaceChildren(...files.map(file => {
+        const li = node('li', null, 'row spread');
+        const info = node('div', null, 'file-info');
+        info.title = file.path;
+        info.append(node('strong', file.name, 'small'), node('p', `${(file.size / 1024).toFixed(1)} KiB`, 'muted small mono'));
+        const button = node('button', '导入');
+        button.type = 'button';
+        button.setAttribute('aria-label', `导入 ${file.name}`);
+        button.addEventListener('click', () => importPath(button, file.path));
+        li.append(info, button);
+        return li;
+      }));
+    }
+    function importPath(button, path) {
+      return withButton(button, 'import-message', async () => {
+        message('import-message', '正在导入日志…');
+        const stats = await api('/api/import-ndjson', { path });
+        message('import-message', `新增 ${stats.inserted} 条，重复 ${stats.duplicates} 条，合并 ${stats.superseded} 条。`);
+        await refreshState();
+        await loadRecall();
+      });
+    }
+    listen('import-form', 'submit', event => {
+      event.preventDefault();
+      const path = el('import-path').value.trim();
+      if (path) importPath(el('import-custom'), path.replace(/^"(.*)"$/, '$1'));
+    });
+
+    async function refreshState() {
+      const request = ++stateRequest;
+      const version = headerVersion;
+      const refreshSetup = setupRefreshPending;
+      try {
+        const data = await api('/api/state');
+        if (request !== stateRequest) return;
+        const first = !config;
+        if (first) loadConfig(data.config);
+        if (refreshSetup) {
+          setupRefreshPending = false;
+          el('local-model').value = data.config.local_model;
+          el('ollama-url').value = data.config.ollama_base_url;
+          renderConfig(data.config);
+        }
+        el('data-dir').textContent = data.data_dir;
+        if (version === headerVersion) renderHeader(data.daemon_running, data.wechat_hud, data.daemon_error);
+        renderOllama(data.ollama);
+        renderStats(data.stats);
+        renderImportFiles(data.dogfood_files);
+        if (data.latest_compilation && (!latestReport || data.latest_compilation.id > latestReport.id)) latestReport = data.latest_compilation;
+        renderReport(latestReport);
+        if (first) {
+          renderSetup(data.setup_job);
+          renderCompile(data.compile_job);
+          if (currentTab === 'memory') loadRecall();
+        }
+      } catch (error) { if (request === stateRequest) message('global-message', error.message, true); }
+    }
+    async function pollJobs() {
+      if (!config || checkingJobs || (!isSetupRunning() && !compileRunning)) return;
+      checkingJobs = true;
+      try {
+        await Promise.all([
+          isSetupRunning() ? api('/api/ollama/setup').then(renderSetup) : null,
+          compileRunning ? api('/api/compile').then(renderCompile) : null,
+        ]);
+      } catch (error) { message('global-message', error.message, true); }
+      finally { checkingJobs = false; }
+    }
+    refreshState();
+    setInterval(refreshState, 4500);
+    setInterval(pollJobs, 750);
+  </script>
+</body>
+</html>

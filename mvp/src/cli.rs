@@ -18,6 +18,8 @@ Usage: typeriary [--data-dir DIR] <command> [options]
   generate-vault-key     Print a key for TYPERIARY_VAULT_KEY
   daemon                 Capture in the background on Windows (Ctrl+C to stop)
     [--ndjson-log FILE] [--wechat-hud] [--crop-config FILE] [--disable-wechat]
+  gui                    Open the Windows desktop control panel
+    [--no-daemon] [--browser]
   import-ndjson FILE     Import a capture log into SQLite
   stats                  Show stored and active commits, applications and peers
   recall [QUERY]         Search active memories. Provide a query, --peer or --app
@@ -57,11 +59,18 @@ pub(crate) enum Command {
     Help,
     GenerateVaultKey,
     Daemon(DaemonOptions),
+    Gui(GuiOptions),
     ImportNdjson(PathBuf),
     Stats,
     Recall(RecallOptions),
     Compile(CompileOptions),
     Hud(HudOptions),
+}
+
+#[derive(Default)]
+pub(crate) struct GuiOptions {
+    pub no_daemon: bool,
+    pub browser: bool,
 }
 
 pub(crate) struct RecallOptions {
@@ -139,6 +148,7 @@ impl Cli {
             "--help" | "-h" => Command::Help,
             "generate-vault-key" => Command::GenerateVaultKey,
             "daemon" => Command::Daemon(DaemonOptions::default()),
+            "gui" => Command::Gui(GuiOptions::default()),
             "import-ndjson" => Command::ImportNdjson(PathBuf::new()),
             "stats" => Command::Stats,
             "recall" => Command::Recall(RecallOptions::default()),
@@ -195,6 +205,8 @@ impl Cli {
                     config.crop_config = Some(value(&mut args, flag)?.into())
                 }
                 (Command::Daemon(config), "--disable-wechat") => config.disable_wechat = true,
+                (Command::Gui(config), "--no-daemon") => config.no_daemon = true,
+                (Command::Gui(config), "--browser") => config.browser = true,
                 (Command::Recall(config), "--peer") => config.peer = Some(text(&mut args, flag)?),
                 (Command::Recall(config), "--app") => config.app = Some(text(&mut args, flag)?),
                 (Command::Recall(config), "--limit") => config.limit = limit(&mut args)?,
@@ -327,6 +339,19 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::parse(args.iter().map(OsString::from)).unwrap()
+    }
+
+    #[test]
+    fn parses_gui_options_and_data_dir() {
+        let Command::Gui(defaults) = parse(&["gui"]).command else {
+            panic!("expected gui command");
+        };
+        assert!(!defaults.no_daemon && !defaults.browser);
+        let cli = parse(&["gui", "--browser", "--data-dir", "test", "--no-daemon"]);
+        assert_eq!(cli.data_dir(), PathBuf::from("test"));
+        assert!(
+            matches!(cli.command, Command::Gui(options) if options.no_daemon && options.browser)
+        );
     }
 
     #[test]

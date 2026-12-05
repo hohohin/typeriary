@@ -18,7 +18,7 @@ use typeriary_poc_privacy_gateway::{
 };
 use zeroize::Zeroizing;
 
-use cli::{Cli, Command, CompileOptions, HELP, HudOptions, ReportFormat};
+use cli::{Cli, Command, CompileOptions, GuiOptions, HELP, HudOptions, ReportFormat};
 
 fn main() -> ExitCode {
     let cli =
@@ -43,6 +43,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Daemon(options) => {
             drop(output);
             daemon::run(&data_dir, options)?;
+        }
+        Command::Gui(options) => {
+            drop(output);
+            run_gui(&data_dir, options)?;
         }
         Command::ImportNdjson(path) => {
             let mut store = MemoryStore::open(&data_dir)?;
@@ -91,6 +95,17 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn run_gui(data_dir: &Path, options: GuiOptions) -> Result<()> {
+    typeriary::gui_window::run(data_dir, options.no_daemon, options.browser)
+}
+
+#[cfg(not(windows))]
+fn run_gui(_: &Path, options: GuiOptions) -> Result<()> {
+    let _ = (options.no_daemon, options.browser);
+    anyhow::bail!("gui is available only on Windows")
 }
 
 fn run_compile(data_dir: &Path, options: &CompileOptions, output: &mut impl Write) -> Result<()> {

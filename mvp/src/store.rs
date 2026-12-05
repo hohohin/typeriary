@@ -46,7 +46,7 @@ impl From<CapturedCommit> for NewCommit {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct StoredCommit {
     pub id: i64,
     pub timestamp_ms: u64,
@@ -108,14 +108,14 @@ pub struct ImportStats {
     pub active_commits: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct AppBreakdown {
     pub app: String,
     pub raw_count: usize,
     pub active_count: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct StoreStats {
     pub raw_commits: usize,
     pub active_commits: usize,
@@ -123,7 +123,7 @@ pub struct StoreStats {
     pub peers: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct StoredCompilation {
     pub id: i64,
     pub created_at_ms: u64,

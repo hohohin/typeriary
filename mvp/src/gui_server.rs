@@ -1,0 +1,893 @@
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use typeriary_poc_privacy_gateway::{
+    compiler::{Perspective, SessionDiff},
+    gateway::{InferenceBackend, OpenAiCompatBackend},
+    queue::Queue,
+    scrubber::RuleSource,
+    vault::Vault,
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    compile::compile_memories,
+    config::{BackendMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
+    daemon::{DaemonController, DaemonOptions},
+    ollama::{SetupManager, detect_ollama_status, parse_base_url},
+    store::{MemoryStore, StoredCompilation},
+};
+
+const TOKEN_HEADER: &str = "X-Typeriary-Token";
+const HTML: &str = include_str!("gui.html");
+
+pub struct GuiServer {
+    base_url: String,
+    state: Arc<AppState>,
+    listener: Option<JoinHandle<()>>,
+}
+
+impl GuiServer {
+    pub fn start(data_dir: &Path, start_daemon: bool) -> Result<Self> {
+        let data_dir = std::path::absolute(data_dir)?;
+        let config = GuiConfig::load(&data_dir)?;
+        MemoryStore::open(&data_dir)?;
+        let server =
+            Server::http("127.0.0.1:0").map_err(|error| anyhow!("bind GUI server: {error}"))?;
+        let base_url = format!("http://{}", server.server_addr());
+        let mut controls = Controls {
+            daemon: DaemonController::new(&data_dir),
+            config,
+        };
+        controls.daemon.set_wechat_hud(controls.config.wechat_hud);
+        if start_daemon {
+            controls.start_daemon()?;
+        }
+        let state = Arc::new(AppState {
+            data_dir,
+            token: hex::encode(Vault::generate_key().as_ref()),
+            closing: AtomicBool::new(false),
+            controls: Mutex::new(controls),
+            setup: SetupManager::default(),
+            compile: Mutex::new(CompileJob::default()),
+        });
+        let worker_state = Arc::clone(&state);
+        let listener = thread::Builder::new()
+            .name("GUI HTTP listener".into())
+            .spawn(move || serve(server, worker_state))?;
+        Ok(Self {
+            base_url,
+            state,
+            listener: Some(listener),
+        })
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}/?token={}", self.base_url, self.state.token)
+    }
+}
+
+impl Drop for GuiServer {
+    fn drop(&mut self) {
+        self.state.closing.store(true, Ordering::Relaxed);
+        self.state.setup.shutdown();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+        self.state.controls.lock().unwrap().daemon.stop();
+    }
+}
+
+struct AppState {
+    data_dir: PathBuf,
+    token: String,
+    closing: AtomicBool,
+    controls: Mutex<Controls>,
+    setup: SetupManager,
+    compile: Mutex<CompileJob>,
+}
+
+struct Controls {
+    config: GuiConfig,
+    daemon: DaemonController,
+}
+
+impl Controls {
+    fn start_daemon(&mut self) -> Result<()> {
+        self.daemon.start(DaemonOptions {
+            wechat_hud: self.config.wechat_hud,
+            disable_wechat: self.config.disable_wechat,
+            ..Default::default()
+        })
+    }
+}
+
+impl AppState {
+    fn check_open(&self) -> Result<()> {
+        ensure!(!self.closing.load(Ordering::Relaxed), "GUI is closing");
+        Ok(())
+    }
+
+    fn config(&self) -> GuiConfig {
+        self.controls.lock().unwrap().config.clone()
+    }
+
+    fn update_config(&self, controls: &mut Controls, update: ConfigUpdate) -> Result<()> {
+        self.check_open()?;
+        let config = controls.config.updated(update)?;
+        config.save(&self.data_dir)?;
+        controls.daemon.set_wechat_hud(config.wechat_hud);
+        controls.config = config;
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<Value> {
+        let (config, daemon_running, daemon_error, wechat_hud) = {
+            let controls = self.controls.lock().unwrap();
+            (
+                controls.config.clone(),
+                controls.daemon.is_running(),
+                controls.daemon.last_error(),
+                controls.daemon.wechat_hud_enabled(),
+            )
+        };
+        let store = MemoryStore::open(&self.data_dir)?;
+        Ok(json!({
+            "data_dir": self.data_dir,
+            "daemon_running": daemon_running,
+            "daemon_error": daemon_error,
+            "wechat_hud": wechat_hud,
+            "config": config.public(),
+            "stats": store.stats()?,
+            "ollama": detect_ollama_status(&config.ollama_base_url),
+            "setup_job": self.setup.state(),
+            "compile_job": &*self.compile.lock().unwrap(),
+            "latest_compilation": store.latest_compilation(None)?,
+            "dogfood_files": dogfood_files(),
+        }))
+    }
+
+    fn start_compile(self: &Arc<Self>, perspective: Perspective) -> Result<()> {
+        self.check_open()?;
+        let config = self.config();
+        let mut job = self.compile.lock().unwrap();
+        ensure!(!job.running, "analysis is already running");
+        *job = CompileJob {
+            running: true,
+            phase: "running",
+            perspective: Some(perspective),
+            ..Default::default()
+        };
+        let state = Arc::clone(self);
+        if let Err(error) = thread::Builder::new()
+            .name("GUI memory analysis".into())
+            .spawn(move || {
+                let result = state.compile(perspective, &config);
+                let mut job = state.compile.lock().unwrap();
+                job.running = false;
+                match result {
+                    Ok(report) => {
+                        job.phase = "ready";
+                        job.report = Some(report);
+                    }
+                    Err(error) => {
+                        job.phase = "error";
+                        job.error = Some(format!("{error:#}"));
+                    }
+                }
+            })
+        {
+            job.running = false;
+            job.phase = "error";
+            job.error = Some(error.to_string());
+            return Err(error).context("start memory analysis worker");
+        }
+        Ok(())
+    }
+
+    fn compile(&self, perspective: Perspective, config: &GuiConfig) -> Result<StoredCompilation> {
+        let backend = backend(config)?;
+        let store = MemoryStore::open(&self.data_dir)?;
+        let key = load_or_create_vault_key(&self.data_dir)?;
+        let mut vault =
+            Vault::open(self.data_dir.join("vault.sqlite3"), &key).context("open local vault")?;
+        let mut queue =
+            Queue::open(self.data_dir.join("queue.sqlite3")).context("open compilation queue")?;
+        compile_memories(
+            &store,
+            &mut vault,
+            &mut queue,
+            &backend,
+            perspective,
+            config.register_peers,
+            |rows| {
+                self.compile.lock().unwrap().audit = rows.iter().map(AuditRow::from).collect();
+                Ok(())
+            },
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct CompileJob {
+    running: bool,
+    phase: &'static str,
+    perspective: Option<Perspective>,
+    error: Option<String>,
+    report: Option<StoredCompilation>,
+    audit: Vec<AuditRow>,
+}
+
+impl Default for CompileJob {
+    fn default() -> Self {
+        Self {
+            running: false,
+            phase: "idle",
+            perspective: None,
+            error: None,
+            report: None,
+            audit: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AuditRow {
+    session_index: usize,
+    start_byte: usize,
+    end_byte: usize,
+    original_span: String,
+    masked_token: String,
+    rule_source: RuleSource,
+}
+
+impl From<&SessionDiff> for AuditRow {
+    fn from(row: &SessionDiff) -> Self {
+        let hit = &row.hit;
+        Self {
+            session_index: row.session_index,
+            start_byte: hit.start_byte,
+            end_byte: hit.end_byte,
+            original_span: if hit.rule_source.is_secret() {
+                "[credential hidden]".into()
+            } else {
+                hit.original_span.clone()
+            },
+            masked_token: hit.masked_token.clone(),
+            rule_source: hit.rule_source,
+        }
+    }
+}
+
+fn backend(config: &GuiConfig) -> Result<OpenAiCompatBackend> {
+    let local_endpoint;
+    let (endpoint, model, key) = match config.mode {
+        BackendMode::LocalOllama => {
+            parse_base_url(&config.ollama_base_url)?;
+            local_endpoint = format!("{}/v1", config.ollama_base_url.trim_end_matches('/'));
+            (local_endpoint.as_str(), config.local_model.as_str(), None)
+        }
+        BackendMode::CustomApi => (
+            config.api_endpoint.as_str(),
+            config.api_model.as_str(),
+            config.api_key.as_deref(),
+        ),
+    };
+    OpenAiCompatBackend::new(
+        endpoint,
+        key,
+        model,
+        Duration::from_secs(config.timeout_secs),
+        None,
+    )
+}
+
+fn serve(server: Server, state: Arc<AppState>) {
+    let mut requests: Vec<JoinHandle<()>> = Vec::new();
+    while !state.closing.load(Ordering::Relaxed) {
+        let request = match server.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(request)) => request,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
+        if !authenticated(&request, &state.token) {
+            send_json(request, 401, json!({"error": "invalid session token"}));
+            continue;
+        }
+        requests.retain(|worker| !worker.is_finished());
+        if requests.len() >= 16 {
+            send_json(request, 503, json!({"error": "GUI server is busy"}));
+            continue;
+        }
+        let state = Arc::clone(&state);
+        if let Ok(worker) = thread::Builder::new()
+            .name("GUI HTTP request".into())
+            .spawn(move || handle(request, &state))
+        {
+            requests.push(worker);
+        }
+    }
+}
+
+fn authenticated(request: &Request, token: &str) -> bool {
+    let target = request.url();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path == "/" && request.method() == &Method::Get {
+        return query_value(query, "token").as_deref() == Some(token);
+    }
+    !path.starts_with("/api/")
+        || request
+            .headers()
+            .iter()
+            .any(|header| header.field.equiv(TOKEN_HEADER) && header.value.as_str() == token)
+}
+
+fn handle(mut request: Request, state: &Arc<AppState>) {
+    let target = request.url().to_owned();
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    if path == "/" && request.method() == &Method::Get {
+        let html = HTML.replace("__TYPERIARY_TOKEN__", &state.token);
+        let policy = format!(
+            "default-src 'none'; script-src 'nonce-{}'; style-src 'nonce-{}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            state.token, state.token
+        );
+        let response = Response::from_string(html)
+            .with_header(header("Content-Type", "text/html; charset=utf-8"))
+            .with_header(header("Cache-Control", "no-store"))
+            .with_header(header("Referrer-Policy", "no-referrer"))
+            .with_header(header("X-Content-Type-Options", "nosniff"))
+            .with_header(header("Content-Security-Policy", &policy));
+        let _ = request.respond(response);
+        return;
+    }
+    let (status, mut body) = match route(&mut request, state, path, query) {
+        Ok(value) => (200, value),
+        Err(error) => (
+            error.status,
+            json!({"error": format!("{:#}", error.source)}),
+        ),
+    };
+    let stored_key = state
+        .controls
+        .lock()
+        .unwrap()
+        .config
+        .api_key
+        .clone()
+        .map(Zeroizing::new);
+    if let Some(key) = stored_key.as_deref() {
+        hide_key(&mut body, key.strip_prefix("Bearer ").unwrap_or(key));
+    }
+    send_json(request, status, body);
+}
+
+fn hide_key(value: &mut Value, key: &str) {
+    match value {
+        Value::String(text) if text == key || (key.len() >= 8 && text.contains(key)) => {
+            *text = text.replace(key, "[credential hidden]");
+        }
+        Value::Array(values) => values.iter_mut().for_each(|value| hide_key(value, key)),
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                if !matches!(
+                    field.as_str(),
+                    "mode" | "phase" | "perspective" | "rule_source" | "api_key_hint"
+                ) {
+                    hide_key(value, key);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+struct ApiError {
+    status: u16,
+    source: anyhow::Error,
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(source: anyhow::Error) -> Self {
+        Self {
+            status: 500,
+            source,
+        }
+    }
+}
+
+impl ApiError {
+    fn bad_request(source: anyhow::Error) -> Self {
+        Self {
+            status: 400,
+            source,
+        }
+    }
+}
+
+type ApiResult<T> = std::result::Result<T, ApiError>;
+
+fn route(
+    request: &mut Request,
+    state: &Arc<AppState>,
+    path: &str,
+    query: &str,
+) -> ApiResult<Value> {
+    match (request.method(), path) {
+        (&Method::Get, "/api/state") => Ok(state.snapshot()?),
+        (&Method::Post, "/api/config") => {
+            let update: ConfigUpdate = read_json(request)?;
+            let mut controls = state.controls.lock().unwrap();
+            state
+                .update_config(&mut controls, update)
+                .map_err(ApiError::bad_request)?;
+            Ok(json!(controls.config.public()))
+        }
+        (&Method::Post, "/api/daemon") => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum Action {
+                Start,
+                Stop,
+            }
+            #[derive(Deserialize)]
+            struct DaemonRequest {
+                action: Action,
+            }
+            let input: DaemonRequest = read_json(request)?;
+            let mut controls = state.controls.lock().unwrap();
+            state.check_open()?;
+            match input.action {
+                Action::Start => controls.start_daemon()?,
+                Action::Stop => controls.daemon.stop(),
+            }
+            Ok(
+                json!({"daemon_running": controls.daemon.is_running(), "daemon_error": controls.daemon.last_error()}),
+            )
+        }
+        (&Method::Post, "/api/wechat-hud") => {
+            #[derive(Deserialize)]
+            struct HudRequest {
+                enabled: bool,
+                start_daemon_if_stopped: Option<bool>,
+            }
+            let input: HudRequest = read_json(request)?;
+            let mut controls = state.controls.lock().unwrap();
+            state.update_config(
+                &mut controls,
+                ConfigUpdate {
+                    wechat_hud: Some(input.enabled),
+                    ..Default::default()
+                },
+            )?;
+            if input.enabled
+                && input.start_daemon_if_stopped != Some(false)
+                && !controls.daemon.is_running()
+            {
+                controls.start_daemon()?;
+            }
+            Ok(
+                json!({"wechat_hud": controls.daemon.wechat_hud_enabled(), "daemon_running": controls.daemon.is_running()}),
+            )
+        }
+        (&Method::Post, "/api/test-connection") => {
+            let mut update: ConfigUpdate = read_json(request)?;
+            update.mode.get_or_insert(BackendMode::CustomApi);
+            let started = Instant::now();
+            let result = state
+                .config()
+                .updated(update)
+                .and_then(|config| backend(&config))
+                .and_then(|backend| backend.health_check().context("connection check failed"));
+            let message = result
+                .as_ref()
+                .map_or_else(|error| format!("{error:#}"), |()| "连接成功".into());
+            Ok(
+                json!({"ok": result.is_ok(), "latency_ms": started.elapsed().as_millis(), "message": message}),
+            )
+        }
+        (&Method::Get, "/api/ollama/setup") => Ok(json!(state.setup.state())),
+        (&Method::Post, "/api/ollama/setup") => {
+            #[derive(Deserialize)]
+            struct SetupRequest {
+                model: Option<String>,
+                base_url: Option<String>,
+            }
+            let input: SetupRequest = read_json(request)?;
+            let config = state.config();
+            let model = input.model.unwrap_or(config.local_model).trim().to_owned();
+            let base_url = input.base_url.unwrap_or(config.ollama_base_url);
+            let callback_state = Arc::clone(state);
+            let (saved_model, saved_url) = (model.clone(), base_url.clone());
+            state
+                .setup
+                .start_one_click_setup(model, base_url, move || {
+                    let mut controls = callback_state.controls.lock().unwrap();
+                    callback_state.update_config(
+                        &mut controls,
+                        ConfigUpdate {
+                            mode: Some(BackendMode::LocalOllama),
+                            local_model: Some(saved_model),
+                            ollama_base_url: Some(saved_url),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .map_err(ApiError::bad_request)?;
+            Ok(json!(state.setup.state()))
+        }
+        (&Method::Get, "/api/compile") => Ok(json!(&*state.compile.lock().unwrap())),
+        (&Method::Post, "/api/compile") => {
+            #[derive(Deserialize)]
+            struct CompileRequest {
+                #[serde(default)]
+                perspective: Perspective,
+            }
+            let input: CompileRequest = read_json(request)?;
+            state
+                .start_compile(input.perspective)
+                .map_err(ApiError::bad_request)?;
+            Ok(json!(&*state.compile.lock().unwrap()))
+        }
+        (&Method::Get, "/api/recall") => {
+            let term = query_value(query, "q").unwrap_or_default();
+            let peer = query_value(query, "peer").filter(|value| !value.trim().is_empty());
+            let app = query_value(query, "app").filter(|value| !value.trim().is_empty());
+            let limit = query_value(query, "limit")
+                .map_or(Ok(20), |value| value.parse::<usize>())
+                .ok()
+                .filter(|limit| *limit > 0)
+                .ok_or_else(|| {
+                    ApiError::bad_request(anyhow!("limit must be a positive integer"))
+                })?;
+            let store = MemoryStore::open(&state.data_dir)?;
+            let commits = if term.trim().is_empty() && peer.is_none() && app.is_none() {
+                let mut commits = store.active_commits(Some(limit))?;
+                commits.reverse();
+                commits
+            } else {
+                store.recall(&term, peer.as_deref(), app.as_deref(), limit)?
+            };
+            Ok(json!(commits))
+        }
+        (&Method::Post, "/api/import-ndjson") => {
+            #[derive(Deserialize)]
+            struct ImportRequest {
+                path: PathBuf,
+            }
+            let input: ImportRequest = read_json(request)?;
+            state.check_open()?;
+            let mut store = MemoryStore::open(&state.data_dir)?;
+            Ok(json!(
+                store
+                    .import_ndjson(&input.path)
+                    .map_err(ApiError::bad_request)?
+            ))
+        }
+        _ => Err(ApiError {
+            status: 404,
+            source: anyhow!("route not found"),
+        }),
+    }
+}
+
+fn read_json<T: DeserializeOwned>(request: &mut Request) -> ApiResult<T> {
+    const MAX_BODY: u64 = 64 * 1024;
+    let mut bytes = Zeroizing::new(Vec::new());
+    request
+        .as_reader()
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ApiError::bad_request(anyhow!("could not read request body")))?;
+    if bytes.len() as u64 > MAX_BODY {
+        return Err(ApiError {
+            status: 413,
+            source: anyhow!("request exceeds 64 KiB"),
+        });
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::bad_request(anyhow!("invalid JSON request")))
+}
+
+fn query_value(query: &str, name: &str) -> Option<String> {
+    let raw = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))?;
+    let mut input = raw.as_bytes().iter().copied();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = input.next() {
+        decoded.push(match byte {
+            b'+' => b' ',
+            b'%' => hex::decode([input.next()?, input.next()?]).ok()?[0],
+            byte => byte,
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).expect("valid HTTP response header")
+}
+
+fn send_json(request: Request, status: u16, body: Value) {
+    let response = Response::from_string(body.to_string())
+        .with_status_code(StatusCode(status))
+        .with_header(header("Content-Type", "application/json; charset=utf-8"))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"));
+    let _ = request.respond(response);
+}
+
+#[derive(Serialize)]
+struct DogfoodFile {
+    path: PathBuf,
+    name: String,
+    size: u64,
+}
+
+fn dogfood_files() -> Vec<DogfoodFile> {
+    let Some(home) = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(PathBuf::from(home).join(".typeriary-dogfood")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let extension = path.extension()?.to_str()?;
+            if !(extension.eq_ignore_ascii_case("jsonl")
+                || extension.eq_ignore_ascii_case("ndjson"))
+            {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some((
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                DogfoodFile {
+                    path,
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    size: metadata.len(),
+                },
+            ))
+        })
+        .collect();
+    files.sort_by(|(left_time, left), (right_time, right)| {
+        right_time.cmp(left_time).then(left.name.cmp(&right.name))
+    });
+    files.into_iter().map(|(_, file)| file).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::ScratchDir;
+
+    struct Client<'a> {
+        server: &'a GuiServer,
+        agent: ureq::Agent,
+    }
+
+    impl<'a> Client<'a> {
+        fn new(server: &'a GuiServer) -> Self {
+            let agent = ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .proxy(None)
+                    .timeout_global(Some(Duration::from_secs(5)))
+                    .http_status_as_error(false)
+                    .build(),
+            );
+            Self { server, agent }
+        }
+
+        fn get(&self, path: &str) -> Result<Value> {
+            let mut response = self
+                .agent
+                .get(format!("{}{path}", self.server.base_url))
+                .header(TOKEN_HEADER, &self.server.state.token)
+                .call()?;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["Cache-Control"], "no-store");
+            Ok(response.body_mut().read_json()?)
+        }
+
+        fn post(&self, path: &str, body: Value) -> Result<Value> {
+            let mut response = self
+                .agent
+                .post(format!("{}{path}", self.server.base_url))
+                .header(TOKEN_HEADER, &self.server.state.token)
+                .send_json(body)?;
+            let body: Value = response.body_mut().read_json()?;
+            assert_eq!(response.status(), 200, "{body}");
+            assert_eq!(response.headers()["Cache-Control"], "no-store");
+            Ok(body)
+        }
+    }
+
+    #[test]
+    fn authenticates_page_and_api_and_keeps_config_and_hud_in_sync() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        for path in ["/", "/?token=wrong", "/api/state", "/api/compile"] {
+            let response = client
+                .agent
+                .get(format!("{}{path}", server.base_url))
+                .call()?;
+            assert_eq!(response.status(), 401);
+            assert_eq!(response.headers()["Cache-Control"], "no-store");
+        }
+        let response = client
+            .agent
+            .get(format!("{}/api/state", server.base_url))
+            .header(TOKEN_HEADER, "wrong")
+            .call()?;
+        assert_eq!(response.status(), 401);
+        let denied = client
+            .agent
+            .post(format!("{}/api/config", server.base_url))
+            .send_json(json!({}))?;
+        assert_eq!(denied.status(), 401);
+
+        let mut page = client.agent.get(server.url()).call()?;
+        assert_eq!(page.status(), 200);
+        assert_eq!(server.state.token.len(), 64);
+        let html = page.body_mut().read_to_string()?;
+        assert!(html.contains(&server.state.token));
+        assert!(!html.contains("__TYPERIARY_TOKEN__"));
+
+        let initial = client.get("/api/state")?;
+        assert_eq!(initial["stats"]["active_commits"], 0);
+        assert_eq!(initial["config"]["local_model"], "qwen3.5:9b");
+        assert_eq!(initial["wechat_hud"], false);
+        assert_eq!(initial["daemon_running"], false);
+
+        const KEY: &str = "sk-test-config-private-1234";
+        let saved = client.post(
+            "/api/config",
+            json!({
+                "api_key": KEY, "api_model": "mock", "timeout_secs": 15,
+            }),
+        )?;
+        assert_eq!(saved["api_key_hint"], "sk-...1234");
+        assert!(saved.get("api_key").is_none());
+        assert_eq!(GuiConfig::load(dir.path())?.api_key.as_deref(), Some(KEY));
+        let state = client.get("/api/state")?;
+        assert_eq!(state["config"]["has_api_key"], true);
+        assert_eq!(state["config"]["timeout_secs"], 15);
+        assert!(!state.to_string().contains(KEY));
+
+        for enabled in [true, false] {
+            client.post(
+                "/api/wechat-hud",
+                json!({"enabled": enabled, "start_daemon_if_stopped": false}),
+            )?;
+            let state = client.get("/api/state")?;
+            assert_eq!(state["daemon_running"], false);
+            assert_eq!(state["wechat_hud"], enabled);
+            assert_eq!(state["config"]["wechat_hud"], enabled);
+            assert_eq!(GuiConfig::load(dir.path())?.wechat_hud, enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imports_recalls_and_compiles_through_a_mock_openai_endpoint() -> Result<()> {
+        const CAPTURED_KEY: &str = "sk-log-fixture-8651";
+        const SAVED_KEY: &str = "sk-backend-fixture-1753";
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        let fixture = dir.path().join("记录.ndjson");
+        let records = [
+            json!({"timestamp_ms": 1000, "type": "commit", "data": {
+                "text": format!("张三确认发布，凭据 {CAPTURED_KEY}"), "session_id": 1, "origin": "Typing", "reason": "SendClear",
+                "context": {"process_name": "Weixin.exe", "window_title": "微信", "peer_name": "张三"}
+            }}),
+            json!({"timestamp_ms": 2000, "type": "commit", "data": {
+                "text": "<script>unsafe()</script> 交付纪要", "session_id": 2, "origin": "Typing", "reason": "SendClear",
+                "context": {"process_name": "editor.exe", "window_title": "Design"}
+            }}),
+        ];
+        fs::write(
+            &fixture,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let imported = client.post("/api/import-ndjson", json!({"path": fixture}))?;
+        assert_eq!(imported["inserted"], 2);
+        let recalled = client.get("/api/recall?limit=2")?;
+        assert_eq!(recalled[0]["timestamp_ms"], 2000);
+        assert_eq!(recalled[1]["timestamp_ms"], 1000);
+        let filtered = client
+            .get("/api/recall?q=%E5%8F%91%E5%B8%83&peer=%E5%BC%A0%E4%B8%89&app=Weixin.exe")?;
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["peer_name"], "张三");
+
+        let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let endpoint = format!("http://{}/v1", mock.server_addr());
+        thread::scope(|scope| -> Result<()> {
+            let mock_worker = scope.spawn(|| -> Result<()> {
+                for expected_key in ["unsaved-fixture", SAVED_KEY, SAVED_KEY] {
+                    let request = mock.recv_timeout(Duration::from_secs(6))?.context("missing health check")?;
+                    assert_eq!(request.url(), "/v1/models");
+                    let auth = request.headers().iter().find(|h| h.field.equiv("Authorization")).unwrap();
+                    assert_eq!(auth.value.as_str(), format!("Bearer {expected_key}"));
+                    send_json(request, 200, json!({"data": []}));
+                }
+                let mut request = mock.recv_timeout(Duration::from_secs(6))?.context("missing model request")?;
+                assert_eq!(request.url(), "/v1/chat/completions");
+                let payload: Value = serde_json::from_reader(request.as_reader())?;
+                assert_eq!(payload["model"], "mock-qwen");
+                let outbound = payload["messages"][1]["content"].as_str().unwrap();
+                assert!(outbound.contains("[P1]") && outbound.contains("[SECRET]"));
+                assert!(!outbound.contains("张三") && !outbound.contains(CAPTURED_KEY));
+                let report = json!({"perspective": "daily", "brief": "发布已确认", "sweet_spot": "[P1] 完成发布",
+                    "evidence": ["<script>unsafe()</script>", "[SECRET]"], "commitments": []});
+                send_json(request, 200, json!({"choices": [{"message": {"content": format!("<think>hidden thought</think>\n{report}")}}]}));
+                Ok(())
+            });
+
+            let result = client.post("/api/test-connection", json!({
+                "api_endpoint": endpoint, "api_model": "mock-qwen", "api_key": "unsaved-fixture", "timeout_secs": 4,
+            }))?;
+            assert_eq!(result["ok"], true);
+            client.post(
+                "/api/config",
+                json!({"mode": "custom_api", "api_endpoint": endpoint,
+                "api_model": "mock-qwen", "api_key": SAVED_KEY, "timeout_secs": 4}),
+            )?;
+            assert_eq!(client.post("/api/test-connection", json!({}))?["ok"], true);
+            client.post("/api/compile", json!({"perspective": "daily"}))?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let result = loop {
+                let job = client.get("/api/compile")?;
+                if job["running"] == false {
+                    break job;
+                }
+                ensure!(Instant::now() < deadline, "compile job timed out");
+                thread::sleep(Duration::from_millis(25));
+            };
+            assert_eq!(result["phase"], "ready", "{result}");
+            assert_eq!(result["report"]["commit_count"], 2);
+            let markdown = result["report"]["report_markdown"].as_str().unwrap();
+            assert!(markdown.contains("张三") && markdown.contains("<script>unsafe()</script>"));
+            assert!(!markdown.contains("hidden thought"));
+            assert!(
+                result["audit"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["original_span"] == "[credential hidden]")
+            );
+            assert!(!result.to_string().contains(CAPTURED_KEY));
+            assert_eq!(
+                client.get("/api/state")?["latest_compilation"]["id"],
+                result["report"]["id"]
+            );
+            mock_worker.join().unwrap()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
