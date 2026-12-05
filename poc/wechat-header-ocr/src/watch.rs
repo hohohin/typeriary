@@ -22,6 +22,8 @@ pub struct WeChatWatchConfig {
     pub input_config: InputCropConfig,
     pub interval: Duration,
     pub enable_hud: bool,
+    /// If set, overrides `enable_hud` before each sample.
+    pub hud_enabled: Option<Arc<AtomicBool>>,
     pub crop_config: Option<PathBuf>,
 }
 
@@ -33,8 +35,17 @@ impl Default for WeChatWatchConfig {
             input_config: InputCropConfig::default(),
             interval: Duration::from_millis(250),
             enable_hud: false,
+            hud_enabled: None,
             crop_config: None,
         }
+    }
+}
+
+impl WeChatWatchConfig {
+    fn wants_hud(&self) -> bool {
+        self.hud_enabled
+            .as_ref()
+            .map_or(self.enable_hud, |flag| flag.load(Ordering::Relaxed))
     }
 }
 
@@ -214,17 +225,8 @@ pub fn run_watch_loop(
     let _dpi = PerMonitorDpi::enter()?;
     let ocr = Ocr::new()?;
     let manual_override = config.crop_config.as_deref().and_then(load_crop_override);
-    let mut hud = config
-        .enable_hud
-        .then(|| {
-            spawn_hud(Arc::new(Mutex::new(HudState::new(
-                config.crop_config.clone(),
-                manual_override,
-            ))))
-        })
-        .transpose()?;
+    let mut hud = None;
     let mut tracker = WeChatTracker {
-        hud: hud.as_ref().map(|hud| Arc::clone(&hud.shared)),
         manual_override,
         ..Default::default()
     };
@@ -235,6 +237,19 @@ pub fn run_watch_loop(
     let session_prefix = u64::from(std::process::id()) << 32;
     let mut session_id = session_prefix;
     while !stop.load(Ordering::Relaxed) {
+        let want_hud = config.wants_hud();
+        if want_hud && hud.is_none() {
+            let active_hud = spawn_hud(Arc::new(Mutex::new(HudState::new(
+                config.crop_config.clone(),
+                tracker.manual_override,
+            ))))?;
+            tracker.hud = Some(Arc::clone(&active_hud.shared));
+            hud = Some(active_hud);
+        } else if !want_hud && let Some(active_hud) = hud.take() {
+            tracker.manual_override = active_hud.shared.lock().unwrap().manual_override;
+            tracker.hud = None;
+            drop(active_hud);
+        }
         let started = Instant::now();
         if let Some(hud) = &mut hud {
             hud.check()?;
@@ -313,13 +328,43 @@ mod tests {
         assert_eq!(config.header_config.height_dip, 72);
         assert_eq!(config.input_config.height_dip, 96);
         assert!(!config.enable_hud);
+        assert!(config.hud_enabled.is_none());
         assert!(config.crop_config.is_none());
+    }
+
+    #[test]
+    fn watch_config_reads_live_hud_flag_or_falls_back_to_static_setting() {
+        let mut config = WeChatWatchConfig::default();
+        assert!(!config.wants_hud());
+        config.enable_hud = true;
+        assert!(config.wants_hud());
+
+        let flag = Arc::new(AtomicBool::new(false));
+        config.hud_enabled = Some(Arc::clone(&flag));
+        assert!(!config.wants_hud());
+        config.enable_hud = false;
+        flag.store(true, Ordering::Relaxed);
+        assert!(config.wants_hud());
+        flag.store(false, Ordering::Relaxed);
+        assert!(!config.wants_hud());
     }
 
     #[test]
     fn stopped_watch_returns_without_emitting_events() {
         let config = WeChatWatchConfig {
             enable_hud: true,
+            ..WeChatWatchConfig::default()
+        };
+        run_watch_loop(config, Arc::new(AtomicBool::new(true)), |_| {
+            panic!("a stopped watch must not emit an event");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn stopped_watch_with_live_hud_enabled_returns_without_emitting_events() {
+        let config = WeChatWatchConfig {
+            hud_enabled: Some(Arc::new(AtomicBool::new(true))),
             ..WeChatWatchConfig::default()
         };
         run_watch_loop(config, Arc::new(AtomicBool::new(true)), |_| {

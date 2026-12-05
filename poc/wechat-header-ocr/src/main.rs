@@ -409,6 +409,7 @@ fn watch_wechat(args: Args) -> Result<()> {
         input_config: args.input_config,
         interval: args.interval,
         enable_hud: args.hud,
+        hud_enabled: None,
         crop_config: args.crop_config,
     };
     run_watch_loop(config, Arc::new(AtomicBool::new(false)), |record| {

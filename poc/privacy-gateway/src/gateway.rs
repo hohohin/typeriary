@@ -144,12 +144,7 @@ impl InferenceBackend for OpenAiCompatBackend {
             .into_iter()
             .next()
             .ok_or(BackendError::InvalidResponse)?;
-        let content = choice.message.content.trim();
-        let json = content
-            .strip_prefix("```json")
-            .or_else(|| content.strip_prefix("```"))
-            .and_then(|body| body.strip_suffix("```"))
-            .unwrap_or(content);
+        let json = extract_compilation_json(&choice.message.content)?;
         let output: Compilation =
             serde_json::from_str(json).map_err(|_| BackendError::InvalidResponse)?;
         if output.perspective() != request.perspective() {
@@ -157,6 +152,45 @@ impl InferenceBackend for OpenAiCompatBackend {
         }
         Ok(output)
     }
+}
+
+fn extract_compilation_json(content: &str) -> BackendResult<&str> {
+    const THINK_OPEN: &str = "<think>";
+    const THINK_CLOSE: &[u8] = b"</think>";
+    let mut content = content.trim();
+    while content
+        .get(..THINK_OPEN.len())
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(THINK_OPEN))
+    {
+        let thought = &content[THINK_OPEN.len()..];
+        let end = thought
+            .as_bytes()
+            .windows(THINK_CLOSE.len())
+            .position(|tag| tag.eq_ignore_ascii_case(THINK_CLOSE))
+            .ok_or(BackendError::InvalidResponse)?;
+        content = thought[end + THINK_CLOSE.len()..].trim_start();
+    }
+
+    if let Some((prefix, fenced)) = content.split_once("```") {
+        let fenced = fenced.strip_prefix("json").unwrap_or(fenced);
+        // Backticks within a JSON string cannot be followed by a literal newline.
+        if !prefix.contains('{')
+            || fenced
+                .trim_start_matches([' ', '\t'])
+                .starts_with(['\r', '\n'])
+        {
+            let (body, _) = fenced
+                .rsplit_once("```")
+                .ok_or(BackendError::InvalidResponse)?;
+            content = body.trim();
+        }
+    }
+
+    let start = content.find('{').ok_or(BackendError::InvalidResponse)?;
+    let end = content[start..]
+        .rfind('}')
+        .ok_or(BackendError::InvalidResponse)?;
+    Ok(&content[start..=start + end])
 }
 
 fn parse_url(value: &str) -> Result<Uri> {
@@ -303,5 +337,63 @@ impl InferenceBackend for MockBackend {
                     .collect(),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAILY_JSON: &str = r#"{"perspective":"daily","brief":"``` example {text} ```","sweet_spot":"","evidence":[],"commitments":[]}"#;
+
+    fn assert_daily(content: &str) {
+        let json = extract_compilation_json(content).unwrap();
+        assert_eq!(json, DAILY_JSON);
+        let output: Compilation = serde_json::from_str(json).unwrap();
+        assert_eq!(output.perspective(), Perspective::Daily);
+    }
+
+    #[test]
+    fn extracts_plain_compilation_json() {
+        assert_daily(DAILY_JSON);
+    }
+
+    #[test]
+    fn extracts_json_after_leading_think_blocks() {
+        assert_daily(&format!(
+            " \n<think>推理中包含 {{fake: 1}} 花括号</think>\n\n<Think>```json\n{{fake: 2}}\n```</tHiNk>\n{DAILY_JSON}"
+        ));
+    }
+
+    #[test]
+    fn extracts_fenced_json_after_thinking_and_prose() {
+        for language in ["json", ""] {
+            assert_daily(&format!(
+                "\n<THINK>Reasoning {{fake: 1}}</THINK>\nHere is the result {{daily}}:\n```{language}\n{DAILY_JSON}\n```\nEnd of result {{done}}."
+            ));
+        }
+    }
+
+    #[test]
+    fn extracts_unfenced_json_with_surrounding_prose() {
+        assert_daily(&format!("{DAILY_JSON}\nEnd of result."));
+        assert_daily(&format!(
+            "Here is the result.\n{DAILY_JSON}\nEnd of result."
+        ));
+    }
+
+    #[test]
+    fn invalid_or_truncated_compilation_remains_an_error() {
+        for content in [
+            "<think>Reasoning {fake: 1}</think>\n{\"perspective\":\"daily\",}".to_owned(),
+            format!("<think>{DAILY_JSON}</think>\n```json\n{{\"perspective\":\"daily\"\n```"),
+            format!("<think>Unfinished reasoning {DAILY_JSON}"),
+            format!("```json\n{DAILY_JSON}"),
+        ] {
+            let parsed = extract_compilation_json(&content).and_then(|json| {
+                serde_json::from_str::<Compilation>(json).map_err(|_| BackendError::InvalidResponse)
+            });
+            assert_eq!(parsed, Err(BackendError::InvalidResponse));
+        }
     }
 }
