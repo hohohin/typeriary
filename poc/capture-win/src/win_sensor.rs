@@ -7,16 +7,22 @@ use crate::{
     diff::is_meaningful,
     privacy::{LocalPrivacyGuard, process_basename, window_access},
 };
+use regex::Regex;
 use std::{
+    collections::VecDeque,
     io,
     mem::{size_of, size_of_val},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    ops::RangeInclusive,
+    sync::{
+        LazyLock,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HWND},
+        Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HWND, RECT},
         Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
@@ -43,6 +49,9 @@ use windows::{
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_ANCESTORS: usize = 48;
 const MAX_TEXT_UNITS: usize = 32_768;
+const DINGTALK_PEER_TTL: Duration = Duration::from_millis(500);
+const DINGTALK_HEADER_MAX_DEPTH: usize = 6;
+const DINGTALK_HEADER_MAX_NODES: usize = 48;
 
 #[derive(Clone, Copy)]
 pub enum SensorMode {
@@ -254,9 +263,16 @@ struct Worker {
     walker: IUIAutomationTreeWalker,
     guard: LocalPrivacyGuard,
     resolver: ContextResolver,
+    dingtalk_peer: Option<CachedDingTalkPeer>,
     integrity: u32,
     focus: Option<TrackedFocus>,
     next_id: u64,
+}
+
+struct CachedDingTalkPeer {
+    key: (u64, u32),
+    expires: Instant,
+    peer: Option<String>,
 }
 
 struct TrackedFocus {
@@ -290,6 +306,7 @@ impl Worker {
             integrity,
             guard,
             resolver,
+            dingtalk_peer: None,
             focus: None,
             next_id: 1,
         })
@@ -387,7 +404,7 @@ impl Worker {
                     self.next_id += 1;
                     id
                 });
-                self.resolver.resolve(&mut context, verify_clear);
+                self.resolve_context(&mut context, window, &element, &path, verify_clear);
                 if let Err(access) = still_focused(window, &element)? {
                     return Ok(window.restricted(access));
                 }
@@ -413,7 +430,7 @@ impl Worker {
                 InputSample::OtherFocus
             }
         };
-        self.resolver.resolve(&mut context, false);
+        self.resolve_context(&mut context, window, &element, &path, false);
         if let Err(access) = still_focused(window, &element)? {
             return Ok(window.restricted(access));
         }
@@ -423,6 +440,161 @@ impl Worker {
             input,
             inspection,
         })
+    }
+
+    fn resolve_context(
+        &mut self,
+        context: &mut ContextSnapshot,
+        window: Window,
+        focused: &IUIAutomationElement,
+        path: &FocusPath,
+        verify_clear: bool,
+    ) {
+        self.resolver.resolve(context, verify_clear);
+        if context.peer_name.is_some()
+            || !matches!(
+                context.process_name.as_str(),
+                "dingtalk.exe" | "dingtalklauncher.exe"
+            )
+        {
+            return;
+        }
+        if verify_clear {
+            self.dingtalk_peer = None;
+        }
+
+        let query = DingTalkHeaderQuery {
+            window,
+            deadline: Instant::now() + CONTEXT_QUERY_BUDGET,
+        };
+        if !query
+            .read(focused, |element| unsafe {
+                element.CurrentHasKeyboardFocus()
+            })
+            .is_some_and(|focused| focused.as_bool())
+        {
+            return;
+        }
+        // Focus outside the chat splitter cannot use even a fresh cached title.
+        let Some((root, splitter)) = query.anchors(path) else {
+            return;
+        };
+        let key = (context.window_id, context.process_id);
+        let peer =
+            if let Some(cached) = self.dingtalk_peer.as_ref().filter(|cached| {
+                cached.key == key && Instant::now() < cached.expires && query.active()
+            }) {
+                cached.peer.clone()
+            } else {
+                let peer = self.read_dingtalk_header(&query, root, splitter);
+                self.dingtalk_peer = Some(CachedDingTalkPeer {
+                    key,
+                    expires: Instant::now() + DINGTALK_PEER_TTL,
+                    peer: peer.clone(),
+                });
+                peer
+            };
+        if let Some(peer) = peer {
+            context.peer_name = Some(peer.clone());
+            context.session_label = peer;
+        }
+    }
+
+    fn read_dingtalk_header(
+        &self,
+        query: &DingTalkHeaderQuery,
+        root: &IUIAutomationElement,
+        splitter: &IUIAutomationElement,
+    ) -> Option<String> {
+        if query
+            .read(root, |element| unsafe {
+                self.client.CompareElements(element, splitter)
+            })?
+            .as_bool()
+        {
+            return None;
+        }
+        let rows = query.header_rows(root, splitter)?;
+        let mut candidates = Vec::new();
+        let mut parents = VecDeque::from([(root.clone(), 0)]);
+        let mut visited = 1; // Include the chat module root in the node budget.
+        'walk: while let Some((parent, depth)) = parents.pop_front() {
+            let mut next = query.read(&parent, |element| unsafe {
+                self.walker.GetFirstChildElement(element)
+            });
+            while let Some(node) = next {
+                visited += 1;
+                if let Some((control_type, automation_id, class_name, rect)) =
+                    self.dingtalk_header_node(query, &node, splitter, &rows)
+                {
+                    let height = rect.bottom.saturating_sub(rect.top);
+                    if is_dingtalk_header_label(control_type)
+                        && (1..=120).contains(&height)
+                        && rect.left < rect.right
+                        && rows.contains(&rect.top)
+                        && rows.contains(&rect.bottom)
+                        && query.read(&node, is_password) == Some(false)
+                        && let Some(name) =
+                            query.read(&node, |element| unsafe { element.CurrentName() })
+                    {
+                        candidates.push(HeaderCandidate {
+                            control_type,
+                            automation_id,
+                            class_name,
+                            name: name.to_string(),
+                            left: rect.left,
+                            top: rect.top,
+                        });
+                    }
+                    if depth + 1 < DINGTALK_HEADER_MAX_DEPTH {
+                        parents.push_back((node.clone(), depth + 1));
+                    }
+                }
+                if visited >= DINGTALK_HEADER_MAX_NODES || !query.active() {
+                    break 'walk;
+                }
+                next = within(query.deadline, || unsafe {
+                    self.walker.GetNextSiblingElement(&node)
+                });
+            }
+        }
+        if !query.window.is_foreground() {
+            return None;
+        }
+        select_dingtalk_header_peer(&candidates)
+    }
+
+    fn dingtalk_header_node(
+        &self,
+        query: &DingTalkHeaderQuery,
+        node: &IUIAutomationElement,
+        splitter: &IUIAutomationElement,
+        rows: &RangeInclusive<i32>,
+    ) -> Option<(UIA_CONTROLTYPE_ID, String, String, RECT)> {
+        if query
+            .read(node, |element| unsafe {
+                self.client.CompareElements(element, splitter)
+            })?
+            .as_bool()
+        {
+            return None;
+        }
+        let role = query.read(node, |element| unsafe { element.CurrentControlType() })?;
+        if dingtalk_blocked_role(role) {
+            return None;
+        }
+        let (automation_id, class_name) = query.identifiers(node)?;
+        if dingtalk_blocked_identifiers(&automation_id, &class_name) {
+            return None;
+        }
+        let rect = query.read(node, |element| unsafe {
+            element.CurrentBoundingRectangle()
+        })?;
+        // Empty rectangles can belong to layout wrappers. Only labels need positive area.
+        if rect.top < rect.bottom && (rect.top >= *rows.end() || rect.bottom <= *rows.start()) {
+            return None;
+        }
+        Some((role, automation_id, class_name, rect))
     }
 
     fn focus_path(&self, window: Window, element: &IUIAutomationElement) -> WinResult<FocusPath> {
@@ -452,6 +624,207 @@ impl Worker {
             Ok(path)
         }
     }
+}
+
+struct DingTalkHeaderQuery {
+    window: Window,
+    deadline: Instant,
+}
+
+impl DingTalkHeaderQuery {
+    fn active(&self) -> bool {
+        Instant::now() < self.deadline && self.window.is_foreground()
+    }
+
+    fn read<T>(
+        &self,
+        element: &IUIAutomationElement,
+        read: impl FnOnce(&IUIAutomationElement) -> WinResult<T>,
+    ) -> Option<T> {
+        if !self.active()
+            || within(self.deadline, || unsafe { element.CurrentProcessId() })? as u32
+                != self.window.pid
+            || !self.window.is_foreground()
+        {
+            return None;
+        }
+        let result = within(self.deadline, || read(element))?;
+        self.window.is_foreground().then_some(result)
+    }
+
+    fn identifiers(&self, element: &IUIAutomationElement) -> Option<(String, String)> {
+        let automation_id =
+            self.read(element, |element| unsafe { element.CurrentAutomationId() })?;
+        let class_name = self.read(element, |element| unsafe { element.CurrentClassName() })?;
+        Some((automation_id.to_string(), class_name.to_string()))
+    }
+
+    fn anchors<'a>(
+        &self,
+        path: &'a FocusPath,
+    ) -> Option<(&'a IUIAutomationElement, &'a IUIAutomationElement)> {
+        // The last ancestor is the window, which can never be a chat module root.
+        let (_, ancestors) = path.ancestors.split_last()?;
+        let mut splitter = None;
+        let mut module_by_id = None;
+        for (element, role) in ancestors {
+            let Some((automation_id, class_name)) = self.identifiers(element) else {
+                break;
+            };
+            let id = automation_id.to_ascii_lowercase();
+            let Some(chat_splitter) = splitter else {
+                if id.contains(".splitter") || class_name == "QSplitter" {
+                    splitter = Some(element);
+                }
+                continue;
+            };
+            if dingtalk_blocked_role(*role) || dingtalk_blocked_identifiers(&id, &class_name) {
+                continue;
+            }
+            // A widget nested inside the module may share the module's ID prefix.
+            if matches!(
+                class_name.as_str(),
+                "im_chat::DTIMChatModule" | "im_chat::DTIMChatComponent"
+            ) {
+                return Some((element, chat_splitter));
+            }
+            if [
+                "mesasgepage",
+                "messagepage",
+                "qt_chat_navigable_content_widget",
+            ]
+            .iter()
+            .any(|marker| id.contains(marker))
+            {
+                module_by_id.get_or_insert(element);
+            }
+        }
+        Some((module_by_id?, splitter?))
+    }
+
+    fn header_rows(
+        &self,
+        root: &IUIAutomationElement,
+        splitter: &IUIAutomationElement,
+    ) -> Option<RangeInclusive<i32>> {
+        let rect = |element| {
+            self.read(element, |element| unsafe {
+                element.CurrentBoundingRectangle()
+            })
+        };
+        if let Some(bounds) = rect(splitter).filter(|bounds| bounds.top < bounds.bottom) {
+            // A label's bottom edge must be strictly above the splitter top plus 8 px.
+            Some(i32::MIN..=bounds.top.saturating_add(7))
+        } else {
+            let bounds = rect(root).filter(|bounds| bounds.top < bounds.bottom)?;
+            Some(bounds.top..=bounds.top.saturating_add(96))
+        }
+    }
+}
+
+#[allow(non_upper_case_globals)] // Windows SDK constant names.
+fn dingtalk_blocked_role(role: UIA_CONTROLTYPE_ID) -> bool {
+    collection_role(role)
+        || matches!(
+            role,
+            UIA_EditControlTypeId | UIA_DocumentControlTypeId | UIA_ScrollBarControlTypeId
+        )
+}
+
+fn dingtalk_blocked_identifiers(automation_id: &str, class_name: &str) -> bool {
+    let id = automation_id.to_ascii_lowercase();
+    let class = class_name.to_ascii_lowercase();
+    [
+        "splitter",
+        "richedit",
+        "messagelist",
+        "msglist",
+        "chatlist",
+        "webview",
+        "input_wnd",
+        "textedit",
+        "scroll",
+    ]
+    .iter()
+    .any(|marker| id.contains(marker) || class.contains(marker))
+}
+
+fn is_dingtalk_header_label(role: UIA_CONTROLTYPE_ID) -> bool {
+    [
+        UIA_TextControlTypeId,
+        UIA_HeaderControlTypeId,
+        UIA_ButtonControlTypeId,
+    ]
+    .contains(&role)
+}
+
+struct HeaderCandidate {
+    control_type: UIA_CONTROLTYPE_ID,
+    automation_id: String,
+    class_name: String,
+    name: String,
+    left: i32,
+    top: i32,
+}
+
+fn select_dingtalk_header_peer(candidates: &[HeaderCandidate]) -> Option<String> {
+    static NON_NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\A[[:punct:]\p{P}\p{N}\s＋]+\z").unwrap());
+    const TOOL_LABELS: &[&str] = &[
+        "搜索",
+        "语音通话",
+        "视频通话",
+        "群设置",
+        "聊天设置",
+        "聊天记录",
+        "文件",
+        "群公告",
+        "添加",
+        "更多",
+        "置顶",
+        "最小化",
+        "最大化",
+        "关闭",
+        "钉一下",
+        "日程",
+        "待办",
+        "直播",
+        "发送",
+        "表情",
+    ];
+
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            let name = candidate.name.trim();
+            if !is_dingtalk_header_label(candidate.control_type)
+                || name.is_empty()
+                || name.len() > 128
+                || name == "钉钉"
+                || name.eq_ignore_ascii_case("DingTalk")
+                || name.eq_ignore_ascii_case("[App-Session]")
+                || TOOL_LABELS.contains(&name)
+                || NON_NAME.is_match(name)
+            {
+                return None;
+            }
+
+            let id = candidate.automation_id.to_ascii_lowercase();
+            let class = candidate.class_name.to_ascii_lowercase();
+            let title_hint = ["title", "name", "nick", "peer", "header"]
+                .iter()
+                .any(|marker| id.contains(marker) || class.contains(marker));
+            let priority = if candidate.control_type == UIA_ButtonControlTypeId {
+                2
+            } else if title_hint {
+                0
+            } else {
+                1
+            };
+            Some(((priority, candidate.left, candidate.top), name))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, name)| name.to_owned())
 }
 
 fn is_password(element: &IUIAutomationElement) -> WinResult<bool> {
@@ -735,6 +1108,162 @@ fn within<T>(deadline: Instant, operation: impl FnOnce() -> WinResult<T>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn header_candidate(
+        control_type: UIA_CONTROLTYPE_ID,
+        automation_id: &str,
+        class_name: &str,
+        name: &str,
+        left: i32,
+        top: i32,
+    ) -> HeaderCandidate {
+        HeaderCandidate {
+            control_type,
+            automation_id: automation_id.into(),
+            class_name: class_name.into(),
+            name: name.into(),
+            left,
+            top,
+        }
+    }
+
+    #[test]
+    fn dingtalk_header_prefers_labeled_contact_and_group_titles() {
+        let mut candidates = vec![
+            header_candidate(UIA_ButtonControlTypeId, "titleSearch", "", "搜索", 380, 20),
+            header_candidate(
+                UIA_HeaderControlTypeId,
+                "groupHeader",
+                "",
+                "群设置",
+                420,
+                20,
+            ),
+            header_candidate(UIA_TextControlTypeId, "unreadTitle", "", "(3)", 18, 20),
+            header_candidate(
+                UIA_ButtonControlTypeId,
+                "peerButton",
+                "",
+                "个人资料",
+                20,
+                20,
+            ),
+            header_candidate(UIA_TextControlTypeId, "label", "QLabel", "部门", 22, 21),
+            header_candidate(
+                UIA_TextControlTypeId,
+                "chat.NickName",
+                "",
+                "  王小明  ",
+                40,
+                25,
+            ),
+        ];
+        assert_eq!(
+            select_dingtalk_header_peer(&candidates).as_deref(),
+            Some("王小明")
+        );
+
+        candidates.pop();
+        assert_eq!(
+            select_dingtalk_header_peer(&candidates).as_deref(),
+            Some("部门")
+        );
+        candidates.push(header_candidate(
+            UIA_TextControlTypeId,
+            "peerName",
+            "",
+            "右侧标签",
+            80,
+            10,
+        ));
+        candidates.push(header_candidate(
+            UIA_TextControlTypeId,
+            "name",
+            "",
+            "下方标签",
+            40,
+            30,
+        ));
+        candidates.push(header_candidate(
+            UIA_HeaderControlTypeId,
+            "qtLabel",
+            "ChatHeaderTitle",
+            "项目讨论群",
+            40,
+            25,
+        ));
+        assert_eq!(
+            select_dingtalk_header_peer(&candidates).as_deref(),
+            Some("项目讨论群")
+        );
+    }
+
+    #[test]
+    fn dingtalk_header_rejects_empty_tool_and_count_labels() {
+        assert_eq!(select_dingtalk_header_peer(&[]), None);
+        for name in [
+            "  \n",
+            "钉钉",
+            "DingTalk",
+            "[App-Session]",
+            "（３）",
+            "99+",
+            "123",
+            "…!?",
+            "搜索",
+            "群设置",
+            "聊天记录",
+            "钉一下",
+            "发送",
+            &"x".repeat(129),
+        ] {
+            let candidate = header_candidate(UIA_TextControlTypeId, "peerTitle", "", name, 1, 2);
+            assert_eq!(select_dingtalk_header_peer(&[candidate]), None, "{name:?}");
+        }
+        let button = header_candidate(UIA_ButtonControlTypeId, "profile", "", "林晓", 1, 2);
+        assert_eq!(
+            select_dingtalk_header_peer(&[button]).as_deref(),
+            Some("林晓")
+        );
+    }
+
+    #[test]
+    fn dingtalk_header_prunes_collection_and_editor_subtrees() {
+        for role in [
+            UIA_ListControlTypeId,
+            UIA_ListItemControlTypeId,
+            UIA_DataGridControlTypeId,
+            UIA_TreeControlTypeId,
+            UIA_TreeItemControlTypeId,
+            UIA_EditControlTypeId,
+            UIA_DocumentControlTypeId,
+            UIA_ScrollBarControlTypeId,
+        ] {
+            assert!(dingtalk_blocked_role(role), "{role:?}");
+        }
+        for marker in [
+            "splitter",
+            "RichEdit",
+            "messageList",
+            "msgList",
+            "chatList",
+            "WebView",
+            "input_wnd",
+            "textEdit",
+            "scroll",
+        ] {
+            assert!(dingtalk_blocked_identifiers(
+                &format!("chat.{marker}"),
+                "QWidget"
+            ));
+            assert!(dingtalk_blocked_identifiers(
+                "chat.widget",
+                &format!("Qt{marker}")
+            ));
+        }
+        assert!(!dingtalk_blocked_role(UIA_HeaderControlTypeId));
+        assert!(!dingtalk_blocked_identifiers("chat.title", "QLabel"));
+    }
 
     #[test]
     fn eligible_roles_include_edit_combo_box_and_non_root_document() {
