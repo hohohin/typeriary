@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use typeriary_poc_privacy_gateway::vault::Vault;
+use typeriary_poc_privacy_gateway::{gateway::PromptOverrides, vault::Vault};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -32,6 +32,8 @@ pub struct GuiConfig {
     pub wechat_hud: bool,
     pub disable_wechat: bool,
     pub register_peers: bool,
+    #[serde(default)]
+    pub prompts: PromptOverrides,
 }
 
 impl Default for GuiConfig {
@@ -47,6 +49,7 @@ impl Default for GuiConfig {
             wechat_hud: false,
             disable_wechat: false,
             register_peers: true,
+            prompts: PromptOverrides::default(),
         }
     }
 }
@@ -64,6 +67,8 @@ pub struct PublicConfig {
     pub wechat_hud: bool,
     pub disable_wechat: bool,
     pub register_peers: bool,
+    #[serde(default)]
+    pub prompts: PromptOverrides,
 }
 
 #[derive(Default, Deserialize)]
@@ -79,6 +84,7 @@ pub struct ConfigUpdate {
     pub wechat_hud: Option<bool>,
     pub disable_wechat: Option<bool>,
     pub register_peers: Option<bool>,
+    pub prompts: Option<PromptOverrides>,
 }
 
 impl GuiConfig {
@@ -103,6 +109,19 @@ impl GuiConfig {
     }
 
     pub fn updated(&self, update: ConfigUpdate) -> Result<Self> {
+        fn update_prompt(current: &mut Option<String>, update: Option<String>) {
+            if let Some(text) = update {
+                let text = text.trim();
+                *current = (!text.is_empty()).then(|| text.to_owned());
+            }
+        }
+
+        let mut prompts = self.prompts.clone();
+        if let Some(update) = update.prompts {
+            update_prompt(&mut prompts.daily, update.daily);
+            update_prompt(&mut prompts.weekly, update.weekly);
+            update_prompt(&mut prompts.handoff, update.handoff);
+        }
         let config = Self {
             mode: update.mode.unwrap_or(self.mode),
             local_model: update
@@ -126,6 +145,7 @@ impl GuiConfig {
             wechat_hud: update.wechat_hud.unwrap_or(self.wechat_hud),
             disable_wechat: update.disable_wechat.unwrap_or(self.disable_wechat),
             register_peers: update.register_peers.unwrap_or(self.register_peers),
+            prompts,
         };
         config.validate()?;
         Ok(config)
@@ -178,6 +198,7 @@ impl GuiConfig {
             wechat_hud: self.wechat_hud,
             disable_wechat: self.disable_wechat,
             register_peers: self.register_peers,
+            prompts: self.prompts.clone(),
         }
     }
 }
@@ -363,6 +384,50 @@ mod protected_api_key {
 mod tests {
     use super::*;
     use crate::test_support::ScratchDir;
+
+    #[test]
+    fn prompt_overrides_round_trip_and_can_be_updated_individually() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"local_model":"old-model"}"#,
+        )?;
+        let legacy = GuiConfig::load(dir.path())?;
+        assert_eq!(legacy.prompts, PromptOverrides::default());
+
+        let initial = legacy.updated(serde_json::from_value(serde_json::json!({
+            "prompts": {"daily": "  Highlight decisions.\n", "weekly": "Summarize progress.",
+                        "handoff": "List open questions."}
+        }))?)?;
+        initial.save(dir.path())?;
+        let loaded = GuiConfig::load(dir.path())?;
+        assert_eq!(loaded.prompts, initial.prompts);
+        assert_eq!(
+            loaded.prompts.daily.as_deref(),
+            Some("Highlight decisions.")
+        );
+
+        let updated = loaded.updated(serde_json::from_value(serde_json::json!({
+            "prompts": {"daily": null, "weekly": "  List blockers.  "}
+        }))?)?;
+        assert_eq!(updated.prompts.daily, loaded.prompts.daily);
+        assert_eq!(updated.prompts.weekly.as_deref(), Some("List blockers."));
+        assert_eq!(updated.prompts.handoff, loaded.prompts.handoff);
+
+        let reset = updated.updated(serde_json::from_value(serde_json::json!({
+            "prompts": {"weekly": " \n "}
+        }))?)?;
+        reset.save(dir.path())?;
+        let reset = GuiConfig::load(dir.path())?;
+        assert_eq!(reset.prompts.daily, updated.prompts.daily);
+        assert_eq!(reset.prompts.weekly, None);
+        assert_eq!(reset.prompts.handoff, updated.prompts.handoff);
+        assert_eq!(
+            serde_json::to_value(reset.public())?["prompts"]["weekly"],
+            serde_json::Value::Null
+        );
+        Ok(())
+    }
 
     #[test]
     fn configuration_round_trips_and_updates_the_key_privately() -> Result<()> {

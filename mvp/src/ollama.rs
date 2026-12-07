@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -62,6 +62,10 @@ pub fn find_ollama_exe() -> Option<PathBuf> {
             env::var_os("LOCALAPPDATA")
                 .map(|dir| PathBuf::from(dir).join("Programs/Ollama/ollama.exe")),
         )
+        .chain(
+            env::var_os("USERPROFILE")
+                .map(|dir| PathBuf::from(dir).join("AppData/Local/Programs/Ollama/ollama.exe")),
+        )
         .chain(env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("Ollama/ollama.exe")))
         .find(|file| file.is_file())
 }
@@ -102,10 +106,7 @@ fn fetch_tags(base_url: &str, timeout: Duration) -> Result<Vec<String>> {
         name: String,
     }
 
-    parse_base_url(base_url)?;
-    let config = Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
+    let config = ollama_http_config(&parse_base_url(base_url)?)
         .timeout_global(Some(timeout))
         .build();
     let tags: Tags = Agent::new_with_config(config)
@@ -114,6 +115,23 @@ fn fetch_tags(base_url: &str, timeout: Duration) -> Result<Vec<String>> {
         .body_mut()
         .read_json()?;
     Ok(tags.models.into_iter().map(|model| model.name).collect())
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn ollama_http_config(base: &Uri) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    let config = Agent::config_builder().max_redirects(0);
+    if base.host().is_some_and(is_loopback) {
+        config.proxy(None)
+    } else {
+        config
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -157,7 +175,7 @@ struct SetupJob {
 struct Processes {
     serve: Option<ManagedChild>,
     #[cfg(windows)]
-    installer: Option<ManagedChild>,
+    installer: Option<Child>,
     #[cfg(windows)]
     installer_files: Option<InstallerFiles>,
 }
@@ -215,7 +233,7 @@ impl SetupManager {
                     Err(error) => {
                         state.phase = "error";
                         state.status_message = "模型配置失败".into();
-                        state.error = Some(format!("{error:#}"));
+                        state.error = Some(redact_url_credentials(&format!("{error:#}")));
                     }
                 }
             })
@@ -232,6 +250,11 @@ impl SetupManager {
         self.job.stopped.store(true, Ordering::Relaxed);
         // Only processes started by this GUI are owned here.
         let mut processes = self.job.processes.lock().unwrap();
+        #[cfg(windows)]
+        if let Some(mut installer) = processes.installer.take() {
+            let _ = installer.kill();
+            let _ = installer.wait();
+        }
         *processes = Processes::default();
     }
 }
@@ -253,6 +276,7 @@ impl SetupJob {
 
     fn log(&self, line: &str) {
         const MAX_LINES: usize = 200;
+        let line = redact_url_credentials(line);
         let mut state = self.state.lock().unwrap();
         if state.logs.len() == MAX_LINES {
             state.logs.pop_front();
@@ -273,83 +297,118 @@ impl SetupJob {
 
     fn run(self: &Arc<Self>, model: &str, base_url: &str) -> Result<()> {
         let base = parse_base_url(base_url)?;
-        let running = fetch_tags(base_url, Duration::from_secs(2)).is_ok();
-        if !running {
+        if fetch_tags(base_url, Duration::from_secs(2)).is_ok() {
+            self.log("Ollama 服务已运行");
+        } else {
             // Automatic spawning is limited to a local root URL. Existing services can use a proxy prefix.
             let host = base.host().unwrap_or_default();
             ensure!(
-                matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+                is_loopback(host)
                     && base.scheme_str() == Some("http")
                     && base.path().trim_matches('/').is_empty(),
                 "Ollama automatic startup requires a local HTTP URL; start the configured service first"
             );
             self.check_open()?;
-            if find_ollama_exe().is_none() {
+            let installed_now = find_ollama_exe().is_none();
+            if installed_now {
                 self.install()?;
             }
             self.phase("starting_service", "等待 Ollama 服务");
-            let exe =
-                find_ollama_exe().context("Ollama executable not found after installation")?;
-            // The standard Windows installer may have started the service itself.
-            if fetch_tags(base_url, Duration::from_secs(2)).is_err() {
-                let mut processes = self.processes.lock().unwrap();
-                self.check_open()?;
-                processes.serve = Some(
-                    ManagedChild::spawn(
-                        quiet_command(&exe)
-                            .arg("serve")
-                            .env(
-                                "OLLAMA_HOST",
-                                format!("{host}:{}", base.port_u16().unwrap_or(80)),
-                            )
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null()),
-                    )
-                    .context("start ollama serve")?,
-                );
-            }
-            let deadline = Instant::now() + Duration::from_secs(25);
-            loop {
-                self.check_open()?;
-                let remaining = deadline.saturating_duration_since(Instant::now());
+            let running = if installed_now {
+                self.wait_for_service(base_url, Duration::from_secs(4))?
+            } else {
+                fetch_tags(base_url, Duration::from_secs(2)).is_ok()
+            };
+            if running {
+                self.log("Ollama 服务已运行");
+            } else {
+                let exe =
+                    find_ollama_exe().context("Ollama executable not found after installation")?;
+                self.start_serve(&exe, host, base.port_u16().unwrap_or(80))?;
                 ensure!(
-                    !remaining.is_zero(),
+                    self.wait_for_service(base_url, Duration::from_secs(25))?,
                     "Ollama did not respond within 25 seconds"
                 );
-                if fetch_tags(base_url, remaining.min(Duration::from_secs(2))).is_ok() {
-                    break;
-                }
-                thread::sleep(
-                    Duration::from_millis(500)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
             }
-        } else {
-            self.log("Ollama 服务已运行");
         }
         self.check_open()?;
         self.phase("pulling_model", "等待模型下载进度");
+        let error = match self.pull(model, base_url) {
+            Err(error) if is_transient_pull_error(&error) => error,
+            result => return result,
+        };
+        self.log(&format!("模型下载连接中断，2 秒后检查服务：{error:#}"));
+        self.phase("pulling_model", "连接中断，正在检查 Ollama 服务");
+        thread::sleep(Duration::from_secs(2));
+        self.check_open()?;
+        fetch_tags(base_url, Duration::from_secs(2)).with_context(|| {
+            format!("Ollama service did not respond after the pull failed: {error:#}")
+        })?;
+        self.log("Ollama 服务仍在运行，重试模型下载（1/1）");
+        self.phase("pulling_model", "正在重试模型下载");
         self.pull(model, base_url)
     }
 
+    fn wait_for_service(&self, base_url: &str, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.check_open()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            if fetch_tags(base_url, remaining.min(Duration::from_secs(2))).is_ok() {
+                return Ok(true);
+            }
+            thread::sleep(
+                Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
+    fn start_serve(self: &Arc<Self>, exe: &Path, host: &str, port: u16) -> Result<()> {
+        let mut command = quiet_command(exe);
+        command
+            .arg("serve")
+            .env("OLLAMA_HOST", format!("{host}:{port}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Some(dir) = exe.parent() {
+            let path = env::var_os("PATH").unwrap_or_default();
+            let path =
+                env::join_paths(std::iter::once(dir.to_owned()).chain(env::split_paths(&path)))
+                    .context("build the ollama serve PATH")?;
+            command.env("PATH", path);
+        }
+        #[cfg(windows)]
+        apply_windows_proxy(&mut command);
+
+        let mut processes = self.processes.lock().unwrap();
+        self.check_open()?;
+        let mut serve = ManagedChild::spawn(&mut command).context("start ollama serve")?;
+        let stderr = serve.child.stderr.take().unwrap();
+        processes.serve = Some(serve);
+        drop(processes);
+        self.log_process_output(stderr, "ollama serve");
+        Ok(())
+    }
+
     fn pull(&self, model: &str, base_url: &str) -> Result<()> {
-        let config = Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
+        self.check_open()?;
+        let config = ollama_http_config(&parse_base_url(base_url)?)
             .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_recv_response(Some(Duration::from_secs(30 * 60)))
-            .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(120)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
             .build();
         let response = Agent::new_with_config(config)
             .post(format!("{}/api/pull", base_url.trim_end_matches('/')))
-            .send_json(serde_json::json!({"name": model, "stream": true}))
+            .send_json(serde_json::json!({"model": model, "stream": true}))
             .context("request Ollama model pull")?;
         let status_code = response.status();
         let mut reader = BufReader::new(response.into_body().into_reader());
         if !status_code.is_success() {
             let mut line = String::new();
-            use io::Read;
             reader.take(64 * 1024).read_line(&mut line)?;
             if !line.trim().is_empty() {
                 parse_pull_line(&line).with_context(|| format!("Ollama returned {status_code}"))?;
@@ -361,27 +420,43 @@ impl SetupJob {
         loop {
             self.check_open()?;
             line.clear();
-            use io::Read;
-            let bytes = reader.by_ref().take(64 * 1024).read_line(&mut line)?;
+            let bytes = reader
+                .by_ref()
+                .take(64 * 1024)
+                .read_line(&mut line)
+                .context("read Ollama pull progress")?;
             if bytes == 0 {
-                bail!("Ollama ended the download stream before reporting success");
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Ollama ended the download stream before reporting success",
+                )
+                .into());
             }
             ensure!(bytes < 64 * 1024, "Ollama progress line exceeds 64 KiB");
             if line.trim().is_empty() {
                 continue;
             }
-            let (status, percent) = parse_pull_line(&line)?;
-            if status != last_status {
+            let (status, percent) = parse_pull_line(&line).map_err(|error| {
+                if !line.ends_with('\n')
+                    && error
+                        .downcast_ref::<serde_json::Error>()
+                        .is_some_and(serde_json::Error::is_eof)
+                {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, error).into()
+                } else {
+                    error
+                }
+            })?;
+            if !status.is_empty() && status != last_status {
                 self.log(&status);
-                last_status.clone_from(&status);
+                last_status = status;
             }
-            let done = status == "success";
             let mut state = self.state.lock().unwrap();
-            state.status_message = status;
+            state.status_message.clone_from(&last_status);
             if percent.is_some() {
                 state.progress_pct = percent;
             }
-            if done {
+            if last_status == "success" {
                 return Ok(());
             }
         }
@@ -470,68 +545,162 @@ impl SetupJob {
 
     #[cfg(windows)]
     fn run_installer(self: &Arc<Self>, command: &mut Command) -> Result<()> {
+        // The installer can pass this environment to the desktop Ollama it launches.
+        apply_windows_proxy(command);
         let (stdout, stderr) = {
             let mut processes = self.processes.lock().unwrap();
             self.check_open()?;
-            let mut child =
-                ManagedChild::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
-            let pipes = (
-                child.child.stdout.take().unwrap(),
-                child.child.stderr.take().unwrap(),
+            ensure!(
+                processes.installer.is_none(),
+                "previous Ollama installer is still tracked"
             );
+            // A Job Object here would also own the Ollama service launched by the installer.
+            let mut child = command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let pipes = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
             processes.installer = Some(child);
             pipes
         };
-        thread::scope(|scope| {
-            scope.spawn(|| self.read_installer_log(stdout));
-            scope.spawn(|| self.read_installer_log(stderr));
-            let result = loop {
-                let mut processes = self.processes.lock().unwrap();
-                let Some(child) = processes.installer.as_mut() else {
-                    break self.check_open();
-                };
-                match child.child.try_wait() {
-                    Ok(Some(status)) if status.success() => break Ok(()),
-                    Ok(Some(status)) => {
-                        break Err(anyhow::anyhow!("installer exited with {status}"));
-                    }
-                    Err(error) => break Err(error.into()),
-                    Ok(None) => {}
-                }
-                drop(processes);
-                thread::sleep(Duration::from_millis(100));
-            };
-            // Close inherited pipes before joining the readers, including descendants of the installer.
-            self.processes.lock().unwrap().installer.take();
-            result
-        })
+        // If Ollama inherits an installer pipe, its reader can outlive the installer.
+        self.log_process_output(stdout, "安装器");
+        self.log_process_output(stderr, "安装器");
+        loop {
+            let mut processes = self.processes.lock().unwrap();
+            self.check_open()?;
+            let child = processes.installer.as_mut().expect("installer was started");
+            if let Some(status) = child.try_wait()? {
+                processes.installer.take();
+                ensure!(status.success(), "installer exited with {status}");
+                return Ok(());
+            }
+            drop(processes);
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
-    #[cfg(windows)]
-    fn read_installer_log(&self, pipe: impl io::Read) {
-        let mut reader = BufReader::new(pipe);
-        let mut line = Vec::new();
-        while let Ok(bytes) = reader.fill_buf() {
-            if bytes.is_empty() {
-                break;
-            }
-            for byte in bytes {
-                if matches!(byte, b'\r' | b'\n') {
-                    if !line.is_empty() {
-                        self.log(&String::from_utf8_lossy(&line));
-                        line.clear();
+    fn log_process_output(
+        self: &Arc<Self>,
+        pipe: impl Read + Send + 'static,
+        source: &'static str,
+    ) {
+        let job = Arc::downgrade(self);
+        let result = thread::Builder::new()
+            .name(format!("{source} log"))
+            .spawn(move || {
+                let log = |line: &[u8]| {
+                    if let Some(job) = job.upgrade() {
+                        let line = String::from_utf8_lossy(line);
+                        job.log(&format!("{source}: {line}"));
                     }
-                } else if line.len() < 4096 {
-                    line.push(*byte);
+                };
+                let mut reader = BufReader::new(pipe);
+                let mut line = Vec::new();
+                while let Ok(bytes) = reader.fill_buf() {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    for byte in bytes {
+                        if matches!(byte, b'\r' | b'\n') {
+                            if !line.is_empty() {
+                                log(&line);
+                                line.clear();
+                            }
+                        } else if line.len() < 4096 {
+                            line.push(*byte);
+                        }
+                    }
+                    let count = bytes.len();
+                    reader.consume(count);
                 }
-            }
-            let count = bytes.len();
-            reader.consume(count);
-        }
-        if !line.is_empty() {
-            self.log(&String::from_utf8_lossy(&line));
+                if !line.is_empty() {
+                    log(&line);
+                }
+            });
+        if let Err(error) = result {
+            self.log(&format!("无法读取 {source} 日志：{error}"));
         }
     }
+}
+
+fn redact_url_credentials(line: &str) -> String {
+    let mut output = String::new();
+    let mut rest = line;
+    while let Some((prefix, tail)) = rest.split_once("://") {
+        output.push_str(prefix);
+        output.push_str("://");
+        let authority = tail
+            .split(|c: char| c.is_whitespace() || "/?#\"'".contains(c))
+            .next()
+            .unwrap_or_default();
+        rest = if let Some((credentials, _)) = authority.rsplit_once('@') {
+            output.push_str("[credential hidden]@");
+            &tail[credentials.len() + 1..]
+        } else {
+            tail
+        };
+    }
+    output.push_str(rest);
+    output
+}
+
+fn is_transient_pull_error(error: &anyhow::Error) -> bool {
+    fn transient_ureq(error: &ureq::Error) -> bool {
+        match error {
+            ureq::Error::ConnectionFailed | ureq::Error::Timeout(_) => true,
+            ureq::Error::Io(error) => transient_io(error),
+            _ => false,
+        }
+    }
+
+    fn transient_io(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::TimedOut
+        )
+    }
+
+    let connection_error = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ureq::Error>()
+            .is_some_and(transient_ureq)
+            || cause.downcast_ref::<io::Error>().is_some_and(|error| {
+                transient_io(error)
+                    || error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+                        .is_some_and(transient_ureq)
+            })
+    });
+    if connection_error {
+        return true;
+    }
+
+    let message = error.root_cause().to_string();
+    let Some(detail) = message.strip_prefix("Ollama pull: ") else {
+        return false;
+    };
+    let detail = detail.to_ascii_lowercase();
+    detail == "eof"
+        || detail.ends_with(": eof")
+        || [
+            "unexpected eof",
+            "connection reset",
+            "connection refused",
+            "connection aborted",
+            "broken pipe",
+            "i/o timeout",
+            "tls handshake timeout",
+        ]
+        .iter()
+        .any(|transient| detail.contains(transient))
 }
 
 fn parse_pull_line(line: &str) -> Result<(String, Option<u8>)> {
@@ -554,12 +723,120 @@ fn parse_pull_line(line: &str) -> Result<(String, Option<u8>)> {
             (total > 0)
                 .then(|| ((u128::from(completed.min(total)) * 100) / u128::from(total)) as u8)
         });
-    Ok((
-        event
-            .status
-            .context("Ollama pull progress is missing status")?,
-        progress,
-    ))
+    Ok((event.status.unwrap_or_default(), progress))
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_proxy_server(raw: &str) -> (Option<String>, Option<String>) {
+    fn proxy_url(value: &str, default_scheme: &str) -> Option<String> {
+        let value = value.trim();
+        (!value.is_empty()).then(|| {
+            if value.contains("://") {
+                value.to_owned()
+            } else {
+                format!("{default_scheme}://{value}")
+            }
+        })
+    }
+
+    let raw = raw.trim();
+    if !raw.contains(['=', ';']) {
+        let proxy = proxy_url(raw, "http");
+        return (proxy.clone(), proxy);
+    }
+
+    let (mut http, mut https, mut socks) = (None, None, None);
+    for (protocol, value) in raw.split(';').filter_map(|entry| entry.split_once('=')) {
+        let protocol = protocol.trim();
+        if protocol.eq_ignore_ascii_case("http") {
+            http = proxy_url(value, "http");
+        } else if protocol.eq_ignore_ascii_case("https") {
+            https = proxy_url(value, "http");
+        } else if protocol.eq_ignore_ascii_case("socks") {
+            socks = proxy_url(value, "socks5h");
+        }
+    }
+    (http.or_else(|| socks.clone()), https.or(socks))
+}
+
+#[cfg(windows)]
+fn apply_windows_proxy(command: &mut Command) {
+    let need_http = env::var_os("HTTP_PROXY").is_none();
+    let need_https = env::var_os("HTTPS_PROXY").is_none();
+    if (need_http || need_https)
+        && let Some(raw) = windows_proxy_server()
+    {
+        let (http, https) = parse_windows_proxy_server(&raw);
+        if need_http && let Some(http) = http {
+            command.env("HTTP_PROXY", http);
+        }
+        if need_https && let Some(https) = https {
+            command.env("HTTPS_PROXY", https);
+        }
+    }
+
+    let mut no_proxy = env::var_os("NO_PROXY").unwrap_or_default();
+    if !no_proxy.is_empty() {
+        no_proxy.push(",");
+    }
+    no_proxy.push("127.0.0.1,localhost,::1");
+    command.env("NO_PROXY", no_proxy);
+}
+
+#[cfg(windows)]
+fn windows_proxy_server() -> Option<String> {
+    use windows::{
+        Win32::System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+        },
+        core::w,
+    };
+
+    let read = |name, flags, data, size: &mut u32| {
+        // Each caller provides either a buffer of the stated size or None to query the size.
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"),
+                name,
+                flags,
+                None,
+                data,
+                Some(size),
+            )
+        }
+        .is_ok()
+    };
+    let mut enabled = 0_u32;
+    let mut size = size_of::<u32>() as u32;
+    if !read(
+        w!("ProxyEnable"),
+        RRF_RT_REG_DWORD,
+        Some((&raw mut enabled).cast()),
+        &mut size,
+    ) || enabled == 0
+    {
+        return None;
+    }
+
+    let value = w!("ProxyServer");
+    if !read(value, RRF_RT_REG_SZ, None, &mut size) || size == 0 {
+        return None;
+    }
+    let mut text = vec![0_u16; (size as usize).div_ceil(size_of::<u16>())];
+    if !read(
+        value,
+        RRF_RT_REG_SZ,
+        Some(text.as_mut_ptr().cast()),
+        &mut size,
+    ) {
+        return None;
+    }
+    let end = text
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(text.len());
+    String::from_utf16(&text[..end]).ok()
 }
 
 fn quiet_command(exe: &Path) -> Command {
@@ -645,6 +922,56 @@ impl Drop for ManagedChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+    use tiny_http::{Method, Request, Response, Server};
+
+    const MODEL: &str = "qwen4:35b-a3b";
+
+    fn expect_request(server: &Server, method: Method, path: &str) -> Result<Request> {
+        let request = server
+            .recv_timeout(Duration::from_secs(6))?
+            .with_context(|| format!("missing {method} {path}"))?;
+        assert_eq!(request.method(), &method);
+        assert_eq!(request.url(), path);
+        Ok(request)
+    }
+
+    fn expect_tags(server: &Server) -> Result<()> {
+        expect_request(server, Method::Get, "/api/tags")?
+            .respond(Response::from_string(r#"{"models":[]}"#))?;
+        Ok(())
+    }
+
+    fn expect_pull(server: &Server) -> Result<Request> {
+        let mut request = expect_request(server, Method::Post, "/api/pull")?;
+        let payload: Value = serde_json::from_reader(request.as_reader())?;
+        assert_eq!(payload, json!({"model": MODEL, "stream": true}));
+        Ok(request)
+    }
+
+    #[test]
+    fn parses_windows_proxy_server_formats() {
+        let single = Some("http://127.0.0.1:7890".to_owned());
+        let explicit = Some("http://127.0.0.1:7897".to_owned());
+        let socks = Some("socks5h://127.0.0.1:7891".to_owned());
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890"),
+            (single.clone(), single.clone())
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:7897"),
+            (explicit.clone(), explicit.clone())
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7897"),
+            (single, explicit)
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:7891"),
+            (socks.clone(), socks)
+        );
+        assert_eq!(parse_windows_proxy_server(""), (None, None));
+    }
 
     #[test]
     fn parses_ollama_stream_progress_and_errors() -> Result<()> {
@@ -664,12 +991,21 @@ mod tests {
             parse_pull_line(r#"{"status":"pulling blob","completed":0,"total":0}"#)?.1,
             None
         );
+        assert_eq!(
+            parse_pull_line(r#"{"completed":3,"total":4}"#)?,
+            (String::new(), Some(75))
+        );
         assert!(
             parse_pull_line(r#"{"error":"disk full"}"#)
                 .unwrap_err()
                 .to_string()
                 .contains("disk full")
         );
+        let registry_disconnect = parse_pull_line(
+            r#"{"error":"pull model manifest: Get https://registry.ollama.ai: EOF"}"#,
+        )
+        .unwrap_err();
+        assert!(is_transient_pull_error(&registry_disconnect));
         Ok(())
     }
 
@@ -695,6 +1031,104 @@ mod tests {
         assert!(state.running);
         assert_eq!(state.installed_models, ["qwen3.5:9b"]);
         assert_eq!(state.presets.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn pulls_model_with_progress_and_statusless_heartbeats() -> Result<()> {
+        let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let url = format!("http://{}", server.server_addr());
+        let job = SetupJob::default();
+        thread::scope(|scope| -> Result<()> {
+            let mock = scope.spawn(|| -> Result<()> {
+                expect_pull(&server)?.respond(
+                    Response::from_string(concat!(
+                        "{\"status\":\"pulling manifest\"}\n",
+                        "{\"status\":\"pulling blob\"}\n",
+                        "{\"completed\":3,\"total\":4}\n",
+                        "{\"status\":\"\"}\n",
+                        "{}\n",
+                        "{\"status\":\"success\"}\n",
+                    ))
+                    .with_chunked_threshold(0),
+                )?;
+                Ok(())
+            });
+            let result = job.pull(MODEL, &url);
+            mock.join().unwrap()?;
+            result
+        })?;
+
+        let state = job.state.lock().unwrap();
+        assert_eq!(state.status_message, "success");
+        assert_eq!(state.progress_pct, Some(75));
+        assert_eq!(state.logs, ["pulling manifest", "pulling blob", "success"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_ollama_error_without_retrying() -> Result<()> {
+        let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let url = format!("http://{}", server.server_addr());
+        let job = Arc::new(SetupJob::default());
+        let result = thread::scope(|scope| -> Result<()> {
+            let mock = scope.spawn(|| -> Result<()> {
+                expect_tags(&server)?;
+                expect_pull(&server)?.respond(Response::from_string(concat!(
+                    "{\"status\":\"pulling blob\"}\n",
+                    "{}\n",
+                    "{\"status\":\"success\",\"error\":\"disk full\"}\n",
+                )))?;
+                Ok(())
+            });
+            let result = job.run(MODEL, &url);
+            mock.join().unwrap()?;
+            result
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Ollama pull: disk full");
+        let state = job.state.lock().unwrap();
+        assert_eq!(state.status_message, "pulling blob");
+        assert_eq!(state.logs, ["Ollama 服务已运行", "pulling blob"]);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_once_after_the_first_pull_stream_ends_early() -> Result<()> {
+        let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let url = format!("http://{}", server.server_addr());
+        let job = Arc::new(SetupJob::default());
+        thread::scope(|scope| -> Result<()> {
+            let mock = scope.spawn(|| -> Result<()> {
+                expect_tags(&server)?;
+                expect_pull(&server)?.respond(
+                    Response::from_string("{\"status\":\"pulling manifest\"}\n")
+                        .with_chunked_threshold(0),
+                )?;
+                expect_tags(&server)?;
+                expect_pull(&server)?
+                    .respond(Response::from_string("{\"status\":\"success\"}\n"))?;
+                Ok(())
+            });
+            let result = job.run(MODEL, &url);
+            mock.join().unwrap()?;
+            result
+        })?;
+        let state = job.state.lock().unwrap();
+        assert_eq!(state.status_message, "success");
+        assert!(
+            state
+                .logs
+                .iter()
+                .any(|log| log.contains("before reporting success"))
+        );
+        assert_eq!(
+            state
+                .logs
+                .iter()
+                .filter(|log| log.contains("重试模型下载（1/1）"))
+                .count(),
+            1
+        );
         Ok(())
     }
 }

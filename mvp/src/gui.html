@@ -21,13 +21,13 @@
     h1 { font-size: 1.3rem; line-height: 1.15; }
     h2 { font-size: 1.15rem; }
     h3 { font-size: .98rem; }
-    button, input, select { font: inherit; }
+    button, input, select, textarea { font: inherit; }
     button, input:not([type=checkbox]), select { min-height: 44px; border-radius: 7px; }
     button { cursor: pointer; border: 1px solid var(--line); padding: 8px 14px; background: var(--raised); color: var(--text); }
     button:hover:not(:disabled) { background: #2f333a; border-color: #69717f; }
     button:active:not(:disabled) { filter: brightness(.88); }
     button:disabled { cursor: default; opacity: .5; }
-    input:not([type=checkbox]), select { width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--field); padding: 8px 11px; }
+    input:not([type=checkbox]), select, textarea { width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--field); padding: 8px 11px; }
     input[type=checkbox] { accent-color: var(--orange); width: 17px; height: 17px; margin: 0; }
     #api-key { flex: 1 1 140px; }
     :focus-visible { outline: 2px solid var(--orange-light); outline-offset: 3px; }
@@ -86,6 +86,12 @@
     progress { accent-color: var(--orange); width: 100%; height: 13px; }
     details { border-top: 1px solid var(--line); }
     summary { cursor: pointer; padding-block: 11px; color: var(--muted); }
+    #prompt-details > summary { min-height: 44px; }
+    .prompt-badge { display: inline-block; margin-inline-start: 6px; padding-inline: 7px; border: 1px solid var(--line); border-radius: 999px; background: var(--raised); }
+    .prompt-badge.custom { color: var(--orange-light); }
+    #prompt-controls { min-width: 0; margin: 0; padding: 0; border: 0; gap: 8px; }
+    #prompt-text { resize: vertical; border-radius: 7px; }
+    #prompt-message { margin-top: 8px; }
     .log { margin: 0; max-height: 180px; overflow: auto; background: var(--field); padding: 10px; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .83rem; }
     .report { min-height: 175px; border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--field); overflow-wrap: anywhere; }
     .report > * + * { margin-top: 10px; }
@@ -200,6 +206,21 @@
           <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
           <button type="button" id="compile" class="primary" disabled>开始分析</button>
         </div>
+        <details id="prompt-details">
+          <summary>分析 Prompt 设置 <span id="prompt-badge" class="prompt-badge small" hidden></span></summary>
+          <fieldset id="prompt-controls" class="stack" disabled>
+            <p id="prompt-help" class="muted small">底层会自动锁定「保留 [P1]/[SECRET] 隐私占位符」与 JSON 输出结构，你可以放心修改分析重点与风格。</p>
+            <div class="field">
+              <label id="prompt-label" for="prompt-text">分析指令</label>
+              <textarea id="prompt-text" rows="4" aria-describedby="prompt-help"></textarea>
+            </div>
+            <div class="row">
+              <button type="button" id="save-prompt">保存 Prompt</button>
+              <button type="button" id="reset-prompt" class="secondary">恢复默认</button>
+            </div>
+          </fieldset>
+          <p id="prompt-message" class="message small" role="status"></p>
+        </details>
         <label class="checkbox"><input id="register-peers" type="checkbox" disabled>自动登记联系人实体</label>
         <p id="compile-status" class="message small" role="status"></p>
         <div class="row spread"><div><h3>分析报告</h3><p id="report-meta" class="muted small"></p></div><button type="button" id="copy" class="secondary" disabled>复制 Markdown</button></div>
@@ -262,9 +283,11 @@
       custom: ['', ''],
     };
     const perspectiveLabels = { daily: '每日复盘', weekly: '周报', handoff: '交接文档' };
+    const promptDrafts = new Map();
     const phases = { installing_ollama: '安装 Ollama', starting_service: '启动服务', pulling_model: '拉取模型', ready: '已就绪', error: '配置失败' };
     const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
     let config;
+    let defaultPrompts, savedPrompts;
     let currentTab = 'model';
     let daemonRunning = false;
     let hudEnabled = false;
@@ -445,6 +468,7 @@
     function renderSetup(job) {
       const signature = JSON.stringify(job);
       if (signature === setupSignature) return;
+      const becameReady = job.phase === 'ready' && setupPhase !== 'ready';
       setupSignature = signature;
       setupPhase = job.phase;
       el('setup').disabled = job.running || !!el('setup').dataset.busy;
@@ -458,7 +482,7 @@
       const follow = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 8;
       logs.textContent = job.logs.join('\n');
       if (follow) logs.scrollTop = logs.scrollHeight;
-      if (job.phase === 'ready') {
+      if (becameReady) {
         setupRefreshPending = true;
         refreshState();
       }
@@ -533,6 +557,47 @@
         message('api-message', '配置已保存');
       });
     });
+
+    function renderPrompt() {
+      if (!savedPrompts) return;
+      const perspective = el('perspective').value;
+      const custom = savedPrompts[perspective];
+      el('prompt-text').value = promptDrafts.get(perspective) ?? custom ?? defaultPrompts[perspective];
+      el('prompt-label').textContent = `${perspectiveLabels[perspective]}指令`;
+      const badge = el('prompt-badge');
+      badge.hidden = false;
+      badge.textContent = custom ? '自定义' : '默认';
+      badge.classList.toggle('custom', !!custom);
+    }
+    listen('perspective', 'change', () => {
+      renderPrompt();
+      message('prompt-message');
+    });
+    listen('prompt-text', 'input', () => {
+      promptDrafts.set(el('perspective').value, el('prompt-text').value);
+      message('prompt-message');
+    });
+    async function savePrompt(reset) {
+      const select = el('perspective');
+      const controls = el('prompt-controls');
+      const perspective = select.value;
+      const text = reset ? '' : el('prompt-text').value;
+      select.disabled = controls.disabled = true;
+      message('prompt-message', reset ? '正在恢复默认指令…' : '正在保存 Prompt…');
+      try {
+        const saved = await api('/api/config', { prompts: { [perspective]: text } });
+        savedPrompts = saved.prompts;
+        promptDrafts.delete(perspective);
+        renderPrompt();
+        message('prompt-message', savedPrompts[perspective] ? 'Prompt 已保存' : '已恢复默认指令');
+      } catch (error) {
+        message('prompt-message', error.message, true);
+      } finally {
+        select.disabled = controls.disabled = false;
+      }
+    }
+    listen('save-prompt', 'click', () => savePrompt(false));
+    listen('reset-prompt', 'click', () => savePrompt(true));
 
     function inline(parent, text) {
       let offset = 0;
@@ -709,7 +774,13 @@
         const data = await api('/api/state');
         if (request !== stateRequest) return;
         const first = !config;
-        if (first) loadConfig(data.config);
+        if (first) {
+          loadConfig(data.config);
+          defaultPrompts = data.default_prompts;
+          savedPrompts = data.config.prompts;
+          renderPrompt();
+          el('prompt-controls').disabled = false;
+        }
         if (refreshSetup) {
           setupRefreshPending = false;
           el('local-model').value = data.config.local_model;
@@ -727,6 +798,8 @@
           renderSetup(data.setup_job);
           renderCompile(data.compile_job);
           if (currentTab === 'memory') loadRecall();
+        } else if (!data.setup_job.running && data.setup_job.phase === setupPhase) {
+          renderSetup(data.setup_job);
         }
       } catch (error) { if (request === stateRequest) message('global-message', error.message, true); }
     }

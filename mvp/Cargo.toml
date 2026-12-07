@@ -21,5 +21,5 @@ zeroize = "1.8"
 [target.'cfg(windows)'.dependencies]
 tao = "0.34"
 typeriary-poc-wechat-ocr = { path = "../poc/wechat-header-ocr" }
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 wry = "0.53"
