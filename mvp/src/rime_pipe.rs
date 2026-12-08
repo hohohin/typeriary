@@ -48,8 +48,7 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
-                UIA_IsPasswordPropertyId, UIA_ProcessIdPropertyId,
+                CUIAutomation8, IUIAutomation, IUIAutomation2, UIA_IsPasswordPropertyId,
             },
             WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId},
         },
@@ -581,7 +580,6 @@ impl Drop for Apartment {
 
 struct ForegroundInspector {
     automation: IUIAutomation,
-    properties: IUIAutomationCacheRequest,
     integrity: u32,
     guard: LocalPrivacyGuard,
 }
@@ -594,17 +592,20 @@ impl ForegroundInspector {
         blocked.extend(EXCLUDED_PROCESSES.map(str::to_owned));
         unsafe {
             let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-            let tuning: IUIAutomation2 = automation.cast()?;
-            tuning.SetConnectionTimeout(40)?;
-            tuning.SetTransactionTimeout(40)?;
-            let properties = automation.CreateCacheRequest()?;
-            properties.AddProperty(UIA_IsPasswordPropertyId)?;
-            properties.AddProperty(UIA_ProcessIdPropertyId)?;
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .context("CoCreateInstance(CUIAutomation8)")?;
+            let tuning = automation
+                .cast::<IUIAutomation2>()
+                .context("cast::<IUIAutomation2>()")?;
+            tuning
+                .SetConnectionTimeout(100)
+                .context("SetConnectionTimeout(100)")?;
+            tuning
+                .SetTransactionTimeout(100)
+                .context("SetTransactionTimeout(100)")?;
             Ok(Self {
                 automation,
-                properties,
-                integrity: integrity_level(GetCurrentProcess())?,
+                integrity: integrity_level(GetCurrentProcess()).context("integrity_level")?,
                 guard: LocalPrivacyGuard::new(blocked),
             })
         }
@@ -632,13 +633,11 @@ impl ForegroundInspector {
 
     fn password(&self, window: WindowKey) -> WinResult<bool> {
         unsafe {
-            let focused = self
-                .automation
-                .GetFocusedElementBuildCache(&self.properties)?;
-            let value = focused.GetCachedPropertyValue(UIA_IsPasswordPropertyId)?;
+            let focused = self.automation.GetFocusedElement()?;
+            let value = focused.GetCurrentPropertyValue(UIA_IsPasswordPropertyId)?;
             let value = &value.Anonymous.Anonymous;
             if value.vt != VT_BOOL
-                || focused.CachedProcessId()? as u32 != window.1
+                || focused.CurrentProcessId()? as u32 != window.1
                 || foreground_window() != window
             {
                 return Err(Error::from(E_FAIL));
@@ -710,6 +709,16 @@ mod tests {
     use super::*;
     use crate::rime::RimeOp;
     use std::io::Write;
+
+    #[test]
+    fn foreground_inspector_initializes_in_mta_apartment() {
+        std::thread::spawn(|| {
+            let _apartment = Apartment::enter().expect("initialize COM in MTA");
+            let _inspector = ForegroundInspector::new().expect("initialize foreground inspector");
+        })
+        .join()
+        .expect("MTA initialization test thread panicked");
+    }
 
     #[test]
     fn named_pipe_reads_ndjson_and_shuts_down_with_waiting_and_connected_clients() -> Result<()> {
