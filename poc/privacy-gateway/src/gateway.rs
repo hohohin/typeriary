@@ -243,6 +243,36 @@ fn choose_ollama_num_ctx(prompt_bytes: usize) -> u32 {
         .unwrap_or(131_072)
 }
 
+fn compilation_fields(
+    perspective: Perspective,
+) -> (&'static [&'static str], &'static [&'static str]) {
+    match perspective {
+        Perspective::Daily => (&["brief", "sweet_spot"], &["evidence", "commitments"]),
+        Perspective::Weekly => (&["summary"], &["highlights", "commitments"]),
+        Perspective::Handoff => (&["status"], &["next_steps", "open_questions"]),
+    }
+}
+
+fn compilation_json_schema(perspective: Perspective) -> Value {
+    let (strings, lists) = compilation_fields(perspective);
+    let mut properties = json!({"perspective": {"type": "string", "enum": [perspective]}});
+    let mut required = vec!["perspective"];
+    for &field in strings {
+        properties[field] = json!({"type": "string"});
+        required.push(field);
+    }
+    for &field in lists {
+        properties[field] = json!({"type": "array", "items": {"type": "string"}});
+        required.push(field);
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
 impl InferenceBackend for OllamaBackend {
     fn health_check(&self) -> BackendResult<()> {
         let mut response = self
@@ -262,6 +292,7 @@ impl InferenceBackend for OllamaBackend {
             .unwrap_or_else(|| choose_ollama_num_ctx(system.len() + content.len()));
         let mut payload = json!({
             "model": self.model, "stream": false, "think": false,
+            "format": compilation_json_schema(perspective),
             "options": {"num_ctx": num_ctx},
             "messages": [
                 {"role": "system", "content": system},
@@ -275,20 +306,31 @@ impl InferenceBackend for OllamaBackend {
                 .map_err(request_error)
         };
         let mut response = post(&payload)?;
-        match check_response_status(&mut response) {
-            Err(BackendError::HttpDetail {
+        let mut status = check_response_status(&mut response);
+        for _ in 0..2 {
+            let Err(BackendError::HttpDetail {
                 status: 400,
                 detail,
-            }) if detail.to_ascii_lowercase().contains("think") => {
-                payload
-                    .as_object_mut()
-                    .expect("chat request is an object")
-                    .remove("think");
-                response = post(&payload)?;
-                check_response_status(&mut response)?;
-            }
-            status => status?,
+            }) = &status
+            else {
+                break;
+            };
+            let lower = detail.to_ascii_lowercase();
+            let fields = payload.as_object_mut().expect("chat request is an object");
+            let field = if lower.contains("think") && fields.contains_key("think") {
+                "think"
+            } else if (lower.contains("format") || lower.contains("schema"))
+                && fields.contains_key("format")
+            {
+                "format"
+            } else {
+                break;
+            };
+            fields.remove(field);
+            response = post(&payload)?;
+            status = check_response_status(&mut response);
         }
+        status?;
         let chat: OllamaChatResponse = read_chat_response(&mut response)?;
         parse_compilation(&chat.message.content, perspective)
     }
@@ -308,12 +350,143 @@ fn read_chat_response<T: DeserializeOwned>(response: &mut Response<Body>) -> Bac
 
 fn parse_compilation(content: &str, perspective: Perspective) -> BackendResult<Compilation> {
     let json = extract_compilation_json(content)?;
-    let output: Compilation =
-        serde_json::from_str(json).map_err(|_| BackendError::InvalidResponse)?;
-    if output.perspective() != perspective {
+    if let Ok(output) = serde_json::from_str::<Compilation>(json) {
+        return if output.perspective() == perspective {
+            Ok(output)
+        } else {
+            Err(BackendError::InvalidResponse)
+        };
+    }
+
+    let value = serde_json::from_str::<Value>(json)
+        .or_else(|_| serde_json::from_str(&escape_control_chars_in_json_strings(json)))
+        .map_err(|_| BackendError::InvalidResponse)?;
+    let map = value.as_object().ok_or(BackendError::InvalidResponse)?;
+    if let Some(tag) = map.get("perspective") {
+        let tag = tag.as_str().ok_or(BackendError::InvalidResponse)?;
+        if !tag.trim().eq_ignore_ascii_case(&perspective.to_string()) {
+            return Err(BackendError::InvalidResponse);
+        }
+    }
+    let (strings, lists) = compilation_fields(perspective);
+    if !strings
+        .iter()
+        .chain(lists)
+        .any(|&key| map.contains_key(key))
+    {
         return Err(BackendError::InvalidResponse);
     }
-    Ok(output)
+
+    Ok(match perspective {
+        Perspective::Daily => Compilation::Daily {
+            brief: coerce_string(map.get("brief")),
+            sweet_spot: coerce_string(map.get("sweet_spot")),
+            evidence: coerce_string_list(map.get("evidence")),
+            commitments: coerce_string_list(map.get("commitments")),
+        },
+        Perspective::Weekly => Compilation::Weekly {
+            summary: coerce_string(map.get("summary")),
+            highlights: coerce_string_list(map.get("highlights")),
+            commitments: coerce_string_list(map.get("commitments")),
+        },
+        Perspective::Handoff => Compilation::Handoff {
+            status: coerce_string(map.get("status")),
+            next_steps: coerce_string_list(map.get("next_steps")),
+            open_questions: coerce_string_list(map.get("open_questions")),
+        },
+    })
+}
+
+fn escape_control_chars_in_json_strings(json: &str) -> String {
+    let mut sanitized = String::with_capacity(json.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in json.chars() {
+        match ch {
+            '\n' if in_string => sanitized.push_str("\\n"),
+            '\r' if in_string => sanitized.push_str("\\r"),
+            '\t' if in_string => sanitized.push_str("\\t"),
+            ch if in_string && ch.is_control() => sanitized.push(' '),
+            _ => sanitized.push(ch),
+        }
+        if ch == '"' && !escaped {
+            in_string = !in_string;
+        }
+        escaped = in_string && ch == '\\' && !escaped;
+    }
+    sanitized
+}
+
+fn coerce_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Array(items)) => flatten_values(items.iter()).join("\n"),
+        Some(value) => flatten_value(value),
+        None => String::new(),
+    }
+}
+
+fn coerce_string_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => flatten_values(items.iter()),
+        Some(value) => flatten_values(std::iter::once(value)),
+        None => Vec::new(),
+    }
+}
+
+fn flatten_values<'a>(values: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    values
+        .map(flatten_value)
+        .filter(|s| !s.trim().is_empty())
+        .collect()
+}
+
+fn flatten_value(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Object(map) => flatten_object_to_string(map),
+        Value::Array(items) => flatten_values(items.iter()).join(" — "),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+    }
+}
+
+fn flatten_object_to_string(map: &serde_json::Map<String, Value>) -> String {
+    const PRIORITY: &[&str] = &[
+        "text",
+        "commitment",
+        "task",
+        "item",
+        "action",
+        "step",
+        "question",
+        "detail",
+        "summary",
+        "description",
+        "content",
+        "title",
+        "outcome",
+        "event",
+        "deadline",
+        "due",
+        "due_date",
+        "time",
+        "app",
+        "source",
+        "owner",
+        "person",
+        "subject",
+        "status",
+    ];
+    let mut fields: Vec<_> = map.iter().collect();
+    fields.sort_unstable_by_key(|(key, _)| {
+        let rank = PRIORITY
+            .iter()
+            .position(|&known| known == key.as_str())
+            .unwrap_or(PRIORITY.len());
+        (rank, key.as_str())
+    });
+    flatten_values(fields.into_iter().map(|(_, value)| value)).join(" — ")
 }
 
 fn extract_compilation_json(content: &str) -> BackendResult<&str> {
@@ -663,6 +836,32 @@ mod tests {
     }
 
     #[test]
+    fn compilation_json_schema_requires_the_prompt_fields_for_each_perspective() -> Result<()> {
+        for (perspective, shape, _, _) in PROMPT_CASES {
+            let shape: serde_json::Map<String, Value> = serde_json::from_str(shape)?;
+            let schema = compilation_json_schema(perspective);
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            let properties = schema["properties"].as_object().unwrap();
+            let required = schema["required"].as_array().unwrap();
+            assert_eq!(properties.len(), shape.len());
+            assert_eq!(required.len(), shape.len());
+            for (field, example) in shape {
+                let expected = if field == "perspective" {
+                    json!({"type": "string", "enum": [example]})
+                } else if example.is_array() {
+                    json!({"type": "array", "items": {"type": "string"}})
+                } else {
+                    json!({"type": "string"})
+                };
+                assert_eq!(properties[&field], expected);
+                assert!(required.contains(&json!(field)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn extracts_bounded_single_line_http_error_details() {
         for (body, expected) in [
             (
@@ -818,6 +1017,10 @@ mod tests {
         assert_eq!(payload["model"], "model");
         assert_eq!(payload["stream"], false);
         assert_eq!(payload["think"], false);
+        assert_eq!(
+            payload["format"],
+            compilation_json_schema(Perspective::Daily)
+        );
         assert_eq!(payload["options"]["num_ctx"], 16_384);
         assert_eq!(payload["messages"][0]["role"], "system");
         assert_eq!(payload["messages"][1]["role"], "user");
@@ -876,6 +1079,75 @@ mod tests {
     }
 
     #[test]
+    fn ollama_removes_only_the_rejected_options_on_each_retry() -> Result<()> {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["unsupported FORMAT"], &["format"]),
+            (&["unknown schema"], &["format"]),
+            (
+                &["invalid SCHEMA", "unsupported thinking"],
+                &["format", "think"],
+            ),
+            (
+                &[
+                    "unsupported THINK and FORMAT",
+                    "unsupported THINK and FORMAT",
+                ],
+                &["think", "format"],
+            ),
+        ];
+        let content = concat!(
+            "{\"brief\":\"第一行\n第二行\",",
+            r#""commitments":[{"deadline":"明天 15:00","commitment":"给 [P1] 发方案"}]}"#
+        );
+        for &(errors, removed) in cases {
+            let mut replies: Vec<_> = errors
+                .iter()
+                .map(|detail| ("POST /api/chat", 400, json!({"error": detail})))
+                .collect();
+            replies.push((
+                "POST /api/chat",
+                200,
+                json!({"message": {"content": content}}),
+            ));
+            let bodies = mock_ollama(&replies, |backend| {
+                assert_eq!(
+                    backend.compile(&daily_request()?)?,
+                    Compilation::Daily {
+                        brief: "第一行\n第二行".into(),
+                        sweet_spot: String::new(),
+                        evidence: vec![],
+                        commitments: vec!["给 [P1] 发方案 — 明天 15:00".into()],
+                    }
+                );
+                Ok(())
+            })?;
+            for (pair, &key) in bodies.windows(2).zip(removed) {
+                let mut expected = pair[0].clone();
+                assert!(expected.as_object_mut().unwrap().remove(key).is_some());
+                assert_eq!(pair[1], expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ollama_propagates_a_second_schema_error() -> Result<()> {
+        let detail = "unsupported schema";
+        let reply = ("POST /api/chat", 400, json!({"error": detail}));
+        mock_ollama(&[reply.clone(), reply], |backend| {
+            assert_eq!(
+                backend.compile(&daily_request()?),
+                Err(BackendError::HttpDetail {
+                    status: 400,
+                    detail: detail.into()
+                })
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn ollama_returns_context_error_details_without_retrying() -> Result<()> {
         let detail =
             "the prompt is longer than the context length currently available to the model";
@@ -900,6 +1172,100 @@ mod tests {
         assert_eq!(json, DAILY_JSON);
         let output: Compilation = serde_json::from_str(json).unwrap();
         assert_eq!(output.perspective(), Perspective::Daily);
+    }
+
+    #[test]
+    fn parses_literal_controls_inside_strings_and_preserves_existing_escapes() {
+        let content = concat!(
+            "{\n\t\"brief\":\"\\\"[P1]\\\"\nline\t[SECRET]\r\u{0001}end\\\\\",\n",
+            "\"evidence\":[\"already\\nescaped\"]\n}"
+        );
+        assert_eq!(
+            parse_compilation(content, Perspective::Daily),
+            Ok(Compilation::Daily {
+                brief: "\"[P1]\"\nline\t[SECRET]\r end\\".into(),
+                sweet_spot: String::new(),
+                evidence: vec!["already\nescaped".into()],
+                commitments: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn flattens_nested_evidence_and_commitments_in_priority_order() {
+        let content = json!({
+            "perspective": " DAILY ",
+            "evidence": [null, "", {"z": "last", "source": "[SECRET]", "text": "会议",
+                "a": [null, {"owner": "[P1]", "task": "审阅"}], "event": "讨论"}],
+            "commitments": [{"deadline": "明天 15:00", "commitment": "给 [P1] 发方案"}]
+        });
+        assert_eq!(
+            parse_compilation(&content.to_string(), Perspective::Daily),
+            Ok(Compilation::Daily {
+                brief: String::new(),
+                sweet_spot: String::new(),
+                evidence: vec!["会议 — 讨论 — [SECRET] — 审阅 — [P1] — last".into()],
+                commitments: vec!["给 [P1] 发方案 — 明天 15:00".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn coerces_partial_weekly_and_handoff_fields() {
+        let weekly = json!({
+            "summary": [42, true, {"content": "[P1]"}],
+            "highlights": {"text": "  [SECRET]  "},
+            "commitments": null
+        });
+        assert_eq!(
+            parse_compilation(&weekly.to_string(), Perspective::Weekly),
+            Ok(Compilation::Weekly {
+                summary: "42\ntrue\n[P1]".into(),
+                highlights: vec!["  [SECRET]  ".into()],
+                commitments: vec![],
+            })
+        );
+        let handoff = json!({"status": {"detail": "done"}, "next_steps": "notify [P1]", "open_questions": ""});
+        assert_eq!(
+            parse_compilation(&handoff.to_string(), Perspective::Handoff),
+            Ok(Compilation::Handoff {
+                status: "done".into(),
+                next_steps: vec!["notify [P1]".into()],
+                open_questions: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_perspectives_unrelated_objects_and_invalid_syntax() {
+        for (content, perspective) in [
+            (DAILY_JSON, Perspective::Weekly),
+            (
+                r#"{"perspective":"weekly","commitments":[]}"#,
+                Perspective::Daily,
+            ),
+            (
+                r#"{"perspective":false,"brief":"text"}"#,
+                Perspective::Daily,
+            ),
+            (r#"{"perspective":null,"brief":"text"}"#, Perspective::Daily),
+            (r#"{"perspective":"daily"}"#, Perspective::Daily),
+            ("{}", Perspective::Weekly),
+            (r#"{"foo":"bar"}"#, Perspective::Daily),
+            (r#"{"summary":"text"}"#, Perspective::Handoff),
+            (
+                r#"{"brief":"start","evidence":[{"text":"x"}"#,
+                Perspective::Daily,
+            ),
+            (r#"{"brief":"text",}"#, Perspective::Daily),
+            ("{\"brief\":\"a\nb\",}", Perspective::Daily),
+            ("{\"brief\":\u{0001}\"text\"}", Perspective::Daily),
+        ] {
+            assert_eq!(
+                parse_compilation(content, perspective),
+                Err(BackendError::InvalidResponse)
+            );
+        }
     }
 
     #[test]
