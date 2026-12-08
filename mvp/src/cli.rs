@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use typeriary::daemon::DaemonOptions;
+use typeriary::{config::CaptureMode, daemon::DaemonOptions};
 use typeriary_poc_privacy_gateway::compiler::Perspective;
 use zeroize::Zeroizing;
 
@@ -18,6 +18,7 @@ Usage: typeriary [--data-dir DIR] <command> [options]
   generate-vault-key     Print a key for TYPERIARY_VAULT_KEY
   daemon                 Capture in the background on Windows (Ctrl+C to stop)
     [--ndjson-log FILE] [--wechat-hud] [--crop-config FILE] [--disable-wechat]
+    [--capture-mode rime-hybrid|legacy]
   gui                    Open the Windows desktop control panel
     [--no-daemon] [--browser]
   import-ndjson FILE     Import a capture log into SQLite
@@ -205,6 +206,13 @@ impl Cli {
                     config.crop_config = Some(value(&mut args, flag)?.into())
                 }
                 (Command::Daemon(config), "--disable-wechat") => config.disable_wechat = true,
+                (Command::Daemon(config), "--capture-mode") => {
+                    config.capture_mode = match text(&mut args, flag)?.as_str() {
+                        "rime-hybrid" => CaptureMode::RimeHybrid,
+                        "legacy" => CaptureMode::LegacyUiaOcr,
+                        _ => bail!("--capture-mode must be rime-hybrid or legacy"),
+                    };
+                }
                 (Command::Gui(config), "--no-daemon") => config.no_daemon = true,
                 (Command::Gui(config), "--browser") => config.browser = true,
                 (Command::Recall(config), "--peer") => config.peer = Some(text(&mut args, flag)?),
@@ -374,6 +382,7 @@ mod tests {
         assert!(!defaults.wechat_hud);
         assert!(!defaults.disable_wechat);
         assert!(defaults.ndjson_log.is_none());
+        assert_eq!(defaults.capture_mode, CaptureMode::RimeHybrid);
         let cli = parse(&[
             "--data-dir",
             "测试 data",
@@ -384,12 +393,15 @@ mod tests {
             "--crop-config",
             "crop.json",
             "--disable-wechat",
+            "--capture-mode",
+            "legacy",
         ]);
         assert_eq!(cli.data_dir, Some("测试 data".into()));
         let Command::Daemon(options) = cli.command else {
             panic!("expected daemon")
         };
         assert!(options.wechat_hud && options.disable_wechat);
+        assert_eq!(options.capture_mode, CaptureMode::LegacyUiaOcr);
         assert_eq!(options.ndjson_log, Some("capture.ndjson".into()));
         assert_eq!(options.crop_config, Some("crop.json".into()));
     }

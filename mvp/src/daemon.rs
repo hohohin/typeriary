@@ -9,12 +9,17 @@ use std::{
 
 use anyhow::Result;
 
+use crate::config::CaptureMode;
+#[cfg(windows)]
+use crate::rime_pipe::RimeTelemetry;
+
 #[derive(Default)]
 pub struct DaemonOptions {
     pub ndjson_log: Option<PathBuf>,
     pub wechat_hud: bool,
     pub crop_config: Option<PathBuf>,
     pub disable_wechat: bool,
+    pub capture_mode: CaptureMode,
 }
 
 pub struct DaemonController {
@@ -24,6 +29,8 @@ pub struct DaemonController {
     stop: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
+    #[cfg(windows)]
+    rime_telemetry: Arc<RimeTelemetry>,
 }
 
 impl DaemonController {
@@ -37,6 +44,8 @@ impl DaemonController {
             stop: None,
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            rime_telemetry: Arc::new(RimeTelemetry::default()),
         }
     }
 
@@ -52,11 +61,19 @@ impl DaemonController {
         let worker_stop = Arc::clone(&stop);
         let hud = Arc::clone(&self.hud_enabled);
         let error = Arc::clone(&self.last_error);
+        let telemetry = self.rime_telemetry();
         let data_dir = self.data_dir.clone();
         let worker = std::thread::Builder::new()
             .name("GUI capture".into())
             .spawn(move || {
-                if let Err(failure) = windows::run_capture(&data_dir, options, worker_stop, hud) {
+                if let Err(failure) = windows::run_capture(
+                    &data_dir,
+                    options,
+                    worker_stop,
+                    hud,
+                    telemetry,
+                    Arc::clone(&error),
+                ) {
                     *error.lock().unwrap() = Some(format!("{failure:#}"));
                 }
             })?;
@@ -98,6 +115,11 @@ impl DaemonController {
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().unwrap().clone()
     }
+
+    #[cfg(windows)]
+    pub fn rime_telemetry(&self) -> Arc<RimeTelemetry> {
+        Arc::clone(&self.rime_telemetry)
+    }
 }
 
 impl Drop for DaemonController {
@@ -119,6 +141,7 @@ pub use windows::run;
 #[cfg(windows)]
 mod windows {
     use std::{
+        collections::VecDeque,
         fs::{self, File, OpenOptions},
         io::Write,
         os::windows::fs::OpenOptionsExt,
@@ -128,14 +151,14 @@ mod windows {
             mpsc::{self, Receiver, RecvTimeoutError, Sender},
         },
         thread::{self, Scope, ScopedJoinHandle},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use anyhow::{Context, anyhow};
     use serde_json::json;
     use typeriary_poc_capture_win::{
         adapter::Adapters,
-        core::InputSensor,
+        core::{InputOrigin, InputSensor},
         diff::CommitEngine,
         win_sensor::{SensorMode, WindowsSensor},
     };
@@ -143,12 +166,26 @@ mod windows {
 
     use super::*;
     use crate::{
+        rime::{RIME_PIPE_NAME, RecentRimeDeduper, effective_char},
+        rime_pipe::{EXCLUDED_PROCESSES, RimeContextSources, run_rime_pipe_loop},
         store::{InsertOutcome, MemoryStore, NewCommit},
         unix_time_ms,
     };
 
     const POLL_INTERVAL: Duration = Duration::from_millis(100);
     const WECHAT_PROCESS: &str = "weixin.exe";
+
+    #[derive(Default)]
+    struct CaptureHealth {
+        telemetry: Arc<RimeTelemetry>,
+        error: Option<Arc<Mutex<Option<String>>>>,
+    }
+
+    #[derive(Clone)]
+    enum WorkerFailure {
+        StopDaemon,
+        Report(Option<Arc<Mutex<Option<String>>>>),
+    }
 
     pub fn run(data_dir: &Path, options: DaemonOptions) -> Result<()> {
         let mut store = MemoryStore::open(data_dir)?;
@@ -162,6 +199,7 @@ mod windows {
             stop,
             None,
             Some(&CONSOLE_STOP),
+            CaptureHealth::default(),
         )
     }
 
@@ -170,10 +208,23 @@ mod windows {
         options: DaemonOptions,
         stop: Arc<AtomicBool>,
         hud: Arc<AtomicBool>,
+        telemetry: Arc<RimeTelemetry>,
+        error: Arc<Mutex<Option<String>>>,
     ) -> Result<()> {
         let mut store = MemoryStore::open(data_dir)?;
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
-        capture(&mut store, log.as_mut(), options, stop, Some(hud), None)
+        capture(
+            &mut store,
+            log.as_mut(),
+            options,
+            stop,
+            Some(hud),
+            None,
+            CaptureHealth {
+                telemetry,
+                error: Some(error),
+            },
+        )
     }
 
     fn capture(
@@ -183,17 +234,53 @@ mod windows {
         stop: Arc<AtomicBool>,
         hud: Option<Arc<AtomicBool>>,
         console_stop: Option<&AtomicBool>,
+        health: CaptureHealth,
     ) -> Result<()> {
         thread::scope(|scope| {
             let _stop_on_exit = StopOnDrop(&stop);
             let (send, receive) = mpsc::channel();
             let gui = hud.is_some();
+            let hybrid = options.capture_mode == CaptureMode::RimeHybrid;
+            let auxiliary = if hybrid {
+                WorkerFailure::Report(health.error)
+            } else {
+                WorkerFailure::StopDaemon
+            };
+            let voice = hybrid.then(VoiceFallback::default);
+            let rime = if let Some(voice) = &voice {
+                let voice = voice.clone();
+                Some(spawn_capture(
+                    scope,
+                    "RIME named pipe",
+                    &stop,
+                    send.clone(),
+                    WorkerFailure::StopDaemon,
+                    move |stop, send| {
+                        run_rime_pipe_loop(
+                            RIME_PIPE_NAME,
+                            stop,
+                            health.telemetry,
+                            voice.sources,
+                            voice.deduper,
+                            |commit| {
+                                send.send(commit)
+                                    .map_err(|_| anyhow!("memory writer stopped"))
+                            },
+                        )
+                    },
+                )?)
+            } else {
+                None
+            };
+            let uia_voice = voice.clone();
+            let disable_wechat = options.disable_wechat;
             let uia = spawn_capture(
                 scope,
                 "Windows UIA",
                 &stop,
                 send.clone(),
-                move |stop, send| capture_uia(stop, send, gui),
+                auxiliary.clone(),
+                move |stop, send| capture_uia(stop, send, gui, uia_voice, disable_wechat),
             )?;
             let wechat = if options.disable_wechat {
                 None
@@ -202,6 +289,7 @@ mod windows {
                     enable_hud: options.wechat_hud,
                     hud_enabled: hud,
                     crop_config: options.crop_config,
+                    header_only: hybrid,
                     ..Default::default()
                 };
                 Some(spawn_capture(
@@ -209,7 +297,10 @@ mod windows {
                     "WeChat OCR",
                     &stop,
                     send.clone(),
-                    move |stop, send| capture_wechat(config, stop, send),
+                    auxiliary,
+                    move |stop, send| {
+                        capture_wechat(config, stop, send, voice.map(|voice| voice.sources))
+                    },
                 )?)
             };
             drop(send);
@@ -217,9 +308,11 @@ mod windows {
             stop.store(true, Ordering::Relaxed);
             let uia_result = join_capture(uia, "Windows UIA");
             let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
+            let rime_result = rime.map(|handle| join_capture(handle, "RIME named pipe"));
             writes?;
             uia_result?;
             wechat_result.transpose()?;
+            rime_result.transpose()?;
             Ok(())
         })
     }
@@ -237,14 +330,30 @@ mod windows {
         name: &'static str,
         stop: &Arc<AtomicBool>,
         send: Sender<NewCommit>,
+        failure: WorkerFailure,
         capture: impl FnOnce(Arc<AtomicBool>, Sender<NewCommit>) -> Result<()> + Send + 'scope,
     ) -> Result<ScopedJoinHandle<'scope, Result<()>>> {
         let stop = Arc::clone(stop);
         thread::Builder::new()
             .name(name.into())
             .spawn_scoped(scope, move || {
-                let _stop_on_exit = StopOnDrop(&stop);
-                capture(Arc::clone(&stop), send).with_context(|| format!("{name} capture stopped"))
+                let _stop_on_exit =
+                    matches!(failure, WorkerFailure::StopDaemon).then(|| StopOnDrop(&stop));
+                let result = capture(Arc::clone(&stop), send)
+                    .with_context(|| format!("{name} capture stopped"));
+                if let WorkerFailure::Report(error) = failure {
+                    if let Err(failure) = result {
+                        let message = format!("{failure:#}");
+                        if let Some(error) = error {
+                            *error.lock().unwrap() = Some(message);
+                        } else {
+                            eprintln!("{message}");
+                        }
+                    }
+                    Ok(())
+                } else {
+                    result
+                }
             })
             .with_context(|| format!("start {name} capture thread"))
     }
@@ -255,10 +364,30 @@ mod windows {
             .map_err(|_| anyhow!("{name} capture thread panicked"))?
     }
 
-    fn capture_uia(stop: Arc<AtomicBool>, send: Sender<NewCommit>, gui: bool) -> Result<()> {
+    #[derive(Clone, Default)]
+    struct VoiceFallback {
+        sources: RimeContextSources,
+        deduper: Arc<Mutex<RecentRimeDeduper>>,
+    }
+
+    fn capture_uia(
+        stop: Arc<AtomicBool>,
+        send: Sender<NewCommit>,
+        gui: bool,
+        voice: Option<VoiceFallback>,
+        disable_wechat: bool,
+    ) -> Result<()> {
         let mut adapters = Adapters::built_in().map_err(anyhow::Error::from_boxed)?;
         // Apply the exclusion before the sensor reads editable values.
-        adapters.blocked_processes.push(WECHAT_PROCESS.into());
+        let exclude_weixin = voice.is_none() || disable_wechat;
+        if exclude_weixin {
+            adapters.blocked_processes.push(WECHAT_PROCESS.into());
+        }
+        if voice.is_some() {
+            adapters
+                .blocked_processes
+                .extend(EXCLUDED_PROCESSES.map(str::to_owned));
+        }
         if gui {
             if let Some(name) = std::env::current_exe().ok().and_then(|path| {
                 path.file_name()
@@ -275,23 +404,43 @@ mod windows {
         static NEXT_GUI_SESSION: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let mut current_session = (0, 0);
+        let mut pending_voice = VecDeque::new();
         while !stop.load(Ordering::Relaxed) {
+            if let Some(voice) = &voice {
+                flush_voice(&mut pending_voice, voice, &send, Instant::now())?;
+            }
             let Some(event) = sensor
                 .recv_timeout(POLL_INTERVAL)
                 .map_err(anyhow::Error::from_boxed)?
             else {
                 continue;
             };
-            if event
-                .context
-                .process_name
-                .eq_ignore_ascii_case(WECHAT_PROCESS)
+            if exclude_weixin
+                && event
+                    .context
+                    .process_name
+                    .eq_ignore_ascii_case(WECHAT_PROCESS)
             {
                 continue;
+            }
+            if let Some(voice) = &voice {
+                voice.sources.publish_uia(&event.context, event.observed_at);
             }
             let Some(commit) = engine.ingest(event) else {
                 continue;
             };
+            if voice.is_some()
+                && (commit.origin != InputOrigin::VoiceOrBulkInsert
+                    || commit
+                        .text
+                        .chars()
+                        .filter(|&ch| effective_char(ch))
+                        .take(2)
+                        .count()
+                        < 2)
+            {
+                continue;
+            }
             // The engine emits sessions in order and starts counting again on every GUI restart.
             let session = if gui {
                 if current_session.0 != commit.session_id {
@@ -304,17 +453,62 @@ mod windows {
             } else {
                 commit.session_id
             };
-            send.send(NewCommit {
+            let peer_name = voice
+                .as_ref()
+                .and_then(|voice| {
+                    voice.sources.peer_name(
+                        (commit.context.window_id, commit.context.process_id),
+                        Instant::now(),
+                    )
+                })
+                .or(commit.context.peer_name);
+            let commit = NewCommit {
                 timestamp_ms: unix_time_ms(),
                 app: commit.context.process_name,
                 window_title: commit.context.window_title,
-                peer_name: commit.context.peer_name,
+                peer_name,
                 session_id: session_prefix + session,
                 origin: format!("{:?}", commit.origin),
                 reason: format!("{:?}", commit.reason),
                 text: commit.text,
-            })
-            .map_err(|_| anyhow!("memory writer stopped"))?;
+            };
+            if voice.is_some() {
+                // UIA's draft timeout is 500 ms earlier. Let RIME publish its own snapshot first.
+                pending_voice.push_back((Instant::now() + Duration::from_secs(1), commit));
+            } else {
+                send.send(commit)
+                    .map_err(|_| anyhow!("memory writer stopped"))?;
+            }
+        }
+        if let Some(voice) = &voice {
+            while let Some((deadline, _)) = pending_voice.front() {
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                flush_voice(&mut pending_voice, voice, &send, Instant::now())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_voice(
+        pending: &mut VecDeque<(Instant, NewCommit)>,
+        voice: &VoiceFallback,
+        send: &Sender<NewCommit>,
+        now: Instant,
+    ) -> Result<()> {
+        while pending
+            .front()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            let (_, commit) = pending.pop_front().unwrap();
+            if !voice
+                .deduper
+                .lock()
+                .unwrap()
+                .is_duplicate(&commit.app, &commit.text, now)
+            {
+                send.send(commit)
+                    .map_err(|_| anyhow!("memory writer stopped"))?;
+            }
         }
         Ok(())
     }
@@ -323,9 +517,15 @@ mod windows {
         config: WeChatWatchConfig,
         stop: Arc<AtomicBool>,
         send: Sender<NewCommit>,
+        sources: Option<RimeContextSources>,
     ) -> Result<()> {
         run_watch_loop(config, stop, |record| {
-            if let WeChatWatchEvent::Commit(commit) = record.event {
+            if let Some(sources) = &sources {
+                if let WeChatWatchEvent::Context(context) = record.event {
+                    sources
+                        .publish_wechat((context.window_id, context.process_id), context.peer_name);
+                }
+            } else if let WeChatWatchEvent::Commit(commit) = record.event {
                 send.send(NewCommit {
                     timestamp_ms: u64::try_from(record.timestamp_ms)?,
                     app: commit.context.process_name,

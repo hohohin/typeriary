@@ -22,13 +22,13 @@
     h2 { font-size: 1.15rem; }
     h3 { font-size: .98rem; }
     button, input, select, textarea { font: inherit; }
-    button, input:not([type=checkbox]), select { min-height: 44px; border-radius: 7px; }
+    button, input:not([type=checkbox], [type=radio]), select { min-height: 44px; border-radius: 7px; }
     button { cursor: pointer; border: 1px solid var(--line); padding: 8px 14px; background: var(--raised); color: var(--text); }
     button:hover:not(:disabled) { background: #2f333a; border-color: #69717f; }
     button:active:not(:disabled) { filter: brightness(.88); }
     button:disabled { cursor: default; opacity: .5; }
-    input:not([type=checkbox]), select, textarea { width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--field); padding: 8px 11px; }
-    input[type=checkbox] { accent-color: var(--orange); width: 17px; height: 17px; margin: 0; }
+    input:not([type=checkbox], [type=radio]), select, textarea { width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--field); padding: 8px 11px; }
+    input:is([type=checkbox], [type=radio]) { accent-color: var(--orange); width: 17px; height: 17px; margin: 0; flex: none; }
     #api-key { flex: 1 1 140px; }
     :focus-visible { outline: 2px solid var(--orange-light); outline-offset: 3px; }
     ::selection { background: #9e471e; color: white; }
@@ -93,6 +93,17 @@
     #prompt-text { resize: vertical; border-radius: 7px; }
     #prompt-message { margin-top: 8px; }
     .log { margin: 0; max-height: 180px; overflow: auto; background: var(--field); padding: 10px; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .83rem; }
+    .capture-fields { min-width: 0; display: grid; gap: 8px; border: 0; padding: 0; margin: 0; }
+    .capture-fields:disabled { opacity: .6; }
+    .capture-choice { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); cursor: pointer; }
+    .capture-choice:has(:checked) { border-color: var(--orange-light); }
+    .capture-help { margin: 0; padding-inline-start: 1.4rem; }
+    .capture-help li + li { margin-top: 6px; }
+    .rime-facts { display: grid; gap: 9px; margin: 0; }
+    .rime-facts > div { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(0, 2fr); gap: 12px; }
+    .rime-facts dt { color: var(--muted); }
+    .rime-facts dd { margin: 0; overflow-wrap: anywhere; }
+    .rime-facts .dot { flex: none; }
     .report { min-height: 175px; border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--field); overflow-wrap: anywhere; }
     .report > * + * { margin-top: 10px; }
     .report h1, .report h2, .report h3 { margin-bottom: 8px; }
@@ -118,7 +129,7 @@
     .memory-text { margin-top: 5px; white-space: pre-wrap; }
     .file-info { flex: 1 1 150px; min-width: 0; }
     @media (max-width: 880px) { .shell { padding-inline: 18px; } .columns { grid-template-columns: minmax(0, 1fr); } }
-    @media (max-width: 460px) { .shell { padding-inline: 12px; } .panel { padding: 14px; } .filters { grid-template-columns: 1fr; } .segmented { flex-direction: column; } }
+    @media (max-width: 460px) { .shell { padding-inline: 12px; } .panel { padding: 14px; } .filters { grid-template-columns: 1fr; } .segmented { flex-direction: column; } nav { gap: 10px; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
   </style>
 </head>
@@ -142,6 +153,7 @@
     <nav role="tablist" aria-label="控制台">
       <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true">模型配置与分析</button>
       <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1">记忆库与日志导入</button>
+      <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1">采集与小狼毫</button>
     </nav>
 
     <section id="page-model" role="tabpanel" aria-labelledby="tab-model" class="columns">
@@ -269,6 +281,44 @@
         </section>
       </div>
     </section>
+    <section id="page-capture" role="tabpanel" aria-labelledby="tab-capture" class="columns" hidden>
+      <section class="panel stack" aria-labelledby="capture-heading">
+        <h2 id="capture-heading">采集模式</h2>
+        <fieldset id="capture-fields" class="capture-fields" aria-labelledby="capture-heading" disabled>
+          <label class="capture-choice"><input type="radio" name="capture-mode" value="rime_hybrid" id="capture-hybrid"><span>小狼毫主采 + 语音补采 <span class="small muted">（推荐 · 方案 B）</span></span></label>
+          <label class="capture-choice"><input type="radio" name="capture-mode" value="legacy_uia_ocr" id="capture-legacy">旧版 UIA + 微信视觉 OCR</label>
+          <label class="checkbox"><input type="checkbox" id="capture-wechat"><span id="capture-wechat-label">识别微信对话标题</span></label>
+        </fieldset>
+        <p id="capture-message" class="message small" role="status"></p>
+        <div class="status-strip">
+          <strong>开始使用</strong>
+          <ol class="capture-help small">
+            <li>安装小狼毫。已有小狼毫时，点「部署 / 重装插件」。</li>
+            <li>启动后台采集，按 <kbd>Win+Space</kbd> 切到「小狼毫」。在其他应用打两个字并上屏，查看已收到事件数。</li>
+          </ol>
+        </div>
+      </section>
+      <section class="panel stack" aria-labelledby="rime-heading">
+        <h2 id="rime-heading">小狼毫状态</h2>
+        <dl class="rime-facts small status-strip">
+          <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
+          <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
+          <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
+          <div><dt>Named Pipe</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
+          <div><dt>已收到事件</dt><dd id="rime-events" class="mono">—</dd></div>
+        </dl>
+        <div class="row">
+          <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
+          <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
+          <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
+        </div>
+        <p id="rime-message" class="message small" role="status"></p>
+        <section class="stack" aria-labelledby="rime-log-heading">
+          <h3 id="rime-log-heading">安装与部署日志</h3>
+          <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
+        </section>
+      </section>
+    </section>
   </main>
 
   <script nonce="__TYPERIARY_TOKEN__">
@@ -303,6 +353,12 @@
     let headerVersion = 0;
     let recallRequest = 0;
     let checkingJobs = false;
+    const tabs = ['model', 'memory', 'capture'];
+    const rimeActions = { install: '安装', deploy: '部署', uninstall: '卸载' };
+    let rimeStatus, rimeJob;
+    let rimeStarting = false;
+    let checkingRime = false;
+    let rimeVersion = 0;
 
     async function api(path, data) {
       const headers = { 'X-Typeriary-Token': sessionToken };
@@ -347,19 +403,21 @@
 
     function selectTab(name) {
       currentTab = name;
-      for (const tab of ['model', 'memory']) {
+      for (const tab of tabs) {
         el(`page-${tab}`).hidden = name !== tab;
         el(`tab-${tab}`).setAttribute('aria-selected', String(name === tab));
         el(`tab-${tab}`).tabIndex = name === tab ? 0 : -1;
       }
       if (name === 'memory' && config) loadRecall();
+      if (name === 'capture') refreshRime();
     }
-    for (const tab of ['model', 'memory']) {
+    for (const [index, tab] of tabs.entries()) {
       listen(`tab-${tab}`, 'click', () => selectTab(tab));
       listen(`tab-${tab}`, 'keydown', event => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
-        const next = event.key === 'Home' ? 'model' : event.key === 'End' ? 'memory' : tab === 'model' ? 'memory' : 'model';
+        const direction = event.key === 'ArrowRight' ? 1 : -1;
+        const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1) : tabs[(index + direction + tabs.length) % tabs.length];
         selectTab(next);
         el(`tab-${next}`).focus();
       });
@@ -381,6 +439,11 @@
       const model = local ? saved.local_model : saved.api_model;
       el('active-model').textContent = model ? `当前模型 · ${model}` : '当前模型未配置';
       el('register-peers').checked = saved.register_peers;
+      const hybrid = saved.capture_mode === 'rime_hybrid';
+      el('capture-hybrid').checked = hybrid;
+      el('capture-legacy').checked = !hybrid;
+      el('capture-wechat').checked = !saved.disable_wechat;
+      el('capture-wechat-label').textContent = hybrid ? '识别微信对话标题' : '启用微信视觉 OCR';
       for (const button of el('model-options').children) {
         button.setAttribute('aria-pressed', String(local && button.dataset.tag === saved.local_model));
       }
@@ -396,6 +459,7 @@
       renderConfig(saved);
       showMode(saved.mode);
       el('select-model').disabled = false;
+      el('capture-fields').disabled = false;
     }
 
     function renderHeader(running, hud, error) {
@@ -426,6 +490,85 @@
       try { renderConfig(await api('/api/config', { register_peers: enabled })); }
       catch (error) { el('register-peers').checked = config.register_peers; throw error; }
     }));
+
+    async function saveCapture(update) {
+      el('capture-fields').disabled = true;
+      message('capture-message', '正在保存…');
+      try {
+        renderConfig(await api('/api/config', update));
+        message('capture-message', '采集设置已生效。');
+        await Promise.all([refreshRime(), refreshState()]);
+      } catch (error) {
+        renderConfig(config);
+        message('capture-message', error.message, true);
+      } finally {
+        el('capture-fields').disabled = false;
+      }
+    }
+    for (const id of ['capture-hybrid', 'capture-legacy']) {
+      listen(id, 'change', () => saveCapture({ capture_mode: el(id).value }));
+    }
+    listen('capture-wechat', 'change', () => saveCapture({ disable_wechat: !el('capture-wechat').checked }));
+
+    function renderRime(status, job) {
+      if (status) rimeStatus = status;
+      if (job) rimeJob = job;
+      if (!rimeStatus || !rimeJob) return;
+      const { weasel_installed, user_dir, patched_schemas, detected_schemas,
+        plugin_deployed, pipe_listening, events_received, last_event_ms } = rimeStatus;
+      const installed = el('rime-installed');
+      installed.textContent = weasel_installed ? '已安装' : '未检测到';
+      installed.classList.toggle('good', weasel_installed);
+      el('rime-directory').textContent = user_dir;
+      el('rime-schemas').textContent = plugin_deployed && patched_schemas.length
+        ? patched_schemas.join('、') : '尚未部署';
+      el('rime-schemas').title = '检测到的方案  ' + detected_schemas.join('、');
+      el('rime-dot').classList.toggle('on', pipe_listening);
+      el('rime-listening').textContent = pipe_listening ? '监听中' : '未监听';
+      el('rime-events').textContent = events_received.toLocaleString('zh-CN');
+      el('rime-events').title = last_event_ms ? '最近收到  ' + dateFormat.format(last_event_ms) : '';
+      const busy = rimeStarting || rimeJob.running;
+      el('rime-install').disabled = busy || weasel_installed;
+      el('rime-deploy').disabled = busy || !weasel_installed;
+      el('rime-uninstall').disabled = busy || (!plugin_deployed && !patched_schemas.length);
+      const action = rimeActions[rimeJob.action];
+      const feedback = rimeJob.error || (rimeJob.running ? '正在' + action + '…' : action ? action + '完成。' : '');
+      if (el('rime-message').textContent !== feedback) message('rime-message', feedback, Boolean(rimeJob.error));
+      const logs = el('rime-logs');
+      const body = rimeJob.logs.join('\n') || (busy ? '正在启动…' : '等待操作。');
+      if (logs.textContent !== body) {
+        const follow = logs.scrollHeight - logs.scrollTop <= logs.clientHeight + 8;
+        logs.textContent = body;
+        if (follow) logs.scrollTop = logs.scrollHeight;
+      }
+    }
+
+    async function refreshRime() {
+      if (!rimeStatus || checkingRime || rimeStarting) return;
+      checkingRime = true;
+      const version = rimeVersion;
+      try {
+        const job = await api('/api/rime/setup');
+        if (version === rimeVersion) renderRime(job.rime, job);
+      } catch (error) {
+        if (version === rimeVersion) message('rime-message', error.message, true);
+      } finally {
+        checkingRime = false;
+      }
+    }
+    for (const action of Object.keys(rimeActions)) {
+      listen('rime-' + action, 'click', async () => {
+        rimeStarting = true;
+        rimeVersion++;
+        let error;
+        renderRime();
+        try { renderRime(null, await api('/api/rime/' + action, {})); }
+        catch (failure) { error = failure; }
+        finally { rimeStarting = false; renderRime(); }
+        if (error) message('rime-message', error.message, true);
+        else refreshRime();
+      });
+    }
 
     function localFields(model) {
       const base = el('ollama-url').value.trim();
@@ -781,6 +924,7 @@
           renderPrompt();
           el('prompt-controls').disabled = false;
         }
+        if (!rimeStatus) renderRime(data.rime, data.rime_setup_job);
         if (refreshSetup) {
           setupRefreshPending = false;
           el('local-model').value = data.config.local_model;
@@ -817,6 +961,9 @@
     refreshState();
     setInterval(refreshState, 4500);
     setInterval(pollJobs, 750);
+    setInterval(() => {
+      if (currentTab === 'capture' || rimeJob?.running) refreshRime();
+    }, 750);
   </script>
 </body>
 </html>

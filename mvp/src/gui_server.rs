@@ -23,6 +23,8 @@ use typeriary_poc_privacy_gateway::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+use crate::rime_setup::{RimeInstallManager, RimeSetupAction, detect_rime_status};
 use crate::{
     compile::compile_memories,
     config::{BackendMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
@@ -62,6 +64,8 @@ impl GuiServer {
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
             setup: SetupManager::default(),
+            #[cfg(windows)]
+            rime_setup: RimeInstallManager::default(),
             compile: Mutex::new(CompileJob::default()),
         });
         let worker_state = Arc::clone(&state);
@@ -97,6 +101,8 @@ struct AppState {
     closing: AtomicBool,
     controls: Mutex<Controls>,
     setup: SetupManager,
+    #[cfg(windows)]
+    rime_setup: RimeInstallManager,
     compile: Mutex<CompileJob>,
 }
 
@@ -110,6 +116,7 @@ impl Controls {
         self.daemon.start(DaemonOptions {
             wechat_hud: self.config.wechat_hud,
             disable_wechat: self.config.disable_wechat,
+            capture_mode: self.config.capture_mode,
             ..Default::default()
         })
     }
@@ -128,10 +135,25 @@ impl AppState {
     fn update_config(&self, controls: &mut Controls, update: ConfigUpdate) -> Result<()> {
         self.check_open()?;
         let config = controls.config.updated(update)?;
+        let restart = controls.daemon.is_running()
+            && (config.capture_mode != controls.config.capture_mode
+                || config.disable_wechat != controls.config.disable_wechat);
         config.save(&self.data_dir)?;
-        controls.daemon.set_wechat_hud(config.wechat_hud);
+        if restart {
+            controls.daemon.stop();
+        }
         controls.config = config;
+        controls.daemon.set_wechat_hud(controls.config.wechat_hud);
+        if restart {
+            controls.start_daemon()?;
+        }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn rime_status(&self) -> Value {
+        let telemetry = self.controls.lock().unwrap().daemon.rime_telemetry();
+        json!(detect_rime_status(&telemetry))
     }
 
     fn snapshot(&self) -> Result<Value> {
@@ -145,7 +167,7 @@ impl AppState {
             )
         };
         let store = MemoryStore::open(&self.data_dir)?;
-        Ok(json!({
+        let state = json!({
             "data_dir": self.data_dir,
             "daemon_running": daemon_running,
             "daemon_error": daemon_error,
@@ -162,7 +184,16 @@ impl AppState {
             "compile_job": &*self.compile.lock().unwrap(),
             "latest_compilation": store.latest_compilation(None)?,
             "dogfood_files": dogfood_files(),
-        }))
+        });
+        #[cfg(windows)]
+        {
+            let mut state = state;
+            state["rime"] = self.rime_status();
+            state["rime_setup_job"] = json!(self.rime_setup.state());
+            Ok(state)
+        }
+        #[cfg(not(windows))]
+        Ok(state)
     }
 
     fn start_compile(self: &Arc<Self>, perspective: Perspective) -> Result<()> {
@@ -433,6 +464,37 @@ fn route(
 ) -> ApiResult<Value> {
     match (request.method(), path) {
         (&Method::Get, "/api/state") => Ok(state.snapshot()?),
+        #[cfg(windows)]
+        (&Method::Get, "/api/rime/setup") => {
+            let mut job = json!(state.rime_setup.state());
+            job["rime"] = state.rime_status();
+            Ok(job)
+        }
+        #[cfg(windows)]
+        (&Method::Post, "/api/rime/install" | "/api/rime/deploy" | "/api/rime/uninstall") => {
+            #[derive(Deserialize)]
+            struct RimeDeployRequest {
+                #[serde(default)]
+                extra_schemas: Vec<String>,
+            }
+            state.check_open()?;
+            let (action, schemas) = match path {
+                "/api/rime/install" => (RimeSetupAction::Install, Vec::new()),
+                "/api/rime/deploy" if request.body_length() == Some(0) => {
+                    (RimeSetupAction::Deploy, Vec::new())
+                }
+                "/api/rime/deploy" => (
+                    RimeSetupAction::Deploy,
+                    read_json::<RimeDeployRequest>(request)?.extra_schemas,
+                ),
+                _ => (RimeSetupAction::Uninstall, Vec::new()),
+            };
+            state
+                .rime_setup
+                .start(action, schemas)
+                .map_err(ApiError::bad_request)?;
+            Ok(json!(state.rime_setup.state()))
+        }
         (&Method::Post, "/api/config") => {
             let update: ConfigUpdate = read_json(request)?;
             let mut controls = state.controls.lock().unwrap();
@@ -758,12 +820,28 @@ mod tests {
         let html = page.body_mut().read_to_string()?;
         assert!(html.contains(&server.state.token));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
+        assert!(html.contains("tab-capture"));
 
         let initial = client.get("/api/state")?;
         assert_eq!(initial["stats"]["active_commits"], 0);
         assert_eq!(initial["config"]["local_model"], "qwen3.5:9b");
         assert_eq!(initial["wechat_hud"], false);
         assert_eq!(initial["daemon_running"], false);
+        assert_eq!(initial["config"]["capture_mode"], "rime_hybrid");
+        #[cfg(windows)]
+        {
+            assert_eq!(initial["rime"]["pipe_listening"], false);
+            assert_eq!(initial["rime"]["events_received"], 0);
+            assert_eq!(initial["rime_setup_job"]["running"], false);
+            assert_eq!(client.get("/api/rime/setup")?["running"], false);
+        }
+
+        let capture = client.post(
+            "/api/config",
+            json!({"capture_mode": "legacy_uia_ocr", "disable_wechat": true}),
+        )?;
+        assert_eq!(capture["capture_mode"], "legacy_uia_ocr");
+        assert_eq!(capture["disable_wechat"], true);
 
         const KEY: &str = "sk-test-config-private-1234";
         let saved = client.post(
@@ -776,6 +854,7 @@ mod tests {
         assert!(saved.get("api_key").is_none());
         assert_eq!(GuiConfig::load(dir.path())?.api_key.as_deref(), Some(KEY));
         let state = client.get("/api/state")?;
+        assert_eq!(state["config"]["capture_mode"], "legacy_uia_ocr");
         assert_eq!(state["config"]["has_api_key"], true);
         assert_eq!(state["config"]["timeout_secs"], 15);
         assert!(!state.to_string().contains(KEY));

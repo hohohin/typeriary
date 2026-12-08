@@ -7,6 +7,10 @@ pub mod gui_server;
 #[cfg(windows)]
 pub mod gui_window;
 pub mod ollama;
+pub mod rime;
+#[cfg(windows)]
+pub mod rime_pipe;
+pub mod rime_setup;
 pub mod store;
 
 #[cfg(test)]

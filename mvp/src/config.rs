@@ -18,10 +18,20 @@ pub enum BackendMode {
     CustomApi,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    #[default]
+    RimeHybrid,
+    LegacyUiaOcr,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GuiConfig {
     pub mode: BackendMode,
+    #[serde(default)]
+    pub capture_mode: CaptureMode,
     pub local_model: String,
     pub ollama_base_url: String,
     pub api_endpoint: String,
@@ -40,6 +50,7 @@ impl Default for GuiConfig {
     fn default() -> Self {
         Self {
             mode: BackendMode::LocalOllama,
+            capture_mode: CaptureMode::default(),
             local_model: "qwen3.5:9b".into(),
             ollama_base_url: "http://127.0.0.1:11434".into(),
             api_endpoint: String::new(),
@@ -57,6 +68,8 @@ impl Default for GuiConfig {
 #[derive(Serialize)]
 pub struct PublicConfig {
     pub mode: BackendMode,
+    #[serde(default)]
+    pub capture_mode: CaptureMode,
     pub local_model: String,
     pub ollama_base_url: String,
     pub api_endpoint: String,
@@ -74,6 +87,8 @@ pub struct PublicConfig {
 #[derive(Default, Deserialize)]
 pub struct ConfigUpdate {
     pub mode: Option<BackendMode>,
+    #[serde(default)]
+    pub capture_mode: Option<CaptureMode>,
     pub local_model: Option<String>,
     pub ollama_base_url: Option<String>,
     pub api_endpoint: Option<String>,
@@ -124,6 +139,7 @@ impl GuiConfig {
         }
         let config = Self {
             mode: update.mode.unwrap_or(self.mode),
+            capture_mode: update.capture_mode.unwrap_or(self.capture_mode),
             local_model: update
                 .local_model
                 .unwrap_or_else(|| self.local_model.clone()),
@@ -188,6 +204,7 @@ impl GuiConfig {
         });
         PublicConfig {
             mode: self.mode,
+            capture_mode: self.capture_mode,
             local_model: self.local_model.clone(),
             ollama_base_url: self.ollama_base_url.clone(),
             api_endpoint: self.api_endpoint.clone(),
@@ -240,7 +257,7 @@ fn load_or_create_key_file(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .expect("config and vault key always have a parent");
