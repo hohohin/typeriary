@@ -1,10 +1,11 @@
 use std::{
     fs,
-    io::Read,
+    io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -31,6 +32,10 @@ use crate::{
     daemon::{DaemonController, DaemonOptions},
     ollama::{SetupManager, detect_ollama_status, parse_base_url},
     store::{MemoryStore, StoredCompilation},
+    translate::{
+        StreamControl, credential_matches, local_translation_model, translate_text_stream,
+        warmup_translation_model, without_key_prefix,
+    },
 };
 
 const TOKEN_HEADER: &str = "X-Typeriary-Token";
@@ -179,6 +184,16 @@ impl AppState {
             && (config.capture_mode != controls.config.capture_mode
                 || config.disable_wechat != controls.config.disable_wechat);
         config.save(&self.data_dir)?;
+        if config.translate.enabled
+            && local_translation_model(&config).is_some()
+            && (!current.translate.enabled
+                || local_translation_model(&config) != local_translation_model(&current))
+        {
+            let warmup_config = config.clone();
+            let _ = thread::Builder::new()
+                .name("Translation warmup".into())
+                .spawn(move || warmup_translation_model(&warmup_config));
+        }
         if restart {
             controls.daemon.stop();
         }
@@ -456,7 +471,18 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
         let _ = request.respond(response);
         return;
     }
-    let (status, mut body) = match route(&mut request, state, path, query) {
+    let result = if path == "/api/translate/test/stream" && request.method() == &Method::Post {
+        match TranslationTest::read(&mut request, state) {
+            Ok(test) => {
+                stream_translation_test(request, Arc::clone(state), test);
+                return;
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        route(&mut request, state, path, query)
+    };
+    let (status, mut body) = match result {
         Ok(value) => (200, value),
         Err(error) => (
             error.status,
@@ -483,8 +509,18 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
 
 fn hide_key(value: &mut Value, key: &str) {
     match value {
-        Value::String(text) if text == key || (key.len() >= 8 && text.contains(key)) => {
-            *text = text.replace(key, "[credential hidden]");
+        Value::String(text) => {
+            let mut redacted = String::new();
+            let mut last = 0;
+            for i in credential_matches(text, key) {
+                redacted.push_str(&text[last..i]);
+                redacted.push_str("[credential hidden]");
+                last = i + key.len();
+            }
+            if last > 0 {
+                redacted.push_str(&text[last..]);
+                *text = redacted;
+            }
         }
         Value::Array(values) => values.iter_mut().for_each(|value| hide_key(value, key)),
         Value::Object(fields) => {
@@ -525,6 +561,180 @@ impl ApiError {
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
+
+struct TranslationTest {
+    config: GuiConfig,
+    text: String,
+    keys: Vec<Zeroizing<String>>,
+}
+
+impl TranslationTest {
+    fn read(request: &mut Request, state: &AppState) -> ApiResult<Self> {
+        #[derive(Deserialize)]
+        struct TranslateTest {
+            text: Option<String>,
+            translate: Option<crate::config::TranslateUpdate>,
+        }
+        let input: TranslateTest = read_json(request)?;
+        let saved = state.config();
+        let config = saved
+            .updated(ConfigUpdate {
+                translate: input.translate,
+                ..Default::default()
+            })
+            .map_err(ApiError::bad_request)?;
+        let text = input
+            .text
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "你好，明天下午三点开会".into());
+        let mut keys = Vec::new();
+        for key in [
+            &saved.api_key,
+            &saved.translate.api_key,
+            &config.api_key,
+            &config.translate.api_key,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let key = key.strip_prefix("Bearer ").unwrap_or(key);
+            if !key.is_empty() && !keys.iter().any(|k: &Zeroizing<String>| k.as_str() == key) {
+                keys.push(Zeroizing::new(key.to_owned()));
+            }
+        }
+        Ok(Self { config, text, keys })
+    }
+
+    fn redact(&self, body: &mut Value) {
+        for key in &self.keys {
+            hide_key(body, key);
+        }
+    }
+
+    fn run(
+        &self,
+        state: &AppState,
+        mut delta: impl FnMut(&str, u128, u128) -> StreamControl,
+    ) -> Value {
+        let started = Instant::now();
+        let mut ttft = None;
+        let result = translate_text_stream(&self.config, &self.text, |partial| {
+            if state.closing.load(Ordering::Relaxed) {
+                return StreamControl::Cancel;
+            }
+            let mut preview = Value::String(partial.to_owned());
+            self.redact(&mut preview);
+            let preview = preview.as_str().unwrap();
+            // Protect saved credentials too when the test uses an unsaved override.
+            let safe_len = self
+                .keys
+                .iter()
+                .map(|k| without_key_prefix(preview, k).len())
+                .min()
+                .unwrap_or(preview.len());
+            if safe_len == 0 {
+                return StreamControl::Continue;
+            }
+            let latency = started.elapsed().as_millis();
+            delta(&preview[..safe_len], *ttft.get_or_insert(latency), latency)
+        });
+        let (ok, translated, message) = match result {
+            Ok(res) => (true, res.translated, "翻译成功".to_owned()),
+            Err(error) => (false, String::new(), error.to_string()),
+        };
+        let latency = started.elapsed().as_millis();
+        let mut done = json!({
+            "ok": ok, "translated": translated, "latency_ms": latency,
+            "ttft_ms": ttft.or_else(|| ok.then_some(latency)), "message": message
+        });
+        self.redact(&mut done);
+        done
+    }
+}
+
+struct ChannelReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    pending: Cursor<Vec<u8>>,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.pending.position() == self.pending.get_ref().len() as u64 {
+            let Ok(frame) = self.rx.recv() else {
+                return Ok(0);
+            };
+            self.pending = Cursor::new(frame);
+        }
+        self.pending.read(buf)
+    }
+}
+
+fn stream_translation_test(request: Request, state: Arc<AppState>, test: TranslationTest) {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
+    let worker = thread::Builder::new().name("GUI translation stream".into()).spawn(move || {
+        let send = |event: Value| {
+            let mut line = event.to_string().into_bytes();
+            line.push(b'\n');
+            !state.closing.load(Ordering::Relaxed) && tx.send(line).is_ok()
+        };
+        let mut done = test.run(&state, |translated, ttft_ms, latency_ms| {
+            if send(json!({"event": "delta", "translated": translated, "ttft_ms": ttft_ms, "latency_ms": latency_ms})) {
+                StreamControl::Continue
+            } else {
+                StreamControl::Cancel
+            }
+        });
+        done["event"] = json!("done");
+        send(done);
+    });
+    if worker.is_err() {
+        send_json(request, 500, json!({"error": "无法启动翻译线程"}));
+        return;
+    }
+    let mut reader = ChannelReader {
+        rx,
+        pending: Cursor::default(),
+    };
+    let headers = vec![
+        header("Content-Type", "application/x-ndjson; charset=utf-8"),
+        header("Cache-Control", "no-store"),
+        header("X-Content-Type-Options", "nosniff"),
+    ];
+    let response =
+        Response::new(StatusCode(200), headers, &mut reader, None, None).with_chunked_threshold(0);
+    let version = request.http_version().clone();
+    if version <= (1, 0) {
+        let _ = request.respond(response);
+        return;
+    }
+    // tiny_http's chunked body encoder buffers 8 KiB. Let it write the headers,
+    // then flush each chunk ourselves so even a one-character delta reaches fetch.
+    let mut writer = request.into_writer();
+    if response
+        .raw_print(&mut writer, version, &[], true, None)
+        .is_ok()
+    {
+        let _ = write_chunks(&mut writer, reader);
+    }
+}
+
+fn write_chunks(mut writer: impl Write, mut reader: impl Read) -> io::Result<()> {
+    writer.flush()?;
+    let mut buf = [0; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        write!(writer, "{n:x}\r\n")?;
+        writer.write_all(&buf[..n])?;
+        writer.write_all(b"\r\n")?;
+        writer.flush()?;
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
 
 fn route(
     request: &mut Request,
@@ -643,45 +853,9 @@ fn route(
                 json!({"ok": result.is_ok(), "latency_ms": started.elapsed().as_millis(), "message": message}),
             )
         }
-        (&Method::Post, "/api/translate/test") => {
-            #[derive(Deserialize)]
-            struct TranslateTest {
-                text: Option<String>,
-                translate: Option<crate::config::TranslateUpdate>,
-            }
-            let input: TranslateTest = read_json(request)?;
-            let config = state
-                .config()
-                .updated(ConfigUpdate {
-                    translate: input.translate,
-                    ..Default::default()
-                })
-                .map_err(ApiError::bad_request)?;
-            let text = input
-                .text
-                .as_deref()
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or("你好，明天下午三点开会");
-            let started = Instant::now();
-            let result = crate::translate::translate_text(&config, text);
-            let (ok, translated, message) = match result {
-                Ok(translated) => (true, translated, "翻译成功".to_owned()),
-                Err(error) => (false, String::new(), error.to_string()),
-            };
-            let mut body = json!({
-                "ok": ok, "translated": translated, "latency_ms": started.elapsed().as_millis(), "message": message,
-            });
-            for key in [
-                config.api_key.as_deref(),
-                config.translate.api_key.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                hide_key(&mut body, key.strip_prefix("Bearer ").unwrap_or(key));
-            }
-            Ok(body)
-        }
+        (&Method::Post, "/api/translate/test") => Ok(
+            TranslationTest::read(request, state)?.run(state, |_, _, _| StreamControl::Continue)
+        ),
         (&Method::Get, "/api/ollama/setup") => Ok(json!(state.setup.state())),
         (&Method::Post, "/api/ollama/setup") => {
             #[derive(Deserialize)]
@@ -1119,6 +1293,7 @@ mod tests {
             assert_eq!(result["ok"], true);
             assert_eq!(result["translated"], "Meet tomorrow at 3 p.m.");
             assert!(result["latency_ms"].is_number());
+            assert!(result["ttft_ms"].is_number());
             let result = client.post(
                 "/api/translate/test",
                 json!({"text": "echo", "translate": translate}),
@@ -1129,6 +1304,103 @@ mod tests {
             backend.join().unwrap()?;
             assert!(GuiConfig::load(dir.path())?.translate.api_key.is_none());
             Ok(())
+        })
+    }
+
+    #[test]
+    fn translation_stream_flushes_each_delta_redacts_keys_and_preserves_saved_config() -> Result<()>
+    {
+        use std::io::{BufRead, BufReader};
+        let dir = ScratchDir::new()?;
+        let gui = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&gui);
+        const MAIN: &str = "main-secret-key";
+        const KEY: &str = "translate-secret-key";
+        client.post("/api/config", json!({"api_key": MAIN}))?;
+        let path = dir.path().join("config.json");
+        let saved = fs::read(&path)?;
+        let mock = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("{}/api/translate/test/stream", gui.base_url);
+        let input = json!({"translate":{"provider_mode":"custom_api","api_endpoint":format!("http://{}/v1", mock.server_addr()),
+            "api_model":"temporary","api_key":KEY}});
+
+        let unauthorized = client.agent.post(&url).send_json(&input)?;
+        assert_eq!(unauthorized.status(), 401);
+        for invalid in ["{", r#"{"translate":{"debounce_ms":99}}"#] {
+            let mut response = client
+                .agent
+                .post(&url)
+                .header(TOKEN_HEADER, &gui.state.token)
+                .send(invalid)?;
+            assert_eq!(response.status(), 400);
+            assert!(response.body_mut().read_json::<Value>()?["error"].is_string());
+        }
+        let (ack, received_first) = mpsc::channel();
+        thread::scope(|scope| -> Result<()> {
+            let backend = scope.spawn(move || -> Result<()> {
+                let mut request = mock.recv_timeout(Duration::from_secs(5))?.unwrap();
+                let _: Value = serde_json::from_reader(request.as_reader())?;
+                let frame = |s| format!("data: {}\n\n", json!({"choices":[{"delta":{"content":s}}]}));
+                let first = frame("译文 main-secret");
+                let last = format!("{}data: [DONE]\n\n", frame("-key。"));
+                let mut writer = request.into_writer();
+                write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{first}", first.len() + last.len())?;
+                writer.flush()?;
+                received_first.recv_timeout(Duration::from_secs(5))?;
+                writer.write_all(last.as_bytes())?;
+                writer.flush()?;
+                let request = mock.recv_timeout(Duration::from_secs(5))?.unwrap();
+                request.respond(Response::from_string(format!("{}{}", frame("译文 translate-secret"), frame("-key"))))?;
+                Ok(())
+            });
+            let open = || {
+                client
+                    .agent
+                    .post(&url)
+                    .header(TOKEN_HEADER, &gui.state.token)
+                    .send_json(&input)
+            };
+            let response = open()?;
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.headers()["Content-Type"],
+                "application/x-ndjson; charset=utf-8"
+            );
+            assert_eq!(response.headers()["Transfer-Encoding"], "chunked");
+            let mut lines = BufReader::new(response.into_body().into_reader()).lines();
+            let mut next = || -> Result<Value> {
+                let line = lines.next().expect("NDJSON frame")?;
+                assert!(!line.contains("main-secret") && !line.contains("translate-secret"));
+                Ok(serde_json::from_str(&line)?)
+            };
+            let first = next()?;
+            assert_eq!(first["event"], "delta");
+            assert_eq!(first["translated"], "译文 ");
+            assert!(first["ttft_ms"].is_number());
+            ack.send(())?;
+            let second = next()?;
+            assert_eq!(second["event"], "delta");
+            assert_eq!(second["translated"], "译文 [credential hidden]。");
+            let done = next()?;
+            assert_eq!(done["event"], "done");
+            assert_eq!(done["ok"], true);
+            assert_eq!(done["translated"], second["translated"]);
+            assert_eq!(done["ttft_ms"], first["ttft_ms"]);
+            assert!(done["latency_ms"].as_u64().unwrap() >= done["ttft_ms"].as_u64().unwrap());
+            assert!(lines.next().is_none());
+            let failure = open()?.body_mut().read_to_string()?;
+            assert!(!failure.contains("translate-secret"));
+            let events: Vec<Value> = failure
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<_>>()?;
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["translated"], "译文 ");
+            assert_eq!(events[1]["event"], "done");
+            assert_eq!(events[1]["ok"], false);
+            assert_eq!(events[1]["translated"], "");
+            assert_eq!(fs::read(&path)?, saved);
+            backend.join().unwrap()
         })
     }
 

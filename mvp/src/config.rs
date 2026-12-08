@@ -147,7 +147,7 @@ impl Default for TranslateConfig {
             api_endpoint: String::new(),
             api_model: String::new(),
             api_key: None,
-            debounce_ms: 350,
+            debounce_ms: 200,
         }
     }
 }
@@ -639,7 +639,7 @@ mod tests {
             serde_json::json!({
                 "enabled": false, "enter_mode": "original", "target": "auto_zh_en",
                 "provider_mode": "follow_main", "local_model": "", "api_endpoint": "",
-                "api_model": "", "has_api_key": false, "api_key_hint": null, "debounce_ms": 350
+                "api_model": "", "has_api_key": false, "api_key_hint": null, "debounce_ms": 200
             })
         );
         let key = "sk-translate-fixture-4567";

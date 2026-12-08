@@ -32,7 +32,10 @@ use crate::{
         foreground_window, gui_thread_info,
     },
     store::NewCommit,
-    translate::{TranslationCache, provider_tag, resolve_target_language, translate_text},
+    translate::{
+        StreamControl, StreamError, StreamResult, TranslationCache, provider_tag,
+        resolve_target_language, translate_with_agent, translation_agent, warmup_translation_model,
+    },
     unix_time_ms,
 };
 
@@ -64,6 +67,27 @@ struct Shared {
 struct State {
     generation: u64,
     draft: Option<Draft>,
+    active_request: Option<Arc<DraftRequest>>,
+}
+
+type DraftResult = std::result::Result<StreamResult, StreamError>;
+
+struct DraftRequest {
+    agent: ureq::Agent,
+    finished: Sender<DraftResult>,
+}
+
+impl DraftRequest {
+    fn new(config: &GuiConfig) -> (Arc<Self>, Receiver<DraftResult>) {
+        let (finished, receive) = mpsc::channel();
+        (
+            Arc::new(Self {
+                agent: translation_agent(config),
+                finished,
+            }),
+            receive,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -101,7 +125,7 @@ impl Settings {
 #[derive(Clone)]
 enum Translation {
     Debouncing,
-    Translating,
+    Translating(String),
     Ready(String),
     Failed(String),
 }
@@ -167,6 +191,14 @@ impl TranslateCoordinator {
                 .name("RIME translation actions".into())
                 .spawn(move || action_loop(&shared, window, receive, on_enter_mode_change))?,
         );
+        let config = coordinator.shared.config.lock().unwrap();
+        if config.translate.enabled {
+            let warmup_config = config.clone();
+            let _ = thread::Builder::new()
+                .name("Translation warmup".into())
+                .spawn(move || warmup_translation_model(&warmup_config));
+        }
+        drop(config);
         Ok(coordinator)
     }
 }
@@ -174,8 +206,9 @@ impl TranslateCoordinator {
 impl Drop for TranslateCoordinator {
     fn drop(&mut self) {
         {
-            let _state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.state.lock().unwrap();
             self.shared.stopped.store(true, Ordering::Release);
+            state.clear_draft();
             self.shared.wake.notify_all();
         }
         let _ = self.shared.actions.send(Action::Stop);
@@ -194,6 +227,20 @@ impl Drop for TranslateCoordinator {
 }
 
 impl State {
+    fn cancel_request(&mut self) {
+        if let Some(request) = self.active_request.take() {
+            // A pending Winsock read may outlive shutdown. Release the coordinator
+            // first so a socket error cannot race ahead of the cancellation.
+            let _ = request.finished.send(Err(StreamError::Cancelled));
+            request.agent.clone().shutdown();
+        }
+    }
+
+    fn clear_draft(&mut self) {
+        self.cancel_request();
+        self.draft = None;
+    }
+
     fn set_draft(
         &mut self,
         target: FocusTarget,
@@ -204,6 +251,7 @@ impl State {
         let closed = self.draft.as_ref().is_some_and(|previous| {
             previous.closed && previous.target == target && previous.context.same_scope(&context)
         });
+        self.cancel_request();
         self.generation += 1;
         self.draft = Some(Draft {
             generation: self.generation,
@@ -223,7 +271,7 @@ impl State {
     fn refresh(&mut self, config: &GuiConfig) {
         let Some(draft) = &mut self.draft else { return };
         if !config.translate.enabled {
-            self.draft = None;
+            self.clear_draft();
             return;
         }
         // Once input has started, let the same generation finish its clipboard transaction.
@@ -231,9 +279,9 @@ impl State {
             return;
         }
         let settings = Settings::read(config);
-        if (settings.language, settings.provider)
-            != (draft.settings.language, draft.settings.provider)
-        {
+        let changed = (settings.language, settings.provider)
+            != (draft.settings.language, draft.settings.provider);
+        if changed {
             self.generation += 1;
             draft.generation = self.generation;
             draft.status = Translation::Debouncing;
@@ -244,12 +292,15 @@ impl State {
         if config.translate.enter_mode != TranslateEnterMode::Translation {
             draft.pending_auto_send = None;
         }
+        if changed {
+            self.cancel_request();
+        }
     }
 }
 
 impl Shared {
     fn clear(&self) {
-        self.state.lock().unwrap().draft = None;
+        self.state.lock().unwrap().clear_draft();
         self.wake.notify_one();
     }
 
@@ -316,6 +367,11 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         if let Some(draft) = state.draft.as_mut().filter(|d| d.generation == generation) {
             draft.closed = true;
+            draft.pending_auto_send = None;
+            if matches!(draft.status, Translation::Translating(_)) {
+                draft.status = Translation::Debouncing;
+            }
+            state.cancel_request();
         }
     }
 }
@@ -344,7 +400,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
                 &config,
             );
         } else {
-            state.draft = None;
+            state.clear_draft();
         }
         self.shared.wake.notify_one();
     }
@@ -392,7 +448,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
     }
 }
 
-fn translation_loop(shared: &Shared) {
+fn translation_loop(shared: &Arc<Shared>) {
     let mut cache = TranslationCache::default();
     loop {
         let config = shared.config.lock().unwrap();
@@ -404,7 +460,7 @@ fn translation_loop(shared: &Shared) {
         let work = state
             .draft
             .as_mut()
-            .filter(|draft| matches!(draft.status, Translation::Debouncing));
+            .filter(|draft| !draft.closed && matches!(draft.status, Translation::Debouncing));
         let Some(draft) = work else {
             drop(config);
             drop(shared.wake.wait(state).unwrap());
@@ -418,41 +474,74 @@ fn translation_loop(shared: &Shared) {
             continue;
         }
         if !draft.target.has_focus() {
-            state.draft = None;
+            state.clear_draft();
             shared.reset_composer.store(true, Ordering::Release);
             continue;
         }
-        draft.status = Translation::Translating;
-        let Draft {
-            generation,
-            original,
-            settings,
-            ..
-        } = draft.clone();
-        let request_config = config.clone();
-        drop(state);
-        drop(config);
-
+        draft.status = Translation::Translating(String::new());
+        let generation = draft.generation;
+        let original = draft.original.clone();
         let Settings {
             language, provider, ..
-        } = settings;
-        let result = if let Some(translated) = cache.get(language, provider, &original) {
-            Ok(translated.to_owned())
+        } = draft.settings;
+        let cached = cache.get(language, provider, &original).map(str::to_owned);
+        let result = if let Some(translated) = cached {
+            drop(state);
+            drop(config);
+            Ok(translated)
         } else {
-            let result = translate_text(&request_config, &original);
-            if let Ok(translated) = &result {
-                cache.insert(language, provider, original, translated.clone());
+            let request_config = config.clone();
+            let (request, receive) = DraftRequest::new(&request_config);
+            state.active_request = Some(Arc::clone(&request));
+            drop(state);
+            drop(config);
+            let worker_shared = Arc::downgrade(shared);
+            let source = original.clone();
+            let worker = thread::Builder::new()
+                .name("RIME translation stream".into())
+                .spawn(move || {
+                    let result =
+                        translate_with_agent(&request.agent, &request_config, &source, |partial| {
+                            let Some(shared) = worker_shared.upgrade() else {
+                                return StreamControl::Cancel;
+                            };
+                            shared.show_partial(generation, &request, partial)
+                        });
+                    let _ = request.finished.send(result);
+                });
+            let result = match worker {
+                Ok(_) => receive.recv().unwrap_or(Err(StreamError::Cancelled)),
+                Err(error) => Err(StreamError::Failed(error.into())),
+            };
+            if shared.state.lock().unwrap().active_request.take().is_none() {
+                continue;
             }
-            result
+            match result {
+                Ok(res) => {
+                    cache.insert(language, provider, original, res.translated.clone());
+                    Ok(res.translated)
+                }
+                Err(StreamError::Cancelled) => continue,
+                Err(StreamError::Failed(error)) => Err(error),
+            }
         };
 
         let config = shared.config.lock().unwrap();
         let mut state = shared.state.lock().unwrap();
         state.refresh(&config);
-        let Some(draft) = state.draft.as_mut().filter(|d| d.generation == generation) else {
+        let Some(draft) = state.draft.as_mut().filter(|d| {
+            d.generation == generation
+                && !d.closed
+                && matches!(d.status, Translation::Translating(_))
+        }) else {
             continue;
         };
-        if shared.stopped.load(Ordering::Acquire) || !draft.target.has_focus() {
+        if shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if !draft.target.has_focus() {
+            state.clear_draft();
+            shared.reset_composer.store(true, Ordering::Release);
             continue;
         }
         match result {
@@ -609,7 +698,7 @@ fn send_draft(
             .as_ref()
             .is_some_and(|d| d.generation == generation)
         {
-            state.draft = None;
+            state.clear_draft();
         }
         shared.reset_composer.store(true, Ordering::Release);
     } else if let Err(error) = result
@@ -933,13 +1022,44 @@ struct View {
 }
 
 impl Shared {
+    fn show_partial(
+        &self,
+        generation: u64,
+        request: &Arc<DraftRequest>,
+        partial: &str,
+    ) -> StreamControl {
+        let mut state = self.state.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire)
+            || !state
+                .active_request
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, request))
+        {
+            return StreamControl::Cancel;
+        }
+        let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|d| d.generation == generation && !d.closed)
+        else {
+            return StreamControl::Cancel;
+        };
+        if !draft.target.has_focus() {
+            state.clear_draft();
+            self.reset_composer.store(true, Ordering::Release);
+            return StreamControl::Cancel;
+        }
+        draft.status = Translation::Translating(partial.to_owned());
+        StreamControl::Continue
+    }
+
     fn view(&self) -> Option<View> {
         let config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         state.refresh(&config);
         let draft = state.draft.as_ref()?;
         if !draft.target.has_focus() {
-            state.draft = None;
+            state.clear_draft();
             self.reset_composer.store(true, Ordering::Release);
             self.wake.notify_one();
             return None;
@@ -953,7 +1073,9 @@ impl Shared {
         let (_, direction) = resolve_target_language(&draft.original, draft.settings.language);
         let mode = config.translate.enter_mode;
         let (title, body) = match &draft.status {
-            Translation::Debouncing | Translation::Translating => ("翻译中…", ""),
+            Translation::Debouncing => ("翻译中…", ""),
+            Translation::Translating(text) if text.is_empty() => ("翻译中…", ""),
+            Translation::Translating(text) => ("实时翻译…", text.as_str()),
             Translation::Ready(text) => ("实时翻译", text.as_str()),
             Translation::Failed(error) => ("翻译失败", error.as_str()),
         };
@@ -1560,8 +1682,13 @@ mod tests {
     }
 
     #[test]
-    fn editing_and_switching_providers_invalidate_pending_sends() {
+    fn editing_and_switching_providers_invalidate_pending_sends() -> Result<()> {
+        use std::io::Read;
+        let backend = std::net::TcpListener::bind("127.0.0.1:0")?;
         let mut config = GuiConfig::default();
+        config.mode = crate::config::BackendMode::CustomApi;
+        config.api_endpoint = format!("http://{}", backend.local_addr()?);
+        config.api_model = "test".into();
         config.translate.enabled = true;
         config.translate.enter_mode = TranslateEnterMode::Translation;
         let target = FocusTarget {
@@ -1581,7 +1708,30 @@ mod tests {
         let draft = state.draft.as_mut().unwrap();
         draft.pending_auto_send = Some(first);
         draft.closed = true;
-        state.set_draft(target, context, "你好！", &config);
+        draft.status = Translation::Translating(String::new());
+        let (request, receive) = DraftRequest::new(&config);
+        state.active_request = Some(Arc::clone(&request));
+        thread::scope(|scope| -> Result<()> {
+            let request_config = &config;
+            scope.spawn(move || {
+                let result = translate_with_agent(&request.agent, request_config, "你好", |_| {
+                    panic!("server has not sent any translation")
+                });
+                let _ = request.finished.send(result);
+            });
+            let (mut waiting, _) = backend.accept()?;
+            waiting.set_read_timeout(Some(Duration::from_secs(2)))?;
+            assert_eq!(waiting.peek(&mut [0])?, 1);
+            state.set_draft(target, context, "你好！", &config);
+            // Both the coordinator and the peer see cancellation before any response headers.
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_secs(2))?,
+                Err(StreamError::Cancelled)
+            ));
+            waiting.read_to_end(&mut Vec::new())?;
+            drop(waiting);
+            Ok(())
+        })?;
         let draft = state.draft.as_mut().unwrap();
         assert_ne!(draft.generation, first);
         assert!(draft.closed);
@@ -1595,5 +1745,6 @@ mod tests {
         assert_ne!(draft.generation, edited);
         assert!(draft.pending_auto_send.is_none());
         assert!(matches!(draft.status, Translation::Debouncing));
+        Ok(())
     }
 }

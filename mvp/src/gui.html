@@ -385,7 +385,7 @@
             </div>
             <div class="field">
               <label for="translate-debounce">停止输入后等待（毫秒）</label>
-              <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="350">
+              <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="200">
             </div>
             <div class="row">
               <button type="submit" id="translate-save" class="primary">保存翻译设置</button>
@@ -963,8 +963,40 @@
       if (!savedTranslate || !el('translate-form').reportValidity()) return;
       withButton(el('translate-test'), 'translate-message', async () => {
         message('translate-message', '正在翻译测试文本…');
-        const result = await api('/api/translate/test', { translate: translateFields() });
-        message('translate-message', `${result.message} · ${result.latency_ms} ms${result.ok ? '\n' + result.translated : ''}`, !result.ok);
+        const response = await fetch('/api/translate/test/stream', {
+          method: 'POST', cache: 'no-store',
+          headers: { 'X-Typeriary-Token': sessionToken, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ translate: translateFields() }),
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.error || `HTTP ${response.status}`);
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            pending += decoder.decode(value, { stream: !done });
+            const lines = pending.split('\n');
+            pending = done ? '' : lines.pop();
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const ev = JSON.parse(line);
+              if (ev.event === 'delta') {
+                message('translate-message', `正在翻译… · 首字 ${ev.ttft_ms ?? '-'} ms\n${ev.translated}`);
+              } else if (ev.event === 'done') {
+                message('translate-message', `${ev.message} · 首字 ${ev.ttft_ms ?? '-'} ms / 总计 ${ev.latency_ms} ms${ev.ok ? '\n' + ev.translated : ''}`, !ev.ok);
+                return;
+              }
+            }
+            if (done) throw new Error('翻译连接已中断');
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
       });
     });
 
