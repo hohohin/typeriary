@@ -151,7 +151,7 @@ impl Queue {
     ) -> Result<DrainReport> {
         let health = backend.health_check();
         let cutoff = now();
-        self.record_health(health, cutoff)?;
+        self.record_health(health.as_ref().map(|()| ()), cutoff)?;
         let last_id: i64 =
             self.db
                 .query_row("SELECT COALESCE(MAX(id), 0) FROM jobs", [], |row| {
@@ -161,10 +161,10 @@ impl Queue {
 
         while let Some(claim) = self.claim(cutoff, last_id, now())? {
             let payload;
-            let outcome = match health {
+            let outcome = match &health {
                 Err(error) => {
                     payload = claim.payload.clone();
-                    Err(error)
+                    Err(error.clone())
                 }
                 Ok(()) => {
                     // Use the current vault, including any aliases registered since enqueue.
@@ -220,7 +220,7 @@ impl Queue {
 
     fn record_health(
         &mut self,
-        health: std::result::Result<(), BackendError>,
+        health: std::result::Result<(), &BackendError>,
         now: i64,
     ) -> Result<()> {
         let tx = self

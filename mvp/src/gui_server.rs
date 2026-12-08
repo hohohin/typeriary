@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use typeriary_poc_privacy_gateway::{
     compiler::{Perspective, SessionDiff},
-    gateway::{InferenceBackend, OpenAiCompatBackend, default_prompt_instructions},
+    gateway::{InferenceBackend, OllamaBackend, OpenAiCompatBackend, default_prompt_instructions},
     queue::Queue,
     scrubber::RuleSource,
     vault::Vault,
@@ -308,7 +308,7 @@ impl AppState {
             &store,
             &mut vault,
             &mut queue,
-            &backend,
+            backend.as_ref(),
             perspective,
             config.register_peers,
             |rows| {
@@ -370,28 +370,31 @@ impl From<&SessionDiff> for AuditRow {
     }
 }
 
-fn backend(config: &GuiConfig) -> Result<OpenAiCompatBackend> {
-    let local_endpoint;
-    let (endpoint, model, key) = match config.mode {
+fn backend(config: &GuiConfig) -> Result<Box<dyn InferenceBackend>> {
+    let timeout = Duration::from_secs(config.timeout_secs);
+    match config.mode {
         BackendMode::LocalOllama => {
             parse_base_url(&config.ollama_base_url)?;
-            local_endpoint = format!("{}/v1", config.ollama_base_url.trim_end_matches('/'));
-            (local_endpoint.as_str(), config.local_model.as_str(), None)
+            Ok(Box::new(
+                OllamaBackend::new(
+                    &config.ollama_base_url,
+                    config.local_model.as_str(),
+                    timeout,
+                )?
+                .with_prompts(config.prompts.clone()),
+            ))
         }
-        BackendMode::CustomApi => (
-            config.api_endpoint.as_str(),
-            config.api_model.as_str(),
-            config.api_key.as_deref(),
-        ),
-    };
-    let backend = OpenAiCompatBackend::new(
-        endpoint,
-        key,
-        model,
-        Duration::from_secs(config.timeout_secs),
-        None,
-    )?;
-    Ok(backend.with_prompts(config.prompts.clone()))
+        BackendMode::CustomApi => Ok(Box::new(
+            OpenAiCompatBackend::new(
+                config.api_endpoint.as_str(),
+                config.api_key.as_deref(),
+                config.api_model.as_str(),
+                timeout,
+                None,
+            )?
+            .with_prompts(config.prompts.clone()),
+        )),
+    }
 }
 
 fn serve(server: Server, state: Arc<AppState>) {
@@ -900,6 +903,19 @@ mod tests {
             assert_eq!(response.headers()["Cache-Control"], "no-store");
             Ok(body)
         }
+
+        fn compile_daily(&self) -> Result<Value> {
+            self.post("/api/compile", json!({"perspective": "daily"}))?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let job = self.get("/api/compile")?;
+                if job["running"] == false {
+                    return Ok(job);
+                }
+                ensure!(Instant::now() < deadline, "compile job timed out");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 
     #[test]
@@ -1195,16 +1211,7 @@ mod tests {
             assert_eq!(client.post("/api/test-connection", json!({}))?["ok"], true);
             let saved = client.post("/api/config", json!({"prompts": {"daily": DAILY_PROMPT}}))?;
             assert_eq!(saved["prompts"]["daily"], DAILY_PROMPT);
-            client.post("/api/compile", json!({"perspective": "daily"}))?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let result = loop {
-                let job = client.get("/api/compile")?;
-                if job["running"] == false {
-                    break job;
-                }
-                ensure!(Instant::now() < deadline, "compile job timed out");
-                thread::sleep(Duration::from_millis(25));
-            };
+            let result = client.compile_daily()?;
             assert_eq!(result["phase"], "ready", "{result}");
             assert_eq!(result["report"]["commit_count"], 2);
             let markdown = result["report"]["report_markdown"].as_str().unwrap();
@@ -1232,6 +1239,93 @@ mod tests {
             mock_worker.join().unwrap()?;
             Ok(())
         })?;
+        Ok(())
+    }
+
+    fn compile_with_mock_ollama(status: u16, reply: Value) -> Result<Value> {
+        let dir = ScratchDir::new()?;
+        let gui = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&gui);
+        let fixture = dir.path().join("compile.ndjson");
+        let record = json!({"type": "commit", "timestamp_ms": 1, "data": {
+            "text": "进展".repeat(8192), "reason": "SendClear",
+            "context": {"process_name": "editor.exe"}
+        }});
+        fs::write(&fixture, record.to_string())?;
+        assert_eq!(
+            client.post("/api/import-ndjson", json!({"path": fixture}))?["inserted"],
+            1
+        );
+        let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        client.post(
+            "/api/config",
+            json!({
+                "mode": "local_ollama", "ollama_base_url": format!("http://{}", mock.server_addr()),
+                "local_model": "qwen3.5:9b", "prompts": {"daily": "Summarize progress."}
+            }),
+        )?;
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || -> Result<()> {
+                let timeout = Duration::from_secs(6);
+                let tags = mock
+                    .recv_timeout(timeout)?
+                    .context("missing Ollama health check")?;
+                assert_eq!((tags.method(), tags.url()), (&Method::Get, "/api/tags"));
+                send_json(tags, 200, json!({"models": []}));
+                let mut chat = mock
+                    .recv_timeout(timeout)?
+                    .context("missing Ollama chat request")?;
+                assert_eq!((chat.method(), chat.url()), (&Method::Post, "/api/chat"));
+                let payload: Value = serde_json::from_reader(chat.as_reader())?;
+                assert_eq!(payload["model"], "qwen3.5:9b");
+                assert_eq!(payload["stream"], false);
+                assert_eq!(payload["think"], false);
+                assert_eq!(payload["options"]["num_ctx"], 32_768);
+                assert!(
+                    payload["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("Summarize progress.")
+                );
+                send_json(chat, status, reply);
+                Ok(())
+            });
+            let job = client.compile_daily()?;
+            worker.join().unwrap()?;
+            Ok(job)
+        })
+    }
+
+    #[test]
+    fn local_ollama_compiles_a_large_session_into_a_daily_report() -> Result<()> {
+        let report = json!({"perspective": "daily", "brief": "完成日结", "sweet_spot": "",
+            "evidence": [], "commitments": []});
+        let job =
+            compile_with_mock_ollama(200, json!({"message": {"content": report.to_string()}}))?;
+        assert_eq!(job["phase"], "ready", "{job}");
+        assert_eq!(job["report"]["commit_count"], 1);
+        assert_eq!(job["report"]["perspective"], "daily");
+        assert!(
+            job["report"]["report_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("完成日结")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_ollama_context_error_reaches_the_gui_compile_job() -> Result<()> {
+        let detail =
+            "the prompt is longer than the context length currently available to the model";
+        let job = compile_with_mock_ollama(400, json!({"error": detail}))?;
+        assert_eq!(job["phase"], "error", "{job}");
+        assert!(
+            job["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("backend HTTP 400: {detail}"))
+        );
         Ok(())
     }
 }

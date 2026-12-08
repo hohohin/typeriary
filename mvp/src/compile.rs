@@ -16,6 +16,30 @@ use crate::{
     unix_time_ms,
 };
 
+const MAX_COMPILE_SESSION_BYTES: usize = 120_000;
+
+fn select_commits_within_budget(
+    commits: Vec<CapturedCommit>,
+    max_bytes: usize,
+) -> Vec<CapturedCommit> {
+    let mut selected = Vec::new();
+    let mut bytes = 0;
+    for commit in commits.into_iter().rev() {
+        let size = commit.text.len()
+            + commit.process_name.len()
+            + commit.window_title.len()
+            + commit.peer_name.as_deref().map_or(0, str::len)
+            + 32;
+        if !selected.is_empty() && bytes + size > max_bytes {
+            break;
+        }
+        bytes += size;
+        selected.push(commit);
+    }
+    selected.reverse();
+    selected
+}
+
 pub fn compile_memories(
     store: &MemoryStore,
     vault: &mut Vault,
@@ -30,6 +54,7 @@ pub fn compile_memories(
         .into_iter()
         .map(Into::into)
         .collect();
+    let commits = select_commits_within_budget(commits, MAX_COMPILE_SESSION_BYTES);
     ensure!(!commits.is_empty(), "no active memories to compile");
     if register_peers {
         let peers: BTreeSet<_> = commits
@@ -63,4 +88,51 @@ pub fn compile_memories(
         bail!("compilation job {id} is {:?} ({reason})", job.state);
     };
     store.save_compilation(unix_time_ms(), commits.len(), &report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(timestamp_ms: u64, text: &str) -> CapturedCommit {
+        CapturedCommit {
+            timestamp_ms,
+            text: text.into(),
+            process_name: "app".into(),
+            window_title: "会".into(),
+            peer_name: Some("人".into()),
+            origin: String::new(),
+            reason: String::new(),
+            session_id: 1,
+        }
+    }
+
+    #[test]
+    fn keeps_all_commits_in_order_when_they_fit() {
+        let commits = vec![commit(1, "a"), commit(2, "b")];
+        assert_eq!(select_commits_within_budget(commits.clone(), 84), commits);
+    }
+
+    #[test]
+    fn keeps_only_the_newest_contiguous_commits_in_order() {
+        let commits = vec![
+            commit(1, "a"),
+            commit(2, "older"),
+            commit(3, "c"),
+            commit(4, "d"),
+        ];
+        assert_eq!(
+            select_commits_within_budget(commits.clone(), 126),
+            commits[2..]
+        );
+    }
+
+    #[test]
+    fn keeps_the_newest_commit_even_if_it_exceeds_the_budget() {
+        let latest = commit(2, "latest");
+        assert_eq!(
+            select_commits_within_budget(vec![commit(1, "a"), latest.clone()], 1),
+            [latest]
+        );
+    }
 }
