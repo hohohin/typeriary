@@ -12,12 +12,14 @@ use crate::rime_pipe::RimeTelemetry;
 use crate::{
     config::{RimeFuzzyConfig, atomic_write},
     rime::{
-        PROCESSOR, RIME_LUA_SCRIPT, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
-        unpatch_schema_custom_yaml, yaml_entry,
+        PROCESSOR, RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, insert_schema_patch,
+        patch_schema_corrector_yaml, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
+        patch_schema_punct_yaml, patch_value_offset, unpatch_schema_custom_yaml, yaml_entry,
     },
 };
 
 const PLUGIN: &str = "lua/typeriary_capture.lua";
+const CORRECTOR_PLUGIN: &str = "lua/typeriary_corrector.lua";
 const DEFAULT_SCHEMAS: &[&str] = &[
     "luna_pinyin_simp",
     "luna_pinyin",
@@ -28,6 +30,7 @@ const DEFAULT_SCHEMAS: &[&str] = &[
 #[derive(Serialize)]
 pub struct RimeStatus {
     pub weasel_installed: bool,
+    pub rime_ice_installed: bool,
     pub deployer_path: Option<PathBuf>,
     pub user_dir: PathBuf,
     pub plugin_deployed: bool,
@@ -44,6 +47,7 @@ pub fn detect_rime_status(telemetry: &RimeTelemetry) -> RimeStatus {
     let telemetry = telemetry.snapshot();
     RimeStatus {
         weasel_installed: deployer_path.is_some(),
+        rime_ice_installed: user_dir.join("rime_ice.schema.yaml").is_file(),
         deployer_path,
         plugin_deployed: user_dir.join(PLUGIN).is_file(),
         patched_schemas: patched_schemas(&user_dir),
@@ -85,8 +89,8 @@ fn schema_list(yaml: &str) -> (bool, BTreeSet<String>) {
     let mut indent = None;
     let mut schemas = BTreeSet::new();
     for line in yaml.trim_start_matches('\u{feff}').lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = line.split('#').next().unwrap_or_default().trim();
+        if trimmed.is_empty() {
             continue;
         }
         let spaces = line.len() - line.trim_start().len();
@@ -107,18 +111,21 @@ fn schema_list(yaml: &str) -> (bool, BTreeSet<String>) {
         if let Some(start) = indent {
             if spaces < start || (spaces == start && !trimmed.starts_with('-')) {
                 indent = None;
-            } else if let Some(("schema", id)) =
-                yaml_entry(trimmed.trim_start_matches('-').trim_start())
-                && let Some(id) = schema_id(id)
-            {
+            } else if let Some(id) = schema_mapping_id(trimmed) {
                 schemas.insert(id.to_owned());
             }
         }
         if let Some((key, id)) = entry
             && key.starts_with("schema_list/")
-            && let Some(id) = schema_id(id.trim_start_matches("{schema:").trim_end_matches('}'))
         {
-            schemas.insert(id.to_owned());
+            for mapping in id.split('{').skip(1) {
+                if let Some(id) = schema_mapping_id(mapping) {
+                    schemas.insert(id.to_owned());
+                }
+            }
+            if let Some(id) = schema_id(id) {
+                schemas.insert(id.to_owned());
+            }
         }
     }
     (declared, schemas)
@@ -150,6 +157,211 @@ fn user_schemas(yaml: &str) -> BTreeSet<String> {
         }
     }
     schemas
+}
+
+const ICE_DEFAULT_CUSTOM: &str = r#"patch:
+  schema_list:
+    - schema: rime_ice
+    - schema: luna_pinyin_simp
+  "key_binder/bindings/+":
+    - { when: has_menu, accept: bracketleft, send: Page_Up }
+    - { when: has_menu, accept: bracketright, send: Page_Down }
+"#;
+
+fn schema_mapping_id(entry: &str) -> Option<&str> {
+    let entry = entry
+        .trim()
+        .trim_start_matches('-')
+        .trim()
+        .trim_start_matches('{')
+        .trim();
+    let entry = entry.split(['}', ',']).next().unwrap_or_default();
+    let (key, id) = yaml_entry(entry)?;
+    (key == "schema").then(|| schema_id(id)).flatten()
+}
+
+pub fn ensure_rime_ice_default_custom(existing: Option<&str>) -> String {
+    merge_ice_default_custom(existing).unwrap_or_else(|| existing.unwrap_or_default().to_owned())
+}
+
+fn merge_ice_default_custom(existing: Option<&str>) -> Option<String> {
+    let Some(yaml) = existing else {
+        return Some(ICE_DEFAULT_CUSTOM.into());
+    };
+    let mut updated = yaml.to_owned();
+    if schema_list(yaml).1.contains("rime_ice") {
+        return Some(updated);
+    }
+    if let Some(pos) = patch_value_offset(yaml, "schema_list") {
+        let tail = &yaml[pos..];
+        let mut value = tail.trim_start();
+        while value.starts_with('#') {
+            value = value
+                .split_once('\n')
+                .map_or("", |(_, rest)| rest.trim_start());
+        }
+        if let Some(list) = value.strip_prefix('[') {
+            // Ignore comments while looking through an inline or multi-line flow list.
+            let contents = list
+                .lines()
+                .map(|line| line.split('#').next().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some((items, _)) = contents.split_once(']') {
+                if !items
+                    .split('{')
+                    .skip(1)
+                    .any(|e| schema_mapping_id(e) == Some("rime_ice"))
+                {
+                    let delimiter = if items.trim().is_empty() { "" } else { ", " };
+                    updated.insert_str(
+                        yaml.len() - list.len(),
+                        &format!("{{schema: rime_ice}}{delimiter}"),
+                    );
+                }
+                return Some(updated);
+            }
+            return None;
+        }
+        let header = tail.lines().next().unwrap_or_default().trim();
+        if header.is_empty() || header.starts_with('#') {
+            let line_start = yaml[..pos].rfind('\n').map_or(0, |i| i + 1);
+            let header = &yaml[line_start..pos];
+            let indent = header.len() - header.trim_start().len();
+            let end = pos + tail.find('\n').map_or(tail.len(), |i| i + 1);
+            let first_child = yaml[end..]
+                .lines()
+                .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .take_while(|line| {
+                    let spaces = line.len() - line.trim_start().len();
+                    spaces > indent || (spaces == indent && line.trim_start().starts_with('-'))
+                })
+                .next();
+            // A map here may contain Rime's __include or __patch. Add to the
+            // resolved list via @before below instead of mixing YAML node types.
+            if first_child.is_none_or(|line| line.trim_start().starts_with('-')) {
+                let list_indent =
+                    first_child.map_or(indent + 2, |line| line.len() - line.trim_start().len());
+                let nl = if yaml.contains("\r\n") { "\r\n" } else { "\n" };
+                let leading = if yaml[..end].ends_with('\n') { "" } else { nl };
+                updated.insert_str(
+                    end,
+                    &format!("{leading}{}- schema: rime_ice{nl}", " ".repeat(list_indent)),
+                );
+                return Some(updated);
+            }
+        }
+    }
+    // Keep inherited schemes (and alias-based lists) by adding to the list in place.
+    let mut key = String::from("schema_list/@before 0");
+    while let Some(pos) = patch_value_offset(yaml, &key) {
+        if schema_mapping_id(yaml[pos..].trim_start()) == Some("rime_ice") {
+            return Some(updated);
+        }
+        key.push(' ');
+    }
+    let (yaml, inserted) =
+        insert_schema_patch(yaml, &format!("\"{key}\": {{schema: rime_ice}}"), None);
+    inserted.then_some(yaml)
+}
+
+#[cfg(any(windows, test))]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+            != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+#[cfg(any(windows, test))]
+fn check_destination(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            !is_link(&meta),
+            "目标是链接，无法安全更新 {}",
+            path.display()
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn copy_ice_assets(src: &Path, dest: &Path, root: bool) -> Result<()> {
+    check_destination(dest)?;
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(src)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with('.')
+            || lower.starts_with("readme")
+            || lower.starts_with("license")
+            || lower.ends_with(".custom.yaml")
+            || lower.ends_with(".userdb")
+            || matches!(lower.as_str(), "build" | "sync")
+        {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if is_link(&meta) {
+            continue;
+        }
+        let target = dest.join(name);
+        if meta.is_dir() {
+            if !root || matches!(name, "cn_dicts" | "en_dicts" | "opencc" | "lua") {
+                copy_ice_assets(&path, &target, false)?;
+            }
+        } else if meta.is_file() {
+            if root
+                && !(name.ends_with(".schema.yaml")
+                    || name.ends_with(".dict.yaml")
+                    || (name.starts_with("symbols_") && name.ends_with(".yaml"))
+                    || name == "custom_phrase.txt")
+            {
+                continue;
+            }
+            check_destination(&target)?;
+            if name == "custom_phrase.txt" && target.exists() {
+                continue;
+            }
+            atomic_write(&target, &fs::read(&path)?, name != "custom_phrase.txt")
+                .with_context(|| format!("无法复制 {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn install_ice_files(repo: &Path, user_dir: &Path) -> Result<()> {
+    for file in ["rime_ice.schema.yaml", "rime_ice.dict.yaml"] {
+        let meta = fs::symlink_metadata(repo.join(file))
+            .with_context(|| format!("下载内容缺少 {file}"))?;
+        ensure!(
+            meta.is_file() && !is_link(&meta),
+            "下载的 {file} 不是常规文件"
+        );
+    }
+    check_destination(user_dir)?;
+    let path = user_dir.join("default.custom.yaml");
+    check_destination(&path)?;
+    let previous = read_optional(&path)?;
+    let updated = merge_ice_default_custom(previous.as_deref())
+        .context("无法安全更新 default.custom.yaml 中的 patch，请检查配置格式")?;
+    copy_ice_assets(repo, user_dir, true)?;
+    if previous.as_deref() != Some(&updated) {
+        atomic_write(&path, updated.as_bytes(), previous.is_some())
+            .context("无法更新 default.custom.yaml")?;
+    }
+    Ok(())
 }
 
 fn detected_schemas(user_dir: &Path) -> Vec<String> {
@@ -245,14 +457,22 @@ pub fn deploy_plugin_with_fuzzy_to(
             path.display()
         );
         let (yaml, _) = patch_schema_fuzzy_yaml(&yaml, &schema, fuzzy);
+        let (yaml, _) = patch_schema_corrector_yaml(&yaml, &schema, fuzzy.smart_corrector);
+        let (yaml, _) = patch_schema_punct_yaml(&yaml, fuzzy.direct_punct);
         if previous.as_deref() != Some(yaml.as_str()) {
             patches.push((schema, path, yaml));
         }
     }
-    let lua = user_dir.join(PLUGIN);
-    let lua_changed = read_optional(&lua)?.as_deref() != Some(RIME_LUA_SCRIPT);
-    if lua_changed {
-        atomic_write(&lua, RIME_LUA_SCRIPT.as_bytes(), true).context("write RIME Lua plugin")?;
+    let mut lua_changed = false;
+    for (name, script) in [
+        (PLUGIN, RIME_LUA_SCRIPT),
+        (CORRECTOR_PLUGIN, RIME_CORRECTOR_LUA_SCRIPT),
+    ] {
+        let lua = user_dir.join(name);
+        if read_optional(&lua)?.as_deref() != Some(script) {
+            atomic_write(&lua, script.as_bytes(), true).with_context(|| format!("write {name}"))?;
+            lua_changed = true;
+        }
     }
     let mut updated_schemas = Vec::new();
     for (schema, path, yaml) in patches {
@@ -290,11 +510,14 @@ pub fn uninstall_plugin_from(user_dir: &Path, deployer: Option<&Path>) -> Result
         }
     }
     updated_schemas.sort();
-    let lua_changed = match fs::remove_file(user_dir.join(PLUGIN)) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error).context("remove RIME Lua plugin"),
-    };
+    let mut lua_changed = false;
+    for name in [PLUGIN, CORRECTOR_PLUGIN] {
+        match fs::remove_file(user_dir.join(name)) {
+            Ok(()) => lua_changed = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("remove {name}")),
+        }
+    }
     finish_action(user_dir, deployer, updated_schemas, lua_changed)
 }
 
@@ -463,6 +686,8 @@ mod windows_setup {
     #[serde(rename_all = "snake_case")]
     pub enum RimeSetupAction {
         Install,
+        #[serde(rename = "install_ice")]
+        InstallRimeIce,
         Deploy,
         Uninstall,
     }
@@ -505,6 +730,7 @@ mod windows_setup {
                     let log = |line: String| shared.lock().unwrap().logs.push(line);
                     let result = match action {
                         RimeSetupAction::Install => install(&log, &fuzzy),
+                        RimeSetupAction::InstallRimeIce => install_rime_ice(&log, &fuzzy),
                         RimeSetupAction::Deploy => {
                             log("正在部署小狼毫采集插件…".into());
                             deploy_plugin(&extra_schemas, &fuzzy)
@@ -588,6 +814,62 @@ mod windows_setup {
         deploy_plugin(&[], fuzzy)
     }
 
+    fn install_rime_ice(
+        log: &impl Fn(String),
+        fuzzy: &RimeFuzzyConfig,
+    ) -> Result<RimeActionResult> {
+        let (user_dir, deployer) = locations();
+        ensure!(deployer.is_some(), "请先安装小狼毫，再安装雾凇拼音。");
+        let files = InstallLogs::new().context("无法创建雾凇拼音临时目录")?;
+        let repo = files.0.join("rime-ice");
+        log("正在从 GitHub 下载雾凇拼音…".into());
+        let mut stderr = files.open("stderr")?;
+        let mut child = quiet_command(Path::new("git.exe"))
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/iDvel/rime-ice.git",
+            ])
+            .arg(&repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdout(Stdio::null())
+            .stderr(files.writer("stderr")?)
+            .spawn()
+            .context("无法启动 git.exe，请确认 Git 已安装并在 PATH 中")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            let status = child.try_wait();
+            if let Ok(Some(status)) = status {
+                stderr.drain(true, log)?;
+                ensure!(
+                    status.success(),
+                    "雾凇拼音下载失败（{status}），请检查网络并查看部署日志。"
+                );
+                break;
+            }
+            if status.is_err() || std::time::Instant::now() >= deadline {
+                // Git for Windows runs HTTPS and index-pack in child processes.
+                let _ = quiet_command(Path::new("taskkill.exe"))
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Err(err) = status {
+                    return Err(err).context("无法获取 Git 下载状态");
+                }
+                anyhow::bail!("雾凇拼音下载超时（180 秒），请检查 GitHub 连接后重试。");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        log("正在更新方案和词库…".into());
+        install_ice_files(&repo, &user_dir)?;
+        log("正在应用拼音设置并重新部署小狼毫…".into());
+        deploy_plugin(&["rime_ice".into()], fuzzy)
+    }
+
     struct InstallLogs(PathBuf);
 
     impl InstallLogs {
@@ -617,9 +899,7 @@ mod windows_setup {
 
     impl Drop for InstallLogs {
         fn drop(&mut self) {
-            let _ = fs::remove_file(self.0.join("stdout"));
-            let _ = fs::remove_file(self.0.join("stderr"));
-            let _ = fs::remove_dir(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -657,7 +937,7 @@ mod windows_setup {
 mod tests {
     use super::*;
     use crate::{
-        rime::{FUZZY_PATCH_MARKER, PATCH_MARKER},
+        rime::{CORRECTOR_PATCH_MARKER, FUZZY_PATCH_MARKER, PATCH_MARKER, PUNCT_PATCH_MARKER},
         test_support::ScratchDir,
     };
 
@@ -712,7 +992,13 @@ mod tests {
             fs::read_to_string(dir.path().join(PLUGIN))?,
             RIME_LUA_SCRIPT
         );
-        assert!(fs::read_to_string(&schema)?.contains(FUZZY_PATCH_MARKER));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(CORRECTOR_PLUGIN))?,
+            RIME_CORRECTOR_LUA_SCRIPT
+        );
+        let yaml = fs::read_to_string(&schema)?;
+        assert!(yaml.contains(CORRECTOR_PATCH_MARKER) && yaml.contains(PUNCT_PATCH_MARKER));
+        assert!(!yaml.contains(FUZZY_PATCH_MARKER));
         assert_eq!(patched_schemas(dir.path()), first.updated_schemas);
         let second = deploy_plugin_to(dir.path(), None, &[])?;
         assert!(!second.lua_changed && second.updated_schemas.is_empty());
@@ -722,6 +1008,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&schema)?, original);
         assert!(!dir.path().join("luna_pinyin.custom.yaml").exists());
         assert!(!dir.path().join(PLUGIN).exists());
+        assert!(!dir.path().join(CORRECTOR_PLUGIN).exists());
         let repeated = uninstall_plugin_from(dir.path(), None)?;
         assert!(!repeated.lua_changed && repeated.updated_schemas.is_empty());
         fs::remove_dir(dir.path().join("lua"))?;
@@ -738,11 +1025,21 @@ mod tests {
         let pinyin = ["luna_pinyin", "luna_pinyin_simp"];
         let schemas = ["double_pinyin", "luna_pinyin", "luna_pinyin_simp", "wubi86"];
         let schema_path = |id: &str| dir.path().join(format!("{id}.custom.yaml"));
-        let deployed = deploy_plugin_to(dir.path(), None, &[])?;
+        let mild = RimeFuzzyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let deployed = deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &mild)?;
         assert_eq!(deployed.updated_schemas, schemas);
         for id in schemas {
             let yaml = fs::read_to_string(schema_path(id))?;
             assert!(yaml.contains(PATCH_MARKER), "{id}");
+            assert!(yaml.contains(PUNCT_PATCH_MARKER), "{id}");
+            assert_eq!(
+                yaml.contains(CORRECTOR_PATCH_MARKER),
+                pinyin.contains(&id),
+                "{id}"
+            );
             assert_eq!(
                 yaml.contains(FUZZY_PATCH_MARKER),
                 pinyin.contains(&id),
@@ -752,27 +1049,184 @@ mod tests {
 
         let fuzzy = RimeFuzzyConfig {
             enabled: false,
+            smart_corrector: false,
+            direct_punct: false,
             ..Default::default()
         };
         let disabled = deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &fuzzy)?;
-        assert_eq!(disabled.updated_schemas, pinyin);
+        assert_eq!(disabled.updated_schemas, schemas);
         for id in schemas {
             let yaml = fs::read_to_string(schema_path(id))?;
             assert!(yaml.contains(PATCH_MARKER), "{id}");
             assert!(!yaml.contains(FUZZY_PATCH_MARKER), "{id}");
+            assert!(
+                !yaml.contains(CORRECTOR_PATCH_MARKER) && !yaml.contains(PUNCT_PATCH_MARKER),
+                "{id}"
+            );
         }
         let repeated = deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &fuzzy)?;
         assert!(repeated.updated_schemas.is_empty());
 
         assert_eq!(
             deploy_plugin_to(dir.path(), None, &[])?.updated_schemas,
-            pinyin
+            schemas
         );
         let uninstalled = uninstall_plugin_from(dir.path(), None)?;
         assert_eq!(uninstalled.updated_schemas, schemas);
         for id in schemas {
             assert!(!schema_path(id).exists(), "{id}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ice_defaults_keep_existing_schemas_and_paging_preferences() {
+        let fresh = ensure_rime_ice_default_custom(None);
+        assert_eq!(
+            schema_list(&fresh).1,
+            BTreeSet::from(["rime_ice".into(), "luna_pinyin_simp".into()])
+        );
+        assert!(
+            fresh.contains("accept: bracketleft, send: Page_Up")
+                && fresh.contains("accept: bracketright, send: Page_Down")
+        );
+        let block = "\u{feff}patch:\r\n    schema_list: # my list\r\n    - schema: wubi86\r\n    'key_binder/bindings/+': [{when: has_menu, accept: bracketleft, send: Page_Up}]\r\n";
+        let inline = "patch: {schema_list: [{schema: luna_pinyin}], menu/page_size: 9}\n";
+        let flow =
+            "patch:\n  schema_list: [\n    # schema: rime_ice\n    {schema: luna_pinyin},\n  ]\n";
+        for (original, expected) in [
+            (
+                block,
+                block.replace(
+                    "    - schema: wubi86",
+                    "    - schema: rime_ice\r\n    - schema: wubi86",
+                ),
+            ),
+            (
+                inline,
+                inline.replace("[{schema:", "[{schema: rime_ice}, {schema:"),
+            ),
+            (flow, flow.replace("list: [", "list: [{schema: rime_ice}, ")),
+            (
+                "patch:\n  schema_list: []",
+                "patch:\n  schema_list: [{schema: rime_ice}]".into(),
+            ),
+            (
+                "patch:\n  schema_list:",
+                "patch:\n  schema_list:\n    - schema: rime_ice\n".into(),
+            ),
+        ] {
+            assert_eq!(ensure_rime_ice_default_custom(Some(original)), expected);
+            assert_eq!(ensure_rime_ice_default_custom(Some(&expected)), expected);
+        }
+        for existing in [
+            fresh.as_str(),
+            "patch:\n  schema_list:\n    - { schema: 'rime_ice' }\n",
+            "patch:\n  \"schema_list/@next\": {schema: rime_ice}\n",
+            "patch:\n  schema_list: [{schema: luna_pinyin}]\n  'schema_list/+': [{ schema: rime_ice }]\n",
+        ] {
+            assert_eq!(ensure_rime_ice_default_custom(Some(existing)), existing);
+        }
+        let inherited = "patch:\n  'key_binder/bindings/+': [{when: has_menu, accept: bracketright, send: Page_Down}]\n";
+        let patched = ensure_rime_ice_default_custom(Some(inherited));
+        assert!(patched.starts_with(inherited) && patched.contains("schema_list/@before 0"));
+        assert_eq!(ensure_rime_ice_default_custom(Some(&patched)), patched);
+        let unsupported = "patch: *my_settings\n";
+        assert_eq!(
+            ensure_rime_ice_default_custom(Some(unsupported)),
+            unsupported
+        );
+        assert!(merge_ice_default_custom(Some(unsupported)).is_none());
+        let imported = "patch:\n  schema_list:\n    __include: my_schemas:/list\n";
+        let updated = ensure_rime_ice_default_custom(Some(imported));
+        assert!(updated.starts_with(imported) && updated.contains("schema_list/@before 0"));
+    }
+
+    #[test]
+    fn ice_install_updates_only_assets_and_preserves_user_data() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let src = dir.path().join("repo");
+        let dest = dir.path().join("user");
+        fs::create_dir(&src)?;
+        fs::create_dir(&dest)?;
+        for file in [
+            "rime_ice.schema.yaml",
+            "rime_ice.dict.yaml",
+            "melt_eng.dict.yaml",
+            "symbols_v.yaml",
+            "cn_dicts/base.dict.yaml",
+            "en_dicts/words.dict.yaml",
+            "opencc/config.json",
+            "lua/nested/util.lua",
+            "default.custom.yaml",
+            "rime_ice.custom.yaml",
+            "custom_phrase.txt",
+            ".git/config",
+            "build/generated.yaml",
+            "sync/backup.yaml",
+            "lua/README.md",
+            "lua/LICENSE",
+            "lua/private.custom.yaml",
+            "cn_dicts/private.userdb/index",
+            "weasel.yaml",
+            "default.yaml",
+        ] {
+            let path = src.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "upstream")?;
+        }
+        for name in [
+            "rime_ice.custom.yaml",
+            "custom_phrase.txt",
+            "weasel.yaml",
+            "default.yaml",
+        ] {
+            fs::write(dest.join(name), "user")?;
+        }
+        install_ice_files(&src, &dest)?;
+        let default = fs::read_to_string(dest.join("default.custom.yaml"))?;
+        assert_eq!(default, ICE_DEFAULT_CUSTOM);
+        fs::write(src.join("cn_dicts/base.dict.yaml"), "updated")?;
+        install_ice_files(&src, &dest)?;
+        assert_eq!(
+            fs::read_to_string(dest.join("cn_dicts/base.dict.yaml"))?,
+            "updated"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("default.custom.yaml"))?,
+            default
+        );
+        for file in [
+            "rime_ice.custom.yaml",
+            "custom_phrase.txt",
+            "weasel.yaml",
+            "default.yaml",
+        ] {
+            assert_eq!(fs::read_to_string(dest.join(file))?, "user");
+        }
+        for file in [
+            "rime_ice.schema.yaml",
+            "melt_eng.dict.yaml",
+            "symbols_v.yaml",
+            "en_dicts/words.dict.yaml",
+            "opencc/config.json",
+            "lua/nested/util.lua",
+        ] {
+            assert_eq!(fs::read_to_string(dest.join(file))?, "upstream");
+        }
+        for file in [
+            ".git",
+            "build",
+            "sync",
+            "lua/README.md",
+            "lua/LICENSE",
+            "lua/private.custom.yaml",
+            "cn_dicts/private.userdb",
+        ] {
+            assert!(!dest.join(file).exists(), "{file}");
+        }
+        fs::remove_dir_all(src)?;
+        fs::remove_dir_all(dest)?;
         Ok(())
     }
 }

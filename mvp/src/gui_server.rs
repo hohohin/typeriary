@@ -204,6 +204,7 @@ impl AppState {
             let telemetry = telemetry.snapshot();
             crate::rime_setup::RimeStatus {
                 weasel_installed: false,
+                rime_ice_installed: false,
                 deployer_path: None,
                 user_dir: self.data_dir.join("Rime"),
                 plugin_deployed: false,
@@ -537,7 +538,13 @@ fn route(
             Ok(job)
         }
         #[cfg(windows)]
-        (&Method::Post, "/api/rime/install" | "/api/rime/deploy" | "/api/rime/uninstall") => {
+        (
+            &Method::Post,
+            "/api/rime/install"
+            | "/api/rime/install-ice"
+            | "/api/rime/deploy"
+            | "/api/rime/uninstall",
+        ) => {
             #[derive(Deserialize)]
             struct RimeDeployRequest {
                 #[serde(default)]
@@ -546,6 +553,7 @@ fn route(
             state.check_open()?;
             let (action, schemas) = match path {
                 "/api/rime/install" => (RimeSetupAction::Install, Vec::new()),
+                "/api/rime/install-ice" => (RimeSetupAction::InstallRimeIce, Vec::new()),
                 "/api/rime/deploy" if request.body_length() == Some(0) => {
                     (RimeSetupAction::Deploy, Vec::new())
                 }
@@ -926,7 +934,16 @@ mod tests {
         assert!(html.contains(&server.state.token));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
         assert!(html.contains("tab-capture"));
-        assert!(html.contains("fuzzy-apply"));
+        for id in [
+            "fuzzy-apply",
+            "fuzzy-smart-corrector",
+            "fuzzy-direct-punct",
+            "fuzzy-preset-clean",
+            "fuzzy-preset-mild",
+            "rime-install-ice",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")));
+        }
 
         let initial = client.get("/api/state")?;
         assert_eq!(initial["stats"]["active_commits"], 0);
@@ -937,6 +954,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(initial["rime"]["pipe_listening"], false);
+            assert_eq!(initial["rime"]["rime_ice_installed"], false);
             assert_eq!(initial["rime"]["events_received"], 0);
             assert_eq!(initial["rime_setup_job"]["running"], false);
             assert_eq!(client.get("/api/rime/setup")?["running"], false);
@@ -946,15 +964,18 @@ mod tests {
             "/api/config",
             json!({
                 "capture_mode": "legacy_uia_ocr", "disable_wechat": true,
-                "rime_fuzzy": {"enabled": false, "n_l": false}
+                "rime_fuzzy": {"enabled": true, "n_l": true, "direct_punct": false}
             }),
         )?;
         assert_eq!(capture["capture_mode"], "legacy_uia_ocr");
         assert_eq!(capture["disable_wechat"], true);
-        assert_eq!(initial["config"]["rime_fuzzy"]["enabled"], true);
-        assert_eq!(capture["rime_fuzzy"]["enabled"], false);
-        assert_eq!(capture["rime_fuzzy"]["n_l"], false);
-        assert_eq!(capture["rime_fuzzy"]["typo_correction"], true);
+        assert_eq!(initial["config"]["rime_fuzzy"]["enabled"], false);
+        assert_eq!(initial["config"]["rime_fuzzy"]["direct_punct"], true);
+        assert_eq!(capture["rime_fuzzy"]["enabled"], true);
+        assert_eq!(capture["rime_fuzzy"]["n_l"], true);
+        assert_eq!(capture["rime_fuzzy"]["typo_correction"], false);
+        assert_eq!(capture["rime_fuzzy"]["direct_punct"], false);
+        assert_eq!(capture["rime_fuzzy"]["smart_corrector"], true);
 
         const KEY: &str = "sk-test-config-private-1234";
         let saved = client.post(

@@ -305,21 +305,26 @@
           </div>
         </section>
         <section class="panel stack" aria-labelledby="fuzzy-heading">
-          <h2 id="fuzzy-heading">模糊拼音与误打容错</h2>
-          <p class="small muted">适用于全拼方案，保存并部署后生效。</p>
+          <h2 id="fuzzy-heading">拼音纠错、标点与模糊音</h2>
           <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
-            <label class="capture-choice"><input type="checkbox" id="fuzzy-enabled">启用模糊拼音与误打容错</label>
-            <fieldset id="fuzzy-options" class="capture-fields fuzzy-options" aria-label="容错分项">
-              <label class="checkbox"><input type="checkbox" id="fuzzy-zh-ch-sh">平翘舌 zh/ch/sh ↔ z/c/s</label>
+            <label class="capture-choice"><input type="checkbox" id="fuzzy-smart-corrector" checked><span>智能错打与漏打纠错<br><span class="small muted">全拼未能整段成词时，尝试 adzi → dazi、ceng → cheng 等修正，也支持邻键误触。</span></span></label>
+            <label class="capture-choice"><input type="checkbox" id="fuzzy-direct-punct" checked>标点符号直接上屏</label>
+            <label class="checkbox"><input type="checkbox" id="fuzzy-enabled">启用全拼模糊音</label>
+            <div class="row">
+              <button type="button" id="fuzzy-preset-clean">纯净：关闭模糊音</button>
+              <button type="button" id="fuzzy-preset-mild">轻度：仅平翘舌 + 前后鼻音</button>
+            </div>
+            <fieldset id="fuzzy-options" class="capture-fields fuzzy-options" aria-label="模糊音与静态纠错分项" disabled>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-zh-ch-sh" checked>平翘舌 zh/ch/sh ↔ z/c/s</label>
               <label class="checkbox"><input type="checkbox" id="fuzzy-n-l">鼻边音 n ↔ l</label>
               <label class="checkbox"><input type="checkbox" id="fuzzy-r-l">r ↔ l</label>
               <label class="checkbox"><input type="checkbox" id="fuzzy-f-h">f ↔ h</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-an-ang">an ↔ ang</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-en-eng">en ↔ eng</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-in-ing">in ↔ ing</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-an-ang" checked>an ↔ ang</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-en-eng" checked>en ↔ eng</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-in-ing" checked>in ↔ ing</label>
               <label class="checkbox fuzzy-typo">
                 <input type="checkbox" id="fuzzy-typo" aria-describedby="fuzzy-examples">
-                <span>误打颠倒与少打漏键容错<br><span id="fuzzy-examples" class="small muted">例如 dagn → dang、zhon → zhong、xua → xuan</span></span>
+                <span>静态误打规则<br><span id="fuzzy-examples" class="small muted">例如 dagn → dang、zhon → zhong</span></span>
               </label>
             </fieldset>
           </fieldset>
@@ -394,6 +399,7 @@
         <h2 id="rime-heading">小狼毫状态</h2>
         <dl class="rime-facts small status-strip">
           <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
+          <div><dt>雾凇拼音 (rime-ice)</dt><dd id="rime-ice-status">正在检测…</dd></div>
           <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
           <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
           <div><dt>Named Pipe</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
@@ -401,6 +407,7 @@
         </dl>
         <div class="row">
           <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
+          <button type="button" id="rime-install-ice" disabled>安装 / 更新雾凇拼音</button>
           <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
           <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
         </div>
@@ -446,11 +453,12 @@
     let recallRequest = 0;
     let checkingJobs = false;
     const tabs = ['model', 'memory', 'capture'];
-    const rimeActions = { install: '安装', deploy: '部署', uninstall: '卸载' };
+    const rimeActions = { install: '安装', install_ice: '安装 / 更新雾凇拼音', deploy: '部署', uninstall: '卸载' };
     const fuzzyFields = {
       enabled: 'fuzzy-enabled', zh_ch_sh: 'fuzzy-zh-ch-sh', n_l: 'fuzzy-n-l',
       r_l: 'fuzzy-r-l', f_h: 'fuzzy-f-h', an_ang: 'fuzzy-an-ang', en_eng: 'fuzzy-en-eng',
       in_ing: 'fuzzy-in-ing', typo_correction: 'fuzzy-typo',
+      smart_corrector: 'fuzzy-smart-corrector', direct_punct: 'fuzzy-direct-punct',
     };
     let rimeStatus, rimeJob;
     let rimeStarting = false;
@@ -620,11 +628,20 @@
       el('fuzzy-options').disabled = !saved.enabled;
     }
 
-    for (const id of Object.values(fuzzyFields)) {
-      listen(id, 'change', () => {
-        fuzzyDirty = true;
-        el('fuzzy-options').disabled = !el('fuzzy-enabled').checked;
-        message('fuzzy-message');
+    function markFuzzyEdited() {
+      fuzzyDirty = true;
+      el('fuzzy-options').disabled = !el('fuzzy-enabled').checked;
+      message('fuzzy-message', '有未保存的设置。');
+    }
+    for (const id of Object.values(fuzzyFields)) listen(id, 'change', markFuzzyEdited);
+    for (const preset of ['clean', 'mild']) {
+      listen('fuzzy-preset-' + preset, 'click', () => {
+        el('fuzzy-enabled').checked = preset === 'mild';
+        if (preset === 'mild') {
+          for (const key of ['zh_ch_sh', 'an_ang', 'en_eng', 'in_ing']) el(fuzzyFields[key]).checked = true;
+          for (const key of ['n_l', 'r_l', 'f_h', 'typo_correction']) el(fuzzyFields[key]).checked = false;
+        }
+        markFuzzyEdited();
       });
     }
 
@@ -632,11 +649,13 @@
       if (status) rimeStatus = status;
       if (job) rimeJob = job;
       if (!rimeStatus || !rimeJob) return;
-      const { weasel_installed, user_dir, patched_schemas, detected_schemas,
+      const { weasel_installed, rime_ice_installed, user_dir, patched_schemas, detected_schemas,
         plugin_deployed, pipe_listening, events_received, last_event_ms } = rimeStatus;
       const installed = el('rime-installed');
       installed.textContent = weasel_installed ? '已安装' : '未检测到';
       installed.classList.toggle('good', weasel_installed);
+      el('rime-ice-status').textContent = rime_ice_installed ? '已安装' : '未安装';
+      el('rime-ice-status').classList.toggle('good', rime_ice_installed);
       el('rime-directory').textContent = user_dir;
       el('rime-schemas').textContent = plugin_deployed && patched_schemas.length
         ? patched_schemas.join('、') : '尚未部署';
@@ -647,6 +666,7 @@
       el('rime-events').title = last_event_ms ? '最近收到  ' + dateFormat.format(last_event_ms) : '';
       const busy = rimeStarting || rimeJob.running;
       el('rime-install').disabled = busy || weasel_installed;
+      el('rime-install-ice').disabled = busy || !weasel_installed;
       el('rime-deploy').disabled = busy || !weasel_installed;
       el('rime-uninstall').disabled = busy || (!plugin_deployed && !patched_schemas.length);
       el('fuzzy-fields').disabled = busy;
@@ -717,7 +737,8 @@
       if (saved) refreshState();
     }
     for (const action of Object.keys(rimeActions)) {
-      listen('rime-' + action, 'click', () => startRimeAction(action));
+      const path = action.replace('_', '-');
+      listen('rime-' + path, 'click', () => startRimeAction(path));
     }
     listen('fuzzy-apply', 'click', () => {
       const fuzzy = Object.fromEntries(Object.entries(fuzzyFields).map(([key, id]) => [key, el(id).checked]));

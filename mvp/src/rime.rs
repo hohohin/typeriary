@@ -17,6 +17,9 @@ const CLEAR_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
 pub(crate) const PROCESSOR: &str = "lua_processor@*typeriary_capture";
 pub(crate) const PATCH_MARKER: &str = "# typeriary-capture";
 pub(crate) const FUZZY_PATCH_MARKER: &str = "# typeriary-fuzzy";
+pub(crate) const CORRECTOR_TRANSLATOR: &str = "lua_translator@*typeriary_corrector";
+pub(crate) const CORRECTOR_PATCH_MARKER: &str = "# typeriary-corrector";
+pub(crate) const PUNCT_PATCH_MARKER: &str = "# typeriary-punct";
 const FUZZY_ALGEBRA_KEY: &str = "speller/algebra/+";
 const NEXT: &str = "engine/processors/@next";
 const AFTER_LAST: &str = "engine/processors/@after last";
@@ -402,6 +405,218 @@ end
 return M
 "#;
 
+pub const RIME_CORRECTOR_LUA_SCRIPT: &str = r#"
+local M = {}
+
+-- Keyboard spellings of complete toneless syllables (including syllabic nasals).
+local syllables = {}
+for syllable in ([[
+a ai an ang ao e ei en eng er o ou m n ng hm hng
+ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
+pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu
+ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu
+fa fan fang fei fen feng fiao fo fou fu
+da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo
+ta tai tan tang tao te tei teng ti tian tiao tie ting tong tou tu tuan tui tun tuo
+na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nun nv nve nue
+la lai lan lang lao le lei leng lia li lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve lue
+ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo
+ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo
+ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo
+ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun
+qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun
+xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun
+zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo
+cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo
+sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo
+ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo
+za zai zan zang zao ze zei zen zeng zi zong zou zu zuan zui zun zuo
+ca cai can cang cao ce cen ceng ci cong cou cu cuan cui cun cuo
+sa sai san sang sao se sen seng si song sou su suan sui sun suo
+ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun
+wa wai wan wang wei wen weng wo wu
+]]):gmatch("%S+") do
+  syllables[syllable] = true
+end
+
+local function segment_full(s)
+  local count, furthest = { [0] = 0 }, 0
+  for pos = 0, #s - 1 do
+    if count[pos] then
+      for last = pos + 1, math.min(pos + 6, #s) do
+        if syllables[s:sub(pos + 1, last)] then
+          count[last] = math.min(count[last] or math.huge, count[pos] + 1)
+          furthest = math.max(furthest, last)
+        end
+      end
+    end
+  end
+  return count[#s] ~= nil, count[furthest], furthest + 1
+end
+
+local neighbors = {
+  q="wa", w="eqas", e="wrsd", r="etdf", t="ryfg", y="tugh", u="yihj", i="uojk", o="iplk", p="ol",
+  a="sqwz", s="dawexz", d="sferxc", f="dgrtcv", g="fhtyvb", h="gjyubn", j="hkuinm", k="jliom", l="kop",
+  z="asx", x="zcsd", c="xvdf", v="cbfg", b="vngh", n="bmhj", m="njk",
+}
+
+local function repairs(input, full_ok, bad_pos)
+  local result, seen = {}, { [input] = true }
+  local function add(fixed, tier)
+    if seen[fixed] then return end
+    seen[fixed] = true
+    local ok, count = segment_full(fixed)
+    if ok then
+      result[#result + 1] = { fixed = fixed, tier = tier, count = count, order = #result + 1 }
+    end
+  end
+  for i = 1, #input - 1 do
+    add(input:sub(1,i-1) .. input:sub(i+1,i+1) .. input:sub(i,i) .. input:sub(i+2), 1)
+  end
+  for i = 1, #input do
+    local prefix, suffix = input:sub(1,i), input:sub(i+1)
+    if prefix:match("[zcs]$") and not suffix:match("^h") then add(prefix .. "h" .. suffix, 2) end
+    if prefix:match("[aeio]n$") then add(prefix .. "g" .. suffix, 2) end
+    -- xu+a is segmentable even when the intended single syllable was xuan.
+    if prefix:match("[jqx]ua$") then add(prefix .. "n" .. suffix, 2) end
+    if not full_ok and prefix:match("[zcs]h$") and suffix:match("^g") then
+      add(prefix .. "an" .. suffix, 2)
+    end
+  end
+  if not full_ok then
+    for i = math.max(1, bad_pos-2), math.min(#input+1, bad_pos+2) do
+      for letter in ("hgniuaeo"):gmatch(".") do
+        add(input:sub(1,i-1) .. letter .. input:sub(i), 2)
+      end
+    end
+  end
+  local function replace(first, last)
+    for i = first, last do
+      for letter in neighbors[input:sub(i,i)]:gmatch(".") do
+        add(input:sub(1,i-1) .. letter .. input:sub(i+1), 3)
+      end
+    end
+  end
+  local try_all_keys = #input <= 10 and #result < 3
+  if not full_ok then replace(math.max(1,bad_pos-1), math.min(#input,bad_pos+1)) end
+  if try_all_keys then replace(1, #input) end
+  table.sort(result, function(a, b)
+    if a.tier ~= b.tier then return a.tier < b.tier end
+    if a.count ~= b.count then return a.count < b.count end
+    return a.order < b.order
+  end)
+  return result
+end
+
+local function translator(env, name)
+  local ok, component = pcall(Component.Translator, env.engine, "", name)
+  if ok and component then return component end
+  ok, component = pcall(Component.Translator, env.engine, env.engine.schema, "", name)
+  if ok then return component end
+end
+
+function M.init(env)
+  local schema = env.engine.schema
+  local config = schema and schema.config
+  -- In Weasel 0.17 a bare ticket with an empty namespace reads "/dictionary".
+  -- Bind the component to the same "translator" section as the schema's native engine.
+  if config and config:get_string("translator/dictionary") then
+    env.translator = translator(env, "script_translator@translator")
+  end
+  env.translator = env.translator or translator(env, "script_translator")
+  if not config or config:get_string("melt_eng/dictionary") then
+    env.eng_translator = translator(env, "table_translator@melt_eng")
+  end
+end
+
+local function is_phrase(c)
+  return c.type == "phrase" or c.type == "user_phrase"
+end
+
+-- Translators can expose thousands of prefix completions. Never drain the iterator.
+local function probe(translator, input, seg, limit, accept)
+  local translation = translator:query(input, seg)
+  if translation then
+    local scans = 0
+    for cand in translation:iter() do
+      if accept(cand) then return true end
+      scans = scans + 1
+      if scans >= limit then break end
+    end
+  end
+  return false
+end
+
+local function correct(input, seg, env, output)
+  if env.eng_translator then
+    local ok, exact = pcall(probe, env.eng_translator, input, seg, 8, function(c)
+      return c._end == seg._end and c.text:lower() == input
+    end)
+    if ok and exact then return end
+  end
+  local full_ok, _, bad_pos = segment_full(input)
+  if full_ok and probe(env.translator, input, seg, 2, function(c)
+    return c._end == seg._end and is_phrase(c)
+  end) then return end
+
+  local seen, seconds, sentences = {}, {}, {}
+  local function emit(cand, fixed)
+    if seen[cand.text] then return end
+    seen[cand.text] = true
+    local c = Candidate("corrector", seg.start, seg._end, cand.text, "〔" .. fixed .. "〕")
+    pcall(function() c.quality = (cand.quality or 0) - 0.5 end)
+    output[#output+1] = c
+  end
+  local fixes = repairs(input, full_ok, bad_pos)
+  for i = 1, math.min(6, #fixes) do
+    local fixed = fixes[i].fixed
+    local phrases, sentence = {}, nil
+    probe(env.translator, fixed, seg, 8, function(c)
+      -- Native offsets refer to the queried spelling, which may be longer than input.
+      if c._end == seg.start + #fixed and not seen[c.text] then
+        if is_phrase(c) and (not phrases[1] or phrases[1].text ~= c.text) then
+          phrases[#phrases+1] = c
+        elseif not full_ok and c.type == "sentence" and not sentence then
+          sentence = c
+        end
+      end
+      return #phrases == 2
+    end)
+    if phrases[1] then
+      emit(phrases[1], fixed)
+      if #output == 4 then return end
+      if phrases[2] then seconds[#seconds+1] = {phrases[2], fixed} end
+    elseif sentence then
+      sentences[#sentences+1] = {sentence, fixed}
+    end
+  end
+  -- Give distinct spellings a slot before filling with homophones or synthetic sentences.
+  for _, batch in ipairs({seconds, sentences}) do
+    for _, item in ipairs(batch) do
+      emit(item[1], item[2])
+      if #output == 4 then return end
+    end
+  end
+end
+
+function M.func(input, seg, env)
+  if env.busy then return end
+  if not env.translator or #input < 3 or #input > 20 or not input:match("^[a-z]+$") then return end
+  env.busy = true
+  local output = {}
+  local ok = pcall(correct, input, seg, env, output)
+  -- A translation coroutine may be discarded after its first yield.
+  env.busy = false
+  if ok then for _, c in ipairs(output) do yield(c) end end
+end
+
+function M.fini(env)
+  env.translator, env.eng_translator, env.busy = nil, nil, false
+end
+
+return M
+"#;
+
 pub fn is_fuzzy_pinyin_schema(schema: &str) -> bool {
     schema == "rime_ice" || (schema.contains("pinyin") && !schema.contains("double_pinyin"))
 }
@@ -448,22 +663,8 @@ pub fn fuzzy_algebra_rules(config: &RimeFuzzyConfig) -> Vec<&'static str> {
             "derive/([aeiou])ng$/$1gn/",
             "derive/ao$/oa/",
             "derive/([iu])a(o|ng?)$/a$1$2/",
-            "derive/([jqx])ue$/$1eu/",
-            "derive/([dtnlgkhzcs]h?)uo$/$1ou/",
-            "derive/([bpmfdtlgkhzcs]h?)ei$/$1ie/",
-            "derive/([dtgkhzcs]h?)ui$/$1iu/",
-            "derive/([jqx])iu$/$1ui/",
-            "derive/([bpmfdtnlgkhzcs]h?)en$/$1ne/",
-            "derive/([bpmfdtnlgkhzcs]h?)an$/$1na/",
-            "derive/([bpmfdtnl])in$/$1ni/",
-            "derive/^([zcs])h([aeiou])/$1$2h/",
             "derive/ong$/on/",
             "derive/([dtngkhrzcs])o(u|ng)$/$1o/",
-            "abbrev/^([a-z]+)ng$/$1g/",
-            "abbrev/^([zcs]h|[bpmfdtnlgkhjqxzcsywr])([iu])([aeo])/$1$3/",
-            "abbrev/^([a-z]+)([aeo])([iu])$/$1$2/",
-            "abbrev/^([a-z]+)[aeiouv](ng?)$/$1$2/",
-            "abbrev/^([jqx]ua)n$/$1/",
         ]);
     }
     if !rules.is_empty() {
@@ -493,30 +694,145 @@ pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
     if existing.contains(PROCESSOR) {
         return (existing.to_owned(), false);
     }
-    let occupied = |key: &str| {
-        existing.lines().any(|line| {
-            yaml_entry(line.trim_start()).is_some_and(|(existing_key, _)| existing_key == key)
-                || line.contains(&format!("\"{key}\":"))
-                || line.contains(&format!("'{key}':"))
-        })
-    };
-    let key = if !occupied(NEXT) {
-        NEXT.to_owned()
-    } else if !occupied(AFTER_LAST) {
-        AFTER_LAST.to_owned()
-    } else {
-        // RIME accepts trailing spaces in @next and treats them as the same list index.
-        let mut key = format!("{NEXT} ");
-        while occupied(&key) {
-            key.push(' ');
-        }
-        key
-    };
+    let key = free_list_key(existing, NEXT, AFTER_LAST);
     let entry = format!("\"{key}\": {PROCESSOR} {PATCH_MARKER}");
     insert_schema_patch(existing, &entry, None)
 }
 
-fn insert_schema_patch(existing: &str, entry: &str, protected_key: Option<&str>) -> (String, bool) {
+fn free_list_key(existing: &str, next: &str, after_last: &str) -> String {
+    let mut key = next.to_owned();
+    if patch_value_offset(existing, next).is_some() {
+        if patch_value_offset(existing, after_last).is_none() {
+            return after_last.to_owned();
+        }
+        // RIME accepts trailing spaces in the index. Keep YAML keys unique.
+        key.push(' ');
+        while patch_value_offset(existing, &key).is_some() {
+            key.push(' ');
+        }
+    }
+    key
+}
+
+// Locate an immediate child of the top-level patch mapping in block or flow style.
+// Return the byte just after its colon, so callers can edit a value in place.
+pub(crate) fn patch_value_offset(yaml: &str, key: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut in_patch = false;
+    let mut child_indent = None;
+    for line in yaml.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let line = line.trim_start_matches('\u{feff}');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_patch = false;
+            if let Some(("patch", value)) = yaml_entry(trimmed) {
+                if value.starts_with('{') {
+                    let base = offset - line.len() + line.find(value)?;
+                    return flow_mapping_end(&yaml[base..], Some(key))?
+                        .2
+                        .map(|pos| base + pos);
+                }
+                in_patch = value.is_empty() || value.starts_with('#');
+                child_indent = None;
+            }
+        } else if in_patch
+            && indent == *child_indent.get_or_insert(indent)
+            && has_patch_key(trimmed, Some(key))
+        {
+            return Some(start + line.find(':')? + 1);
+        }
+    }
+    None
+}
+
+pub fn patch_schema_corrector_yaml(existing: &str, schema: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[CORRECTOR_PATCH_MARKER]);
+    if enabled && is_fuzzy_pinyin_schema(schema) && !yaml.contains(CORRECTOR_TRANSLATOR) {
+        let key = free_list_key(
+            &yaml,
+            "engine/translators/@next",
+            "engine/translators/@after last",
+        );
+        let entry = format!("\"{key}\": {CORRECTOR_TRANSLATOR} {CORRECTOR_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &entry, None).0;
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
+pub fn patch_schema_punct_yaml(existing: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[PUNCT_PATCH_MARKER]);
+    // A user-supplied punctuator mapping also owns its nested shapes.
+    if enabled && patch_value_offset(&yaml, "punctuator").is_none() {
+        for (key, full) in [
+            ("punctuator/half_shape", false),
+            ("punctuator/full_shape", true),
+        ] {
+            let mut mapping = serde_json::Map::new();
+            for (ch, half, wide) in [
+                ("!", "！", "！"),
+                ("#", "#", "＃"),
+                ("$", "￥", "￥"),
+                ("%", "%", "％"),
+                ("&", "&", "＆"),
+                ("(", "（", "（"),
+                (")", "）", "）"),
+                ("*", "*", "＊"),
+                ("+", "+", "＋"),
+                (",", "，", "，"),
+                ("-", "-", "－"),
+                (".", "。", "。"),
+                ("/", "/", "／"),
+                (":", "：", "："),
+                (";", "；", "；"),
+                ("<", "《", "《"),
+                ("=", "=", "＝"),
+                (">", "》", "》"),
+                ("?", "？", "？"),
+                ("@", "@", "＠"),
+                ("[", "【", "【"),
+                ("\\", "、", "、"),
+                ("]", "】", "】"),
+                ("^", "……", "……"),
+                ("_", "——", "——"),
+                ("`", "`", "｀"),
+                ("{", "{", "｛"),
+                ("|", "|", "｜"),
+                ("}", "}", "｝"),
+                ("~", "～", "～"),
+            ] {
+                mapping.insert(
+                    ch.into(),
+                    serde_json::json!({"commit": if full { wide } else { half }}),
+                );
+            }
+            mapping.insert("'".into(), serde_json::json!({"pair": ["‘", "’"]}));
+            mapping.insert("\"".into(), serde_json::json!({"pair": ["“", "”"]}));
+            let entry = format!(
+                "\"{key}\": {} {PUNCT_PATCH_MARKER}",
+                serde_json::Value::Object(mapping)
+            );
+            yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
+        }
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
+pub(crate) fn insert_schema_patch(
+    existing: &str,
+    entry: &str,
+    protected_key: Option<&str>,
+) -> (String, bool) {
+    if protected_key.is_some_and(|key| patch_value_offset(existing, key).is_some()) {
+        return (existing.to_owned(), false);
+    }
     let newline = if existing.contains("\r\n") {
         "\r\n"
     } else {
@@ -526,13 +842,17 @@ fn insert_schema_patch(existing: &str, entry: &str, protected_key: Option<&str>)
     let mut offset = 0;
     while let Some(line) = lines.next() {
         let end = offset + line.len();
+        let root_line = line.trim_start_matches('\u{feff}');
+        if root_line.starts_with(['{', '[']) || root_line.starts_with("- ") {
+            // Appending a block mapping to a flow document or sequence would invalidate it.
+            return (existing.to_owned(), false);
+        }
         if let Some(("patch", value)) = yaml_entry(line.trim_start_matches('\u{feff}').trim_end()) {
             let mut yaml = existing.to_owned();
             let mut indent = None;
             let mut insertion = end;
             if value.is_empty() || value.starts_with('#') {
                 let mut child_end = end;
-                let mut occupied = false;
                 for child in lines {
                     child_end += child.len();
                     let trimmed = child.trim();
@@ -541,18 +861,9 @@ fn insert_schema_patch(existing: &str, entry: &str, protected_key: Option<&str>)
                         if spaces == 0 {
                             break;
                         }
-                        if indent.is_none_or(|old| spaces < old) {
-                            indent = Some(spaces);
-                            occupied = false;
-                        }
-                        if indent == Some(spaces) && has_patch_key(trimmed, protected_key) {
-                            occupied = true;
-                        }
+                        indent = Some(spaces.min(indent.unwrap_or(spaces)));
                         insertion = child_end;
                     }
-                }
-                if occupied {
-                    return (yaml, false);
                 }
             } else if let Some(empty) = ["{}", "null", "~"].into_iter().find(|empty| {
                 value.strip_prefix(empty).is_some_and(|tail| {
@@ -564,14 +875,9 @@ fn insert_schema_patch(existing: &str, entry: &str, protected_key: Option<&str>)
                 insertion -= empty.len();
             } else if value.starts_with('{') {
                 let start = offset + line.find(value).unwrap();
-                let Some((close, separator, occupied)) =
-                    flow_mapping_end(&existing[start..], protected_key)
-                else {
+                let Some((close, separator, _)) = flow_mapping_end(&existing[start..], None) else {
                     return (yaml, false);
                 };
-                if occupied {
-                    return (yaml, false);
-                }
                 let close = start + close;
                 // Keep the separator on the managed line so removal also removes the comma.
                 let line_start = existing[..close].rfind('\n').map_or(0, |pos| pos + 1);
@@ -625,12 +931,15 @@ fn has_patch_key(entry: &str, key: Option<&str>) -> bool {
     key.is_some_and(|key| yaml_entry(entry).is_some_and(|(entry_key, _)| entry_key == key))
 }
 
-fn flow_mapping_end(value: &str, key: Option<&str>) -> Option<(usize, &'static str, bool)> {
+fn flow_mapping_end(
+    value: &str,
+    key: Option<&str>,
+) -> Option<(usize, &'static str, Option<usize>)> {
     let mut closing = Vec::new();
     let mut quote = None;
     let mut escaped = false;
     let mut previous = ' ';
-    let mut occupied = false;
+    let mut occupied = None;
     let mut chars = value.char_indices();
     while let Some((index, ch)) = chars.next() {
         if let Some(end) = quote {
@@ -654,7 +963,7 @@ fn flow_mapping_end(value: &str, key: Option<&str>) -> Option<(usize, &'static s
             && matches!(previous, '{' | ',')
             && has_patch_key(&value[index..], key)
         {
-            occupied = true;
+            occupied = Some(index + value[index..].find(':')? + 1);
         }
         match ch {
             '"' | '\'' => quote = Some(ch),
@@ -692,7 +1001,15 @@ fn remove_patch_lines(existing: &str, markers: &[&str]) -> String {
 }
 
 pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
-    let yaml = remove_patch_lines(existing, &[PATCH_MARKER, FUZZY_PATCH_MARKER]);
+    let yaml = remove_patch_lines(
+        existing,
+        &[
+            PATCH_MARKER,
+            FUZZY_PATCH_MARKER,
+            CORRECTOR_PATCH_MARKER,
+            PUNCT_PATCH_MARKER,
+        ],
+    );
     let changed = yaml.len() != existing.len();
     let empty = yaml.trim_start_matches('\u{feff}').lines().all(|line| {
         let line = line.trim();
@@ -979,7 +1296,14 @@ mod tests {
 
     #[test]
     fn fuzzy_rules_respect_enabled_groups_and_recompute_abbreviations() {
-        let mut config = RimeFuzzyConfig::default();
+        let mut config = RimeFuzzyConfig {
+            enabled: true,
+            n_l: true,
+            r_l: true,
+            f_h: true,
+            typo_correction: true,
+            ..Default::default()
+        };
         let rules = fuzzy_algebra_rules(&config);
         for rule in [
             "derive/^([zcs])h/$1/",
@@ -991,12 +1315,28 @@ mod tests {
             "derive/in$/ing/",
             "derive/([aeiou])ng$/$1gn/",
             "derive/ong$/on/",
-            "abbrev/^([a-z]+)ng$/$1g/",
-            "abbrev/^([jqx]ua)n$/$1/",
         ] {
             assert!(rules.contains(&rule), "{rule}");
         }
         assert!(rules.ends_with(&["abbrev/^([a-z]).+$/$1/", "abbrev/^([zcs]h).+$/$1/"]));
+        let without_typos = fuzzy_algebra_rules(&RimeFuzzyConfig {
+            typo_correction: false,
+            ..config
+        });
+        assert_eq!(
+            rules
+                .iter()
+                .copied()
+                .filter(|r| !without_typos.contains(r))
+                .collect::<Vec<_>>(),
+            [
+                "derive/([aeiou])ng$/$1gn/",
+                "derive/ao$/oa/",
+                "derive/([iu])a(o|ng?)$/a$1$2/",
+                "derive/ong$/on/",
+                "derive/([dtngkhrzcs])o(u|ng)$/$1o/"
+            ]
+        );
         config.n_l = false;
         config.typo_correction = false;
         let selected = fuzzy_algebra_rules(&config);
@@ -1009,7 +1349,10 @@ mod tests {
 
     #[test]
     fn fuzzy_patch_is_one_line_idempotent_and_removable() {
-        let config = RimeFuzzyConfig::default();
+        let config = RimeFuzzyConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let disabled = RimeFuzzyConfig {
             enabled: false,
             ..config
@@ -1075,7 +1418,10 @@ mod tests {
 
     #[test]
     fn fuzzy_patch_preserves_user_algebra() {
-        let config = RimeFuzzyConfig::default();
+        let config = RimeFuzzyConfig {
+            enabled: true,
+            ..Default::default()
+        };
         for original in [
             "patch:\n  speller/algebra/+: [user_rule]\n",
             "patch:\n  'speller/algebra/+':\n    - user_rule\n",
@@ -1087,6 +1433,105 @@ mod tests {
                 patch_schema_fuzzy_yaml(&capture, "rime_ice", &config),
                 (capture, false)
             );
+        }
+    }
+
+    #[test]
+    fn corrector_uses_free_slots_and_preserves_manual_translators() {
+        for (original, key) in [
+            ("patch:\r\n", "engine/translators/@next"),
+            (
+                "patch: {engine/translators/@next: user}\n",
+                "engine/translators/@after last",
+            ),
+            (
+                "patch:\n  'engine/translators/@next': user\n  \"engine/translators/@after last\": another\n  \"engine/translators/@next \": third\n",
+                "engine/translators/@next  ",
+            ),
+        ] {
+            let (yaml, changed) = patch_schema_corrector_yaml(original, "rime_ice", true);
+            assert!(
+                changed
+                    && yaml.contains(&format!(
+                        "\"{key}\": {CORRECTOR_TRANSLATOR} {CORRECTOR_PATCH_MARKER}"
+                    ))
+            );
+            assert_eq!(
+                patch_schema_corrector_yaml(&yaml, "rime_ice", true),
+                (yaml.clone(), false)
+            );
+            for (schema, enabled) in [
+                ("luna_pinyin_simp", false),
+                ("double_pinyin", true),
+                ("wubi86", true),
+            ] {
+                let (clean, changed) = patch_schema_corrector_yaml(&yaml, schema, enabled);
+                assert!(changed && !clean.contains(CORRECTOR_TRANSLATOR));
+                assert_eq!(clean.replace("\n}", "}"), original);
+            }
+        }
+        let manual = format!("patch:\n  \"engine/translators/@next\": {CORRECTOR_TRANSLATOR}\n");
+        for enabled in [true, false] {
+            assert_eq!(
+                patch_schema_corrector_yaml(&manual, "rime_ice", enabled),
+                (manual.clone(), false)
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_covers_ascii_with_commit_or_pair_and_unpatches_cleanly() {
+        let original = "patch:\r\n    menu/page_size: 9\r\n";
+        let (yaml, changed) = patch_schema_punct_yaml(original, true);
+        assert!(changed);
+        let maps: Vec<_> = yaml
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = yaml_entry(line.trim_start().strip_suffix(PUNCT_PATCH_MARKER)?)?;
+                let map: serde_json::Value = serde_json::from_str(value).unwrap();
+                assert_eq!(map.as_object().unwrap().len(), 32);
+                for ch in (33u8..=126).filter(u8::is_ascii_punctuation) {
+                    let value = &map[char::from(ch).to_string()];
+                    assert_eq!(value.as_object().unwrap().len(), 1);
+                    match ch {
+                        b'"' => assert_eq!(value["pair"], serde_json::json!(["“", "”"])),
+                        b'\'' => assert_eq!(value["pair"], serde_json::json!(["‘", "’"])),
+                        _ => assert!(value["commit"].is_string()),
+                    }
+                }
+                assert_eq!(map["\\"]["commit"], "、");
+                assert_eq!(
+                    map["#"]["commit"],
+                    if key.ends_with("half_shape") {
+                        "#"
+                    } else {
+                        "＃"
+                    }
+                );
+                Some(key)
+            })
+            .collect();
+        assert_eq!(maps, ["punctuator/half_shape", "punctuator/full_shape"]);
+        assert_eq!(patch_schema_punct_yaml(&yaml, true), (yaml.clone(), false));
+        assert_eq!(
+            patch_schema_punct_yaml(&yaml, false),
+            (original.into(), true)
+        );
+    }
+
+    #[test]
+    fn manual_punctuation_is_protected_independently_for_each_shape() {
+        for original in [
+            "patch:\n  'punctuator/half_shape':\n    '.': [a,b]\n",
+            "patch: {punctuator/half_shape: {'.': [a,b]}}\n",
+        ] {
+            let (yaml, _) = patch_schema_punct_yaml(original, true);
+            assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 1);
+            assert_eq!(yaml.matches("punctuator/half_shape").count(), 1);
+            assert!(yaml.contains("punctuator/full_shape"));
+            assert_eq!(patch_schema_punct_yaml(&yaml, true), (yaml.clone(), false));
+            let (unpatched, _) = unpatch_schema_custom_yaml(&yaml);
+            assert_eq!(unpatched.unwrap().replace("\n}", "}"), original);
         }
     }
 }

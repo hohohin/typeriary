@@ -38,20 +38,24 @@ pub struct RimeFuzzyConfig {
     pub en_eng: bool,
     pub in_ing: bool,
     pub typo_correction: bool,
+    pub smart_corrector: bool,
+    pub direct_punct: bool,
 }
 
 impl Default for RimeFuzzyConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             zh_ch_sh: true,
-            n_l: true,
-            r_l: true,
-            f_h: true,
+            n_l: false,
+            r_l: false,
+            f_h: false,
             an_ang: true,
             en_eng: true,
             in_ing: true,
-            typo_correction: true,
+            typo_correction: false,
+            smart_corrector: true,
+            direct_punct: true,
         }
     }
 }
@@ -67,6 +71,8 @@ pub struct RimeFuzzyUpdate {
     pub en_eng: Option<bool>,
     pub in_ing: Option<bool>,
     pub typo_correction: Option<bool>,
+    pub smart_corrector: Option<bool>,
+    pub direct_punct: Option<bool>,
 }
 
 impl RimeFuzzyConfig {
@@ -81,6 +87,8 @@ impl RimeFuzzyConfig {
             en_eng: update.en_eng.unwrap_or(self.en_eng),
             in_ing: update.in_ing.unwrap_or(self.in_ing),
             typo_correction: update.typo_correction.unwrap_or(self.typo_correction),
+            smart_corrector: update.smart_corrector.unwrap_or(self.smart_corrector),
+            direct_punct: update.direct_punct.unwrap_or(self.direct_punct),
         }
     }
 }
@@ -712,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_configuration_enables_all_rime_fuzzy_options() -> Result<()> {
+    fn legacy_configuration_gets_conservative_rime_defaults() -> Result<()> {
         let dir = ScratchDir::new()?;
         fs::write(
             dir.path().join("config.json"),
@@ -722,10 +730,19 @@ mod tests {
         assert_eq!(
             serde_json::to_value(config.rime_fuzzy)?,
             serde_json::json!({
-                "enabled": true, "zh_ch_sh": true, "n_l": true, "r_l": true,
-                "f_h": true, "an_ang": true, "en_eng": true, "in_ing": true,
-                "typo_correction": true
+                "enabled": false, "zh_ch_sh": true, "n_l": false, "r_l": false,
+                "f_h": false, "an_ang": true, "en_eng": true, "in_ing": true,
+                "typo_correction": false, "smart_corrector": true, "direct_punct": true
             })
+        );
+        let saved: RimeFuzzyConfig = serde_json::from_str(r#"{"enabled":true,"n_l":true}"#)?;
+        assert_eq!(
+            saved,
+            RimeFuzzyConfig {
+                enabled: true,
+                n_l: true,
+                ..config.rime_fuzzy
+            }
         );
         Ok(())
     }
@@ -735,20 +752,30 @@ mod tests {
         let config = GuiConfig {
             rime_fuzzy: RimeFuzzyConfig {
                 enabled: false,
-                f_h: false,
+                f_h: true,
                 ..Default::default()
             },
             ..Default::default()
         };
         let updated = config.updated(serde_json::from_str(
-            r#"{"rime_fuzzy":{"enabled":true,"n_l":false}}"#,
+            r#"{"rime_fuzzy":{"enabled":true,"smart_corrector":false}}"#,
         )?)?;
         assert_eq!(
             updated.public().rime_fuzzy,
             RimeFuzzyConfig {
                 enabled: true,
-                n_l: false,
+                smart_corrector: false,
                 ..config.rime_fuzzy
+            }
+        );
+        let punct = updated.updated(serde_json::from_str(
+            r#"{"rime_fuzzy":{"direct_punct":false}}"#,
+        )?)?;
+        assert_eq!(
+            punct.rime_fuzzy,
+            RimeFuzzyConfig {
+                direct_punct: false,
+                ..updated.rime_fuzzy
             }
         );
         Ok(())
