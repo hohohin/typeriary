@@ -182,7 +182,13 @@ fn cli_keeps_audit_on_stderr_and_prints_compilation_json() -> Result<()> {
     assert!(!audit.contains(OTHER_LINE));
     let report: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(report["perspective"], "daily");
-    assert!(report["sweet_spot"].as_str().unwrap().contains("张三"));
+    assert!(
+        report["main_work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("张三"))
+    );
 
     let recall = cli(&data).args(["recall", "--peer", "张三"]).output()?;
     assert_success(&recall);

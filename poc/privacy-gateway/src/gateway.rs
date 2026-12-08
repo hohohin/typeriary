@@ -247,7 +247,7 @@ fn compilation_fields(
     perspective: Perspective,
 ) -> (&'static [&'static str], &'static [&'static str]) {
     match perspective {
-        Perspective::Daily => (&["brief", "sweet_spot"], &["evidence", "commitments"]),
+        Perspective::Daily => (&[], &["main_work", "problems", "side_tracks"]),
         Perspective::Weekly => (&["summary"], &["highlights", "commitments"]),
         Perspective::Handoff => (&["status"], &["next_steps", "open_questions"]),
     }
@@ -350,7 +350,10 @@ fn read_chat_response<T: DeserializeOwned>(response: &mut Response<Body>) -> Bac
 
 fn parse_compilation(content: &str, perspective: Perspective) -> BackendResult<Compilation> {
     let json = extract_compilation_json(content)?;
-    if let Ok(output) = serde_json::from_str::<Compilation>(json) {
+    // Daily fields have serde defaults, so check for a recognized field below.
+    if perspective != Perspective::Daily
+        && let Ok(output) = serde_json::from_str::<Compilation>(json)
+    {
         return if output.perspective() == perspective {
             Ok(output)
         } else {
@@ -379,10 +382,9 @@ fn parse_compilation(content: &str, perspective: Perspective) -> BackendResult<C
 
     Ok(match perspective {
         Perspective::Daily => Compilation::Daily {
-            brief: coerce_string(map.get("brief")),
-            sweet_spot: coerce_string(map.get("sweet_spot")),
-            evidence: coerce_string_list(map.get("evidence")),
-            commitments: coerce_string_list(map.get("commitments")),
+            main_work: coerce_string_list(map.get("main_work")),
+            problems: coerce_string_list(map.get("problems")),
+            side_tracks: coerce_string_list(map.get("side_tracks")),
         },
         Perspective::Weekly => Compilation::Weekly {
             summary: coerce_string(map.get("summary")),
@@ -620,7 +622,7 @@ struct Message {
 pub fn default_prompt_instructions(perspective: Perspective) -> &'static str {
     match perspective {
         Perspective::Daily => {
-            "Keep brief generic and public-facing. Use time, app, subjects and outcomes in sweet_spot, and concrete source details in evidence. Extract only the user's own commitments with deadlines where present."
+            "使用中文整理日报，严格按以下三部分归纳：1) main_work（主要做了什么）：汇总今天的核心工作推进、完成事项与关键产出；2) problems（遇到了什么问题）：记录遇到的报错、卡点、阻塞及排查/解决进展；3) side_tracks（支线内容）：归类零散沟通、临时插曲、灵感想法或其他非主线事项。每条尽量简明具体，保留关键上下文与进展，没有对应内容时输出空数组。"
         }
         Perspective::Weekly => {
             "Synthesize related activity across sessions and retain outstanding user commitments."
@@ -638,7 +640,7 @@ fn nonempty_prompt(value: Option<&str>) -> Option<&str> {
 fn instructions(perspective: Perspective, custom: Option<&str>) -> String {
     let shape = match perspective {
         Perspective::Daily => {
-            r#"{"perspective":"daily","brief":"","sweet_spot":"","evidence":[],"commitments":[]}"#
+            r#"{"perspective":"daily","main_work":[],"problems":[],"side_tracks":[]}"#
         }
         Perspective::Weekly => {
             r#"{"perspective":"weekly","summary":"","highlights":[],"commitments":[]}"#
@@ -719,10 +721,17 @@ impl InferenceBackend for MockBackend {
         let summary = lines.join("\n");
         Ok(match request.perspective() {
             Perspective::Daily => Compilation::Daily {
-                brief: format!("Compiled {} work sessions.", request.sessions().len()),
-                sweet_spot: summary,
-                evidence: lines,
-                commitments,
+                main_work: lines.clone(),
+                problems: lines
+                    .into_iter()
+                    .filter(|line| {
+                        line.ends_with(['?', '？'])
+                            || line.contains("问题")
+                            || line.contains("报错")
+                            || line.to_ascii_lowercase().contains("error")
+                    })
+                    .collect(),
+                side_tracks: Vec::new(),
             },
             Perspective::Weekly => Compilation::Weekly {
                 summary,
@@ -755,9 +764,9 @@ mod tests {
     const PROMPT_CASES: [(Perspective, &str, &str, &str); 3] = [
         (
             Perspective::Daily,
-            r#"{"perspective":"daily","brief":"","sweet_spot":"","evidence":[],"commitments":[]}"#,
-            "Keep brief generic and public-facing. Use time, app, subjects and outcomes in sweet_spot, and concrete source details in evidence. Extract only the user's own commitments with deadlines where present.",
-            "Group evidence by app.",
+            r#"{"perspective":"daily","main_work":[],"problems":[],"side_tracks":[]}"#,
+            "使用中文整理日报，严格按以下三部分归纳：1) main_work（主要做了什么）：汇总今天的核心工作推进、完成事项与关键产出；2) problems（遇到了什么问题）：记录遇到的报错、卡点、阻塞及排查/解决进展；3) side_tracks（支线内容）：归类零散沟通、临时插曲、灵感想法或其他非主线事项。每条尽量简明具体，保留关键上下文与进展，没有对应内容时输出空数组。",
+            "Group main work by app.",
         ),
         (
             Perspective::Weekly,
@@ -795,7 +804,7 @@ mod tests {
         )
         .unwrap()
         .with_prompts(PromptOverrides {
-            daily: Some("  Group evidence by app.\n".into()),
+            daily: Some("  Group main work by app.\n".into()),
             weekly: Some("Focus on progress this week.".into()),
             handoff: Some("Order next steps by urgency.".into()),
         });
@@ -824,7 +833,34 @@ mod tests {
         }
     }
 
-    const DAILY_JSON: &str = r#"{"perspective":"daily","brief":"``` example {text} ```","sweet_spot":"","evidence":[],"commitments":[]}"#;
+    const DAILY_JSON: &str = r#"{"perspective":"daily","main_work":["``` example {text} ```"],"problems":[],"side_tracks":[]}"#;
+
+    #[test]
+    fn mock_daily_collects_problem_lines_in_source_order() -> Result<()> {
+        let lines = [
+            "完成初稿",
+            "Ready?",
+            "可以发布吗？",
+            "发现兼容性问题",
+            "启动报错，已修复",
+            "Build ERROR on Windows",
+        ];
+        let vault = Vault::in_memory(&Vault::generate_key())?;
+        let (request, _) =
+            PreparedCompilation::prepare(&vault, Perspective::Daily, &[lines.join("\n")])?;
+        let Compilation::Daily {
+            main_work,
+            problems,
+            side_tracks,
+        } = MockBackend::default().compile(&request)?
+        else {
+            panic!("wrong perspective");
+        };
+        assert_eq!(main_work, lines);
+        assert_eq!(problems, lines[1..]);
+        assert!(side_tracks.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn chooses_ollama_context_by_prompt_bytes() {
@@ -1096,8 +1132,8 @@ mod tests {
             ),
         ];
         let content = concat!(
-            "{\"brief\":\"第一行\n第二行\",",
-            r#""commitments":[{"deadline":"明天 15:00","commitment":"给 [P1] 发方案"}]}"#
+            "{\"main_work\":\"第一行\n第二行\",",
+            r#""problems":[{"time":"明天 15:00","detail":"等待 [P1] 确认"}]}"#
         );
         for &(errors, removed) in cases {
             let mut replies: Vec<_> = errors
@@ -1113,10 +1149,9 @@ mod tests {
                 assert_eq!(
                     backend.compile(&daily_request()?)?,
                     Compilation::Daily {
-                        brief: "第一行\n第二行".into(),
-                        sweet_spot: String::new(),
-                        evidence: vec![],
-                        commitments: vec!["给 [P1] 发方案 — 明天 15:00".into()],
+                        main_work: vec!["第一行\n第二行".into()],
+                        problems: vec!["等待 [P1] 确认 — 明天 15:00".into()],
+                        side_tracks: vec![],
                     }
                 );
                 Ok(())
@@ -1177,35 +1212,33 @@ mod tests {
     #[test]
     fn parses_literal_controls_inside_strings_and_preserves_existing_escapes() {
         let content = concat!(
-            "{\n\t\"brief\":\"\\\"[P1]\\\"\nline\t[SECRET]\r\u{0001}end\\\\\",\n",
-            "\"evidence\":[\"already\\nescaped\"]\n}"
+            "{\n\t\"main_work\":[\"\\\"[P1]\\\"\nline\t[SECRET]\r\u{0001}end\\\\\"],\n",
+            "\"side_tracks\":[\"already\\nescaped\"]\n}"
         );
         assert_eq!(
             parse_compilation(content, Perspective::Daily),
             Ok(Compilation::Daily {
-                brief: "\"[P1]\"\nline\t[SECRET]\r end\\".into(),
-                sweet_spot: String::new(),
-                evidence: vec!["already\nescaped".into()],
-                commitments: vec![],
+                main_work: vec!["\"[P1]\"\nline\t[SECRET]\r end\\".into()],
+                problems: vec![],
+                side_tracks: vec!["already\nescaped".into()],
             })
         );
     }
 
     #[test]
-    fn flattens_nested_evidence_and_commitments_in_priority_order() {
+    fn flattens_nested_daily_fields_in_priority_order() {
         let content = json!({
             "perspective": " DAILY ",
-            "evidence": [null, "", {"z": "last", "source": "[SECRET]", "text": "会议",
+            "main_work": [null, "", {"z": "last", "source": "[SECRET]", "text": "会议",
                 "a": [null, {"owner": "[P1]", "task": "审阅"}], "event": "讨论"}],
-            "commitments": [{"deadline": "明天 15:00", "commitment": "给 [P1] 发方案"}]
+            "side_tracks": [{"deadline": "明天 15:00", "commitment": "给 [P1] 发方案"}]
         });
         assert_eq!(
             parse_compilation(&content.to_string(), Perspective::Daily),
             Ok(Compilation::Daily {
-                brief: String::new(),
-                sweet_spot: String::new(),
-                evidence: vec!["会议 — 讨论 — [SECRET] — 审阅 — [P1] — last".into()],
-                commitments: vec!["给 [P1] 发方案 — 明天 15:00".into()],
+                main_work: vec!["会议 — 讨论 — [SECRET] — 审阅 — [P1] — last".into()],
+                problems: vec![],
+                side_tracks: vec!["给 [P1] 发方案 — 明天 15:00".into()],
             })
         );
     }
@@ -1241,25 +1274,29 @@ mod tests {
         for (content, perspective) in [
             (DAILY_JSON, Perspective::Weekly),
             (
-                r#"{"perspective":"weekly","commitments":[]}"#,
+                r#"{"perspective":"weekly","main_work":[]}"#,
                 Perspective::Daily,
             ),
             (
-                r#"{"perspective":false,"brief":"text"}"#,
+                r#"{"perspective":false,"main_work":["text"]}"#,
                 Perspective::Daily,
             ),
-            (r#"{"perspective":null,"brief":"text"}"#, Perspective::Daily),
+            (r#"{"perspective":null,"problems":[]}"#, Perspective::Daily),
             (r#"{"perspective":"daily"}"#, Perspective::Daily),
+            (
+                r#"{"perspective":"daily","summary":"text"}"#,
+                Perspective::Daily,
+            ),
             ("{}", Perspective::Weekly),
             (r#"{"foo":"bar"}"#, Perspective::Daily),
             (r#"{"summary":"text"}"#, Perspective::Handoff),
             (
-                r#"{"brief":"start","evidence":[{"text":"x"}"#,
+                r#"{"main_work":["start"],"side_tracks":[{"text":"x"}"#,
                 Perspective::Daily,
             ),
-            (r#"{"brief":"text",}"#, Perspective::Daily),
-            ("{\"brief\":\"a\nb\",}", Perspective::Daily),
-            ("{\"brief\":\u{0001}\"text\"}", Perspective::Daily),
+            (r#"{"main_work":["text"],}"#, Perspective::Daily),
+            ("{\"main_work\":[\"a\nb\"],}", Perspective::Daily),
+            ("{\"main_work\":\u{0001}[\"text\"]}", Perspective::Daily),
         ] {
             assert_eq!(
                 parse_compilation(content, perspective),
@@ -1300,15 +1337,18 @@ mod tests {
     #[test]
     fn invalid_or_truncated_compilation_remains_an_error() {
         for content in [
-            "<think>Reasoning {fake: 1}</think>\n{\"perspective\":\"daily\",}".to_owned(),
-            format!("<think>{DAILY_JSON}</think>\n```json\n{{\"perspective\":\"daily\"\n```"),
+            "<think>Reasoning {fake: 1}</think>\n{\"perspective\":\"daily\",\"main_work\":[],}"
+                .to_owned(),
+            format!(
+                "<think>{DAILY_JSON}</think>\n```json\n{{\"perspective\":\"daily\",\"problems\":[\n```"
+            ),
             format!("<think>Unfinished reasoning {DAILY_JSON}"),
             format!("```json\n{DAILY_JSON}"),
         ] {
-            let parsed = extract_compilation_json(&content).and_then(|json| {
-                serde_json::from_str::<Compilation>(json).map_err(|_| BackendError::InvalidResponse)
-            });
-            assert_eq!(parsed, Err(BackendError::InvalidResponse));
+            assert_eq!(
+                parse_compilation(&content, Perspective::Daily),
+                Err(BackendError::InvalidResponse)
+            );
         }
     }
 }

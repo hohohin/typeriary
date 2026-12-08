@@ -109,10 +109,12 @@ impl PreparedCompilation {
 #[serde(tag = "perspective", rename_all = "snake_case")]
 pub enum Compilation {
     Daily {
-        brief: String,
-        sweet_spot: String,
-        evidence: Vec<String>,
-        commitments: Vec<String>,
+        #[serde(default)]
+        main_work: Vec<String>,
+        #[serde(default)]
+        problems: Vec<String>,
+        #[serde(default)]
+        side_tracks: Vec<String>,
     },
     Weekly {
         summary: String,
@@ -137,17 +139,17 @@ impl Compilation {
 
     pub(crate) fn protect(&mut self, vault: &Vault) -> Result<()> {
         let redactor = vault.redactor()?;
-        self.map_text(|text| redactor.protect(text).text, true);
+        self.map_text(|text| redactor.protect(text).text);
         Ok(())
     }
 
     pub(crate) fn rehydrate(&mut self, vault: &Vault) -> Result<()> {
         let rehydrate = vault.rehydrator()?;
-        self.map_text(rehydrate, false);
+        self.map_text(rehydrate);
         Ok(())
     }
 
-    fn map_text(&mut self, map: impl Fn(&str) -> String, include_brief: bool) {
+    fn map_text(&mut self, map: impl Fn(&str) -> String) {
         let map_list = |fields: &mut Vec<String>| {
             for field in fields {
                 *field = map(field);
@@ -155,17 +157,13 @@ impl Compilation {
         };
         match self {
             Self::Daily {
-                brief,
-                sweet_spot,
-                evidence,
-                commitments,
+                main_work,
+                problems,
+                side_tracks,
             } => {
-                if include_brief {
-                    *brief = map(brief);
-                }
-                *sweet_spot = map(sweet_spot);
-                map_list(evidence);
-                map_list(commitments);
+                map_list(main_work);
+                map_list(problems);
+                map_list(side_tracks);
             }
             Self::Weekly {
                 summary,

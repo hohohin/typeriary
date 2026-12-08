@@ -193,8 +193,8 @@ fn ndjson_cli_reads_a_shared_log_and_restores_markdown_through_the_vault() -> Re
     assert!(stderr.contains("[credential hidden]"));
     assert!(!stderr.contains(SECRETS[0]));
     let markdown = String::from_utf8(compiled.stdout)?;
-    assert!(markdown.starts_with("# Daily Report\n"));
-    assert!(markdown.contains("Compiled 2 work sessions."));
+    assert!(markdown.starts_with("# 日报\n\n## 主要做了什么\n"));
+    assert!(markdown.contains("\n## 遇到了什么问题\n\n_无。_\n\n## 支线内容\n\n_无。_\n"));
     assert!(markdown.contains("[Weixin.exe | Alice Morgan]"));
     assert!(markdown.contains("- I will send Alice Morgan the 核心项目X draft. [SECRET]"));
     assert!(!markdown.contains(SECRETS[0]));
@@ -449,29 +449,25 @@ fn bilingual_privacy_audit_and_mock_round_trip_cover_all_perspectives() -> Resul
 
     let daily = queue.result(ids[0], &vault)?.unwrap();
     let Compilation::Daily {
-        brief,
-        sweet_spot,
-        evidence,
-        commitments,
+        main_work,
+        problems,
+        side_tracks,
     } = daily
     else {
         panic!("wrong perspective")
     };
-    assert_eq!(brief, "Compiled 2 work sessions.");
-    assert!(sweet_spot.starts_with("09:00 微信：张三与张三丰审核核心项目X，张确认项目。"));
+    assert_eq!(
+        main_work[0],
+        "09:00 微信：张三与张三丰审核核心项目X，张确认项目。"
+    );
     assert!(
-        evidence
+        main_work
             .contains(&"14:30 Slack: Alice Morgan and Alice Morgan reviewed 核心项目X.".to_owned())
     );
-    assert_eq!(
-        commitments,
-        [
-            "我会明天给张三发核对清单。",
-            "I will send Alice Morgan the 核心项目X notes Friday."
-        ]
-    );
-    assert!(sweet_spot.contains("[SECRET]"));
-    assert!(!sweet_spot.contains(SECRETS[0]));
+    assert_eq!(problems, ["Is 核心项目X ready?"]);
+    assert!(side_tracks.is_empty());
+    assert!(main_work.iter().any(|line| line.contains("[SECRET]")));
+    assert!(main_work.iter().all(|line| !line.contains(SECRETS[0])));
 
     let weekly = queue.result(ids[1], &vault)?.unwrap();
     let Compilation::Weekly { summary, .. } = weekly else {
@@ -487,15 +483,21 @@ fn bilingual_privacy_audit_and_mock_round_trip_cover_all_perspectives() -> Resul
     else {
         panic!("wrong perspective")
     };
-    assert_eq!(next_steps, commitments);
+    assert_eq!(
+        next_steps,
+        [
+            "我会明天给张三发核对清单。",
+            "I will send Alice Morgan the 核心项目X notes Friday."
+        ]
+    );
     assert_eq!(open_questions, ["Is 核心项目X ready?"]);
     assert_no_leak(&fs::read(dir.queue())?);
 
     assert!(vault.forget("张总")?);
-    let Compilation::Daily { sweet_spot, .. } = queue.result(ids[0], &vault)?.unwrap() else {
+    let Compilation::Daily { main_work, .. } = queue.result(ids[0], &vault)?.unwrap() else {
         panic!("wrong perspective")
     };
-    assert!(sweet_spot.starts_with("09:00 微信：[P1]与张三丰审核核心项目X"));
+    assert!(main_work[0].starts_with("09:00 微信：[P1]与张三丰审核核心项目X"));
     assert_eq!(
         vault.rehydrate(&vault.protect("Alice Morgan 审核核心项目X")?.text)?,
         "Alice Morgan 审核核心项目X"
@@ -587,9 +589,9 @@ fn colab_tcp_refusal_and_503_recover_and_drain_persistent_queue() -> Result<()> 
                             sessions[0].as_str().unwrap(),
                             SECRETS[0]
                         );
-                        json!({"perspective": "daily", "brief": "Reviewed [PROJ_1].",
-                        "sweet_spot": echo, "evidence": sessions,
-                        "commitments": ["I will send [P4] the [PROJ_1] notes."]})
+                        json!({"perspective": "daily", "main_work": [echo],
+                            "problems": [format!("Captain North reported an error: {}", SECRETS[0])],
+                            "side_tracks": ["I will send Captain North the [PROJ_1] notes."]})
                     }
                     Perspective::Weekly => json!({"perspective": "weekly", "summary": sessions[1],
                         "highlights": sessions, "commitments": []}),
@@ -626,19 +628,18 @@ fn colab_tcp_refusal_and_503_recover_and_drain_persistent_queue() -> Result<()> 
         assert_eq!(queue.job(id)?.unwrap().state, JobState::Done);
     }
     let Compilation::Daily {
-        brief,
-        sweet_spot,
-        commitments,
-        ..
+        main_work,
+        problems,
+        side_tracks,
     } = queue.result(ids[0], &vault)?.unwrap()
     else {
         panic!("wrong perspective")
     };
-    assert_eq!(brief, "Reviewed [PROJ_1].");
-    assert!(sweet_spot.contains("张三与张三丰审核核心项目X"));
-    assert!(sweet_spot.ends_with("Alice Morgan [SECRET]"));
+    assert!(main_work[0].contains("张三与张三丰审核核心项目X"));
+    assert!(main_work[0].ends_with("Alice Morgan [SECRET]"));
+    assert_eq!(problems, ["Alice Morgan reported an error: [SECRET]"]);
     assert_eq!(
-        commitments,
+        side_tracks,
         ["I will send Alice Morgan the 核心项目X notes."]
     );
     assert_no_leak(&fs::read(dir.queue())?);

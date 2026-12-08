@@ -219,15 +219,14 @@ pub fn format_sessions(commits: &[CapturedCommit]) -> Vec<String> {
 pub fn render_compilation_markdown(compilation: &Compilation) -> String {
     match compilation {
         Compilation::Daily {
-            brief,
-            sweet_spot,
-            evidence,
-            commitments,
+            main_work,
+            problems,
+            side_tracks,
         } => {
-            let mut output =
-                format!("# Daily Report\n\n## Brief\n\n{brief}\n\n## Sweet Spot\n\n{sweet_spot}\n");
-            markdown_list(&mut output, "Evidence", evidence);
-            markdown_list(&mut output, "Commitments", commitments);
+            let mut output = String::from("# 日报\n");
+            markdown_list_with_empty(&mut output, "主要做了什么", main_work, "_无。_");
+            markdown_list_with_empty(&mut output, "遇到了什么问题", problems, "_无。_");
+            markdown_list_with_empty(&mut output, "支线内容", side_tracks, "_无。_");
             output
         }
         Compilation::Weekly {
@@ -254,9 +253,14 @@ pub fn render_compilation_markdown(compilation: &Compilation) -> String {
 }
 
 fn markdown_list(output: &mut String, heading: &str, items: &[String]) {
+    markdown_list_with_empty(output, heading, items, "_None._");
+}
+
+fn markdown_list_with_empty(output: &mut String, heading: &str, items: &[String], empty: &str) {
     output.push_str(&format!("\n## {heading}\n\n"));
     if items.is_empty() {
-        output.push_str("_None._\n");
+        output.push_str(empty);
+        output.push('\n');
     }
     for item in items {
         let text = item.strip_prefix("- ").unwrap_or(item);
@@ -509,17 +513,13 @@ mod tests {
     #[test]
     fn renders_all_compilation_fields_as_markdown() {
         let daily = Compilation::Daily {
-            brief: "Brief text.".into(),
-            sweet_spot: "Work detail.".into(),
-            evidence: vec![
-                "- Checked the draft".into(),
-                "Received notes\nFollow-up attached".into(),
-            ],
-            commitments: vec![],
+            main_work: vec!["- 审核草稿".into(), "整理反馈\n已附后续说明".into()],
+            problems: vec!["导出报错，已定位原因".into()],
+            side_tracks: vec![],
         };
         assert_eq!(
             render_compilation_markdown(&daily),
-            "# Daily Report\n\n## Brief\n\nBrief text.\n\n## Sweet Spot\n\nWork detail.\n\n## Evidence\n\n- Checked the draft\n- Received notes\n  Follow-up attached\n\n## Commitments\n\n_None._\n"
+            "# 日报\n\n## 主要做了什么\n\n- 审核草稿\n- 整理反馈\n  已附后续说明\n\n## 遇到了什么问题\n\n- 导出报错，已定位原因\n\n## 支线内容\n\n_无。_\n"
         );
 
         let weekly = Compilation::Weekly {
