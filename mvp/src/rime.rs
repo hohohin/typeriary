@@ -12,8 +12,8 @@ use crate::{store::NewCommit, unix_time_ms};
 pub const RIME_PIPE_NAME: &str = r"\\.\pipe\typeriary-rime-v1";
 pub(crate) const MAX_EVENT_BYTES: usize = 64 * 1024;
 const MAX_DRAFT_BYTES: usize = 32 * 1024;
-pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_millis(2500);
 const DEDUP_WINDOW: Duration = Duration::from_secs(10);
+const CLEAR_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
 pub(crate) const PROCESSOR: &str = "lua_processor@*typeriary_capture";
 pub(crate) const PATCH_MARKER: &str = "# typeriary-capture";
 const NEXT: &str = "engine/processors/@next";
@@ -26,6 +26,7 @@ pub enum RimeOp {
     Ascii,
     Backspace,
     Enter,
+    Clear,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -76,7 +77,7 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
                     .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
         }
         RimeOp::Ascii => matches!(event.text.as_bytes(), [b' '..=b'~']),
-        RimeOp::Backspace | RimeOp::Enter => event.text.is_empty(),
+        RimeOp::Backspace | RimeOp::Enter | RimeOp::Clear => event.text.is_empty(),
     };
     ensure!(valid, "invalid text for RIME event operation");
     Ok(wire)
@@ -108,20 +109,16 @@ struct Draft {
     context: RimeContext,
     session_id: u64,
     buffer: String,
-    last_idle: String,
-    last_input: Instant,
 }
 
 impl Draft {
-    fn new(context: RimeContext, now: Instant) -> Self {
+    fn new(context: RimeContext) -> Self {
         static NEXT_SESSION: AtomicU64 = AtomicU64::new(1 << 31);
         Self {
             context,
             session_id: (u64::from(std::process::id()) << 32)
                 + NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             buffer: String::new(),
-            last_idle: String::new(),
-            last_input: now,
         }
     }
 
@@ -148,14 +145,17 @@ impl RimeComposerEngine {
         &mut self,
         context: RimeContext,
         event: RimePipeEvent,
-        now: Instant,
+        _now: Instant,
     ) -> Option<NewCommit> {
-        let switched = self.switch_context(&context);
+        self.switch_context(&context);
         if event.op == RimeOp::Enter {
-            return switched.or_else(|| self.flush("EnterCommit"));
+            return self.flush("EnterCommit");
         }
-        let draft = self.draft.get_or_insert_with(|| Draft::new(context, now));
-        draft.last_input = now;
+        if event.op == RimeOp::Clear {
+            self.discard();
+            return None;
+        }
+        let draft = self.draft.get_or_insert_with(|| Draft::new(context));
         match event.op {
             RimeOp::Commit | RimeOp::Ascii => {
                 let remaining = MAX_DRAFT_BYTES - draft.buffer.len();
@@ -168,20 +168,23 @@ impl RimeComposerEngine {
             RimeOp::Backspace => {
                 draft.buffer.pop();
             }
-            RimeOp::Enter => unreachable!(),
+            RimeOp::Enter | RimeOp::Clear => unreachable!(),
         }
-        switched
+        None
     }
 
-    pub fn switch_context(&mut self, context: &RimeContext) -> Option<NewCommit> {
+    pub fn switch_context(&mut self, context: &RimeContext) {
         if self
             .draft
             .as_ref()
             .is_some_and(|draft| !draft.context.same_scope(context))
         {
-            return self.flush("FocusSwitch");
+            self.draft = None;
         }
-        None
+    }
+
+    pub(crate) fn draft_text(&self) -> Option<&str> {
+        self.draft.as_ref().map(|draft| draft.buffer.as_str())
     }
 
     pub(crate) fn context(&self) -> Option<&RimeContext> {
@@ -192,17 +195,6 @@ impl RimeComposerEngine {
         self.draft = None;
     }
 
-    pub fn poll_idle(&mut self, now: Instant) -> Option<NewCommit> {
-        let draft = self.draft.as_mut()?;
-        if now.saturating_duration_since(draft.last_input) < IDLE_TIMEOUT
-            || draft.buffer.trim() == draft.last_idle.trim()
-        {
-            return None;
-        }
-        draft.last_idle.clone_from(&draft.buffer);
-        draft.commit("IdleTimeout")
-    }
-
     fn flush(&mut self, reason: &str) -> Option<NewCommit> {
         self.draft.take()?.commit(reason)
     }
@@ -211,6 +203,7 @@ impl RimeComposerEngine {
 #[derive(Default)]
 pub struct RecentRimeDeduper {
     recent: VecDeque<(Instant, String, String)>,
+    recent_clears: VecDeque<(Instant, String)>,
 }
 
 impl RecentRimeDeduper {
@@ -233,6 +226,22 @@ impl RecentRimeDeduper {
                 .any(|(_, source, committed)| source == &app && committed.contains(&text))
     }
 
+    pub fn record_clear(&mut self, app: &str, now: Instant) {
+        self.expire(now);
+        let app = app.to_lowercase();
+        if !app.is_empty() {
+            self.recent_clears.push_back((now, app));
+        }
+    }
+
+    pub fn should_suppress_voice(&mut self, app: &str, text: &str, now: Instant) -> bool {
+        if self.is_duplicate(app, text, now) {
+            return true;
+        }
+        let app = app.to_lowercase();
+        self.recent_clears.iter().any(|(_, source)| source == &app)
+    }
+
     fn expire(&mut self, now: Instant) {
         while self
             .recent
@@ -240,6 +249,13 @@ impl RecentRimeDeduper {
             .is_some_and(|(at, _, _)| now.saturating_duration_since(*at) > DEDUP_WINDOW)
         {
             self.recent.pop_front();
+        }
+        while self
+            .recent_clears
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > CLEAR_SUPPRESS_WINDOW)
+        {
+            self.recent_clears.pop_front();
         }
     }
 }
@@ -290,11 +306,18 @@ local function send(op, text)
 end
 
 function M.init(env)
+  env.select_all = false
   pcall(function()
     env.commit_connection = env.engine.context.commit_notifier:connect(function(ctx)
       pcall(function()
         local text = ctx:get_commit_text()
-        if text and #text > 0 then send("commit", text) end
+        if text and #text > 0 then
+          if env.select_all then
+            env.select_all = false
+            send("clear")
+          end
+          send("commit", text)
+        end
       end)
     end)
   end)
@@ -302,11 +325,39 @@ end
 
 function M.func(key, env)
   pcall(function()
-    if key:release() or key:ctrl() or key:alt() or key:super()
+    if key:release() or key:alt() or key:super()
         or env.engine.context:is_composing() then return end
     local code = key.keycode
+    -- Modifier presses can occur between selecting and replacing the text.
+    if code >= 0xffe1 and code <= 0xffee then return end
+    if key:ctrl() then
+      if code == 0x61 or code == 0x41 then
+        env.select_all = true
+      elseif (code == 0x78 or code == 0x58) and env.select_all then
+        env.select_all = false
+        send("clear")
+      else
+        env.select_all = false
+      end
+      return
+    end
+    if env.select_all then
+      env.select_all = false
+      if code == 0xff08 or code == 0xffff then
+        send("clear")
+        return
+      elseif code >= 0x20 and code <= 0x7e then
+        send("clear")
+        send("ascii", string.char(code))
+        return
+      end
+    end
     if code == 0xff0d or code == 0xff8d then
-      send("enter")
+      if key:shift() then
+        send("commit", "\n")
+      else
+        send("enter")
+      end
     elseif code == 0xff08 then
       send("backspace")
     elseif code >= 0x20 and code <= 0x7e then
@@ -488,7 +539,6 @@ pub(crate) fn yaml_entry(line: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{store::MemoryStore, test_support::ScratchDir};
 
     fn event(op: RimeOp, text: &str) -> RimePipeEvent {
         RimePipeEvent {
@@ -526,10 +576,15 @@ mod tests {
             parse_rime_event(r#"{"v":1,"op":"backspace"}"#)?,
             event(RimeOp::Backspace, "")
         );
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"clear"}"#)?,
+            event(RimeOp::Clear, "")
+        );
         for line in [
             r#"{"v":2,"op":"enter"}"#,
             r#"{"v":1,"op":"noop"}"#,
             r#"{"v":1,"op":"enter","text":"hello"}"#,
+            r#"{"v":1,"op":"clear","text":"x"}"#,
             r#"{"v":1,"op":"commit","text":""}"#,
             r#"{"v":1,"op":"commit","text":"\u0000"}"#,
             r#"{"v":1,"op":"ascii","text":"ab"}"#,
@@ -576,7 +631,6 @@ mod tests {
                 .is_none()
         );
         engine.ingest(scope.clone(), event(RimeOp::Ascii, " "), start);
-        assert!(engine.poll_idle(start + IDLE_TIMEOUT).is_none());
         assert!(
             engine
                 .ingest(scope, event(RimeOp::Enter, ""), start)
@@ -603,66 +657,58 @@ mod tests {
     }
 
     #[test]
-    fn idle_snapshots_follow_deletions_and_are_superseded_by_enter_in_storage() -> Result<()> {
-        let dir = ScratchDir::new()?;
-        let mut store = MemoryStore::open(dir.path())?;
-        let start = Instant::now();
-        let idle = start + IDLE_TIMEOUT;
+    fn enter_commits_only_the_remaining_draft() {
+        let now = Instant::now();
         let scope = context(1, Some("A"));
         let mut engine = RimeComposerEngine::new();
-        engine.ingest(scope.clone(), event(RimeOp::Commit, "小狼毫采集"), start);
-        assert!(engine.poll_idle(idle - Duration::from_millis(1)).is_none());
-        let mut first = engine.poll_idle(idle).unwrap();
-        assert_eq!(first.reason, "IdleTimeout");
-        first.timestamp_ms = 1000;
-        store.insert_commit(&first)?;
-        assert!(engine.poll_idle(idle + IDLE_TIMEOUT).is_none());
-        engine.ingest(scope.clone(), event(RimeOp::Backspace, ""), idle);
-        let mut shorter = engine.poll_idle(idle + IDLE_TIMEOUT).unwrap();
-        assert_eq!(shorter.text, "小狼毫采");
-        assert_eq!(shorter.session_id, first.session_id);
-        shorter.timestamp_ms = 4000;
-        store.insert_commit(&shorter)?;
-        engine.ingest(
-            scope.clone(),
-            event(RimeOp::Commit, "集测试"),
-            idle + IDLE_TIMEOUT,
-        );
-        let mut final_commit = engine
-            .ingest(scope, event(RimeOp::Enter, ""), idle + IDLE_TIMEOUT)
-            .unwrap();
-        assert_eq!(final_commit.text, "小狼毫采集测试");
-        assert_eq!(final_commit.session_id, first.session_id);
-        final_commit.timestamp_ms = 4100;
-        store.insert_commit(&final_commit)?;
-        let active = store.active_commits(None)?;
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].text, final_commit.text);
-        assert_eq!(active[0].reason, "EnterCommit");
-        Ok(())
+        for (op, text) in [
+            (RimeOp::Commit, "字"),
+            (RimeOp::Backspace, ""),
+            (RimeOp::Enter, ""),
+            (RimeOp::Commit, "未发送"),
+            (RimeOp::Clear, ""),
+            (RimeOp::Enter, ""),
+            (RimeOp::Commit, "旧草稿"),
+            (RimeOp::Clear, ""),
+            (RimeOp::Commit, "新草稿"),
+            (RimeOp::Commit, "\n"),
+            (RimeOp::Ascii, "X"),
+        ] {
+            assert!(
+                engine.ingest(scope.clone(), event(op, text), now).is_none(),
+                "{op:?}"
+            );
+        }
+        assert_eq!(engine.draft_text(), Some("新草稿\nX"));
+        let commit = engine.ingest(scope, event(RimeOp::Enter, ""), now).unwrap();
+        assert_eq!(commit.text, "新草稿\nX");
+        assert_eq!(commit.reason, "EnterCommit");
     }
 
     #[test]
-    fn switching_peer_window_and_pid_flushes_the_previous_scope() {
+    fn switching_peer_window_and_pid_discards_the_previous_scope() {
         let now = Instant::now();
         let mut engine = RimeComposerEngine::new();
-        engine.ingest(context(1, Some("A")), event(RimeOp::Commit, "first"), now);
-        let first = engine
-            .ingest(context(1, Some("B")), event(RimeOp::Commit, "second"), now)
-            .unwrap();
-        assert_eq!(first.peer_name.as_deref(), Some("A"));
-        assert_eq!(first.reason, "FocusSwitch");
-        let second = engine
-            .ingest(context(2, Some("B")), event(RimeOp::Commit, "third"), now)
-            .unwrap();
-        assert_eq!(second.text, "second");
-        assert_ne!(first.session_id, second.session_id);
-        let mut reused = context(2, Some("B"));
+        let original = context(1, Some("A"));
+        let mut reused = original.clone();
         reused.process_id += 1;
-        assert_eq!(engine.switch_context(&reused).unwrap().text, "third");
-        engine.ingest(reused, event(RimeOp::Commit, "discarded"), now);
-        engine.discard();
-        assert!(engine.poll_idle(now + IDLE_TIMEOUT).is_none());
+        for changed in [context(1, Some("B")), context(2, Some("A")), reused] {
+            engine.ingest(original.clone(), event(RimeOp::Commit, "draft"), now);
+            engine.switch_context(&changed);
+            assert!(engine.draft_text().is_none());
+            assert!(
+                engine
+                    .ingest(changed.clone(), event(RimeOp::Enter, ""), now)
+                    .is_none()
+            );
+
+            engine.ingest(original.clone(), event(RimeOp::Commit, "draft"), now);
+            assert!(
+                engine
+                    .ingest(changed, event(RimeOp::Enter, ""), now)
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -680,6 +726,22 @@ mod tests {
             "Rime",
             now + DEDUP_WINDOW + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn voice_suppression_checks_recent_clears_and_duplicate_text() {
+        let now = Instant::now();
+        let mut deduper = RecentRimeDeduper::default();
+        deduper.record("Editor.EXE", "RIME text", now);
+        deduper.record_clear("Editor.EXE", now);
+        assert!(deduper.should_suppress_voice("editor.exe", "voice text", now));
+        assert!(!deduper.should_suppress_voice("other.exe", "voice text", now));
+
+        let boundary = now + CLEAR_SUPPRESS_WINDOW;
+        assert!(deduper.should_suppress_voice("EDITOR.EXE", "voice text", boundary));
+        let expired = boundary + Duration::from_millis(1);
+        assert!(!deduper.should_suppress_voice("editor.exe", "voice text", expired));
+        assert!(deduper.should_suppress_voice("editor.exe", "RIME text", expired));
     }
 
     #[test]

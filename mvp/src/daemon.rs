@@ -158,7 +158,7 @@ mod windows {
     use serde_json::json;
     use typeriary_poc_capture_win::{
         adapter::Adapters,
-        core::{InputOrigin, InputSensor},
+        core::{FlushReason, InputOrigin, InputSensor},
         diff::CommitEngine,
         win_sensor::{SensorMode, WindowsSensor},
     };
@@ -431,6 +431,7 @@ mod windows {
             };
             if voice.is_some()
                 && (commit.origin != InputOrigin::VoiceOrBulkInsert
+                    || commit.reason != FlushReason::SendClear
                     || commit
                         .text
                         .chars()
@@ -473,7 +474,7 @@ mod windows {
                 text: commit.text,
             };
             if voice.is_some() {
-                // UIA's draft timeout is 500 ms earlier. Let RIME publish its own snapshot first.
+                // Give RIME time to register a matching commit or clear.
                 pending_voice.push_back((Instant::now() + Duration::from_secs(1), commit));
             } else {
                 send.send(commit)
@@ -504,7 +505,7 @@ mod windows {
                 .deduper
                 .lock()
                 .unwrap()
-                .is_duplicate(&commit.app, &commit.text, now)
+                .should_suppress_voice(&commit.app, &commit.text, now)
             {
                 send.send(commit)
                     .map_err(|_| anyhow!("memory writer stopped"))?;

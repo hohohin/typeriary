@@ -58,7 +58,7 @@ use windows::{
 
 use crate::{
     rime::{
-        MAX_EVENT_BYTES, RecentRimeDeduper, RimeComposerEngine, RimeContext, WireEvent,
+        MAX_EVENT_BYTES, RecentRimeDeduper, RimeComposerEngine, RimeContext, RimeOp, WireEvent,
         parse_wire_event,
     },
     store::NewCommit,
@@ -232,12 +232,27 @@ pub fn run_rime_pipe_loop(
                         match inspector.inspect(window) {
                             Ok(Some((app, title))) => {
                                 let context = sources.resolve(window, app, title, now);
+                                match wire.event.op {
+                                    RimeOp::Commit => deduper.lock().unwrap().record(
+                                        &context.app,
+                                        &wire.event.text,
+                                        now,
+                                    ),
+                                    RimeOp::Clear => {
+                                        composer.switch_context(&context);
+                                        let mut deduper = deduper.lock().unwrap();
+                                        if let Some(draft) = composer.draft_text() {
+                                            deduper.record(&context.app, draft, now);
+                                        }
+                                        deduper.record_clear(&context.app, now);
+                                    }
+                                    _ => {}
+                                }
                                 if let Some(commit) = composer.ingest(context, wire.event, now) {
                                     emit(commit)?;
                                 }
                             }
-                            Ok(None) => flush_other_window(&mut composer, window, &mut emit)?,
-                            Err(_) => composer.discard(),
+                            Ok(None) | Err(_) => composer.discard(),
                         }
                     }
                 }
@@ -253,11 +268,7 @@ pub fn run_rime_pipe_loop(
                 sources.observe_foreground(foreground, now);
                 if let Some(active) = composer.context().cloned() {
                     if (active.window_id, active.process_id) != foreground {
-                        if matches!(inspector.password(foreground), Ok(true)) {
-                            composer.discard();
-                        } else {
-                            flush_other_window(&mut composer, foreground, &mut emit)?;
-                        }
+                        composer.discard();
                     } else {
                         let title = window_title(foreground);
                         let mut updated = sources.resolve(foreground, active.app, title, now);
@@ -265,15 +276,7 @@ pub fn run_rime_pipe_loop(
                         if updated.peer_name.is_none() {
                             updated.peer_name = active.peer_name;
                         }
-                        if let Some(commit) = composer
-                            .switch_context(&updated)
-                            .or_else(|| composer.poll_idle(now))
-                        {
-                            match inspector.password(foreground) {
-                                Ok(false) => emit(commit)?,
-                                _ => composer.discard(),
-                            }
-                        }
+                        composer.switch_context(&updated);
                     }
                 }
             }
@@ -283,25 +286,6 @@ pub fn run_rime_pipe_loop(
     drop(inspector);
     drop(apartment);
     result
-}
-
-fn flush_other_window(
-    composer: &mut RimeComposerEngine,
-    window: WindowKey,
-    emit: &mut impl FnMut(NewCommit) -> Result<()>,
-) -> Result<()> {
-    if let Some(active) = composer.context() {
-        if (active.window_id, active.process_id) == window {
-            composer.discard();
-        } else {
-            let mut changed = active.clone();
-            (changed.window_id, changed.process_id) = window;
-            if let Some(commit) = composer.switch_context(&changed) {
-                emit(commit)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 struct Received {
@@ -707,7 +691,6 @@ fn integrity_level(process: HANDLE) -> WinResult<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rime::RimeOp;
     use std::io::Write;
 
     #[test]
