@@ -411,6 +411,7 @@ fn watch_wechat(args: Args) -> Result<()> {
         enable_hud: args.hud,
         hud_enabled: None,
         crop_config: args.crop_config,
+        header_only: false,
     };
     run_watch_loop(config, Arc::new(AtomicBool::new(false)), |record| {
         let line = json_line(&record)?;

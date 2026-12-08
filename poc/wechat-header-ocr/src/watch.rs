@@ -5,6 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use windows::Media::Ocr::OcrEngine;
+use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, GetDC, NOMIRRORBITMAP, ReleaseDC, SRCCOPY};
+use windows::core::Error;
 
 use crate::Result;
 use crate::crop::{
@@ -12,7 +15,10 @@ use crate::crop::{
 };
 use crate::hud::{HudShared, HudState, load_crop_override, spawn_hud};
 use crate::input_watcher::{VisualSendClear, isolate_draft_changes};
-use crate::ocr::{Ocr, WeChatCaptureMode, normalize_peer_name};
+use crate::ocr::{
+    Band, BandDib, Ocr, WeChatCaptureMode, normalize_peer_name, preview_wechat_rects,
+    virtual_screen_rect,
+};
 use crate::window::{DEFAULT_PROCESS, PerMonitorDpi, Window, foreground_wechat};
 
 #[derive(Clone, Debug)]
@@ -25,6 +31,8 @@ pub struct WeChatWatchConfig {
     /// If set, overrides `enable_hud` before each sample.
     pub hud_enabled: Option<Arc<AtomicBool>>,
     pub crop_config: Option<PathBuf>,
+    /// When true, track only header context (`peer_name`) and HUD geometry without running input OCR.
+    pub header_only: bool,
 }
 
 impl Default for WeChatWatchConfig {
@@ -37,6 +45,7 @@ impl Default for WeChatWatchConfig {
             enable_hud: false,
             hud_enabled: None,
             crop_config: None,
+            header_only: false,
         }
     }
 }
@@ -117,9 +126,56 @@ struct WeChatSample {
 }
 
 #[derive(Default)]
+struct HeaderOnlyTracker {
+    header_key: Option<(u32, usize, WindowRect, u32, Rect)>,
+    last_header_hash: Option<u64>,
+    header_peer: Option<String>,
+}
+
+impl HeaderOnlyTracker {
+    fn sample(
+        &mut self,
+        window: Window,
+        (position, dpi): (WindowRect, u32),
+        header: &Band,
+        timestamp_ms: u128,
+        recognize_header: impl FnOnce(&Band) -> Result<String>,
+    ) -> Result<WeChatSample> {
+        let header_key = (
+            window.pid,
+            window.hwnd.0 as usize,
+            position,
+            dpi,
+            header.rect,
+        );
+        if self.header_key != Some(header_key) {
+            self.reset();
+            self.header_key = Some(header_key);
+        }
+
+        let header_hash = hash_bgra(&header.pixels);
+        if self.last_header_hash != Some(header_hash) {
+            self.header_peer = normalize_peer_name(&recognize_header(header)?);
+            self.last_header_hash = Some(header_hash);
+        }
+
+        Ok(WeChatSample {
+            timestamp_ms,
+            context: WeChatContext::new(window, self.header_peer.clone()),
+            commit: None,
+        })
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Default)]
 struct WeChatTracker {
     frame_key: Option<(u32, usize, WindowRect, u32, Rect, Rect)>,
     visual: VisualSendClear,
+    header_only: HeaderOnlyTracker,
     hud: Option<HudShared>,
     manual_override: Option<ManualCropOverride>,
 }
@@ -133,6 +189,9 @@ impl WeChatTracker {
         let manual_override = self.hud.as_ref().map_or(self.manual_override, |hud| {
             hud.lock().unwrap().manual_override
         });
+        if config.header_only {
+            return self.sample_header_only(ocr, config, window, manual_override);
+        }
         let Some(frame) = ocr.capture_wechat(
             &window,
             config.header_config,
@@ -198,9 +257,71 @@ impl WeChatTracker {
         }))
     }
 
+    fn sample_header_only(
+        &mut self,
+        ocr: &Ocr,
+        config: &WeChatWatchConfig,
+        window: Window,
+        manual_override: Option<ManualCropOverride>,
+    ) -> Result<Option<WeChatSample>> {
+        let Some(geometry @ (position, dpi)) = window.foreground_geometry() else {
+            self.hide_hud();
+            return Ok(None);
+        };
+        let header = match manual_override {
+            Some(cfg) => cfg
+                .compute_rects(position, dpi)
+                .and_then(|(header, _)| header.intersect(virtual_screen_rect()))
+                .map(capture_manual_header)
+                .transpose()?,
+            None => ocr.capture(&window, config.header_config)?,
+        };
+        let Some(header) = header else {
+            self.hide_hud();
+            return Ok(None);
+        };
+
+        if let Some(hud) = &self.hud {
+            let preview = preview_wechat_rects(
+                &window,
+                config.header_config,
+                config.input_config,
+                manual_override,
+            )?;
+            let mut state = hud.lock().unwrap();
+            if state.manual_override != manual_override {
+                return Ok(None);
+            }
+            if let Some((_, _, _, input_rect)) = preview.filter(|&(position, dpi, rect, _)| {
+                (position, dpi) == geometry && rect == header.rect
+            }) {
+                state.publish(
+                    window.hwnd,
+                    (position, dpi, header.rect, input_rect),
+                    manual_override,
+                );
+            } else {
+                state.visible = false;
+            }
+        }
+        if window.foreground_geometry() != Some(geometry) {
+            self.hide_hud();
+            return Ok(None);
+        }
+
+        let timestamp_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let sample = self
+            .header_only
+            .sample(window, geometry, &header, timestamp_ms, |band| {
+                ocr.recognize_header(band)
+            })?;
+        Ok(Some(sample))
+    }
+
     fn reset(&mut self) {
         self.frame_key = None;
         self.visual.reset();
+        self.header_only.reset();
     }
 
     fn hide_hud(&self) {
@@ -208,6 +329,45 @@ impl WeChatTracker {
             hud.lock().unwrap().visible = false;
         }
     }
+}
+
+// Read the exact manual crop without capturing an input frame.
+fn capture_manual_header(rect: Rect) -> Result<Band> {
+    let width = rect.width().ok_or("Invalid crop width")?;
+    let height = rect.height().ok_or("Invalid crop height")?;
+    let max_dimension = OcrEngine::MaxImageDimension()?;
+    if width as u32 > max_dimension || height as u32 > max_dimension {
+        return Err("Crop exceeds the Windows OCR image dimension limit".into());
+    }
+
+    let mut dib = BandDib::new(None, width, height)?;
+    dib.pixels_mut().fill(0);
+    let source = unsafe { GetDC(None) };
+    if source.is_invalid() {
+        return Err(Error::from_win32().into());
+    }
+    unsafe {
+        let copied = BitBlt(
+            dib.dc,
+            0,
+            0,
+            width,
+            height,
+            Some(source),
+            rect.left,
+            rect.top,
+            SRCCOPY | NOMIRRORBITMAP,
+        )
+        .and_then(|()| GdiFlush().ok());
+        ReleaseDC(None, source);
+        copied?;
+    }
+    let mut pixels = dib.pixels_mut().to_vec();
+    // BI_RGB leaves the fourth channel undefined.
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    Ok(Band { rect, pixels })
 }
 
 /// Watches the foreground WeChat main window and delivers records on the calling thread.
@@ -321,7 +481,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn watch_config_defaults_to_hud_off() {
+    fn watch_config_defaults_to_full_capture_with_hud_off() {
         let config = WeChatWatchConfig::default();
         assert_eq!(config.process, DEFAULT_PROCESS);
         assert_eq!(config.interval, Duration::from_millis(250));
@@ -330,6 +490,65 @@ mod tests {
         assert!(!config.enable_hud);
         assert!(config.hud_enabled.is_none());
         assert!(config.crop_config.is_none());
+        assert!(!config.header_only);
+    }
+
+    #[test]
+    fn header_only_samples_deduplicate_titles_and_clear_context_on_reset() {
+        let mut tracker = WeChatTracker::default();
+        let position = WindowRect {
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            minimized: false,
+        };
+        let mut header = Band {
+            rect: Rect {
+                left: 305,
+                top: 10,
+                right: 307,
+                bottom: 11,
+            },
+            pixels: vec![0, 0, 0, 255, 255, 255, 255, 255],
+        };
+        let sample = |tracker: &mut WeChatTracker, dpi, header: &Band, title: Option<&str>| {
+            let window = Window {
+                hwnd: Default::default(),
+                pid: 42,
+                process_name: DEFAULT_PROCESS.to_owned(),
+                class_name: String::new(),
+            };
+            let sample = tracker
+                .header_only
+                .sample(window, (position, dpi), header, 0, |_| {
+                    Ok(title.expect("unchanged headers must skip OCR").to_owned())
+                })
+                .unwrap();
+            assert!(sample.commit.is_none());
+            sample.context.peer_name
+        };
+
+        let first = sample(&mut tracker, 96, &header, Some("  张 三  "));
+        assert_eq!(first.as_deref(), Some("张三"));
+        assert_eq!(sample(&mut tracker, 96, &header, None), first);
+
+        header.pixels[0] = 255;
+        let changed = sample(&mut tracker, 96, &header, Some("李四"));
+        assert_eq!(changed.as_deref(), Some("李四"));
+        assert_eq!(sample(&mut tracker, 96, &header, None), changed);
+
+        let resized = sample(&mut tracker, 144, &header, Some("王五"));
+        assert_eq!(resized.as_deref(), Some("王五"));
+
+        tracker.reset();
+        assert!(tracker.header_only.header_key.is_none());
+        assert!(tracker.header_only.last_header_hash.is_none());
+        assert!(tracker.header_only.header_peer.is_none());
+        assert_eq!(sample(&mut tracker, 144, &header, Some("  ")), None);
+        assert_eq!(sample(&mut tracker, 144, &header, None), None);
     }
 
     #[test]
@@ -369,6 +588,19 @@ mod tests {
         };
         run_watch_loop(config, Arc::new(AtomicBool::new(true)), |_| {
             panic!("a stopped watch must not emit an event");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn stopped_header_only_watch_returns_without_emitting_events() {
+        let config = WeChatWatchConfig {
+            hud_enabled: Some(Arc::new(AtomicBool::new(true))),
+            header_only: true,
+            ..WeChatWatchConfig::default()
+        };
+        run_watch_loop(config, Arc::new(AtomicBool::new(true)), |_| {
+            panic!("a stopped header-only watch must not emit an event");
         })
         .unwrap();
     }
