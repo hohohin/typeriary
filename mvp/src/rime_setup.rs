@@ -10,10 +10,10 @@ use serde::Serialize;
 #[cfg(windows)]
 use crate::rime_pipe::RimeTelemetry;
 use crate::{
-    config::atomic_write,
+    config::{RimeFuzzyConfig, atomic_write},
     rime::{
-        PROCESSOR, RIME_LUA_SCRIPT, patch_schema_custom_yaml, unpatch_schema_custom_yaml,
-        yaml_entry,
+        PROCESSOR, RIME_LUA_SCRIPT, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
+        unpatch_schema_custom_yaml, yaml_entry,
     },
 };
 
@@ -211,6 +211,20 @@ pub fn deploy_plugin_to(
     deployer: Option<&Path>,
     extra_schemas: &[String],
 ) -> Result<RimeActionResult> {
+    deploy_plugin_with_fuzzy_to(
+        user_dir,
+        deployer,
+        extra_schemas,
+        &RimeFuzzyConfig::default(),
+    )
+}
+
+pub fn deploy_plugin_with_fuzzy_to(
+    user_dir: &Path,
+    deployer: Option<&Path>,
+    extra_schemas: &[String],
+    fuzzy: &RimeFuzzyConfig,
+) -> Result<RimeActionResult> {
     let mut targets = detected_schemas(user_dir);
     for schema in extra_schemas {
         ensure!(schema_id(schema) == Some(schema), "invalid RIME schema ID");
@@ -224,13 +238,14 @@ pub fn deploy_plugin_to(
     for schema in targets {
         let path = user_dir.join(format!("{schema}.custom.yaml"));
         let previous = read_optional(&path)?;
-        let (yaml, changed) = patch_schema_custom_yaml(previous.as_deref());
+        let (yaml, _) = patch_schema_custom_yaml(previous.as_deref());
         ensure!(
             yaml.contains(PROCESSOR),
             "unsupported patch mapping in {}",
             path.display()
         );
-        if changed {
+        let (yaml, _) = patch_schema_fuzzy_yaml(&yaml, &schema, fuzzy);
+        if previous.as_deref() != Some(yaml.as_str()) {
             patches.push((schema, path, yaml));
         }
     }
@@ -416,7 +431,11 @@ mod windows_setup {
     }
 
     pub(super) fn redeploy(deployer: &Path) -> Result<()> {
-        let status = quiet_command(deployer)
+        let mut command = quiet_command(deployer);
+        if let Some(dir) = deployer.parent() {
+            command.current_dir(dir);
+        }
+        let status = command
             .arg("/deploy")
             .status()
             .with_context(|| format!("execute {} /deploy", deployer.display()))?;
@@ -427,9 +446,12 @@ mod windows_setup {
         Ok(())
     }
 
-    pub fn deploy_plugin(extra_schemas: &[String]) -> Result<RimeActionResult> {
+    pub fn deploy_plugin(
+        extra_schemas: &[String],
+        fuzzy: &RimeFuzzyConfig,
+    ) -> Result<RimeActionResult> {
         let (user_dir, deployer) = locations();
-        deploy_plugin_to(&user_dir, deployer.as_deref(), extra_schemas)
+        deploy_plugin_with_fuzzy_to(&user_dir, deployer.as_deref(), extra_schemas, fuzzy)
     }
 
     pub fn uninstall_plugin() -> Result<RimeActionResult> {
@@ -463,7 +485,12 @@ mod windows_setup {
             self.job.lock().unwrap().clone()
         }
 
-        pub fn start(&self, action: RimeSetupAction, extra_schemas: Vec<String>) -> Result<()> {
+        pub fn start(
+            &self,
+            action: RimeSetupAction,
+            extra_schemas: Vec<String>,
+            fuzzy: RimeFuzzyConfig,
+        ) -> Result<()> {
             let mut job = self.job.lock().unwrap();
             ensure!(!job.running, "a RIME setup operation is already running");
             *job = RimeSetupJob {
@@ -477,10 +504,10 @@ mod windows_setup {
                 .spawn(move || {
                     let log = |line: String| shared.lock().unwrap().logs.push(line);
                     let result = match action {
-                        RimeSetupAction::Install => install(&log),
+                        RimeSetupAction::Install => install(&log, &fuzzy),
                         RimeSetupAction::Deploy => {
                             log("正在部署小狼毫采集插件…".into());
-                            deploy_plugin(&extra_schemas)
+                            deploy_plugin(&extra_schemas, &fuzzy)
                         }
                         RimeSetupAction::Uninstall => {
                             log("正在卸载小狼毫采集插件…".into());
@@ -517,7 +544,7 @@ mod windows_setup {
         }
     }
 
-    fn install(log: &impl Fn(String)) -> Result<RimeActionResult> {
+    fn install(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
         if locations().1.is_none() {
             let args = [
                 "install",
@@ -558,7 +585,7 @@ mod windows_setup {
             log("已检测到小狼毫。".into());
         }
         log("正在部署小狼毫采集插件…".into());
-        deploy_plugin(&[])
+        deploy_plugin(&[], fuzzy)
     }
 
     struct InstallLogs(PathBuf);
@@ -629,7 +656,10 @@ mod windows_setup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ScratchDir;
+    use crate::{
+        rime::{FUZZY_PATCH_MARKER, PATCH_MARKER},
+        test_support::ScratchDir,
+    };
 
     #[test]
     fn discovers_enabled_and_previously_selected_schemas() -> Result<()> {
@@ -682,6 +712,7 @@ mod tests {
             fs::read_to_string(dir.path().join(PLUGIN))?,
             RIME_LUA_SCRIPT
         );
+        assert!(fs::read_to_string(&schema)?.contains(FUZZY_PATCH_MARKER));
         assert_eq!(patched_schemas(dir.path()), first.updated_schemas);
         let second = deploy_plugin_to(dir.path(), None, &[])?;
         assert!(!second.lua_changed && second.updated_schemas.is_empty());
@@ -694,6 +725,54 @@ mod tests {
         let repeated = uninstall_plugin_from(dir.path(), None)?;
         assert!(!repeated.lua_changed && repeated.updated_schemas.is_empty());
         fs::remove_dir(dir.path().join("lua"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn fuzzy_deployment_respects_schema_and_can_be_disabled() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        fs::write(
+            dir.path().join("default.yaml"),
+            "schema_list: [{schema: luna_pinyin}, {schema: luna_pinyin_simp}, {schema: double_pinyin}, {schema: wubi86}]\n",
+        )?;
+        let pinyin = ["luna_pinyin", "luna_pinyin_simp"];
+        let schemas = ["double_pinyin", "luna_pinyin", "luna_pinyin_simp", "wubi86"];
+        let schema_path = |id: &str| dir.path().join(format!("{id}.custom.yaml"));
+        let deployed = deploy_plugin_to(dir.path(), None, &[])?;
+        assert_eq!(deployed.updated_schemas, schemas);
+        for id in schemas {
+            let yaml = fs::read_to_string(schema_path(id))?;
+            assert!(yaml.contains(PATCH_MARKER), "{id}");
+            assert_eq!(
+                yaml.contains(FUZZY_PATCH_MARKER),
+                pinyin.contains(&id),
+                "{id}"
+            );
+        }
+
+        let fuzzy = RimeFuzzyConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let disabled = deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &fuzzy)?;
+        assert_eq!(disabled.updated_schemas, pinyin);
+        for id in schemas {
+            let yaml = fs::read_to_string(schema_path(id))?;
+            assert!(yaml.contains(PATCH_MARKER), "{id}");
+            assert!(!yaml.contains(FUZZY_PATCH_MARKER), "{id}");
+        }
+        let repeated = deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &fuzzy)?;
+        assert!(repeated.updated_schemas.is_empty());
+
+        assert_eq!(
+            deploy_plugin_to(dir.path(), None, &[])?.updated_schemas,
+            pinyin
+        );
+        let uninstalled = uninstall_plugin_from(dir.path(), None)?;
+        assert_eq!(uninstalled.updated_schemas, schemas);
+        for id in schemas {
+            assert!(!schema_path(id).exists(), "{id}");
+        }
         Ok(())
     }
 }

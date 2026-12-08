@@ -491,7 +491,7 @@ fn route(
             };
             state
                 .rime_setup
-                .start(action, schemas)
+                .start(action, schemas, state.config().rime_fuzzy)
                 .map_err(ApiError::bad_request)?;
             Ok(json!(state.rime_setup.state()))
         }
@@ -821,6 +821,7 @@ mod tests {
         assert!(html.contains(&server.state.token));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
         assert!(html.contains("tab-capture"));
+        assert!(html.contains("fuzzy-apply"));
 
         let initial = client.get("/api/state")?;
         assert_eq!(initial["stats"]["active_commits"], 0);
@@ -838,10 +839,17 @@ mod tests {
 
         let capture = client.post(
             "/api/config",
-            json!({"capture_mode": "legacy_uia_ocr", "disable_wechat": true}),
+            json!({
+                "capture_mode": "legacy_uia_ocr", "disable_wechat": true,
+                "rime_fuzzy": {"enabled": false, "n_l": false}
+            }),
         )?;
         assert_eq!(capture["capture_mode"], "legacy_uia_ocr");
         assert_eq!(capture["disable_wechat"], true);
+        assert_eq!(initial["config"]["rime_fuzzy"]["enabled"], true);
+        assert_eq!(capture["rime_fuzzy"]["enabled"], false);
+        assert_eq!(capture["rime_fuzzy"]["n_l"], false);
+        assert_eq!(capture["rime_fuzzy"]["typo_correction"], true);
 
         const KEY: &str = "sk-test-config-private-1234";
         let saved = client.post(
@@ -857,6 +865,7 @@ mod tests {
         assert_eq!(state["config"]["capture_mode"], "legacy_uia_ocr");
         assert_eq!(state["config"]["has_api_key"], true);
         assert_eq!(state["config"]["timeout_secs"], 15);
+        assert_eq!(state["config"]["rime_fuzzy"], capture["rime_fuzzy"]);
         assert!(!state.to_string().contains(KEY));
 
         for enabled in [true, false] {

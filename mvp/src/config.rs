@@ -26,12 +26,73 @@ pub enum CaptureMode {
     LegacyUiaOcr,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct RimeFuzzyConfig {
+    pub enabled: bool,
+    pub zh_ch_sh: bool,
+    pub n_l: bool,
+    pub r_l: bool,
+    pub f_h: bool,
+    pub an_ang: bool,
+    pub en_eng: bool,
+    pub in_ing: bool,
+    pub typo_correction: bool,
+}
+
+impl Default for RimeFuzzyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            zh_ch_sh: true,
+            n_l: true,
+            r_l: true,
+            f_h: true,
+            an_ang: true,
+            en_eng: true,
+            in_ing: true,
+            typo_correction: true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct RimeFuzzyUpdate {
+    pub enabled: Option<bool>,
+    pub zh_ch_sh: Option<bool>,
+    pub n_l: Option<bool>,
+    pub r_l: Option<bool>,
+    pub f_h: Option<bool>,
+    pub an_ang: Option<bool>,
+    pub en_eng: Option<bool>,
+    pub in_ing: Option<bool>,
+    pub typo_correction: Option<bool>,
+}
+
+impl RimeFuzzyConfig {
+    fn updated(self, update: RimeFuzzyUpdate) -> Self {
+        Self {
+            enabled: update.enabled.unwrap_or(self.enabled),
+            zh_ch_sh: update.zh_ch_sh.unwrap_or(self.zh_ch_sh),
+            n_l: update.n_l.unwrap_or(self.n_l),
+            r_l: update.r_l.unwrap_or(self.r_l),
+            f_h: update.f_h.unwrap_or(self.f_h),
+            an_ang: update.an_ang.unwrap_or(self.an_ang),
+            en_eng: update.en_eng.unwrap_or(self.en_eng),
+            in_ing: update.in_ing.unwrap_or(self.in_ing),
+            typo_correction: update.typo_correction.unwrap_or(self.typo_correction),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GuiConfig {
     pub mode: BackendMode,
     #[serde(default)]
     pub capture_mode: CaptureMode,
+    #[serde(default)]
+    pub rime_fuzzy: RimeFuzzyConfig,
     pub local_model: String,
     pub ollama_base_url: String,
     pub api_endpoint: String,
@@ -51,6 +112,7 @@ impl Default for GuiConfig {
         Self {
             mode: BackendMode::LocalOllama,
             capture_mode: CaptureMode::default(),
+            rime_fuzzy: RimeFuzzyConfig::default(),
             local_model: "qwen3.5:9b".into(),
             ollama_base_url: "http://127.0.0.1:11434".into(),
             api_endpoint: String::new(),
@@ -70,6 +132,8 @@ pub struct PublicConfig {
     pub mode: BackendMode,
     #[serde(default)]
     pub capture_mode: CaptureMode,
+    #[serde(default)]
+    pub rime_fuzzy: RimeFuzzyConfig,
     pub local_model: String,
     pub ollama_base_url: String,
     pub api_endpoint: String,
@@ -89,6 +153,8 @@ pub struct ConfigUpdate {
     pub mode: Option<BackendMode>,
     #[serde(default)]
     pub capture_mode: Option<CaptureMode>,
+    #[serde(default)]
+    pub rime_fuzzy: Option<RimeFuzzyUpdate>,
     pub local_model: Option<String>,
     pub ollama_base_url: Option<String>,
     pub api_endpoint: Option<String>,
@@ -140,6 +206,9 @@ impl GuiConfig {
         let config = Self {
             mode: update.mode.unwrap_or(self.mode),
             capture_mode: update.capture_mode.unwrap_or(self.capture_mode),
+            rime_fuzzy: self
+                .rime_fuzzy
+                .updated(update.rime_fuzzy.unwrap_or_default()),
             local_model: update
                 .local_model
                 .unwrap_or_else(|| self.local_model.clone()),
@@ -205,6 +274,7 @@ impl GuiConfig {
         PublicConfig {
             mode: self.mode,
             capture_mode: self.capture_mode,
+            rime_fuzzy: self.rime_fuzzy,
             local_model: self.local_model.clone(),
             ollama_base_url: self.ollama_base_url.clone(),
             api_endpoint: self.api_endpoint.clone(),
@@ -401,6 +471,49 @@ mod protected_api_key {
 mod tests {
     use super::*;
     use crate::test_support::ScratchDir;
+
+    #[test]
+    fn legacy_configuration_enables_all_rime_fuzzy_options() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"local_model":"old-model"}"#,
+        )?;
+        let config = GuiConfig::load(dir.path())?;
+        assert_eq!(
+            serde_json::to_value(config.rime_fuzzy)?,
+            serde_json::json!({
+                "enabled": true, "zh_ch_sh": true, "n_l": true, "r_l": true,
+                "f_h": true, "an_ang": true, "en_eng": true, "in_ing": true,
+                "typo_correction": true
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_rime_fuzzy_updates_retain_existing_options() -> Result<()> {
+        let config = GuiConfig {
+            rime_fuzzy: RimeFuzzyConfig {
+                enabled: false,
+                f_h: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let updated = config.updated(serde_json::from_str(
+            r#"{"rime_fuzzy":{"enabled":true,"n_l":false}}"#,
+        )?)?;
+        assert_eq!(
+            updated.public().rime_fuzzy,
+            RimeFuzzyConfig {
+                enabled: true,
+                n_l: false,
+                ..config.rime_fuzzy
+            }
+        );
+        Ok(())
+    }
 
     #[test]
     fn prompt_overrides_round_trip_and_can_be_updated_individually() -> Result<()> {

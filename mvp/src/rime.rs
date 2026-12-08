@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{store::NewCommit, unix_time_ms};
+use crate::{config::RimeFuzzyConfig, store::NewCommit, unix_time_ms};
 
 pub const RIME_PIPE_NAME: &str = r"\\.\pipe\typeriary-rime-v1";
 pub(crate) const MAX_EVENT_BYTES: usize = 64 * 1024;
@@ -16,6 +16,8 @@ const DEDUP_WINDOW: Duration = Duration::from_secs(10);
 const CLEAR_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
 pub(crate) const PROCESSOR: &str = "lua_processor@*typeriary_capture";
 pub(crate) const PATCH_MARKER: &str = "# typeriary-capture";
+pub(crate) const FUZZY_PATCH_MARKER: &str = "# typeriary-fuzzy";
+const FUZZY_ALGEBRA_KEY: &str = "speller/algebra/+";
 const NEXT: &str = "engine/processors/@next";
 const AFTER_LAST: &str = "engine/processors/@after last";
 
@@ -377,16 +379,97 @@ end
 return M
 "#;
 
+pub fn is_fuzzy_pinyin_schema(schema: &str) -> bool {
+    schema == "rime_ice" || (schema.contains("pinyin") && !schema.contains("double_pinyin"))
+}
+
+pub fn fuzzy_algebra_rules(config: &RimeFuzzyConfig) -> Vec<&'static str> {
+    let mut rules = Vec::new();
+    if !config.enabled {
+        return rules;
+    }
+    if config.zh_ch_sh {
+        rules.extend(["derive/^([zcs])h/$1/", "derive/^([zcs])([^h])/$1h$2/"]);
+    }
+    if config.n_l {
+        rules.extend(["derive/^n/l/", "derive/^l/n/"]);
+    }
+    if config.r_l {
+        rules.extend(["derive/^r/l/", "derive/^l/r/"]);
+    }
+    if config.f_h {
+        rules.extend([
+            "derive/^f/h/",
+            "derive/^h/f/",
+            "derive/^hu$/fu/",
+            "derive/^hong$/feng/",
+            "derive/^hu([in])$/fe$1/",
+            "derive/^hu([ao])/f$1/",
+            "derive/^fu$/hu/",
+            "derive/^feng$/hong/",
+            "derive/^fe([in])$/hu$1/",
+            "derive/^f([ao])/hu$1/",
+        ]);
+    }
+    if config.an_ang {
+        rules.extend(["derive/an$/ang/", "derive/ang$/an/"]);
+    }
+    if config.en_eng {
+        rules.extend(["derive/en$/eng/", "derive/eng$/en/"]);
+    }
+    if config.in_ing {
+        rules.extend(["derive/in$/ing/", "derive/ing$/in/"]);
+    }
+    if config.typo_correction {
+        rules.extend([
+            "derive/([aeiou])ng$/$1gn/",
+            "derive/ao$/oa/",
+            "derive/([iu])a(o|ng?)$/a$1$2/",
+            "derive/([jqx])ue$/$1eu/",
+            "derive/([dtnlgkhzcs]h?)uo$/$1ou/",
+            "derive/([bpmfdtlgkhzcs]h?)ei$/$1ie/",
+            "derive/([dtgkhzcs]h?)ui$/$1iu/",
+            "derive/([jqx])iu$/$1ui/",
+            "derive/([bpmfdtnlgkhzcs]h?)en$/$1ne/",
+            "derive/([bpmfdtnlgkhzcs]h?)an$/$1na/",
+            "derive/([bpmfdtnl])in$/$1ni/",
+            "derive/^([zcs])h([aeiou])/$1$2h/",
+            "derive/ong$/on/",
+            "derive/([dtngkhrzcs])o(u|ng)$/$1o/",
+            "abbrev/^([a-z]+)ng$/$1g/",
+            "abbrev/^([zcs]h|[bpmfdtnlgkhjqxzcsywr])([iu])([aeo])/$1$3/",
+            "abbrev/^([a-z]+)([aeo])([iu])$/$1$2/",
+            "abbrev/^([a-z]+)[aeiouv](ng?)$/$1$2/",
+            "abbrev/^([jqx]ua)n$/$1/",
+        ]);
+    }
+    if !rules.is_empty() {
+        rules.extend(["abbrev/^([a-z]).+$/$1/", "abbrev/^([zcs]h).+$/$1/"]);
+    }
+    rules
+}
+
+pub fn patch_schema_fuzzy_yaml(
+    existing: &str,
+    schema: &str,
+    fuzzy: &RimeFuzzyConfig,
+) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[FUZZY_PATCH_MARKER]);
+    let rules = fuzzy_algebra_rules(fuzzy);
+    if is_fuzzy_pinyin_schema(schema) && !rules.is_empty() {
+        let rules = serde_json::to_string(&rules).expect("serialize spelling rules");
+        let entry = format!("\"{FUZZY_ALGEBRA_KEY}\": {rules} {FUZZY_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &entry, Some(FUZZY_ALGEBRA_KEY)).0;
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
 pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
     let existing = existing.unwrap_or_default();
     if existing.contains(PROCESSOR) {
         return (existing.to_owned(), false);
     }
-    let newline = if existing.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
     let occupied = |key: &str| {
         existing.lines().any(|line| {
             yaml_entry(line.trim_start()).is_some_and(|(existing_key, _)| existing_key == key)
@@ -407,6 +490,15 @@ pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
         key
     };
     let entry = format!("\"{key}\": {PROCESSOR} {PATCH_MARKER}");
+    insert_schema_patch(existing, &entry, None)
+}
+
+fn insert_schema_patch(existing: &str, entry: &str, protected_key: Option<&str>) -> (String, bool) {
+    let newline = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut lines = existing.split_inclusive('\n');
     let mut offset = 0;
     while let Some(line) = lines.next() {
@@ -417,6 +509,7 @@ pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
             let mut insertion = end;
             if value.is_empty() || value.starts_with('#') {
                 let mut child_end = end;
+                let mut occupied = false;
                 for child in lines {
                     child_end += child.len();
                     let trimmed = child.trim();
@@ -425,9 +518,18 @@ pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
                         if spaces == 0 {
                             break;
                         }
-                        indent = Some(indent.map_or(spaces, |old: usize| old.min(spaces)));
+                        if indent.is_none_or(|old| spaces < old) {
+                            indent = Some(spaces);
+                            occupied = false;
+                        }
+                        if indent == Some(spaces) && has_patch_key(trimmed, protected_key) {
+                            occupied = true;
+                        }
                         insertion = child_end;
                     }
+                }
+                if occupied {
+                    return (yaml, false);
                 }
             } else if let Some(empty) = ["{}", "null", "~"].into_iter().find(|empty| {
                 value.strip_prefix(empty).is_some_and(|tail| {
@@ -437,18 +539,27 @@ pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
                 let start = offset + line.find(value).unwrap();
                 yaml.replace_range(start..start + empty.len(), "");
                 insertion -= empty.len();
-            } else if value.starts_with('{')
-                && let Some(close) = flow_mapping_end(value)
-            {
-                let separator = if value[..close].trim_end().ends_with(',') {
-                    ""
-                } else {
-                    ", "
-                };
+            } else if value.starts_with('{') {
                 let start = offset + line.find(value).unwrap();
+                let Some((close, separator, occupied)) =
+                    flow_mapping_end(&existing[start..], protected_key)
+                else {
+                    return (yaml, false);
+                };
+                if occupied {
+                    return (yaml, false);
+                }
+                let close = start + close;
+                // Keep the separator on the managed line so removal also removes the comma.
+                let line_start = existing[..close].rfind('\n').map_or(0, |pos| pos + 1);
+                let (insertion, leading) = if existing[line_start..close].trim().is_empty() {
+                    (line_start, "")
+                } else {
+                    (close, newline)
+                };
                 yaml.insert_str(
-                    start + close,
-                    &format!("{newline}  {separator}{entry}{newline}",),
+                    insertion,
+                    &format!("{leading}  {separator}{entry}{newline}"),
                 );
                 return (yaml, true);
             } else {
@@ -487,11 +598,18 @@ pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
     (yaml, true)
 }
 
-fn flow_mapping_end(value: &str) -> Option<usize> {
-    let mut depth = 0;
+fn has_patch_key(entry: &str, key: Option<&str>) -> bool {
+    key.is_some_and(|key| yaml_entry(entry).is_some_and(|(entry_key, _)| entry_key == key))
+}
+
+fn flow_mapping_end(value: &str, key: Option<&str>) -> Option<(usize, &'static str, bool)> {
+    let mut closing = Vec::new();
     let mut quote = None;
     let mut escaped = false;
-    for (index, ch) in value.char_indices() {
+    let mut previous = ' ';
+    let mut occupied = false;
+    let mut chars = value.char_indices();
+    while let Some((index, ch)) = chars.next() {
         if let Some(end) = quote {
             if escaped {
                 escaped = false;
@@ -502,27 +620,56 @@ fn flow_mapping_end(value: &str) -> Option<usize> {
             }
             continue;
         }
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '#' && value.as_bytes()[index - 1].is_ascii_whitespace() {
+            chars.by_ref().find(|&(_, ch)| ch == '\n');
+            continue;
+        }
+        if closing.len() == 1
+            && matches!(previous, '{' | ',')
+            && has_patch_key(&value[index..], key)
+        {
+            occupied = true;
+        }
         match ch {
             '"' | '\'' => quote = Some(ch),
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
+            '{' => closing.push('}'),
+            '[' => closing.push(']'),
+            '}' | ']' => {
+                if closing.pop() != Some(ch) {
+                    return None;
+                }
+                if closing.is_empty() {
+                    let separator = if matches!(previous, '{' | ',') {
+                        ""
+                    } else {
+                        ", "
+                    };
+                    return Some((index, separator, occupied));
                 }
             }
-            '#' if index == 0 || value.as_bytes()[index - 1].is_ascii_whitespace() => break,
             _ => {}
         }
+        previous = ch;
     }
     None
 }
 
-pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
-    let yaml: String = existing
+fn remove_patch_lines(existing: &str, markers: &[&str]) -> String {
+    existing
         .split_inclusive('\n')
-        .filter(|line| !line.trim_end().ends_with(PATCH_MARKER))
-        .collect();
+        .filter(|line| {
+            !markers
+                .iter()
+                .any(|marker| line.trim_end().ends_with(marker))
+        })
+        .collect()
+}
+
+pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
+    let yaml = remove_patch_lines(existing, &[PATCH_MARKER, FUZZY_PATCH_MARKER]);
     let changed = yaml.len() != existing.len();
     let empty = yaml.trim_start_matches('\u{feff}').lines().all(|line| {
         let line = line.trim();
@@ -798,5 +945,118 @@ mod tests {
         let (patched, changed) = patch_schema_custom_yaml(Some(&occupied));
         assert!(changed && patched.contains(&format!("\"{NEXT} \": {PROCESSOR}")));
         assert_eq!(unpatch_schema_custom_yaml(&patched), (Some(occupied), true));
+    }
+
+    #[test]
+    fn fuzzy_rules_respect_enabled_groups_and_recompute_abbreviations() {
+        let mut config = RimeFuzzyConfig::default();
+        let rules = fuzzy_algebra_rules(&config);
+        for rule in [
+            "derive/^([zcs])h/$1/",
+            "derive/^n/l/",
+            "derive/^r/l/",
+            "derive/^hong$/feng/",
+            "derive/an$/ang/",
+            "derive/en$/eng/",
+            "derive/in$/ing/",
+            "derive/([aeiou])ng$/$1gn/",
+            "derive/ong$/on/",
+            "abbrev/^([a-z]+)ng$/$1g/",
+            "abbrev/^([jqx]ua)n$/$1/",
+        ] {
+            assert!(rules.contains(&rule), "{rule}");
+        }
+        assert!(rules.ends_with(&["abbrev/^([a-z]).+$/$1/", "abbrev/^([zcs]h).+$/$1/"]));
+        config.n_l = false;
+        config.typo_correction = false;
+        let selected = fuzzy_algebra_rules(&config);
+        assert!(!selected.contains(&"derive/^n/l/"));
+        assert!(!selected.contains(&"derive/ong$/on/"));
+        assert!(selected.contains(&"derive/^r/l/"));
+        config.enabled = false;
+        assert!(fuzzy_algebra_rules(&config).is_empty());
+    }
+
+    #[test]
+    fn fuzzy_patch_is_one_line_idempotent_and_removable() {
+        let config = RimeFuzzyConfig::default();
+        let disabled = RimeFuzzyConfig {
+            enabled: false,
+            ..config
+        };
+        for original in [
+            "",
+            "patch: {} # settings\r\n",
+            "patch: { }",
+            "patch: {menu/page_size: 9, nested: [a, {b: c}]}\r\n",
+            "patch: {\n  menu/page_size: 9, # user note\n}\n",
+            "patch:\r\n    menu/page_size: 9",
+        ] {
+            let (capture, _) = patch_schema_custom_yaml(Some(original));
+            let (patched, changed) = patch_schema_fuzzy_yaml(&capture, "luna_pinyin", &config);
+            assert!(changed, "{original:?}");
+            let mut entries = patched
+                .lines()
+                .filter(|line| line.ends_with(FUZZY_PATCH_MARKER));
+            let entry = entries
+                .next()
+                .unwrap()
+                .trim_start()
+                .trim_start_matches(", ");
+            assert!(entries.next().is_none());
+            let (key, value) = yaml_entry(entry).unwrap();
+            assert_eq!(key, FUZZY_ALGEBRA_KEY);
+            let rules: Vec<&str> =
+                serde_json::from_str(value.strip_suffix(FUZZY_PATCH_MARKER).unwrap()).unwrap();
+            assert_eq!(rules, fuzzy_algebra_rules(&config));
+            if original.contains("\r\n") {
+                assert!(!patched.replace("\r\n", "").contains('\n'));
+            }
+            assert_eq!(
+                patch_schema_fuzzy_yaml(&patched, "luna_pinyin", &config),
+                (patched.clone(), false)
+            );
+            assert_eq!(
+                patch_schema_fuzzy_yaml(&patched, "luna_pinyin", &disabled),
+                (capture.clone(), true)
+            );
+            assert_eq!(
+                unpatch_schema_custom_yaml(&patched),
+                (unpatch_schema_custom_yaml(&capture).0, true)
+            );
+            for schema in ["double_pinyin", "double_pinyin_flypy", "wubi86"] {
+                assert_eq!(
+                    patch_schema_fuzzy_yaml(&capture, schema, &config),
+                    (capture.clone(), false)
+                );
+                assert_eq!(
+                    patch_schema_fuzzy_yaml(&patched, schema, &config),
+                    (capture.clone(), true)
+                );
+            }
+        }
+        let (fuzzy_only, _) = patch_schema_fuzzy_yaml("", "rime_ice", &config);
+        assert_eq!(
+            patch_schema_fuzzy_yaml(&fuzzy_only, "rime_ice", &disabled),
+            ("patch:\n".into(), true)
+        );
+        assert_eq!(unpatch_schema_custom_yaml(&fuzzy_only), (None, true));
+    }
+
+    #[test]
+    fn fuzzy_patch_preserves_user_algebra() {
+        let config = RimeFuzzyConfig::default();
+        for original in [
+            "patch:\n  speller/algebra/+: [user_rule]\n",
+            "patch:\n  'speller/algebra/+':\n    - user_rule\n",
+            "patch: {menu/page_size: 9, speller/algebra/+: [user_rule]}\n",
+            "patch: {\n  menu/page_size: 9, # comment\n  \"speller/algebra/+\": [user_rule]\n}\n",
+        ] {
+            let (capture, _) = patch_schema_custom_yaml(Some(original));
+            assert_eq!(
+                patch_schema_fuzzy_yaml(&capture, "rime_ice", &config),
+                (capture, false)
+            );
+        }
     }
 }

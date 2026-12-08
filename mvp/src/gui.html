@@ -95,6 +95,8 @@
     .log { margin: 0; max-height: 180px; overflow: auto; background: var(--field); padding: 10px; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .83rem; }
     .capture-fields { min-width: 0; display: grid; gap: 8px; border: 0; padding: 0; margin: 0; }
     .capture-fields:disabled { opacity: .6; }
+    .fuzzy-options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); }
+    .fuzzy-typo { grid-column: 1 / -1; }
     .capture-choice { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); cursor: pointer; }
     .capture-choice:has(:checked) { border-color: var(--orange-light); }
     .capture-help { margin: 0; padding-inline-start: 1.4rem; }
@@ -282,22 +284,48 @@
       </div>
     </section>
     <section id="page-capture" role="tabpanel" aria-labelledby="tab-capture" class="columns" hidden>
-      <section class="panel stack" aria-labelledby="capture-heading">
-        <h2 id="capture-heading">采集模式</h2>
-        <fieldset id="capture-fields" class="capture-fields" aria-labelledby="capture-heading" disabled>
-          <label class="capture-choice"><input type="radio" name="capture-mode" value="rime_hybrid" id="capture-hybrid"><span>小狼毫主采 + 语音补采 <span class="small muted">（推荐 · 方案 B）</span></span></label>
-          <label class="capture-choice"><input type="radio" name="capture-mode" value="legacy_uia_ocr" id="capture-legacy">旧版 UIA + 微信视觉 OCR</label>
-          <label class="checkbox"><input type="checkbox" id="capture-wechat"><span id="capture-wechat-label">识别微信对话标题</span></label>
-        </fieldset>
-        <p id="capture-message" class="message small" role="status"></p>
-        <div class="status-strip">
-          <strong>开始使用</strong>
-          <ol class="capture-help small">
-            <li>安装小狼毫。已有小狼毫时，点「部署 / 重装插件」。</li>
-            <li>启动后台采集，按 <kbd>Win+Space</kbd> 切到「小狼毫」。在其他应用打两个字并上屏，查看已收到事件数。</li>
-          </ol>
-        </div>
-      </section>
+      <div class="stack">
+        <section class="panel stack" aria-labelledby="capture-heading">
+          <h2 id="capture-heading">采集模式</h2>
+          <fieldset id="capture-fields" class="capture-fields" aria-labelledby="capture-heading" disabled>
+            <label class="capture-choice"><input type="radio" name="capture-mode" value="rime_hybrid" id="capture-hybrid"><span>小狼毫主采 + 语音补采 <span class="small muted">（推荐 · 方案 B）</span></span></label>
+            <label class="capture-choice"><input type="radio" name="capture-mode" value="legacy_uia_ocr" id="capture-legacy">旧版 UIA + 微信视觉 OCR</label>
+            <label class="checkbox"><input type="checkbox" id="capture-wechat"><span id="capture-wechat-label">识别微信对话标题</span></label>
+          </fieldset>
+          <p id="capture-message" class="message small" role="status"></p>
+          <div class="status-strip">
+            <strong>开始使用</strong>
+            <ol class="capture-help small">
+              <li>安装小狼毫。已有小狼毫时，点「部署 / 重装插件」。</li>
+              <li>启动后台采集，按 <kbd>Win+Space</kbd> 切到「小狼毫」。在其他应用打两个字并上屏，查看已收到事件数。</li>
+            </ol>
+          </div>
+        </section>
+        <section class="panel stack" aria-labelledby="fuzzy-heading">
+          <h2 id="fuzzy-heading">模糊拼音与误打容错</h2>
+          <p class="small muted">适用于全拼方案，保存并部署后生效。</p>
+          <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
+            <label class="capture-choice"><input type="checkbox" id="fuzzy-enabled">启用模糊拼音与误打容错</label>
+            <fieldset id="fuzzy-options" class="capture-fields fuzzy-options" aria-label="容错分项">
+              <label class="checkbox"><input type="checkbox" id="fuzzy-zh-ch-sh">平翘舌 zh/ch/sh ↔ z/c/s</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-n-l">鼻边音 n ↔ l</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-r-l">r ↔ l</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-f-h">f ↔ h</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-an-ang">an ↔ ang</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-en-eng">en ↔ eng</label>
+              <label class="checkbox"><input type="checkbox" id="fuzzy-in-ing">in ↔ ing</label>
+              <label class="checkbox fuzzy-typo">
+                <input type="checkbox" id="fuzzy-typo" aria-describedby="fuzzy-examples">
+                <span>误打颠倒与少打漏键容错<br><span id="fuzzy-examples" class="small muted">例如 dagn → dang、zhon → zhong、xua → xuan</span></span>
+              </label>
+            </fieldset>
+          </fieldset>
+          <div class="row">
+            <button id="fuzzy-apply" type="button" class="primary" disabled>保存并部署到小狼毫</button>
+          </div>
+          <p id="fuzzy-message" class="message small" role="status"></p>
+        </section>
+      </div>
       <section class="panel stack" aria-labelledby="rime-heading">
         <h2 id="rime-heading">小狼毫状态</h2>
         <dl class="rime-facts small status-strip">
@@ -355,10 +383,17 @@
     let checkingJobs = false;
     const tabs = ['model', 'memory', 'capture'];
     const rimeActions = { install: '安装', deploy: '部署', uninstall: '卸载' };
+    const fuzzyFields = {
+      enabled: 'fuzzy-enabled', zh_ch_sh: 'fuzzy-zh-ch-sh', n_l: 'fuzzy-n-l',
+      r_l: 'fuzzy-r-l', f_h: 'fuzzy-f-h', an_ang: 'fuzzy-an-ang', en_eng: 'fuzzy-en-eng',
+      in_ing: 'fuzzy-in-ing', typo_correction: 'fuzzy-typo',
+    };
     let rimeStatus, rimeJob;
     let rimeStarting = false;
     let checkingRime = false;
     let rimeVersion = 0;
+    let fuzzyDirty = false;
+    let fuzzyDeploying = false;
 
     async function api(path, data) {
       const headers = { 'X-Typeriary-Token': sessionToken };
@@ -444,6 +479,7 @@
       el('capture-legacy').checked = !hybrid;
       el('capture-wechat').checked = !saved.disable_wechat;
       el('capture-wechat-label').textContent = hybrid ? '识别微信对话标题' : '启用微信视觉 OCR';
+      renderFuzzyConfig(saved.rime_fuzzy);
       for (const button of el('model-options').children) {
         button.setAttribute('aria-pressed', String(local && button.dataset.tag === saved.local_model));
       }
@@ -510,6 +546,20 @@
     }
     listen('capture-wechat', 'change', () => saveCapture({ disable_wechat: !el('capture-wechat').checked }));
 
+    function renderFuzzyConfig(saved) {
+      if (fuzzyDirty) return;
+      for (const [key, id] of Object.entries(fuzzyFields)) el(id).checked = saved[key];
+      el('fuzzy-options').disabled = !saved.enabled;
+    }
+
+    for (const id of Object.values(fuzzyFields)) {
+      listen(id, 'change', () => {
+        fuzzyDirty = true;
+        el('fuzzy-options').disabled = !el('fuzzy-enabled').checked;
+        message('fuzzy-message');
+      });
+    }
+
     function renderRime(status, job) {
       if (status) rimeStatus = status;
       if (job) rimeJob = job;
@@ -531,6 +581,15 @@
       el('rime-install').disabled = busy || weasel_installed;
       el('rime-deploy').disabled = busy || !weasel_installed;
       el('rime-uninstall').disabled = busy || (!plugin_deployed && !patched_schemas.length);
+      el('fuzzy-fields').disabled = busy;
+      el('fuzzy-apply').disabled = busy;
+      if (fuzzyDeploying && !rimeJob.running) {
+        fuzzyDeploying = false;
+        const result = rimeJob.error
+          ? '设置已保存。部署失败：' + rimeJob.error
+          : rimeJob.logs.at(-1) || '部署完成。';
+        message('fuzzy-message', result, Boolean(rimeJob.error));
+      }
       const action = rimeActions[rimeJob.action];
       const feedback = rimeJob.error || (rimeJob.running ? '正在' + action + '…' : action ? action + '完成。' : '');
       if (el('rime-message').textContent !== feedback) message('rime-message', feedback, Boolean(rimeJob.error));
@@ -556,19 +615,46 @@
         checkingRime = false;
       }
     }
-    for (const action of Object.keys(rimeActions)) {
-      listen('rime-' + action, 'click', async () => {
-        rimeStarting = true;
-        rimeVersion++;
-        let error;
+    async function startRimeAction(action, fuzzy) {
+      if (rimeStarting || rimeJob?.running) return;
+      rimeStarting = true;
+      rimeVersion++;
+      let saved = false;
+      let error;
+      renderRime();
+      try {
+        if (fuzzy) {
+          message('fuzzy-message', '正在保存…');
+          const updated = await api('/api/config', { rime_fuzzy: fuzzy });
+          stateRequest++;
+          fuzzyDirty = false;
+          renderConfig(updated);
+          saved = true;
+          message('fuzzy-message', '设置已保存，正在部署…');
+        }
+        rimeJob = await api('/api/rime/' + action, {});
+        fuzzyDeploying = Boolean(fuzzy);
+      } catch (failure) {
+        error = failure;
+      } finally {
+        rimeStarting = false;
         renderRime();
-        try { renderRime(null, await api('/api/rime/' + action, {})); }
-        catch (failure) { error = failure; }
-        finally { rimeStarting = false; renderRime(); }
-        if (error) message('rime-message', error.message, true);
-        else refreshRime();
-      });
+      }
+      if (error) {
+        const detail = saved ? '设置已保存。部署失败：' + error.message : error.message;
+        message(fuzzy ? 'fuzzy-message' : 'rime-message', detail, true);
+      } else {
+        refreshRime();
+      }
+      if (saved) refreshState();
     }
+    for (const action of Object.keys(rimeActions)) {
+      listen('rime-' + action, 'click', () => startRimeAction(action));
+    }
+    listen('fuzzy-apply', 'click', () => {
+      const fuzzy = Object.fromEntries(Object.entries(fuzzyFields).map(([key, id]) => [key, el(id).checked]));
+      return startRimeAction('deploy', fuzzy);
+    });
 
     function localFields(model) {
       const base = el('ollama-url').value.trim();
@@ -923,6 +1009,8 @@
           savedPrompts = data.config.prompts;
           renderPrompt();
           el('prompt-controls').disabled = false;
+        } else if (!rimeStarting) {
+          renderFuzzyConfig(data.config.rime_fuzzy);
         }
         if (!rimeStatus) renderRime(data.rime, data.rime_setup_job);
         if (refreshSetup) {
