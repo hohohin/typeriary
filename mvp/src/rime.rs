@@ -770,6 +770,7 @@ pub fn patch_schema_punct_yaml(existing: &str, enabled: bool) -> (String, bool) 
     let mut yaml = remove_patch_lines(existing, &[PUNCT_PATCH_MARKER]);
     // A user-supplied punctuator mapping also owns its nested shapes.
     if enabled && patch_value_offset(&yaml, "punctuator").is_none() {
+        let mut patched_any = false;
         for (key, full) in [
             ("punctuator/half_shape", false),
             ("punctuator/full_shape", true),
@@ -818,7 +819,18 @@ pub fn patch_schema_punct_yaml(existing: &str, enabled: bool) -> (String, bool) 
                 "\"{key}\": {} {PUNCT_PATCH_MARKER}",
                 serde_json::Value::Object(mapping)
             );
-            yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
+            let (next, inserted) = insert_schema_patch(&yaml, &entry, Some(key));
+            patched_any |= inserted;
+            yaml = next;
+        }
+        if patched_any {
+            // Legacy presets can merge symbol lists into our commit mappings.
+            yaml = insert_schema_patch(
+                &yaml,
+                &format!("\"punctuator/import_preset\": null {PUNCT_PATCH_MARKER}"),
+                Some("punctuator/import_preset"),
+            )
+            .0;
         }
     }
     let changed = yaml != existing;
@@ -1484,10 +1496,15 @@ mod tests {
         let original = "patch:\r\n    menu/page_size: 9\r\n";
         let (yaml, changed) = patch_schema_punct_yaml(original, true);
         assert!(changed);
+        assert!(yaml.contains("\"punctuator/import_preset\": null # typeriary-punct"));
+        assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 3);
         let maps: Vec<_> = yaml
             .lines()
             .filter_map(|line| {
                 let (key, value) = yaml_entry(line.trim_start().strip_suffix(PUNCT_PATCH_MARKER)?)?;
+                if key == "punctuator/import_preset" {
+                    return None;
+                }
                 let map: serde_json::Value = serde_json::from_str(value).unwrap();
                 assert_eq!(map.as_object().unwrap().len(), 32);
                 for ch in (33u8..=126).filter(u8::is_ascii_punctuation) {
@@ -1517,6 +1534,10 @@ mod tests {
             patch_schema_punct_yaml(&yaml, false),
             (original.into(), true)
         );
+        assert_eq!(
+            unpatch_schema_custom_yaml(&yaml),
+            (Some(original.into()), true)
+        );
     }
 
     #[test]
@@ -1526,12 +1547,27 @@ mod tests {
             "patch: {punctuator/half_shape: {'.': [a,b]}}\n",
         ] {
             let (yaml, _) = patch_schema_punct_yaml(original, true);
-            assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 1);
+            assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 2);
             assert_eq!(yaml.matches("punctuator/half_shape").count(), 1);
             assert!(yaml.contains("punctuator/full_shape"));
+            assert!(yaml.contains("\"punctuator/import_preset\": null # typeriary-punct"));
             assert_eq!(patch_schema_punct_yaml(&yaml, true), (yaml.clone(), false));
             let (unpatched, _) = unpatch_schema_custom_yaml(&yaml);
             assert_eq!(unpatched.unwrap().replace("\n}", "}"), original);
         }
+
+        let manual_preset = "patch:\n  punctuator/import_preset: symbols\n";
+        let (yaml, changed) = patch_schema_punct_yaml(manual_preset, true);
+        assert!(changed);
+        assert!(yaml.contains("punctuator/half_shape") && yaml.contains("punctuator/full_shape"));
+        assert!(yaml.contains("punctuator/import_preset: symbols"));
+        assert_eq!(yaml.matches("punctuator/import_preset").count(), 1);
+
+        let both_shapes =
+            "patch:\n  punctuator/half_shape: {'.': a}\n  punctuator/full_shape: {'.': b}\n";
+        assert_eq!(
+            patch_schema_punct_yaml(both_shapes, true),
+            (both_shapes.into(), false)
+        );
     }
 }
