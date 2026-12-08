@@ -12,6 +12,9 @@ pub mod rime;
 pub mod rime_pipe;
 pub mod rime_setup;
 pub mod store;
+pub mod translate;
+#[cfg(windows)]
+pub mod translate_hud;
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]

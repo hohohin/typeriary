@@ -29,7 +29,10 @@
     button:disabled { cursor: default; opacity: .5; }
     input:not([type=checkbox], [type=radio]), select, textarea { width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--field); padding: 8px 11px; }
     input:is([type=checkbox], [type=radio]) { accent-color: var(--orange); width: 17px; height: 17px; margin: 0; flex: none; }
-    #api-key { flex: 1 1 140px; }
+    #api-key, #translate-api-key { flex: 1 1 140px; }
+    #translate-enter-options { border: 0; padding: 0; margin: 0; min-width: 0; }
+    #translate-enter-options legend { margin-bottom: 8px; }
+    #translate-message { white-space: pre-wrap; overflow-wrap: anywhere; }
     :focus-visible { outline: 2px solid var(--orange-light); outline-offset: 3px; }
     ::selection { background: #9e471e; color: white; }
     .primary { background: #efb38a; color: #231408; border-color: transparent; font-weight: 700; }
@@ -325,6 +328,67 @@
           </div>
           <p id="fuzzy-message" class="message small" role="status"></p>
         </section>
+        <form id="translate-form" class="panel stack" aria-labelledby="translate-heading">
+          <h2 id="translate-heading">实时翻译</h2>
+          <fieldset id="translate-fields" class="capture-fields" aria-labelledby="translate-heading" disabled>
+            <label class="capture-choice"><input type="checkbox" id="translate-enabled">启用实时翻译与悬浮发送条</label>
+            <fieldset id="translate-enter-options" class="capture-fields">
+              <legend>回车默认行为</legend>
+              <label class="capture-choice"><input type="radio" name="translate-enter" value="original" id="translate-enter-original"><span>按回车发送原文，悬浮条可发送译文</span></label>
+              <label class="capture-choice"><input type="radio" name="translate-enter" value="translation" id="translate-enter-translation"><span>按回车发送译文，悬浮条可发送原文</span></label>
+            </fieldset>
+            <div class="field">
+              <label for="translate-target">目标语言</label>
+              <select id="translate-target">
+                <option value="auto_zh_en">中↔英自动互译</option>
+                <option value="english">英文</option>
+                <option value="chinese">简体中文</option>
+                <option value="japanese">日文</option>
+                <option value="korean">韩文</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="translate-provider">翻译引擎</label>
+              <select id="translate-provider">
+                <option value="follow_main">复用分析模型（本地关闭思考模式）</option>
+                <option value="local_ollama">指定本地 Ollama 模型</option>
+                <option value="custom_api">专用 OpenAI 兼容 API</option>
+              </select>
+            </div>
+            <div id="translate-local-fields" class="field" hidden>
+              <label for="translate-local-model">本地翻译模型</label>
+              <input id="translate-local-model" placeholder="留空时使用分析模型" autocomplete="off" spellcheck="false">
+            </div>
+            <div id="translate-api-fields" class="stack" hidden>
+              <div class="field">
+                <label for="translate-api-url">翻译 API 地址</label>
+                <input id="translate-api-url" type="url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="translate-api-model">翻译 API 模型</label>
+                <input id="translate-api-model" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="translate-api-key">翻译 API Key</label>
+                <div class="row">
+                  <input id="translate-api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="translate-key-status">
+                  <button type="button" id="translate-key-visibility" aria-pressed="false">显示</button>
+                  <button type="button" id="translate-clear-key" class="secondary" aria-pressed="false">清空</button>
+                </div>
+                <p id="translate-key-status" class="small muted"></p>
+              </div>
+            </div>
+            <div class="field">
+              <label for="translate-debounce">停止输入后等待（毫秒）</label>
+              <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="350">
+            </div>
+            <div class="row">
+              <button type="submit" id="translate-save" class="primary">保存翻译设置</button>
+              <button type="button" id="translate-test">测试翻译</button>
+            </div>
+          </fieldset>
+          <p id="translate-message" class="message small" role="status"></p>
+        </form>
       </div>
       <section class="panel stack" aria-labelledby="rime-heading">
         <h2 id="rime-heading">小狼毫状态</h2>
@@ -394,6 +458,10 @@
     let rimeVersion = 0;
     let fuzzyDirty = false;
     let fuzzyDeploying = false;
+    let savedTranslate;
+    let translateDirty = false;
+    let translateModeDirty = false;
+    let translateClearKey = false;
 
     async function api(path, data) {
       const headers = { 'X-Typeriary-Token': sessionToken };
@@ -733,12 +801,12 @@
         ? '服务地址的来源已变更，请填写该服务的密钥。'
         : `已保存 · ${config.api_key_hint}`;
     }
-    function showKey(show) {
+    function showKey(show, prefix = '') {
       // A revealed key is read-only, so the Windows editable-text sensor still excludes it.
-      el('api-key').readOnly = show;
-      el('api-key').type = show ? 'text' : 'password';
-      el('key-visibility').setAttribute('aria-pressed', String(show));
-      el('key-visibility').textContent = show ? '隐藏' : '显示';
+      el(prefix + 'api-key').readOnly = show;
+      el(prefix + 'api-key').type = show ? 'text' : 'password';
+      el(prefix + 'key-visibility').setAttribute('aria-pressed', String(show));
+      el(prefix + 'key-visibility').textContent = show ? '隐藏' : '显示';
     }
     listen('key-visibility', 'click', () => showKey(el('key-visibility').getAttribute('aria-pressed') !== 'true'));
     listen('clear-key', 'click', () => {
@@ -784,6 +852,98 @@
         showKey(false);
         renderConfig(saved);
         message('api-message', '配置已保存');
+      });
+    });
+
+    function translateEndpointChanged() {
+      return origin(el('translate-api-url').value) !== origin(savedTranslate.api_endpoint);
+    }
+    function renderTranslateFields() {
+      const provider = el('translate-provider').value;
+      const local = provider === 'local_ollama';
+      const custom = provider === 'custom_api';
+      el('translate-local-fields').hidden = !local;
+      el('translate-api-fields').hidden = !custom;
+      el('translate-local-model').disabled = !local;
+      el('translate-api-url').disabled = !custom;
+      el('translate-api-model').disabled = !custom;
+      el('translate-api-key').disabled = !custom;
+      const clear = el('translate-clear-key');
+      clear.setAttribute('aria-pressed', String(translateClearKey));
+      clear.textContent = translateClearKey ? '撤销清空' : '清空';
+      el('translate-key-status').textContent = translateClearKey ? '保存后将清空已存密钥。'
+        : !savedTranslate.has_api_key ? '未保存密钥。'
+        : translateEndpointChanged() ? '服务地址的来源已变更，请填写该服务的密钥。'
+        : `已保存 · ${savedTranslate.api_key_hint}`;
+    }
+    function renderTranslate(saved) {
+      if (!saved) return;
+      savedTranslate = saved;
+      if (!translateModeDirty) el('translate-enter-' + saved.enter_mode).checked = true;
+      if (!translateDirty) {
+        el('translate-enabled').checked = saved.enabled;
+        el('translate-provider').value = saved.provider_mode;
+        el('translate-target').value = saved.target;
+        el('translate-local-model').value = saved.local_model;
+        el('translate-api-url').value = saved.api_endpoint;
+        el('translate-api-model').value = saved.api_model;
+        el('translate-debounce').value = saved.debounce_ms;
+      }
+      renderTranslateFields();
+      if (!el('translate-save').dataset.busy) el('translate-fields').disabled = false;
+    }
+    function translateFields() {
+      const translate = {
+        enabled: el('translate-enabled').checked, target: el('translate-target').value,
+        provider_mode: el('translate-provider').value, local_model: el('translate-local-model').value.trim(),
+        api_endpoint: el('translate-api-url').value.trim(), api_model: el('translate-api-model').value.trim(),
+        debounce_ms: Number(el('translate-debounce').value),
+      };
+      if (translateModeDirty) translate.enter_mode = el('translate-enter-translation').checked ? 'translation' : 'original';
+      const key = el('translate-api-key').value.trim();
+      if (key) translate.api_key = key;
+      else if (translateClearKey || (savedTranslate.has_api_key && translateEndpointChanged())) translate.clear_api_key = true;
+      return translate;
+    }
+    listen('translate-fields', 'input', event => {
+      if (event.target.name === 'translate-enter') translateModeDirty = true;
+      else translateDirty = true;
+      if (event.target.id === 'translate-api-key') translateClearKey = false;
+      renderTranslateFields();
+    });
+    listen('translate-key-visibility', 'click', () => {
+      showKey(el('translate-key-visibility').getAttribute('aria-pressed') !== 'true', 'translate-');
+    });
+    listen('translate-clear-key', 'click', () => {
+      el('translate-api-key').value = '';
+      showKey(false, 'translate-');
+      translateDirty = true;
+      translateClearKey = !translateClearKey;
+      renderTranslateFields();
+    });
+    listen('translate-form', 'submit', event => {
+      event.preventDefault();
+      if (!savedTranslate) return;
+      withButton(el('translate-save'), 'translate-message', async () => {
+        const update = translateFields();
+        el('translate-fields').disabled = true;
+        try {
+          const saved = await api('/api/config', { translate: update });
+          stateRequest++;
+          el('translate-api-key').value = '';
+          showKey(false, 'translate-');
+          translateDirty = translateModeDirty = translateClearKey = false;
+          renderTranslate(saved.translate);
+          message('translate-message', '翻译设置已保存');
+        } finally { el('translate-fields').disabled = false; }
+      });
+    });
+    listen('translate-test', 'click', () => {
+      if (!savedTranslate || !el('translate-form').reportValidity()) return;
+      withButton(el('translate-test'), 'translate-message', async () => {
+        message('translate-message', '正在翻译测试文本…');
+        const result = await api('/api/translate/test', { translate: translateFields() });
+        message('translate-message', `${result.message} · ${result.latency_ms} ms${result.ok ? '\n' + result.translated : ''}`, !result.ok);
       });
     });
 
@@ -1013,6 +1173,7 @@
           renderFuzzyConfig(data.config.rime_fuzzy);
         }
         if (!rimeStatus) renderRime(data.rime, data.rime_setup_job);
+        renderTranslate(data.config.translate);
         if (refreshSetup) {
           setupRefreshPending = false;
           el('local-model').value = data.config.local_model;

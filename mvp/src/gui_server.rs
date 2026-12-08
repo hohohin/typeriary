@@ -24,7 +24,7 @@ use typeriary_poc_privacy_gateway::{
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
-use crate::rime_setup::{RimeInstallManager, RimeSetupAction, detect_rime_status};
+use crate::rime_setup::{RimeInstallManager, RimeSetupAction};
 use crate::{
     compile::compile_memories,
     config::{BackendMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
@@ -50,24 +50,28 @@ impl GuiServer {
         let server =
             Server::http("127.0.0.1:0").map_err(|error| anyhow!("bind GUI server: {error}"))?;
         let base_url = format!("http://{}", server.server_addr());
-        let mut controls = Controls {
+        let controls = Controls {
             daemon: DaemonController::new(&data_dir),
             config,
         };
         controls.daemon.set_wechat_hud(controls.config.wechat_hud);
-        if start_daemon {
-            controls.start_daemon()?;
-        }
+        controls
+            .daemon
+            .set_translate_config(controls.config.clone());
         let state = Arc::new(AppState {
             data_dir,
             token: hex::encode(Vault::generate_key().as_ref()),
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
+            enter_mode_change: Mutex::new(None),
             setup: SetupManager::default(),
             #[cfg(windows)]
             rime_setup: RimeInstallManager::default(),
             compile: Mutex::new(CompileJob::default()),
         });
+        if start_daemon {
+            state.controls.lock().unwrap().start_daemon(&state)?;
+        }
         let worker_state = Arc::clone(&state);
         let listener = thread::Builder::new()
             .name("GUI HTTP listener".into())
@@ -92,6 +96,7 @@ impl Drop for GuiServer {
             let _ = listener.join();
         }
         self.state.controls.lock().unwrap().daemon.stop();
+        self.state.persist_enter_mode();
     }
 }
 
@@ -100,6 +105,7 @@ struct AppState {
     token: String,
     closing: AtomicBool,
     controls: Mutex<Controls>,
+    enter_mode_change: Mutex<Option<crate::config::TranslateEnterMode>>,
     setup: SetupManager,
     #[cfg(windows)]
     rime_setup: RimeInstallManager,
@@ -112,11 +118,17 @@ struct Controls {
 }
 
 impl Controls {
-    fn start_daemon(&mut self) -> Result<()> {
+    fn start_daemon(&mut self, state: &Arc<AppState>) -> Result<()> {
+        let state = Arc::downgrade(state);
         self.daemon.start(DaemonOptions {
             wechat_hud: self.config.wechat_hud,
             disable_wechat: self.config.disable_wechat,
             capture_mode: self.config.capture_mode,
+            on_enter_mode_change: Some(Arc::new(move |mode| {
+                if let Some(state) = state.upgrade() {
+                    *state.enter_mode_change.lock().unwrap() = Some(mode);
+                }
+            })),
             ..Default::default()
         })
     }
@@ -132,9 +144,37 @@ impl AppState {
         self.controls.lock().unwrap().config.clone()
     }
 
-    fn update_config(&self, controls: &mut Controls, update: ConfigUpdate) -> Result<()> {
+    fn persist_enter_mode(&self) {
+        let Some(mode) = self.enter_mode_change.lock().unwrap().take() else {
+            return;
+        };
+        let mut controls = self.controls.lock().unwrap();
+        if controls.config.translate.enter_mode == mode
+            || controls.daemon.translate_enter_mode() != mode
+        {
+            return;
+        }
+        let mut config = controls.config.clone();
+        config.translate.enter_mode = mode;
+        if config.save(&self.data_dir).is_ok() {
+            controls.config = config;
+        } else {
+            controls
+                .daemon
+                .set_translate_config(controls.config.clone());
+            eprintln!("Could not save the translation Enter mode");
+        }
+    }
+
+    fn update_config(
+        self: &Arc<Self>,
+        controls: &mut Controls,
+        update: ConfigUpdate,
+    ) -> Result<()> {
         self.check_open()?;
-        let config = controls.config.updated(update)?;
+        let mut current = controls.config.clone();
+        current.translate.enter_mode = controls.daemon.translate_enter_mode();
+        let config = current.updated(update)?;
         let restart = controls.daemon.is_running()
             && (config.capture_mode != controls.config.capture_mode
                 || config.disable_wechat != controls.config.disable_wechat);
@@ -144,8 +184,11 @@ impl AppState {
         }
         controls.config = config;
         controls.daemon.set_wechat_hud(controls.config.wechat_hud);
+        controls
+            .daemon
+            .set_translate_config(controls.config.clone());
         if restart {
-            controls.start_daemon()?;
+            controls.start_daemon(self)?;
         }
         Ok(())
     }
@@ -153,7 +196,25 @@ impl AppState {
     #[cfg(windows)]
     fn rime_status(&self) -> Value {
         let telemetry = self.controls.lock().unwrap().daemon.rime_telemetry();
-        json!(detect_rime_status(&telemetry))
+        #[cfg(not(test))]
+        let status = crate::rime_setup::detect_rime_status(&telemetry);
+        #[cfg(test)]
+        let status = {
+            // Keep HTTP tests independent of local Rime installations and registry paths.
+            let telemetry = telemetry.snapshot();
+            crate::rime_setup::RimeStatus {
+                weasel_installed: false,
+                deployer_path: None,
+                user_dir: self.data_dir.join("Rime"),
+                plugin_deployed: false,
+                patched_schemas: Vec::new(),
+                detected_schemas: Vec::new(),
+                pipe_listening: telemetry.pipe_listening,
+                events_received: telemetry.events_received,
+                last_event_ms: telemetry.last_event_ms,
+            }
+        };
+        json!(status)
     }
 
     fn snapshot(&self) -> Result<Value> {
@@ -335,6 +396,7 @@ fn backend(config: &GuiConfig) -> Result<OpenAiCompatBackend> {
 fn serve(server: Server, state: Arc<AppState>) {
     let mut requests: Vec<JoinHandle<()>> = Vec::new();
     while !state.closing.load(Ordering::Relaxed) {
+        state.persist_enter_mode();
         let request = match server.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(request)) => request,
             Ok(None) => continue,
@@ -397,15 +459,19 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
             json!({"error": format!("{:#}", error.source)}),
         ),
     };
-    let stored_key = state
-        .controls
-        .lock()
-        .unwrap()
-        .config
-        .api_key
-        .clone()
-        .map(Zeroizing::new);
-    if let Some(key) = stored_key.as_deref() {
+    let keys = {
+        let controls = state.controls.lock().unwrap();
+        [
+            controls.config.api_key.clone().map(Zeroizing::new),
+            controls
+                .config
+                .translate
+                .api_key
+                .clone()
+                .map(Zeroizing::new),
+        ]
+    };
+    for key in keys.iter().flatten() {
         hide_key(&mut body, key.strip_prefix("Bearer ").unwrap_or(key));
     }
     send_json(request, status, body);
@@ -518,7 +584,7 @@ fn route(
             let mut controls = state.controls.lock().unwrap();
             state.check_open()?;
             match input.action {
-                Action::Start => controls.start_daemon()?,
+                Action::Start => controls.start_daemon(state)?,
                 Action::Stop => controls.daemon.stop(),
             }
             Ok(
@@ -544,7 +610,7 @@ fn route(
                 && input.start_daemon_if_stopped != Some(false)
                 && !controls.daemon.is_running()
             {
-                controls.start_daemon()?;
+                controls.start_daemon(state)?;
             }
             Ok(
                 json!({"wechat_hud": controls.daemon.wechat_hud_enabled(), "daemon_running": controls.daemon.is_running()}),
@@ -565,6 +631,45 @@ fn route(
             Ok(
                 json!({"ok": result.is_ok(), "latency_ms": started.elapsed().as_millis(), "message": message}),
             )
+        }
+        (&Method::Post, "/api/translate/test") => {
+            #[derive(Deserialize)]
+            struct TranslateTest {
+                text: Option<String>,
+                translate: Option<crate::config::TranslateUpdate>,
+            }
+            let input: TranslateTest = read_json(request)?;
+            let config = state
+                .config()
+                .updated(ConfigUpdate {
+                    translate: input.translate,
+                    ..Default::default()
+                })
+                .map_err(ApiError::bad_request)?;
+            let text = input
+                .text
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("你好，明天下午三点开会");
+            let started = Instant::now();
+            let result = crate::translate::translate_text(&config, text);
+            let (ok, translated, message) = match result {
+                Ok(translated) => (true, translated, "翻译成功".to_owned()),
+                Err(error) => (false, String::new(), error.to_string()),
+            };
+            let mut body = json!({
+                "ok": ok, "translated": translated, "latency_ms": started.elapsed().as_millis(), "message": message,
+            });
+            for key in [
+                config.api_key.as_deref(),
+                config.translate.api_key.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                hide_key(&mut body, key.strip_prefix("Bearer ").unwrap_or(key));
+            }
+            Ok(body)
         }
         (&Method::Get, "/api/ollama/setup") => Ok(json!(state.setup.state())),
         (&Method::Post, "/api/ollama/setup") => {
@@ -880,6 +985,114 @@ mod tests {
             assert_eq!(GuiConfig::load(dir.path())?.wechat_hud, enabled);
         }
         Ok(())
+    }
+
+    #[test]
+    fn translation_settings_and_hud_mode_are_persisted_privately() -> Result<()> {
+        use crate::config::TranslateEnterMode;
+
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        const KEY: &str = "sk-fixture-translate-8901";
+        let saved = client.post(
+            "/api/config",
+            json!({
+                "translate": {
+                    "enabled": true, "target": "japanese", "provider_mode": "custom_api",
+                    "api_endpoint": "http://127.0.0.1:9000/v1", "api_model": "test",
+                    "api_key": KEY, "debounce_ms": 175
+                }
+            }),
+        )?;
+        let translate = &saved["translate"];
+        assert_eq!(translate["has_api_key"], true);
+        assert_eq!(translate["api_key_hint"], "sk-...8901");
+        assert!(translate.get("api_key").is_none());
+        assert!(!saved.to_string().contains(KEY));
+
+        let mut config = GuiConfig::load(dir.path())?;
+        assert_eq!(config.translate.api_key.as_deref(), Some(KEY));
+        assert_eq!(config.translate.debounce_ms, 175);
+        config.translate.enter_mode = TranslateEnterMode::Translation;
+        server
+            .state
+            .controls
+            .lock()
+            .unwrap()
+            .daemon
+            .set_translate_config(config);
+        *server.state.enter_mode_change.lock().unwrap() = Some(TranslateEnterMode::Translation);
+        server.state.persist_enter_mode();
+        assert_eq!(
+            GuiConfig::load(dir.path())?.translate.enter_mode,
+            TranslateEnterMode::Translation
+        );
+        let state = client.get("/api/state")?;
+        assert!(!state.to_string().contains(KEY));
+        assert_eq!(state["config"]["translate"]["enter_mode"], "translation");
+
+        let cleared = client.post("/api/config", json!({"translate": {"clear_api_key": true}}))?;
+        assert_eq!(cleared["translate"]["has_api_key"], false);
+        assert!(cleared["translate"]["api_key_hint"].is_null());
+        assert_eq!(cleared["translate"]["target"], "japanese");
+        assert_eq!(GuiConfig::load(dir.path())?.translate.api_key, None);
+        Ok(())
+    }
+
+    #[test]
+    fn translation_test_uses_request_overrides_without_persisting_them() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let gui = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&gui);
+        let mock = Server::http("127.0.0.1:0").map_err(|error| anyhow!("{error}"))?;
+        let endpoint = format!("http://{}/v1", mock.server_addr());
+        const KEY: &str = "sk-fixture-unsaved-translate";
+        thread::scope(|scope| {
+            let backend = scope.spawn(|| -> Result<()> {
+                for (source, response) in [
+                    ("你好，明天下午三点开会", "Meet tomorrow at 3 p.m."),
+                    ("echo", KEY),
+                ] {
+                    let mut request = mock
+                        .recv_timeout(Duration::from_secs(5))?
+                        .expect("translation");
+                    assert_eq!(request.url(), "/v1/chat/completions");
+                    assert!(request.headers().iter().any(|h| {
+                        h.field.equiv("Authorization")
+                            && h.value.as_str() == format!("Bearer {KEY}")
+                    }));
+                    let body: Value = serde_json::from_reader(request.as_reader())?;
+                    assert_eq!(body["model"], "translate-test");
+                    assert_eq!(body["messages"][1]["content"], source);
+                    request.respond(Response::from_string(
+                        json!({"choices":[{"message":{"content": response}}]}).to_string(),
+                    ))?;
+                }
+                Ok(())
+            });
+            let translate = json!({
+                "provider_mode": "custom_api", "api_endpoint": endpoint,
+                "api_model": "translate-test", "api_key": KEY,
+            });
+            let result = client.post(
+                "/api/translate/test",
+                json!({"text": "  ", "translate": translate}),
+            )?;
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["translated"], "Meet tomorrow at 3 p.m.");
+            assert!(result["latency_ms"].is_number());
+            let result = client.post(
+                "/api/translate/test",
+                json!({"text": "echo", "translate": translate}),
+            )?;
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["translated"], "");
+            assert!(!result.to_string().contains(KEY));
+            backend.join().unwrap()?;
+            assert!(GuiConfig::load(dir.path())?.translate.api_key.is_none());
+            Ok(())
+        })
     }
 
     #[test]

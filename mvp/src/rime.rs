@@ -29,6 +29,7 @@ pub enum RimeOp {
     Backspace,
     Enter,
     Clear,
+    Cancel,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -47,6 +48,8 @@ pub fn parse_rime_event(line: &str) -> Result<RimePipeEvent> {
 pub(crate) struct WireEvent {
     #[serde(flatten)]
     pub event: RimePipeEvent,
+    #[serde(default)]
+    pub reply: bool,
     // Optional ordering fields used by the shipped Lua client across separate connections.
     #[serde(flatten)]
     pub order: Option<WireOrder>,
@@ -79,7 +82,7 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
                     .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
         }
         RimeOp::Ascii => matches!(event.text.as_bytes(), [b' '..=b'~']),
-        RimeOp::Backspace | RimeOp::Enter | RimeOp::Clear => event.text.is_empty(),
+        RimeOp::Backspace | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => event.text.is_empty(),
     };
     ensure!(valid, "invalid text for RIME event operation");
     Ok(wire)
@@ -95,7 +98,7 @@ pub struct RimeContext {
 }
 
 impl RimeContext {
-    fn same_scope(&self, other: &Self) -> bool {
+    pub(crate) fn same_scope(&self, other: &Self) -> bool {
         self.window_id == other.window_id
             && self.process_id == other.process_id
             && self.peer_name == other.peer_name
@@ -115,11 +118,9 @@ struct Draft {
 
 impl Draft {
     fn new(context: RimeContext) -> Self {
-        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1 << 31);
         Self {
             context,
-            session_id: (u64::from(std::process::id()) << 32)
-                + NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            session_id: next_session_id(),
             buffer: String::new(),
         }
     }
@@ -138,6 +139,11 @@ impl Draft {
     }
 }
 
+pub(crate) fn next_session_id() -> u64 {
+    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1 << 31);
+    (u64::from(std::process::id()) << 32) + NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+}
+
 impl RimeComposerEngine {
     pub fn new() -> Self {
         Self::default()
@@ -153,7 +159,7 @@ impl RimeComposerEngine {
         if event.op == RimeOp::Enter {
             return self.flush("EnterCommit");
         }
-        if event.op == RimeOp::Clear {
+        if matches!(event.op, RimeOp::Clear | RimeOp::Cancel) {
             self.discard();
             return None;
         }
@@ -170,7 +176,7 @@ impl RimeComposerEngine {
             RimeOp::Backspace => {
                 draft.buffer.pop();
             }
-            RimeOp::Enter | RimeOp::Clear => unreachable!(),
+            RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => unreachable!(),
         }
         None
     }
@@ -307,6 +313,20 @@ local function send(op, text)
   pipe:close()
 end
 
+local function send_enter_query()
+  sequence = sequence + 1
+  local pipe = io.open(pipe_name, "r+b")
+  if not pipe then return false end
+  local ok, reply = pcall(function()
+    local line = '{"v":1,"op":"enter","reply":true,"source":' .. quote(source)
+        .. ',"sequence":' .. sequence .. '}\n'
+    if not pipe:write(line) or not pipe:flush() then return nil end
+    return pipe:read(1)
+  end)
+  local closed = pipe:close()
+  return ok and closed and reply == "1"
+end
+
 function M.init(env)
   env.select_all = false
   pcall(function()
@@ -326,6 +346,7 @@ function M.init(env)
 end
 
 function M.func(key, env)
+  local result = 2
   pcall(function()
     if key:release() or key:alt() or key:super()
         or env.engine.context:is_composing() then return end
@@ -357,16 +378,18 @@ function M.func(key, env)
     if code == 0xff0d or code == 0xff8d then
       if key:shift() then
         send("commit", "\n")
-      else
-        send("enter")
+      elseif send_enter_query() then
+        result = 1
       end
+    elseif code == 0xff1b then
+      send("cancel")
     elseif code == 0xff08 then
       send("backspace")
     elseif code >= 0x20 and code <= 0x7e then
       send("ascii", string.char(code))
     end
   end)
-  return 2
+  return result
 end
 
 function M.fini(env)
@@ -727,11 +750,18 @@ mod tests {
             parse_rime_event(r#"{"v":1,"op":"clear"}"#)?,
             event(RimeOp::Clear, "")
         );
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"cancel"}"#)?,
+            event(RimeOp::Cancel, "")
+        );
+        assert!(parse_wire_event(r#"{"v":1,"op":"enter","reply":true}"#)?.reply);
+        assert!(!parse_wire_event(r#"{"v":1,"op":"enter"}"#)?.reply);
         for line in [
             r#"{"v":2,"op":"enter"}"#,
             r#"{"v":1,"op":"noop"}"#,
             r#"{"v":1,"op":"enter","text":"hello"}"#,
             r#"{"v":1,"op":"clear","text":"x"}"#,
+            r#"{"v":1,"op":"cancel","text":"x"}"#,
             r#"{"v":1,"op":"commit","text":""}"#,
             r#"{"v":1,"op":"commit","text":"\u0000"}"#,
             r#"{"v":1,"op":"ascii","text":"ab"}"#,

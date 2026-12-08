@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs::OpenOptions,
+    mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, Mutex,
@@ -27,7 +28,7 @@ use windows::{
         },
         Storage::FileSystem::{
             FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
-            PIPE_ACCESS_INBOUND, ReadFile,
+            PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
         },
         System::{
             Com::{
@@ -50,7 +51,10 @@ use windows::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation, IUIAutomation2, UIA_IsPasswordPropertyId,
             },
-            WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId},
+            WindowsAndMessaging::{
+                GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW,
+                GetWindowThreadProcessId,
+            },
         },
     },
     core::{Error, Interface, PCWSTR, PWSTR, Result as WinResult},
@@ -102,7 +106,20 @@ impl RimeTelemetry {
     }
 }
 
-type WindowKey = (u64, u32);
+pub type WindowKey = (u64, u32);
+pub trait RimeTranslateBridge: Send + Sync {
+    fn is_injecting(&self) -> bool;
+    fn on_draft_changed(&self, window: WindowKey, context: &RimeContext, draft: &str);
+    fn on_clear(&self);
+    fn should_intercept_enter(&self, window: WindowKey, draft: &str) -> bool;
+    fn request_send_translation(&self, window: WindowKey, context: RimeContext, draft: String);
+
+    // Button sends bypass the physical Enter event that normally empties the composer.
+    fn take_draft_reset(&self) -> bool {
+        false
+    }
+}
+
 pub type SharedPeerCache = Arc<Mutex<HashMap<(u64, u32), (String, Instant)>>>;
 
 /// Adapts the existing UIA ContextResolver's publicly emitted snapshots for the pipe.
@@ -204,11 +221,36 @@ pub fn run_rime_pipe_loop(
     telemetry: Arc<RimeTelemetry>,
     sources: RimeContextSources,
     deduper: Arc<Mutex<RecentRimeDeduper>>,
+    on_commit: impl FnMut(NewCommit) -> Result<()>,
+) -> Result<()> {
+    run_rime_pipe_loop_with_translate(
+        pipe_name, stop, telemetry, sources, deduper, None, on_commit,
+    )
+}
+
+pub fn run_rime_pipe_loop_with_translate(
+    pipe_name: &str,
+    stop: Arc<AtomicBool>,
+    telemetry: Arc<RimeTelemetry>,
+    sources: RimeContextSources,
+    deduper: Arc<Mutex<RecentRimeDeduper>>,
+    translate: Option<Arc<dyn RimeTranslateBridge>>,
     mut on_commit: impl FnMut(NewCommit) -> Result<()>,
 ) -> Result<()> {
     let apartment = Apartment::enter().context("initialize RIME password inspection")?;
     let inspector = ForegroundInspector::new().context("start RIME password inspection")?;
     let mut composer = RimeComposerEngine::new();
+    // Keep the intercepted draft available for further editing if translation fails
+    // or the user types while waiting. A successful injection invalidates it.
+    let mut deferred: Option<RimeComposerEngine> = None;
+    let mut approved_focus = None;
+    let bridge = translate.as_deref();
+    let clear = |composer: &mut RimeComposerEngine| {
+        composer.discard();
+        if let Some(bridge) = bridge {
+            bridge.on_clear();
+        }
+    };
     let mut emit = |commit: NewCommit| {
         deduper
             .lock()
@@ -222,37 +264,119 @@ pub fn run_rime_pipe_loop(
             let wait = next_poll.saturating_duration_since(Instant::now());
             match receive.recv_timeout(wait) {
                 Ok(first) => {
-                    for Received { wire, window } in receive_ordered(first, &receive, &telemetry) {
+                    for Received {
+                        wire,
+                        window,
+                        reply,
+                    } in receive_ordered(first, &receive, &telemetry)
+                    {
+                        if let Some(bridge) = bridge {
+                            if bridge.take_draft_reset() {
+                                composer.discard();
+                                deferred = None;
+                            }
+                            if bridge.is_injecting() {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(false);
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(saved) = deferred.take() {
+                            composer = saved;
+                        }
                         let now = Instant::now();
                         let foreground = foreground_window();
+                        let focus =
+                            gui_thread_info(foreground).map(|info| info.hwndFocus.0 as usize);
                         sources.observe_foreground(foreground, now);
+                        if composer.context().is_some_and(|active| {
+                            (active.window_id, active.process_id) != foreground
+                                || approved_focus != focus
+                        }) {
+                            clear(&mut composer);
+                        }
                         if foreground != window {
                             continue;
                         }
-                        match inspector.inspect(window) {
+                        // An IME waiting on this reply can also hold the target's UI thread.
+                        // Reuse the inspection that authorized this draft for the same focus.
+                        let inspected = if reply.is_some() {
+                            Ok(composer
+                                .context()
+                                .map(|active| (active.app.clone(), window_title(window))))
+                        } else {
+                            inspector.inspect(window)
+                        };
+                        match inspected {
                             Ok(Some((app, title))) => {
+                                approved_focus = focus;
                                 let context = sources.resolve(window, app, title, now);
+                                if composer
+                                    .context()
+                                    .is_some_and(|active| !active.same_scope(&context))
+                                {
+                                    clear(&mut composer);
+                                }
                                 match wire.event.op {
-                                    RimeOp::Commit => deduper.lock().unwrap().record(
-                                        &context.app,
-                                        &wire.event.text,
-                                        now,
-                                    ),
-                                    RimeOp::Clear => {
-                                        composer.switch_context(&context);
+                                    RimeOp::Clear | RimeOp::Cancel => {
                                         let mut deduper = deduper.lock().unwrap();
                                         if let Some(draft) = composer.draft_text() {
                                             deduper.record(&context.app, draft, now);
                                         }
                                         deduper.record_clear(&context.app, now);
+                                        drop(deduper);
+                                        clear(&mut composer);
                                     }
-                                    _ => {}
-                                }
-                                if let Some(commit) = composer.ingest(context, wire.event, now) {
-                                    emit(commit)?;
+                                    RimeOp::Enter => {
+                                        let draft = composer.draft_text().unwrap_or("");
+                                        if let (Some(bridge), Some(reply)) =
+                                            (bridge, reply.as_ref())
+                                            && bridge.should_intercept_enter(window, draft)
+                                            && reply.send(true).is_ok()
+                                        {
+                                            let draft = draft.to_owned();
+                                            deferred = Some(std::mem::take(&mut composer));
+                                            deduper.lock().unwrap().record_clear(&context.app, now);
+                                            bridge.request_send_translation(window, context, draft);
+                                        } else {
+                                            if let Some(reply) = reply {
+                                                let _ = reply.send(false);
+                                            }
+                                            if let Some(bridge) = bridge {
+                                                bridge.on_clear();
+                                            }
+                                            if let Some(commit) =
+                                                composer.ingest(context, wire.event, now)
+                                            {
+                                                emit(commit)?;
+                                            }
+                                        }
+                                    }
+                                    RimeOp::Commit | RimeOp::Ascii | RimeOp::Backspace => {
+                                        if wire.event.op == RimeOp::Commit {
+                                            deduper.lock().unwrap().record(
+                                                &context.app,
+                                                &wire.event.text,
+                                                now,
+                                            );
+                                        }
+                                        composer.ingest(context.clone(), wire.event, now);
+                                        if let Some(bridge) = bridge {
+                                            let draft = composer.draft_text().unwrap_or("");
+                                            if draft.trim().is_empty() {
+                                                bridge.on_clear();
+                                            } else {
+                                                bridge.on_draft_changed(window, &context, draft);
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            Ok(None) | Err(_) => composer.discard(),
+                            Ok(None) | Err(_) => {
+                                drop(reply);
+                                clear(&mut composer);
+                            }
                         }
                     }
                 }
@@ -266,17 +390,28 @@ pub fn run_rime_pipe_loop(
                 next_poll = now + POLL;
                 let foreground = foreground_window();
                 sources.observe_foreground(foreground, now);
-                if let Some(active) = composer.context().cloned() {
-                    if (active.window_id, active.process_id) != foreground {
-                        composer.discard();
+                if bridge.is_some_and(RimeTranslateBridge::take_draft_reset) {
+                    composer.discard();
+                    deferred = None;
+                }
+                let active_composer = deferred.as_mut().unwrap_or(&mut composer);
+                if let Some(active) = active_composer.context() {
+                    let focus = gui_thread_info(foreground).map(|info| info.hwndFocus.0 as usize);
+                    if (active.window_id, active.process_id) != foreground
+                        || approved_focus != focus
+                    {
+                        clear(active_composer);
                     } else {
                         let title = window_title(foreground);
-                        let mut updated = sources.resolve(foreground, active.app, title, now);
+                        let mut updated =
+                            sources.resolve(foreground, active.app.clone(), title, now);
                         // An expired observation is not evidence of switching conversations.
                         if updated.peer_name.is_none() {
-                            updated.peer_name = active.peer_name;
+                            updated.peer_name = active.peer_name.clone();
                         }
-                        composer.switch_context(&updated);
+                        if !active.same_scope(&updated) {
+                            clear(active_composer);
+                        }
                     }
                 }
             }
@@ -285,12 +420,16 @@ pub fn run_rime_pipe_loop(
     });
     drop(inspector);
     drop(apartment);
+    if let Some(bridge) = bridge {
+        bridge.on_clear();
+    }
     result
 }
 
 struct Received {
     wire: WireEvent,
     window: WindowKey,
+    reply: Option<mpsc::SyncSender<bool>>,
 }
 
 fn receive_ordered(
@@ -339,7 +478,7 @@ fn receive_ordered(
 }
 
 fn create_pipe(name: PCWSTR, first: bool) -> Result<OwnedHandle> {
-    let flags = PIPE_ACCESS_INBOUND
+    let flags = PIPE_ACCESS_DUPLEX
         | FILE_FLAG_OVERLAPPED
         | if first {
             FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -352,7 +491,7 @@ fn create_pipe(name: PCWSTR, first: bool) -> Result<OwnedHandle> {
             flags,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             8,
-            0,
+            1024,
             MAX_EVENT_BYTES as u32,
             0,
             None,
@@ -483,32 +622,14 @@ fn read_events(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, send: &Sender<Rece
         && Instant::now() < deadline
         && unsafe { WaitForMultipleObjects(&[shutdown], false, 0) } != WAIT_OBJECT_0
     {
-        let mut io = OVERLAPPED {
-            hEvent: ready,
-            ..Default::default()
-        };
-        let _ = unsafe { ResetEvent(ready) };
         let capacity = remaining.min(buffer.len());
-        let mut count = 0;
-        let read = match unsafe {
-            ReadFile(
-                pipe,
-                Some(&mut buffer[..capacity]),
-                Some(&mut count),
-                Some(&mut io),
-            )
-        } {
-            Ok(()) => count as usize,
-            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                let timeout = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u32;
-                let Some(read) = finish_io(pipe, &io, shutdown, timeout) else {
-                    break;
-                };
-                read
-            }
-            Err(_) => break,
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        let Some(read) = transfer(pipe, ready, shutdown, timeout, |count, io| unsafe {
+            ReadFile(pipe, Some(&mut buffer[..capacity]), Some(count), Some(io))
+        }) else {
+            break;
         };
         if read == 0 {
             break;
@@ -520,9 +641,47 @@ fn read_events(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, send: &Sender<Rece
             if let Some(raw) = line.strip_suffix(b"\n") {
                 if let Ok(text) = std::str::from_utf8(raw)
                     && let Ok(wire) = parse_wire_event(text)
-                    && send.send(Received { wire, window }).is_err()
                 {
-                    return;
+                    if wire.reply && wire.event.op == RimeOp::Enter {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        if send
+                            .send(Received {
+                                wire,
+                                window,
+                                reply: Some(tx),
+                            })
+                            .is_ok()
+                        {
+                            let response = if rx.recv_timeout(Duration::from_millis(80)) == Ok(true)
+                            {
+                                b"1\n"
+                            } else {
+                                b"0\n"
+                            };
+                            if transfer(pipe, ready, shutdown, 80, |count, io| unsafe {
+                                WriteFile(pipe, Some(response), Some(count), Some(io))
+                            })
+                            .is_some()
+                            {
+                                // Give the client time to read the buffered response and close.
+                                let mut eof = [0];
+                                let _ = transfer(pipe, ready, shutdown, 35, |count, io| unsafe {
+                                    ReadFile(pipe, Some(&mut eof), Some(count), Some(io))
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    if send
+                        .send(Received {
+                            wire,
+                            window,
+                            reply: None,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 line.clear();
             }
@@ -530,7 +689,29 @@ fn read_events(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, send: &Sender<Rece
     }
 }
 
-fn foreground_window() -> WindowKey {
+fn transfer(
+    pipe: HANDLE,
+    ready: HANDLE,
+    shutdown: HANDLE,
+    timeout: u32,
+    operation: impl FnOnce(&mut u32, &mut OVERLAPPED) -> WinResult<()>,
+) -> Option<usize> {
+    let mut io = OVERLAPPED {
+        hEvent: ready,
+        ..Default::default()
+    };
+    let mut count = 0;
+    unsafe { ResetEvent(ready) }.ok()?;
+    match operation(&mut count, &mut io) {
+        Ok(()) => Some(count as usize),
+        Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+            finish_io(pipe, &io, shutdown, timeout)
+        }
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn foreground_window() -> WindowKey {
     unsafe {
         let hwnd = GetForegroundWindow();
         let mut pid = 0;
@@ -541,16 +722,29 @@ fn foreground_window() -> WindowKey {
     }
 }
 
+pub(crate) fn gui_thread_info(window: WindowKey) -> Option<GUITHREADINFO> {
+    let thread = unsafe { GetWindowThreadProcessId(HWND(window.0 as usize as _), None) };
+    if thread == 0 {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    Some(info)
+}
+
 fn window_title(window: WindowKey) -> String {
     let mut title = [0; 1024];
     let length = unsafe { GetWindowTextW(HWND(window.0 as usize as _), &mut title) };
     String::from_utf16_lossy(&title[..length.max(0) as usize])
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 
 impl Apartment {
-    fn enter() -> WinResult<Self> {
+    pub(crate) fn enter() -> WinResult<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         Ok(Self)
     }
@@ -562,14 +756,14 @@ impl Drop for Apartment {
     }
 }
 
-struct ForegroundInspector {
+pub(crate) struct ForegroundInspector {
     automation: IUIAutomation,
     integrity: u32,
     guard: LocalPrivacyGuard,
 }
 
 impl ForegroundInspector {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let mut blocked = Adapters::built_in()
             .map_err(anyhow::Error::from_boxed)?
             .blocked_processes;
@@ -595,7 +789,7 @@ impl ForegroundInspector {
         }
     }
 
-    fn inspect(&self, window: WindowKey) -> WinResult<Option<(String, String)>> {
+    pub(crate) fn inspect(&self, window: WindowKey) -> WinResult<Option<(String, String)>> {
         if window.1 == 0 || window.1 == std::process::id() {
             return Ok(None);
         }
@@ -691,7 +885,7 @@ fn integrity_level(process: HANDLE) -> WinResult<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     #[test]
     fn foreground_inspector_initializes_in_mta_apartment() {
@@ -732,6 +926,46 @@ mod tests {
     }
 
     #[test]
+    fn duplex_enter_replies_and_accepts_legacy_write_only_clients() -> Result<()> {
+        let name = format!(
+            r"\\.\pipe\typeriary-rime-reply-test-{}-{}",
+            std::process::id(),
+            hex::encode(typeriary_poc_privacy_gateway::vault::Vault::generate_key().as_ref())
+        );
+        with_pipe_workers(&name, &RimeTelemetry::default(), |receive| {
+            thread::scope(|scope| {
+                let client = scope.spawn(|| -> Result<()> {
+                    for expected in [b"1\n", b"0\n", b"0\n"] {
+                        let mut pipe = OpenOptions::new().read(true).write(true).open(&name)?;
+                        writeln!(pipe, r#"{{"v":1,"op":"enter","reply":true}}"#)?;
+                        pipe.flush()?;
+                        let mut response = [0; 2];
+                        pipe.read_exact(&mut response)?;
+                        assert_eq!(&response, expected);
+                    }
+                    let mut pipe = OpenOptions::new().write(true).open(&name)?;
+                    writeln!(pipe, r#"{{"v":1,"op":"enter"}}"#)?;
+                    Ok(())
+                });
+                for expected in [Some(true), Some(false), None] {
+                    let event = receive.recv_timeout(Duration::from_secs(1))?;
+                    let reply = event.reply.expect("duplex client requests a reply");
+                    if let Some(expected) = expected {
+                        reply.send(expected)?;
+                    } else {
+                        assert!(event.wire.reply);
+                        drop(reply);
+                    }
+                }
+                let legacy = receive.recv_timeout(Duration::from_secs(1))?;
+                assert_eq!(legacy.wire.event.op, RimeOp::Enter);
+                assert!(legacy.reply.is_none());
+                client.join().unwrap()
+            })
+        })
+    }
+
+    #[test]
     fn restores_lua_sequence_when_pipe_workers_deliver_out_of_order() -> Result<()> {
         let received = |sequence| -> Result<Received> {
             Ok(Received {
@@ -739,6 +973,7 @@ mod tests {
                     r#"{{"v":1,"op":"enter","source":"lua","sequence":{sequence}}}"#
                 ))?,
                 window: (7, 8),
+                reply: None,
             })
         };
         let (send, receive) = mpsc::channel();

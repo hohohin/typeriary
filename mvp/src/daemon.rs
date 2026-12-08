@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::Result;
 
-use crate::config::CaptureMode;
+use crate::config::{CaptureMode, GuiConfig, TranslateEnterMode};
 #[cfg(windows)]
 use crate::rime_pipe::RimeTelemetry;
 
@@ -20,12 +20,14 @@ pub struct DaemonOptions {
     pub crop_config: Option<PathBuf>,
     pub disable_wechat: bool,
     pub capture_mode: CaptureMode,
+    pub on_enter_mode_change: Option<Arc<dyn Fn(TranslateEnterMode) + Send + Sync>>,
 }
 
 pub struct DaemonController {
     #[cfg(windows)]
     data_dir: PathBuf,
     hud_enabled: Arc<AtomicBool>,
+    translate_config: Arc<Mutex<GuiConfig>>,
     stop: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -41,6 +43,7 @@ impl DaemonController {
             #[cfg(windows)]
             data_dir: data_dir.to_owned(),
             hud_enabled: Arc::new(AtomicBool::new(false)),
+            translate_config: Arc::new(Mutex::new(GuiConfig::default())),
             stop: None,
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
@@ -63,6 +66,7 @@ impl DaemonController {
         let error = Arc::clone(&self.last_error);
         let telemetry = self.rime_telemetry();
         let data_dir = self.data_dir.clone();
+        let translate_config = self.translate_config.clone();
         let worker = std::thread::Builder::new()
             .name("GUI capture".into())
             .spawn(move || {
@@ -73,6 +77,7 @@ impl DaemonController {
                     hud,
                     telemetry,
                     Arc::clone(&error),
+                    translate_config,
                 ) {
                     *error.lock().unwrap() = Some(format!("{failure:#}"));
                 }
@@ -100,6 +105,14 @@ impl DaemonController {
 
     pub fn set_wechat_hud(&self, enabled: bool) {
         self.hud_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_translate_config(&self, config: GuiConfig) {
+        *self.translate_config.lock().unwrap() = config;
+    }
+
+    pub(crate) fn translate_enter_mode(&self) -> TranslateEnterMode {
+        self.translate_config.lock().unwrap().translate.enter_mode
     }
 
     pub fn wechat_hud_enabled(&self) -> bool {
@@ -167,18 +180,19 @@ mod windows {
     use super::*;
     use crate::{
         rime::{RIME_PIPE_NAME, RecentRimeDeduper, effective_char},
-        rime_pipe::{EXCLUDED_PROCESSES, RimeContextSources, run_rime_pipe_loop},
+        rime_pipe::{EXCLUDED_PROCESSES, RimeContextSources, run_rime_pipe_loop_with_translate},
         store::{InsertOutcome, MemoryStore, NewCommit},
+        translate_hud::TranslateCoordinator,
         unix_time_ms,
     };
 
     const POLL_INTERVAL: Duration = Duration::from_millis(100);
     const WECHAT_PROCESS: &str = "weixin.exe";
 
-    #[derive(Default)]
     struct CaptureHealth {
         telemetry: Arc<RimeTelemetry>,
         error: Option<Arc<Mutex<Option<String>>>>,
+        translate_config: Arc<Mutex<GuiConfig>>,
     }
 
     #[derive(Clone)]
@@ -187,11 +201,24 @@ mod windows {
         Report(Option<Arc<Mutex<Option<String>>>>),
     }
 
-    pub fn run(data_dir: &Path, options: DaemonOptions) -> Result<()> {
+    pub fn run(data_dir: &Path, mut options: DaemonOptions) -> Result<()> {
         let mut store = MemoryStore::open(data_dir)?;
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         let _console = ConsoleStop::install()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let translate_config = Arc::new(Mutex::new(GuiConfig::load(data_dir)?));
+        if options.on_enter_mode_change.is_none() {
+            let data_dir = data_dir.to_owned();
+            options.on_enter_mode_change = Some(Arc::new(move |mode| {
+                let saved = GuiConfig::load(&data_dir).and_then(|mut config| {
+                    config.translate.enter_mode = mode;
+                    config.save(&data_dir)
+                });
+                if saved.is_err() {
+                    eprintln!("Could not save the translation Enter mode");
+                }
+            }));
+        }
         capture(
             &mut store,
             log.as_mut(),
@@ -199,7 +226,11 @@ mod windows {
             stop,
             None,
             Some(&CONSOLE_STOP),
-            CaptureHealth::default(),
+            CaptureHealth {
+                telemetry: Arc::default(),
+                error: None,
+                translate_config,
+            },
         )
     }
 
@@ -210,6 +241,7 @@ mod windows {
         hud: Arc<AtomicBool>,
         telemetry: Arc<RimeTelemetry>,
         error: Arc<Mutex<Option<String>>>,
+        translate_config: Arc<Mutex<GuiConfig>>,
     ) -> Result<()> {
         let mut store = MemoryStore::open(data_dir)?;
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
@@ -223,6 +255,7 @@ mod windows {
             CaptureHealth {
                 telemetry,
                 error: Some(error),
+                translate_config,
             },
         )
     }
@@ -256,12 +289,20 @@ mod windows {
                     send.clone(),
                     WorkerFailure::StopDaemon,
                     move |stop, send| {
-                        run_rime_pipe_loop(
+                        let translate = TranslateCoordinator::new(
+                            health.translate_config,
+                            send.clone(),
+                            voice.deduper.clone(),
+                            voice.sources.clone(),
+                            options.on_enter_mode_change,
+                        )?;
+                        run_rime_pipe_loop_with_translate(
                             RIME_PIPE_NAME,
                             stop,
                             health.telemetry,
                             voice.sources,
                             voice.deduper,
+                            Some(Arc::new(translate)),
                             |commit| {
                                 send.send(commit)
                                     .map_err(|_| anyhow!("memory writer stopped"))

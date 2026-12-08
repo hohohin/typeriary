@@ -85,6 +85,164 @@ impl RimeFuzzyConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateEnterMode {
+    #[default]
+    Original,
+    Translation,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateTarget {
+    #[default]
+    AutoZhEn,
+    English,
+    Chinese,
+    Japanese,
+    Korean,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateProviderMode {
+    #[default]
+    FollowMain,
+    LocalOllama,
+    CustomApi,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TranslateConfig {
+    pub enabled: bool,
+    pub enter_mode: TranslateEnterMode,
+    pub target: TranslateTarget,
+    pub provider_mode: TranslateProviderMode,
+    pub local_model: String,
+    pub api_endpoint: String,
+    pub api_model: String,
+    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
+    pub api_key: Option<String>,
+    pub debounce_ms: u64,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enter_mode: TranslateEnterMode::Original,
+            target: TranslateTarget::AutoZhEn,
+            provider_mode: TranslateProviderMode::FollowMain,
+            local_model: String::new(),
+            api_endpoint: String::new(),
+            api_model: String::new(),
+            api_key: None,
+            debounce_ms: 350,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct PublicTranslateConfig {
+    pub enabled: bool,
+    pub enter_mode: TranslateEnterMode,
+    pub target: TranslateTarget,
+    pub provider_mode: TranslateProviderMode,
+    pub local_model: String,
+    pub api_endpoint: String,
+    pub api_model: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub debounce_ms: u64,
+}
+
+#[derive(Default, Deserialize)]
+pub struct TranslateUpdate {
+    pub enabled: Option<bool>,
+    pub enter_mode: Option<TranslateEnterMode>,
+    pub target: Option<TranslateTarget>,
+    pub provider_mode: Option<TranslateProviderMode>,
+    pub local_model: Option<String>,
+    pub api_endpoint: Option<String>,
+    pub api_model: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub debounce_ms: Option<u64>,
+}
+
+impl TranslateConfig {
+    fn updated(&self, update: TranslateUpdate) -> Self {
+        Self {
+            enabled: update.enabled.unwrap_or(self.enabled),
+            enter_mode: update.enter_mode.unwrap_or(self.enter_mode),
+            target: update.target.unwrap_or(self.target),
+            provider_mode: update.provider_mode.unwrap_or(self.provider_mode),
+            local_model: update
+                .local_model
+                .unwrap_or_else(|| self.local_model.clone()),
+            api_endpoint: update
+                .api_endpoint
+                .unwrap_or_else(|| self.api_endpoint.clone()),
+            api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
+            api_key: updated_key(&self.api_key, update.api_key, update.clear_api_key),
+            debounce_ms: update.debounce_ms.unwrap_or(self.debounce_ms),
+        }
+    }
+
+    fn public(&self) -> PublicTranslateConfig {
+        PublicTranslateConfig {
+            enabled: self.enabled,
+            enter_mode: self.enter_mode,
+            target: self.target,
+            provider_mode: self.provider_mode,
+            local_model: self.local_model.clone(),
+            api_endpoint: self.api_endpoint.clone(),
+            api_model: self.api_model.clone(),
+            has_api_key: self.api_key.is_some(),
+            api_key_hint: api_key_hint(self.api_key.as_deref()),
+            debounce_ms: self.debounce_ms,
+        }
+    }
+}
+
+fn updated_key(
+    current: &Option<String>,
+    key: Option<String>,
+    clear: Option<bool>,
+) -> Option<String> {
+    key.or_else(|| {
+        if clear == Some(true) {
+            None
+        } else {
+            current.clone()
+        }
+    })
+}
+
+fn valid_api_key(key: Option<&str>) -> bool {
+    key.is_none_or(|key| {
+        let key = key.strip_prefix("Bearer ").unwrap_or(key);
+        !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
+    })
+}
+
+fn api_key_hint(key: Option<&str>) -> Option<String> {
+    key.map(|key| {
+        let key = key.strip_prefix("Bearer ").unwrap_or(key);
+        if key.len() >= 12 && key.is_ascii() {
+            format!(
+                "{}...{}",
+                if key.starts_with("sk-") { "sk-" } else { "" },
+                &key[key.len() - 4..]
+            )
+        } else {
+            "[credential hidden]".to_owned()
+        }
+    })
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GuiConfig {
@@ -93,6 +251,7 @@ pub struct GuiConfig {
     pub capture_mode: CaptureMode,
     #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
+    pub translate: TranslateConfig,
     pub local_model: String,
     pub ollama_base_url: String,
     pub api_endpoint: String,
@@ -113,6 +272,7 @@ impl Default for GuiConfig {
             mode: BackendMode::LocalOllama,
             capture_mode: CaptureMode::default(),
             rime_fuzzy: RimeFuzzyConfig::default(),
+            translate: TranslateConfig::default(),
             local_model: "qwen3.5:9b".into(),
             ollama_base_url: "http://127.0.0.1:11434".into(),
             api_endpoint: String::new(),
@@ -134,6 +294,7 @@ pub struct PublicConfig {
     pub capture_mode: CaptureMode,
     #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
+    pub translate: PublicTranslateConfig,
     pub local_model: String,
     pub ollama_base_url: String,
     pub api_endpoint: String,
@@ -155,6 +316,7 @@ pub struct ConfigUpdate {
     pub capture_mode: Option<CaptureMode>,
     #[serde(default)]
     pub rime_fuzzy: Option<RimeFuzzyUpdate>,
+    pub translate: Option<TranslateUpdate>,
     pub local_model: Option<String>,
     pub ollama_base_url: Option<String>,
     pub api_endpoint: Option<String>,
@@ -209,6 +371,7 @@ impl GuiConfig {
             rime_fuzzy: self
                 .rime_fuzzy
                 .updated(update.rime_fuzzy.unwrap_or_default()),
+            translate: self.translate.updated(update.translate.unwrap_or_default()),
             local_model: update
                 .local_model
                 .unwrap_or_else(|| self.local_model.clone()),
@@ -219,13 +382,7 @@ impl GuiConfig {
                 .api_endpoint
                 .unwrap_or_else(|| self.api_endpoint.clone()),
             api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
-            api_key: if let Some(key) = update.api_key {
-                Some(key)
-            } else if update.clear_api_key == Some(true) {
-                None
-            } else {
-                self.api_key.clone()
-            },
+            api_key: updated_key(&self.api_key, update.api_key, update.clear_api_key),
             timeout_secs: update.timeout_secs.unwrap_or(self.timeout_secs),
             wechat_hud: update.wechat_hud.unwrap_or(self.wechat_hud),
             disable_wechat: update.disable_wechat.unwrap_or(self.disable_wechat),
@@ -248,39 +405,30 @@ impl GuiConfig {
             !self.local_model.trim().is_empty(),
             "local model is required"
         );
+        ensure!(valid_api_key(self.api_key.as_deref()), "invalid API key");
         ensure!(
-            self.api_key.as_deref().is_none_or(|key| {
-                let key = key.strip_prefix("Bearer ").unwrap_or(key);
-                !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
-            }),
-            "invalid API key"
+            valid_api_key(self.translate.api_key.as_deref()),
+            "invalid translation API key"
+        );
+        ensure!(
+            (100..=3000).contains(&self.translate.debounce_ms),
+            "translation debounce_ms must be between 100 and 3000"
         );
         Ok(())
     }
 
     pub fn public(&self) -> PublicConfig {
-        let api_key_hint = self.api_key.as_deref().map(|key| {
-            let key = key.strip_prefix("Bearer ").unwrap_or(key);
-            if key.len() >= 12 && key.is_ascii() {
-                format!(
-                    "{}...{}",
-                    if key.starts_with("sk-") { "sk-" } else { "" },
-                    &key[key.len() - 4..]
-                )
-            } else {
-                "[credential hidden]".to_owned()
-            }
-        });
         PublicConfig {
             mode: self.mode,
             capture_mode: self.capture_mode,
             rime_fuzzy: self.rime_fuzzy,
+            translate: self.translate.public(),
             local_model: self.local_model.clone(),
             ollama_base_url: self.ollama_base_url.clone(),
             api_endpoint: self.api_endpoint.clone(),
             api_model: self.api_model.clone(),
             has_api_key: self.api_key.is_some(),
-            api_key_hint,
+            api_key_hint: api_key_hint(self.api_key.as_deref()),
             timeout_secs: self.timeout_secs,
             wechat_hud: self.wechat_hud,
             disable_wechat: self.disable_wechat,
@@ -471,6 +619,97 @@ mod protected_api_key {
 mod tests {
     use super::*;
     use crate::test_support::ScratchDir;
+
+    #[test]
+    fn legacy_config_defaults_translate_and_dedicated_key_round_trips() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"local_model":"old-model"}"#)?;
+        let initial = GuiConfig::load(dir.path())?;
+        assert_eq!(
+            serde_json::to_value(initial.public().translate)?,
+            serde_json::json!({
+                "enabled": false, "enter_mode": "original", "target": "auto_zh_en",
+                "provider_mode": "follow_main", "local_model": "", "api_endpoint": "",
+                "api_model": "", "has_api_key": false, "api_key_hint": null, "debounce_ms": 350
+            })
+        );
+        let key = "sk-translate-fixture-4567";
+        let config = initial.updated(ConfigUpdate {
+            api_key: Some("main-fixture".into()),
+            translate: Some(TranslateUpdate {
+                enabled: Some(true),
+                api_key: Some(key.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        config.save(dir.path())?;
+        #[cfg(windows)]
+        {
+            let disk = fs::read_to_string(&path)?;
+            assert!(!disk.contains(key));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&disk)?["translate"]["api_key"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("dpapi:"))
+            );
+        }
+        let loaded = GuiConfig::load(dir.path())?;
+        assert_eq!(loaded.translate.api_key.as_deref(), Some(key));
+        let public = serde_json::to_value(loaded.public())?;
+        assert!(public["translate"].get("api_key").is_none());
+        assert_eq!(public["translate"]["api_key_hint"], "sk-...4567");
+        let cleared = loaded.updated(ConfigUpdate {
+            translate: Some(TranslateUpdate {
+                clear_api_key: Some(true),
+                enter_mode: Some(TranslateEnterMode::Translation),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        cleared.save(dir.path())?;
+        let cleared = GuiConfig::load(dir.path())?;
+        assert_eq!(cleared.api_key.as_deref(), Some("main-fixture"));
+        assert!(cleared.translate.enabled);
+        assert_eq!(
+            cleared.translate.enter_mode,
+            TranslateEnterMode::Translation
+        );
+        assert!(!cleared.public().translate.has_api_key);
+        assert_eq!(cleared.public().translate.api_key_hint, None);
+        Ok(())
+    }
+
+    #[test]
+    fn translation_rejects_invalid_debounce_and_key() {
+        let config = GuiConfig::default();
+        for (ms, valid) in [(99, false), (100, true), (3000, true), (3001, false)] {
+            assert_eq!(
+                config
+                    .updated(ConfigUpdate {
+                        translate: Some(TranslateUpdate {
+                            debounce_ms: Some(ms),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .is_ok(),
+                valid
+            );
+        }
+        assert!(
+            config
+                .updated(ConfigUpdate {
+                    translate: Some(TranslateUpdate {
+                        api_key: Some("Bearer invalid key".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
 
     #[test]
     fn legacy_configuration_enables_all_rime_fuzzy_options() -> Result<()> {
