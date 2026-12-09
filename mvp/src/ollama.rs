@@ -44,6 +44,70 @@ pub const QWEN_PRESETS: &[ModelPreset] = &[
     },
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SystemMemoryHint {
+    pub total_ram_mb: Option<u64>,
+    pub recommended_preset: &'static str,
+    pub advice: String,
+}
+
+fn recommend_preset_for_ram_mb(total_ram_mb: Option<u64>) -> &'static str {
+    match total_ram_mb {
+        Some(mb) if mb < 16 * 1024 => "qwen3.5:4b",
+        Some(mb) if mb >= 32 * 1024 => "qwen4:35b-a3b",
+        _ => "qwen3.5:9b",
+    }
+}
+
+#[cfg(windows)]
+fn total_physical_ram_mb() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    // The buffer has the layout and length required by GlobalMemoryStatusEx.
+    let success = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (success != 0).then_some(status.ull_total_phys / (1024 * 1024))
+}
+
+pub fn detect_system_memory_hint() -> SystemMemoryHint {
+    #[cfg(windows)]
+    let total_ram_mb = total_physical_ram_mb();
+    #[cfg(not(windows))]
+    let total_ram_mb = None;
+    let recommended_preset = recommend_preset_for_ram_mb(total_ram_mb);
+    let memory = total_ram_mb.map_or_else(
+        || "未能检测到本机物理内存".into(),
+        |mb| format!("检测到本机物理内存为 {mb} MB"),
+    );
+    SystemMemoryHint {
+        total_ram_mb,
+        recommended_preset,
+        advice: format!(
+            "{memory}，如需在本机运行模型，建议选择 {recommended_preset}。无需下载本地模型权重，也可直接使用远程 OpenAI 兼容 API 或离线 Mock 模式。"
+        ),
+    }
+}
+
 #[derive(Serialize)]
 pub struct OllamaStatus {
     pub installed: bool,
@@ -51,6 +115,7 @@ pub struct OllamaStatus {
     pub running: bool,
     pub installed_models: Vec<String>,
     pub presets: &'static [ModelPreset],
+    pub hardware_hint: SystemMemoryHint,
 }
 
 pub fn find_ollama_exe() -> Option<PathBuf> {
@@ -79,6 +144,7 @@ pub fn detect_ollama_status(base_url: &str) -> OllamaStatus {
         running: models.is_some(),
         installed_models: models.unwrap_or_default(),
         presets: QWEN_PRESETS,
+        hardware_hint: detect_system_memory_hint(),
     }
 }
 
@@ -117,7 +183,7 @@ fn fetch_tags(base_url: &str, timeout: Duration) -> Result<Vec<String>> {
     Ok(tags.models.into_iter().map(|model| model.name).collect())
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .trim_matches(['[', ']'])
@@ -727,7 +793,7 @@ fn parse_pull_line(line: &str) -> Result<(String, Option<u8>)> {
 }
 
 #[cfg(any(windows, test))]
-fn parse_windows_proxy_server(raw: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn parse_windows_proxy_server(raw: &str) -> (Option<String>, Option<String>) {
     fn proxy_url(value: &str, default_scheme: &str) -> Option<String> {
         let value = value.trim();
         (!value.is_empty()).then(|| {
@@ -760,7 +826,7 @@ fn parse_windows_proxy_server(raw: &str) -> (Option<String>, Option<String>) {
 }
 
 #[cfg(windows)]
-fn apply_windows_proxy(command: &mut Command) {
+pub(crate) fn apply_windows_proxy(command: &mut Command) {
     let need_http = env::var_os("HTTP_PROXY").is_none();
     let need_https = env::var_os("HTTPS_PROXY").is_none();
     if (need_http || need_https)
@@ -784,7 +850,7 @@ fn apply_windows_proxy(command: &mut Command) {
 }
 
 #[cfg(windows)]
-fn windows_proxy_server() -> Option<String> {
+pub(crate) fn windows_proxy_server() -> Option<String> {
     use windows::{
         Win32::System::Registry::{
             HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
@@ -950,6 +1016,43 @@ mod tests {
     }
 
     #[test]
+    fn recommends_presets_at_physical_ram_boundaries() {
+        for (ram, preset) in [
+            (None, "qwen3.5:9b"),
+            (Some(8192), "qwen3.5:4b"),
+            (Some(16383), "qwen3.5:4b"),
+            (Some(16384), "qwen3.5:9b"),
+            (Some(32767), "qwen3.5:9b"),
+            (Some(32768), "qwen4:35b-a3b"),
+            (Some(65536), "qwen4:35b-a3b"),
+        ] {
+            assert_eq!(recommend_preset_for_ram_mb(ram), preset, "{ram:?}");
+        }
+    }
+
+    #[test]
+    fn memory_hint_describes_local_and_download_free_options() {
+        let hint = detect_system_memory_hint();
+        assert_eq!(
+            hint.recommended_preset,
+            recommend_preset_for_ram_mb(hint.total_ram_mb)
+        );
+        assert!(
+            QWEN_PRESETS
+                .iter()
+                .any(|preset| preset.tag == hint.recommended_preset)
+        );
+        for detail in [
+            hint.recommended_preset,
+            "无需下载本地模型权重",
+            "远程 OpenAI 兼容 API",
+            "离线 Mock 模式",
+        ] {
+            assert!(hint.advice.contains(detail));
+        }
+    }
+
+    #[test]
     fn parses_windows_proxy_server_formats() {
         let single = Some("http://127.0.0.1:7890".to_owned());
         let explicit = Some("http://127.0.0.1:7897".to_owned());
@@ -1031,6 +1134,16 @@ mod tests {
         assert!(state.running);
         assert_eq!(state.installed_models, ["qwen3.5:9b"]);
         assert_eq!(state.presets.len(), 3);
+        assert_eq!(state.hardware_hint, detect_system_memory_hint());
+        let serialized = serde_json::to_value(&state)?;
+        assert_eq!(
+            serialized["hardware_hint"],
+            json!({
+                "total_ram_mb": state.hardware_hint.total_ram_mb,
+                "recommended_preset": state.hardware_hint.recommended_preset,
+                "advice": state.hardware_hint.advice,
+            })
+        );
         Ok(())
     }
 

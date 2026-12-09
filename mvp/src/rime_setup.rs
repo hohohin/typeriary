@@ -279,6 +279,164 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum RimeIceSource {
+    LocalDir(PathBuf),
+    LocalZip(PathBuf),
+    ArchiveZipUrl(String),
+    GitRepoUrl(String),
+}
+
+#[cfg(any(windows, test))]
+const ICE_REPO: &str = "https://github.com/iDvel/rime-ice.git";
+
+#[cfg(any(windows, test))]
+fn resolve_rime_ice_source(override_url: Option<&str>) -> Result<RimeIceSource> {
+    let source = override_url.unwrap_or_default().trim();
+    if source.is_empty() {
+        return Ok(RimeIceSource::GitRepoUrl(ICE_REPO.into()));
+    }
+    if let Some((scheme, _)) = source.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            let uri: ureq::http::Uri = source.parse().context("雾凇拼音源的 HTTP 地址无效")?;
+            ensure!(uri.host().is_some(), "雾凇拼音源缺少主机名");
+            return Ok(if uri.path().to_ascii_lowercase().ends_with(".zip") {
+                RimeIceSource::ArchiveZipUrl(source.into())
+            } else {
+                RimeIceSource::GitRepoUrl(source.into())
+            });
+        }
+        if ["git", "ssh", "file"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+        {
+            return Ok(RimeIceSource::GitRepoUrl(source.into()));
+        }
+    }
+    if source.starts_with("git@") {
+        return Ok(RimeIceSource::GitRepoUrl(source.into()));
+    }
+
+    let path = Path::new(source).components().as_path();
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("无法访问雾凇拼音本地源 {}", path.display()))?;
+    ensure!(!is_link(&meta), "雾凇拼音本地源是链接：{}", path.display());
+    if meta.is_dir() {
+        return Ok(RimeIceSource::LocalDir(path.into()));
+    }
+    ensure!(
+        meta.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
+        "雾凇拼音本地源必须是目录或常规 ZIP 文件：{}",
+        path.display()
+    );
+    Ok(RimeIceSource::LocalZip(path.into()))
+}
+
+#[cfg(any(windows, test))]
+fn github_archive_url(repo_url: &str) -> Option<String> {
+    let uri;
+    let path = if let Some(address) = repo_url.strip_prefix("git@") {
+        let (host, path) = address.split_once(':')?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else {
+        uri = repo_url.parse::<ureq::http::Uri>().ok()?;
+        if !matches!(uri.scheme_str(), Some("https" | "http" | "git" | "ssh"))
+            || !uri.host()?.eq_ignore_ascii_case("github.com")
+        {
+            return None;
+        }
+        uri.path().strip_prefix('/')?
+    };
+    let path = path.trim_end_matches('/');
+    let slug = path
+        .strip_suffix(".git")
+        .or_else(|| path.eq_ignore_ascii_case("iDvel/rime-ice").then_some(path))?;
+    let (owner, repo) = slug.split_once('/')?;
+    if ![owner, repo].iter().all(|part| {
+        !part.is_empty()
+            && !matches!(*part, "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }) {
+        return None;
+    }
+    Some(format!(
+        "https://github.com/{slug}/archive/refs/heads/main.zip"
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn locate_ice_root(extracted_or_dir: &Path) -> Result<PathBuf> {
+    fn contains_schema(dir: &Path) -> Result<bool> {
+        let schema = dir.join("rime_ice.schema.yaml");
+        match fs::symlink_metadata(&schema) {
+            Ok(meta) => {
+                ensure!(
+                    !is_link(&meta) && meta.is_file(),
+                    "{} 必须是常规文件，不能是链接",
+                    schema.display()
+                );
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("无法检查 {}", schema.display())),
+        }
+    }
+
+    let extracted_or_dir = extracted_or_dir.components().as_path();
+    let meta = fs::symlink_metadata(extracted_or_dir)
+        .with_context(|| format!("无法检查雾凇拼音目录 {}", extracted_or_dir.display()))?;
+    ensure!(
+        !is_link(&meta) && meta.is_dir(),
+        "雾凇拼音入口必须是目录，不能是链接：{}",
+        extracted_or_dir.display()
+    );
+    if contains_schema(extracted_or_dir)? {
+        return Ok(extracted_or_dir.to_owned());
+    }
+    let mut root = None;
+    for entry in fs::read_dir(extracted_or_dir)? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+            if meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0 {
+                continue;
+            }
+        }
+        ensure!(!is_link(&meta), "雾凇拼音归档包含链接：{}", path.display());
+        if meta.is_dir() && contains_schema(&path)? {
+            ensure!(
+                root.is_none(),
+                "多个子目录包含 rime_ice.schema.yaml，无法确定雾凇拼音根目录"
+            );
+            root = Some(path);
+        }
+    }
+    root.context("雾凇拼音目录及其直接子目录中均未找到 rime_ice.schema.yaml")
+}
+
+#[cfg(any(windows, test))]
+fn weasel_manual_install_hint(reason: &str) -> String {
+    format!(
+        "{reason}。请从 https://github.com/rime/weasel/releases 下载并手动安装小狼毫。安装完成后按提示注销并重新登录，再点击“部署小狼毫采集插件”重新部署。"
+    )
+}
+
+#[cfg(any(windows, test))]
 fn check_destination(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => ensure!(
@@ -555,6 +713,9 @@ pub use windows_setup::{RimeInstallManager, RimeSetupAction, deploy_plugin, unin
 #[cfg(windows)]
 mod windows_setup {
     use super::*;
+    use crate::ollama::{
+        apply_windows_proxy, is_loopback, parse_windows_proxy_server, windows_proxy_server,
+    };
     use std::{
         env,
         io::{Read, Write},
@@ -772,6 +933,11 @@ mod windows_setup {
 
     fn install(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
         if locations().1.is_none() {
+            let manual_install = |reason: String| {
+                let hint = weasel_manual_install_hint(&reason);
+                log(hint.clone());
+                anyhow::Error::msg(hint)
+            };
             let args = [
                 "install",
                 "--id",
@@ -791,7 +957,13 @@ mod windows_setup {
                 .stdout(files.writer("stdout")?)
                 .stderr(files.writer("stderr")?)
                 .spawn()
-                .context("start winget.exe")?;
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        manual_install("未找到 winget.exe".into())
+                    } else {
+                        manual_install(format!("无法启动 winget.exe（{err}）"))
+                    }
+                })?;
             let status = loop {
                 let status = child.try_wait().context("wait for winget.exe")?;
                 stdout.drain(status.is_some(), log)?;
@@ -802,11 +974,14 @@ mod windows_setup {
                 thread::sleep(Duration::from_millis(150));
             };
             log(format!("winget 退出状态  {status}"));
-            ensure!(status.success(), "winget exited with {status}");
-            ensure!(
-                locations().1.is_some(),
-                "winget completed but WeaselDeployer.exe was not found"
-            );
+            if !status.success() {
+                return Err(manual_install(format!("winget 安装小狼毫失败（{status}）")));
+            }
+            if locations().1.is_none() {
+                return Err(manual_install(
+                    "winget 安装完成后仍未找到 WeaselDeployer.exe".into(),
+                ));
+            }
         } else {
             log("已检测到小狼毫。".into());
         }
@@ -820,33 +995,105 @@ mod windows_setup {
     ) -> Result<RimeActionResult> {
         let (user_dir, deployer) = locations();
         ensure!(deployer.is_some(), "请先安装小狼毫，再安装雾凇拼音。");
-        let files = InstallLogs::new().context("无法创建雾凇拼音临时目录")?;
+        let override_url = match env::var("TYPERIARY_RIME_ICE_URL") {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(err) => return Err(err).context("无法读取 TYPERIARY_RIME_ICE_URL"),
+        };
+        let source = resolve_rime_ice_source(override_url.as_deref())?;
+        install_ice_source(source, &user_dir, log)?;
+        log("正在应用拼音设置并重新部署小狼毫…".into());
+        deploy_plugin(&["rime_ice".into()], fuzzy)
+    }
+
+    fn install_ice_source(
+        source: RimeIceSource,
+        user_dir: &Path,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        match source {
+            RimeIceSource::LocalDir(dir) => {
+                log(format!("使用雾凇拼音本地目录 {}", dir.display()));
+                install_ice_dir(&dir, user_dir, log)
+            }
+            RimeIceSource::LocalZip(zip) => {
+                log(format!("正在解压本地 ZIP {}", zip.display()));
+                let files = InstallLogs::new()?;
+                install_ice_dir(&expand_archive(&zip, &files)?, user_dir, log)
+            }
+            RimeIceSource::ArchiveZipUrl(url) => {
+                let files = InstallLogs::new()?;
+                install_ice_dir(&download_archive(&url, &files, log)?, user_dir, log)
+            }
+            RimeIceSource::GitRepoUrl(url) => {
+                install_git_or_zip(&url, github_archive_url(&url).as_deref(), user_dir, log)
+            }
+        }
+    }
+
+    fn install_ice_dir(dir: &Path, user_dir: &Path, log: &impl Fn(String)) -> Result<()> {
+        let root = locate_ice_root(dir)?;
+        log("正在更新方案和词库…".into());
+        install_ice_files(&root, user_dir)
+    }
+
+    fn install_git_or_zip(
+        url: &str,
+        zip_url: Option<&str>,
+        user_dir: &Path,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        let files = InstallLogs::new()?;
         let repo = files.0.join("rime-ice");
-        log("正在从 GitHub 下载雾凇拼音…".into());
+        log("正在通过 Git 下载雾凇拼音…".into());
+        let Err(err) = clone_ice_repo(url, &repo, &files, log) else {
+            return install_ice_dir(&repo, user_dir, log);
+        };
+        log(format!("Git 克隆失败：{err:#}"));
+        if let Err(cleanup) = fs::remove_dir_all(&repo)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            log(format!("清理 Git 临时目录失败：{cleanup}"));
+        }
+        let url = zip_url.with_context(|| format!(
+            "Git 克隆失败：{err:#}。无法推导此源的 ZIP 地址，请将 TYPERIARY_RIME_ICE_URL 指向 ZIP 地址、本地 ZIP 或本地目录。"
+        ))?;
+        log("正在回退到 ZIP 归档…".into());
+        download_archive(url, &files, log)
+            .and_then(|dir| install_ice_dir(&dir, user_dir, log))
+            .with_context(|| format!("Git 克隆失败：{err:#}。ZIP 回退安装失败"))
+    }
+
+    fn clone_ice_repo(
+        url: &str,
+        repo: &Path,
+        files: &InstallLogs,
+        log: &impl Fn(String),
+    ) -> Result<()> {
         let mut stderr = files.open("stderr")?;
-        let mut child = quiet_command(Path::new("git.exe"))
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "https://github.com/iDvel/rime-ice.git",
-            ])
-            .arg(&repo)
+        let mut command = quiet_command(Path::new("git.exe"));
+        apply_windows_proxy(&mut command);
+        let mut child = command
+            .args(["clone", "--depth", "1", "--", url])
+            .arg(repo)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdout(Stdio::null())
             .stderr(files.writer("stderr")?)
             .spawn()
-            .context("无法启动 git.exe，请确认 Git 已安装并在 PATH 中")?;
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    anyhow::anyhow!("未找到 git.exe，请检查 Git 是否已安装并位于 PATH 中")
+                } else {
+                    anyhow::Error::new(err).context("无法启动 git.exe")
+                }
+            })?;
         let deadline = std::time::Instant::now() + Duration::from_secs(180);
         loop {
             let status = child.try_wait();
             if let Ok(Some(status)) = status {
                 stderr.drain(true, log)?;
-                ensure!(
-                    status.success(),
-                    "雾凇拼音下载失败（{status}），请检查网络并查看部署日志。"
-                );
-                break;
+                ensure!(status.success(), "git clone 退出状态为 {status}");
+                return Ok(());
             }
             if status.is_err() || std::time::Instant::now() >= deadline {
                 // Git for Windows runs HTTPS and index-pack in child processes.
@@ -857,17 +1104,92 @@ mod windows_setup {
                     .status();
                 let _ = child.kill();
                 let _ = child.wait();
+                stderr.drain(true, log)?;
                 if let Err(err) = status {
                     return Err(err).context("无法获取 Git 下载状态");
                 }
-                anyhow::bail!("雾凇拼音下载超时（180 秒），请检查 GitHub 连接后重试。");
+                anyhow::bail!("Git 克隆超时（180 秒）");
             }
             thread::sleep(Duration::from_millis(100));
         }
-        log("正在更新方案和词库…".into());
-        install_ice_files(&repo, &user_dir)?;
-        log("正在应用拼音设置并重新部署小狼毫…".into());
-        deploy_plugin(&["rime_ice".into()], fuzzy)
+    }
+
+    fn archive_proxy(uri: &ureq::http::Uri) -> Result<Option<ureq::Proxy>> {
+        if uri.host().is_some_and(is_loopback)
+            || ureq::Proxy::try_from_env().is_some_and(|proxy| proxy.is_no_proxy(uri))
+        {
+            return Ok(None);
+        }
+        let https = uri.scheme_str() == Some("https");
+        let key = if https { "HTTPS_PROXY" } else { "HTTP_PROXY" };
+        let proxy = [key, "ALL_PROXY"]
+            .into_iter()
+            .find_map(|key| env::var(key).ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| {
+                let (http_proxy, https_proxy) =
+                    parse_windows_proxy_server(&windows_proxy_server()?);
+                if https { https_proxy } else { http_proxy }
+            });
+        let proxy = proxy
+            .map(|value| ureq::Proxy::new(value.trim()))
+            .transpose()
+            .context("ZIP 下载代理地址无效")?;
+        if let Some(proxy) = &proxy {
+            ensure!(
+                matches!(
+                    proxy.protocol(),
+                    ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+                ),
+                "ZIP 下载需要 HTTP(S) 代理。请配置 {key} 或使用本地 ZIP 文件"
+            );
+        }
+        Ok(proxy)
+    }
+
+    fn download_archive(url: &str, files: &InstallLogs, log: &impl Fn(String)) -> Result<PathBuf> {
+        let uri: ureq::http::Uri = url.parse().context("ZIP 下载地址无效")?;
+        ensure!(
+            matches!(uri.scheme_str(), Some("http" | "https")) && uri.host().is_some(),
+            "ZIP 下载地址必须使用 HTTP 或 HTTPS"
+        );
+        let config = ureq::Agent::config_builder()
+            .https_only(uri.scheme_str() == Some("https"))
+            .proxy(archive_proxy(&uri)?)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(180)))
+            .build();
+        log("正在下载雾凇拼音 ZIP…".into());
+        let mut response = ureq::Agent::new_with_config(config)
+            .get(uri)
+            .call()
+            .context("无法下载雾凇拼音 ZIP")?;
+        let zip = files.0.join("rime-ice.zip");
+        {
+            let mut file = fs::File::create_new(&zip)?;
+            io::copy(&mut response.body_mut().as_reader(), &mut file)
+                .context("无法保存雾凇拼音 ZIP")?;
+            file.flush()?;
+        }
+        log("正在解压雾凇拼音 ZIP…".into());
+        expand_archive(&zip, files)
+    }
+
+    fn expand_archive(zip: &Path, files: &InstallLogs) -> Result<PathBuf> {
+        let dest = files.0.join("extracted");
+        // Pass paths as data so spaces, quotes and PowerShell syntax stay literal.
+        let output = quiet_command(Path::new("powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Expand-Archive -LiteralPath $env:TYPERIARY_ICE_ZIP -DestinationPath $env:TYPERIARY_ICE_DEST -Force -ErrorAction Stop"])
+            .env("TYPERIARY_ICE_ZIP", zip)
+            .env("TYPERIARY_ICE_DEST", &dest)
+            .output().context("无法启动 PowerShell 解压雾凇拼音 ZIP")?;
+        ensure!(
+            output.status.success(),
+            "PowerShell Expand-Archive 失败（{}）：{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(dest)
     }
 
     struct InstallLogs(PathBuf);
@@ -931,6 +1253,84 @@ mod windows_setup {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+        use tiny_http::{Response, Server};
+
+        #[test]
+        fn installs_local_zip_and_recovers_from_failed_clone_using_loopback_zip() -> Result<()> {
+            let fixture = InstallLogs::new()?;
+            let nested = fixture.0.join("rime-ice-main");
+            fs::create_dir(&nested)?;
+            for name in ["rime_ice.schema.yaml", "rime_ice.dict.yaml"] {
+                fs::write(nested.join(name), "fixture")?;
+            }
+            let zip = fixture.0.join("本地 'ice' [1].zip");
+            let status = quiet_command(Path::new("powershell.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "Compress-Archive -LiteralPath $env:ICE_TEST_DIR -DestinationPath $env:ICE_TEST_ZIP -ErrorAction Stop"])
+                .env("ICE_TEST_DIR", &nested).env("ICE_TEST_ZIP", &zip).status()?;
+            assert!(status.success());
+            let dest = fixture.0.join("local-user");
+            install_ice_source(RimeIceSource::LocalZip(zip.clone()), &dest, &|_| {})?;
+            assert_eq!(
+                fs::read_to_string(dest.join("rime_ice.schema.yaml"))?,
+                "fixture"
+            );
+
+            let missing_repo = fixture.0.join("absent.git");
+            let dest = fixture.0.join("fallback-user");
+            let archive = fs::read(zip)?;
+            let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+            let url = format!(
+                "http://{}/mirror.zip?version=1#download",
+                server.server_addr()
+            );
+            let logs = RefCell::new(Vec::new());
+            let error = thread::scope(|scope| -> Result<anyhow::Error> {
+                let mirror = scope.spawn(|| -> Result<()> {
+                    for response in [
+                        Response::from_data(archive),
+                        Response::from_data(Vec::new()).with_status_code(503),
+                    ] {
+                        let request = server
+                            .recv_timeout(Duration::from_secs(15))?
+                            .context("ZIP 回退未访问测试镜像")?;
+                        assert_eq!(request.url(), "/mirror.zip?version=1");
+                        request.respond(response)?;
+                    }
+                    Ok(())
+                });
+                let install = || {
+                    install_git_or_zip(missing_repo.to_str().unwrap(), Some(&url), &dest, &|line| {
+                        logs.borrow_mut().push(line)
+                    })
+                };
+                install()?;
+                let error = install().unwrap_err();
+                mirror.join().unwrap()?;
+                Ok(error)
+            })?;
+            assert!(
+                logs.borrow()
+                    .iter()
+                    .any(|line| line.contains("Git 克隆失败"))
+            );
+            assert_eq!(
+                fs::read_to_string(dest.join("rime_ice.dict.yaml"))?,
+                "fixture"
+            );
+
+            let message = format!("{error:#}");
+            for cause in ["Git 克隆失败", "ZIP 回退安装失败", "503"] {
+                assert!(message.contains(cause), "{message}");
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -940,6 +1340,204 @@ mod tests {
         rime::{CORRECTOR_PATCH_MARKER, FUZZY_PATCH_MARKER, PATCH_MARKER, PUNCT_PATCH_MARKER},
         test_support::ScratchDir,
     };
+
+    #[test]
+    fn resolves_ice_urls_and_derives_only_matching_github_archives() -> Result<()> {
+        for value in [None, Some("  ")] {
+            assert_eq!(
+                resolve_rime_ice_source(value)?,
+                RimeIceSource::GitRepoUrl(ICE_REPO.into())
+            );
+        }
+        for url in [
+            "https://mirror.test/ice.ZIP?token=example#file",
+            "http://mirror.test/a.zip#main",
+        ] {
+            assert_eq!(
+                resolve_rime_ice_source(Some(url))?,
+                RimeIceSource::ArchiveZipUrl(url.into())
+            );
+        }
+        for url in [
+            ICE_REPO,
+            "https://mirror.test/repo?name=f.zip",
+            "https://example.zip",
+            "git://mirror.test/ice",
+            "ssh://git@mirror.test/ice.git",
+            "git@mirror.test:ice.git",
+            "file:///offline/ice",
+        ] {
+            assert_eq!(
+                resolve_rime_ice_source(Some(url))?,
+                RimeIceSource::GitRepoUrl(url.into())
+            );
+        }
+        assert_eq!(
+            github_archive_url(ICE_REPO).as_deref(),
+            Some("https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip")
+        );
+        for url in [
+            "https://github.com/org/fork.git?ref=example#file",
+            "ssh://git@github.com/org/fork.git",
+            "git@github.com:org/fork.git",
+        ] {
+            assert_eq!(
+                github_archive_url(url).as_deref(),
+                Some("https://github.com/org/fork/archive/refs/heads/main.zip")
+            );
+        }
+        for url in [
+            "https://github.com.mirror.test/org/fork.git",
+            "https://mirror.test/org/fork.git",
+            "file:///org/fork.git",
+        ] {
+            assert!(github_archive_url(url).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_local_ice_sources_and_reports_invalid_paths() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let path = dir.path();
+        assert_eq!(
+            resolve_rime_ice_source(path.to_str())?,
+            RimeIceSource::LocalDir(path.into())
+        );
+        let zip = path.join("offline.ZiP");
+        fs::write(&zip, b"")?;
+        assert_eq!(
+            resolve_rime_ice_source(zip.to_str())?,
+            RimeIceSource::LocalZip(zip)
+        );
+        let missing = path.join("missing.zip");
+        assert!(
+            resolve_rime_ice_source(missing.to_str())
+                .unwrap_err()
+                .to_string()
+                .contains("missing.zip")
+        );
+        let other = path.join("ice.txt");
+        fs::write(&other, b"")?;
+        assert!(resolve_rime_ice_source(other.to_str()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn locates_flat_or_single_nested_ice_root() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let path = dir.path();
+        let hidden = path.join(".hidden");
+        let nested = path.join("rime-ice-main");
+        fs::create_dir(&hidden)?;
+        fs::write(hidden.join("rime_ice.schema.yaml"), "")?;
+        assert!(
+            locate_ice_root(path)
+                .unwrap_err()
+                .to_string()
+                .contains("未找到")
+        );
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("rime_ice.schema.yaml"), "")?;
+        assert_eq!(locate_ice_root(path)?, nested);
+        let second = path.join("second");
+        fs::create_dir(&second)?;
+        fs::write(second.join("rime_ice.schema.yaml"), "")?;
+        assert!(
+            locate_ice_root(path)
+                .unwrap_err()
+                .to_string()
+                .contains("多个")
+        );
+        fs::write(path.join("rime_ice.schema.yaml"), "")?;
+        assert_eq!(locate_ice_root(path)?, path);
+        for subdir in [hidden, nested, second] {
+            fs::remove_dir_all(subdir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_linked_ice_source_root_child_and_schema() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let target = ScratchDir::new()?;
+        let schema = target.path().join("rime_ice.schema.yaml");
+        fs::write(&schema, "")?;
+        let link = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target.path(), &link)?;
+        #[cfg(windows)]
+        {
+            // A directory junction exercises reparse-point checks even without symlink privileges.
+            let status = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "New-Item -ItemType Junction -Path $env:ICE_TEST_LINK -Target $env:ICE_TEST_TARGET -ErrorAction Stop | Out-Null"])
+                .env("ICE_TEST_LINK", &link).env("ICE_TEST_TARGET", target.path()).status()?;
+            assert!(status.success());
+        }
+        assert!(
+            resolve_rime_ice_source(link.to_str())
+                .unwrap_err()
+                .to_string()
+                .contains("链接")
+        );
+        assert!(
+            locate_ice_root(&link)
+                .unwrap_err()
+                .to_string()
+                .contains("链接")
+        );
+        assert!(
+            locate_ice_root(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("链接")
+        );
+        let linked_schema = dir.path().join("rime_ice.schema.yaml");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&link)?;
+            std::os::unix::fs::symlink(&schema, &linked_schema)?;
+        }
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&schema, &linked_schema) {
+            Ok(()) => fs::remove_dir(&link)?,
+            // Unprivileged Windows also has to reject a reparse point at the schema path.
+            Err(err) if err.raw_os_error() == Some(1314) => fs::rename(&link, &linked_schema)?,
+            Err(err) => return Err(err.into()),
+        }
+        assert!(
+            locate_ice_root(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("链接")
+        );
+        #[cfg(windows)]
+        if linked_schema.is_dir() {
+            fs::remove_dir(&linked_schema)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manual_weasel_hint_preserves_reason_and_explains_redeployment() {
+        for reason in [
+            "未找到 winget.exe",
+            "winget 退出码 42",
+            "未找到 WeaselDeployer.exe",
+        ] {
+            let hint = weasel_manual_install_hint(reason);
+            for detail in [
+                reason,
+                "https://github.com/rime/weasel/releases",
+                "手动安装",
+                "部署小狼毫采集插件",
+                "重新部署",
+            ] {
+                assert!(hint.contains(detail));
+            }
+        }
+    }
 
     #[test]
     fn discovers_enabled_and_previously_selected_schemas() -> Result<()> {
