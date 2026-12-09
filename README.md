@@ -2,20 +2,57 @@
 
 Typeriary 是面向 Windows 10/11 的本地优先工作记忆工具。它在后台收集输入法上屏并按回车提交的文字，连同应用、窗口和可识别的联系人一起保存在本机。你可以用关键词找回一段工作记录，也可以让 AI 根据脱敏后的记录生成日报、周报或交接文档。使用小狼毫（Weasel）时，还可以边输入边看译文，在原输入框发送原文或译文。
 
-## 快速开始
+## 安装与启动
 
-在 Windows 10/11 交互式桌面上准备好 Rust MSVC 工具链，在仓库根目录打开 PowerShell。小狼毫用于输入法采集和实时翻译，本地 Ollama 用于模型推理，两者均可按需安装。
+**预编译版**适用于 Windows 10/11 x86_64。在对应 tag 的 Release 下载 `typeriary-windows-x86_64.zip` 与 `SHA256SUMS.txt`，用 `Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip` 对照清单中同名文件的哈希，通过后解压并运行 `typeriary-gui.exe`。桌面窗口使用 WebView2 Runtime。[下载 GitHub Release](https://github.com/hohohin/typeriary/releases)
+
+**一键安装**可在源码仓库根目录运行以下任一命令。脚本将两个 exe 安装到 `%LOCALAPPDATA%\Typeriary\bin`，并幂等更新当前用户 PATH。`-InstallDir` 可指定其他位置，卸载时传入相同位置。卸载移除两个程序及其 PATH 项，个人数据保存在数据目录中。
 
 ```powershell
-cargo build --release --manifest-path mvp/Cargo.toml --bin typeriary-gui --bin typeriary
-cargo run --release --manifest-path mvp/Cargo.toml --bin typeriary-gui
+.\packaging\install.ps1                  # 最新正式发布，下载并校验 SHA-256
+.\packaging\install.ps1 -Version v0.9.0  # 对应 tag 发布后可用
+.\packaging\install.ps1 -FromLocal       # 使用当前工作区构建并安装
+.\packaging\install.ps1 -Uninstall       # 卸载
 ```
 
-构建后也可以直接运行 `.\mvp\target\release\typeriary-gui.exe`。控制面板默认启动后台采集。
+**从源码运行**需 Rust 1.90.0（MSVC）、Visual Studio C++ 构建工具与 Windows SDK。在工作区根目录打开 PowerShell：
 
-1. 打开 **采集与小狼毫**。首次使用可点「一键安装小狼毫」，已有小狼毫则点「部署 / 重装插件」。要使用雾凇拼音（`rime-ice`），点「安装 / 更新雾凇拼音」。这一步需要在 `PATH` 中能找到 `git.exe`，用于下载方案和词库，下载完成后控制面板会重新部署小狼毫。
-2. 按 `Win+Space` 切换到小狼毫，在其他应用输入一句话并按回车提交。回到 **记忆库与日志导入**，用刚才输入的关键词查找这条记录。
-3. 要在本机生成复盘，打开 **模型配置与分析**。默认 Ollama 地址是 `http://127.0.0.1:11434`，模型是 `qwen3.5:9b`。可通过「一键安装并拉取模型」准备环境，模型就绪后选择「每日复盘」并点「开始分析」。
+```powershell
+cargo build --release --bin typeriary-gui --bin typeriary
+cargo run --release --bin typeriary-gui
+```
+
+构建产物在 `.\target\release\`。控制面板默认启动采集，`typeriary gui --no-daemon` 仅打开面板。v0.9 RC 的 B、C1、C2 由并行轨道提供。下文标为集成版的功能需要包含相应轨道的构建，可用 `typeriary --help` 核对命令。[各轨道变更](CHANGELOG.md)
+
+## 免模型验证
+
+无需下载默认模型约 **6.6 GB** 的权重。CLI 的离线 Mock 能从合成输入走完导入、检索、脱敏、入队和报告生成；选择兼容 API 也可以使用同一链路。安装后在 PowerShell 运行以下示例。从源码构建且未安装时，可先执行 `Set-Alias typeriary (Resolve-Path .\target\release\typeriary.exe).Path`。
+
+```powershell
+$demoDir = Join-Path $env:TEMP ("typeriary-demo-" + [guid]::NewGuid())
+$null = New-Item -ItemType Directory -Path $demoDir
+$fixture = Join-Path $demoDir 'capture.ndjson'
+$event = '{"type":"commit","timestamp_ms":1000,"data":{"session_id":1,"text":"Review the release checklist","reason":"SendClear","origin":"Typing","context":{"process_name":"editor.exe","window_title":"Demo"}}}'
+[IO.File]::WriteAllText($fixture, $event + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+typeriary --data-dir $demoDir import-ndjson $fixture
+typeriary --data-dir $demoDir stats
+typeriary --data-dir $demoDir recall "release"
+$previousKey = $env:TYPERIARY_VAULT_KEY
+try {
+    $env:TYPERIARY_VAULT_KEY = typeriary generate-vault-key
+    typeriary --data-dir $demoDir compile --perspective daily --register-peers
+} finally {
+    $env:TYPERIARY_VAULT_KEY = $previousKey
+}
+```
+
+在这个一次性目录中应看到 `inserted` 为 1、检索命中示例文本，并生成日报。示例仅为这次验证生成临时密钥；使用已有假名库时必须沿用原有密钥。若选择真实推理，在面板设置兼容 API 地址、模型和 API Key，测试连接后执行「开始分析」。
+
+## 日常使用
+
+1. 在 **采集与小狼毫** 安装 Weasel 或部署已有小狼毫插件。雾凇拼音可单独安装。B 集成版在没有 `git.exe` 或克隆失败时回退到 HTTPS ZIP，也支持 `TYPERIARY_RIME_ICE_URL` 指向离线 ZIP 或已解包目录。
+2. 用 `Win+Space` 切换到小狼毫，在其他应用输入一句话并回车。进入 **记忆库与日志导入** 搜索刚输入的关键词。
+3. 使用本机推理时，在 **模型配置与分析** 检查 Ollama。默认地址为 `http://127.0.0.1:11434`，默认模型为 `qwen3.5:9b`。B 提供基于物理内存的模型档位建议。
 
 ## 核心功能
 
@@ -42,11 +79,11 @@ UIA 还为语音上屏、粘贴等批量输入提供补采。观察到批量输�
 
 - 小狼毫和 UIA 采集通过**密码框标记**（`IsPassword`）和**进程黑名单**，跳过密码框、密码管理器等受保护目标的输入。
 - **AI 复盘**使用按会话整理的有效记忆，经本地隐私网关脱敏、入队，再交给所选模型。每日复盘按「主要做了什么」「遇到了什么问题」「支线内容」归纳。控制面板也支持周报和交接文档，可分别编辑视角 Prompt，并在「本地隐私审计 Diff」中查看命中位置、掩码及规则。
-- 启动 `typeriary hud` 后，按 **`Alt+Shift+Space`** 打开全局 `/recall` 检索浮窗，可将选中的记忆粘贴回原输入框。浮窗启动时默认载入最近 200 条有效记忆，库为空时显示示例。CLI 的 `recall` 可直接查询本地数据库。
+- 集成版桌面内嵌 `/recall` HUD。按 **`Alt+Shift+Space`** 打开检索浮窗，载入最新记忆，可将选中的记录粘贴回原输入框。独立命令 `typeriary hud` 默认载入最近 200 条有效记忆，库为空时显示示例。
 
 ## 常用 CLI
 
-下表用 `typeriary` 表示已加入 `PATH` 的命令。在仓库根目录也可以将它替换为 `.\mvp\target\release\typeriary.exe`。
+下表用 `typeriary` 表示已加入 `PATH` 的命令。在仓库根目录也可以将它替换为 `.\target\release\typeriary.exe`。
 
 | PowerShell 示例 | 用途 |
 | --- | --- |
@@ -59,7 +96,13 @@ UIA 还为语音上屏、粘贴等批量输入提供补采。观察到批量输�
 | `$env:TYPERIARY_VAULT_KEY = typeriary generate-vault-key` | 首次为新假名库生成密钥并设为当前会话环境变量。后续使用同一份密钥。 |
 | `typeriary import-ndjson .\capture.ndjson` | 将已有采集日志导入记忆库。文件名换成实际日志路径。 |
 
-CLI 的 `compile` 需要库中已有有效记忆，并显式设置 `TYPERIARY_VAULT_KEY`。若控制面板已为该库生成 `vault.key`，请用文件中的密钥设置该变量。CLI 默认使用离线 Mock，可验证编译流程。要调用实际模型，须同时提供 `--endpoint`（含 API 前缀的兼容服务基础地址）和 `--model`。
+CLI 的 `compile` 需要库中已有有效记忆。Track A 基线 CLI 从 `TYPERIARY_VAULT_KEY` 读密钥；C1 集成版也可读取本地受保护的 `vault.key`。默认使用离线 Mock。要调用实际模型，可提供 `--endpoint`（含 API 前缀的兼容服务基础地址）和 `--model`，或在 C1 集成版使用 `--use-config` 读取面板中已保存的模型设置。
+
+## Agent 接入与桌面治理
+
+在集成版运行 `typeriary doctor --json` 检查 Weasel/Rime、数据库、密钥状态和模型后端。控制面板的 Ollama 硬件提示给出物理内存与推荐档位。`typeriary stats --json` 和 `typeriary recall --json "发布清单"` 便于脚本读取。MCP 客户端可用 `typeriary` 加参数 `["mcp"]` 启动 stdio 服务，初始化后从 `tools/list` 发现可用工具。[Agent 指南](AGENTS.md) · [安装与接入 Skill](skills/typeriary/SKILL.md)
+
+C2 的单实例控制面板支持最小化到系统托盘、开机自启和内嵌检索浮窗。可从治理面板登记或遗忘假名、删除单条提交、设置保留天数以在启动时清理过期记忆，也可配置进程黑名单和应用适配文件。删除提交或遗忘映射后，备份与已有报告仍可能含原文。[本地数据边界](SECURITY.md)
 
 ## 数据存储与隐私边界
 
@@ -81,18 +124,24 @@ CLI 的 `compile` 需要库中已有有效记忆，并显式设置 `TYPERIARY_VA
 
 | 路径 | 内容 |
 | --- | --- |
-| [mvp/](mvp/) | 集成程序，包含控制面板、CLI、采集后台、记忆库和实时翻译。 |
-| [poc/capture-win/](poc/capture-win/README.md) | Windows UIA 采集、应用适配、提交规则与焦点检查示例。 |
-| [poc/privacy-gateway/](poc/privacy-gateway/README.md) | 本地脱敏、假名库、任务队列和模型编译示例。 |
-| [poc/hud-win/](poc/hud-win/) | Windows 原生检索浮窗、焦点恢复和剪贴板回填。 |
-| [poc/wechat-header-ocr/](poc/wechat-header-ocr/) | 微信窗口定位、标题栏裁剪、OCR 与输入区变化检测。 |
-| [typeriary_windows (1).md](typeriary_windows%20%281%29.md) | Windows MVP 的技术设计与分阶段开发方案。 |
+| [mvp/](mvp/) | 桌面控制面板、CLI、后台、记忆库与实时翻译 |
+| [poc/capture-win/](poc/capture-win/) | Windows UIA 采集、应用适配与门控 |
+| [poc/privacy-gateway/](poc/privacy-gateway/) | 脱敏、假名库、队列和模型编译 |
+| [poc/hud-win/](poc/hud-win/) | Windows 检索浮窗与回填 |
+| [poc/wechat-header-ocr/](poc/wechat-header-ocr/) | 微信窗口、裁剪与 OCR |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 数据流与运行边界 |
+| [AGENTS.md](AGENTS.md) · [CLAUDE.md](CLAUDE.md) | 开发及本机操作规范 |
+| [docs/protocols/](docs/protocols/) | Rime、HTTP、存储及适配器协议 |
+| [docs/archive/legacy-design-v0.1.md](docs/archive/legacy-design-v0.1.md) | v0.1 历史设计归档 |
+| [skills/typeriary/SKILL.md](skills/typeriary/SKILL.md) | 可随发布包交付的 Agent Skill |
+| [packaging/install.ps1](packaging/install.ps1) · [.github/workflows/](.github/workflows/) | Windows 安装、CI 与发布 |
+| [SECURITY.md](SECURITY.md) | 隐私边界与私密漏洞披露 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献流程与 PR 检查清单 |
+| [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE) | 版本变更与 MIT 许可证 |
 
-## 测试与开发
-
-在仓库根目录分别运行 MVP 与隐私网关的测试。
+## 工作区测试
 
 ```powershell
-cargo test --manifest-path mvp/Cargo.toml
-cargo test --manifest-path poc/privacy-gateway/Cargo.toml
+cargo check --workspace --all-targets
+cargo test --workspace
 ```

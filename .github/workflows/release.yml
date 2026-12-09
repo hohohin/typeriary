@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install workspace toolchain
+        run: rustup toolchain install --no-self-update
+      - run: cargo build --release --bin typeriary --bin typeriary-gui --locked
+      - name: Package binaries and documentation
+        shell: pwsh
+        run: |
+          $name = 'typeriary-windows-x86_64.zip'
+          $files = [ordered]@{
+            'typeriary.exe' = 'target/release/typeriary.exe'
+            'typeriary-gui.exe' = 'target/release/typeriary-gui.exe'
+            'README.md' = 'README.md'
+            'LICENSE' = 'LICENSE'
+            'skills/typeriary/SKILL.md' = 'skills/typeriary/SKILL.md'
+          }
+          $zip = [IO.Compression.ZipFile]::Open("$PWD/$name", 'Create')
+          try {
+            foreach ($item in $files.GetEnumerator()) {
+              $entry = $zip.CreateEntry($item.Key, 'Optimal')
+              $entry.LastWriteTime = [DateTimeOffset]'2000-01-01T00:00:00Z'
+              $source = [IO.File]::OpenRead((Join-Path $PWD $item.Value))
+              try {
+                $stream = $entry.Open()
+                try { $source.CopyTo($stream) } finally { $stream.Dispose() }
+              } finally { $source.Dispose() }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $name).Hash.ToLowerInvariant()
+          "$digest  $name" | Set-Content -Encoding ascii -LiteralPath SHA256SUMS.txt
+      - name: Publish tag and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" typeriary-windows-x86_64.zip SHA256SUMS.txt --verify-tag --generate-notes

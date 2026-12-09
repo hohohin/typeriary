@@ -1,3 +1,6 @@
+> [!WARNING]
+> 这是早期 v0.1 技术方案归档。部分管道名、UI 框架与存储方案已经过时。请以 [当前架构](../../ARCHITECTURE.md) 和 [协议文档](../protocols/) 为准。
+
 # Typeriary 技术开发与落地执行方案（MVP v0.1 — Windows 首发版）
 
 ## 1. 项目定位与 MVP 目标

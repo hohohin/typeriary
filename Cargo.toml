@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "mvp",
+    "poc/capture-win",
+    "poc/privacy-gateway",
+    "poc/hud-win",
+    "poc/wechat-header-ocr",
+]
+
+[workspace.package]
+version = "0.9.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/hohohin/typeriary"
