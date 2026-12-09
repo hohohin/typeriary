@@ -55,12 +55,6 @@
     .capture { display: flex; align-items: center; gap: 7px; }
     .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #8a909d; }
     .dot.on { background: var(--green); }
-    .hud { display: flex; align-items: center; gap: 10px; background: #2e2018; border-color: #a95b32; color: var(--orange-light); font-weight: 650; }
-    .hud:hover:not(:disabled) { background: #422819; border-color: var(--orange); }
-    .switch { width: 33px; height: 18px; border-radius: 12px; background: #654633; padding: 3px; }
-    .switch::after { content: ""; display: block; height: 12px; width: 12px; background: #fff3ea; border-radius: 50%; transition: transform .16s ease; }
-    .hud[aria-checked=true] .switch { background: var(--orange); }
-    .hud[aria-checked=true] .switch::after { transform: translateX(15px); }
     .data-dir { display: flex; align-items: baseline; gap: 10px; border-bottom: 1px solid var(--line); padding: 9px 0; color: var(--muted); }
     .data-dir strong { white-space: nowrap; font-weight: 600; }
     nav { display: flex; gap: 22px; border-bottom: 1px solid var(--line); margin-bottom: 22px; }
@@ -102,8 +96,6 @@
     .fuzzy-typo { grid-column: 1 / -1; }
     .capture-choice { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); cursor: pointer; }
     .capture-choice:has(:checked) { border-color: var(--orange-light); }
-    .capture-help { margin: 0; padding-inline-start: 1.4rem; }
-    .capture-help li + li { margin-top: 6px; }
     .rime-facts { display: grid; gap: 9px; margin: 0; }
     .rime-facts > div { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(0, 2fr); gap: 12px; }
     .rime-facts dt { color: var(--muted); }
@@ -132,7 +124,6 @@
     .items li { border-bottom: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
     .items li:last-child { border: 0; }
     .memory-text { margin-top: 5px; white-space: pre-wrap; }
-    .file-info { flex: 1 1 150px; min-width: 0; }
     @media (max-width: 880px) { .shell { padding-inline: 18px; } .columns { grid-template-columns: minmax(0, 1fr); } }
     @media (max-width: 460px) { .shell { padding-inline: 12px; } .panel { padding: 14px; } .filters { grid-template-columns: 1fr; } .segmented { flex-direction: column; } nav { gap: 10px; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
@@ -145,9 +136,6 @@
       <div class="row">
         <span class="capture small"><span id="daemon-dot" class="dot" aria-hidden="true"></span><span id="daemon-state">正在连接</span></span>
         <button id="daemon" type="button" disabled>启动后台采集</button>
-        <button id="hud" type="button" class="hud" role="switch" aria-checked="false" aria-describedby="hud-state" disabled>
-          <span class="switch" aria-hidden="true"></span>微信橙色调试框<span id="hud-state" class="small">已关闭</span>
-        </button>
       </div>
     </div>
   </header>
@@ -157,7 +145,7 @@
     <p id="global-message" class="message small" role="status"></p>
     <nav role="tablist" aria-label="控制台">
       <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true">模型配置与分析</button>
-      <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1">记忆库与日志导入</button>
+      <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1">记忆库</button>
       <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1">采集与小狼毫</button>
     </nav>
 
@@ -268,71 +256,25 @@
         <p id="recall-message" class="message small" role="status"></p>
         <ol id="memories" class="items"></ol>
       </section>
-      <div class="stack">
-        <section class="panel stack" aria-labelledby="stats-heading">
-          <h2 id="stats-heading">记忆统计</h2>
-          <div id="stats" class="stats"></div>
-          <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
-          <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
-        </section>
-        <section class="panel stack" aria-labelledby="import-heading">
-          <h2 id="import-heading">日志导入</h2>
-          <div><h3 class="mono">.typeriary-dogfood</h3><ul id="dogfood-files" class="items"></ul></div>
-          <form id="import-form" class="controls">
-            <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
-            <button id="import-custom" type="submit" class="primary">导入</button>
+      <section class="panel stack" aria-labelledby="stats-heading">
+        <h2 id="stats-heading">记忆统计</h2>
+        <div id="stats" class="stats"></div>
+        <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
+        <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
+        <details>
+          <summary>导入历史 NDJSON 日志</summary>
+          <form id="import-form" class="stack">
+            <div class="controls">
+              <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
+              <button id="import-custom" type="submit" class="primary">导入</button>
+            </div>
+            <p id="import-message" class="message small" role="status"></p>
           </form>
-          <p id="import-message" class="message small" role="status"></p>
-        </section>
-      </div>
+        </details>
+      </section>
     </section>
     <section id="page-capture" role="tabpanel" aria-labelledby="tab-capture" class="columns" hidden>
       <div class="stack">
-        <section class="panel stack" aria-labelledby="capture-heading">
-          <h2 id="capture-heading">采集模式</h2>
-          <fieldset id="capture-fields" class="capture-fields" aria-labelledby="capture-heading" disabled>
-            <label class="capture-choice"><input type="radio" name="capture-mode" value="rime_hybrid" id="capture-hybrid"><span>小狼毫主采 + 语音补采 <span class="small muted">（推荐 · 方案 B）</span></span></label>
-            <label class="capture-choice"><input type="radio" name="capture-mode" value="legacy_uia_ocr" id="capture-legacy">旧版 UIA + 微信视觉 OCR</label>
-            <label class="checkbox"><input type="checkbox" id="capture-wechat"><span id="capture-wechat-label">识别微信对话标题</span></label>
-          </fieldset>
-          <p id="capture-message" class="message small" role="status"></p>
-          <div class="status-strip">
-            <strong>开始使用</strong>
-            <ol class="capture-help small">
-              <li>安装小狼毫。已有小狼毫时，点「部署 / 重装插件」。</li>
-              <li>启动后台采集，按 <kbd>Win+Space</kbd> 切到「小狼毫」。在其他应用打两个字并上屏，查看已收到事件数。</li>
-            </ol>
-          </div>
-        </section>
-        <section class="panel stack" aria-labelledby="fuzzy-heading">
-          <h2 id="fuzzy-heading">拼音纠错、标点与模糊音</h2>
-          <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
-            <label class="capture-choice"><input type="checkbox" id="fuzzy-smart-corrector" checked><span>智能错打与漏打纠错<br><span class="small muted">全拼未能整段成词时，尝试 adzi → dazi、ceng → cheng 等修正，也支持邻键误触。</span></span></label>
-            <label class="capture-choice"><input type="checkbox" id="fuzzy-direct-punct" checked>标点符号直接上屏</label>
-            <label class="checkbox"><input type="checkbox" id="fuzzy-enabled">启用全拼模糊音</label>
-            <div class="row">
-              <button type="button" id="fuzzy-preset-clean">纯净：关闭模糊音</button>
-              <button type="button" id="fuzzy-preset-mild">轻度：仅平翘舌 + 前后鼻音</button>
-            </div>
-            <fieldset id="fuzzy-options" class="capture-fields fuzzy-options" aria-label="模糊音与静态纠错分项" disabled>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-zh-ch-sh" checked>平翘舌 zh/ch/sh ↔ z/c/s</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-n-l">鼻边音 n ↔ l</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-r-l">r ↔ l</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-f-h">f ↔ h</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-an-ang" checked>an ↔ ang</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-en-eng" checked>en ↔ eng</label>
-              <label class="checkbox"><input type="checkbox" id="fuzzy-in-ing" checked>in ↔ ing</label>
-              <label class="checkbox fuzzy-typo">
-                <input type="checkbox" id="fuzzy-typo" aria-describedby="fuzzy-examples">
-                <span>静态误打规则<br><span id="fuzzy-examples" class="small muted">例如 dagn → dang、zhon → zhong</span></span>
-              </label>
-            </fieldset>
-          </fieldset>
-          <div class="row">
-            <button id="fuzzy-apply" type="button" class="primary" disabled>保存并部署到小狼毫</button>
-          </div>
-          <p id="fuzzy-message" class="message small" role="status"></p>
-        </section>
         <form id="translate-form" class="panel stack" aria-labelledby="translate-heading">
           <h2 id="translate-heading">实时翻译</h2>
           <fieldset id="translate-fields" class="capture-fields" aria-labelledby="translate-heading" disabled>
@@ -346,15 +288,21 @@
               <label class="capture-choice"><input type="radio" name="translate-enter" value="original" id="translate-enter-original"><span>按回车发送原文，悬浮条可发送译文</span></label>
               <label class="capture-choice"><input type="radio" name="translate-enter" value="translation" id="translate-enter-translation"><span>按回车发送译文，悬浮条可发送原文</span></label>
             </fieldset>
-            <div class="field">
-              <label for="translate-target">目标语言</label>
-              <select id="translate-target">
-                <option value="auto_zh_en">中↔英自动互译</option>
-                <option value="english">英文</option>
-                <option value="chinese">简体中文</option>
-                <option value="japanese">日文</option>
-                <option value="korean">韩文</option>
-              </select>
+            <div class="filters">
+              <div class="field">
+                <label for="translate-target">目标语言</label>
+                <select id="translate-target">
+                  <option value="auto_zh_en">中↔英自动互译</option>
+                  <option value="english">英文</option>
+                  <option value="chinese">简体中文</option>
+                  <option value="japanese">日文</option>
+                  <option value="korean">韩文</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="translate-debounce">停止输入后等待（毫秒）</label>
+                <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="200">
+              </div>
             </div>
             <div class="field">
               <label for="translate-provider">翻译引擎</label>
@@ -387,10 +335,6 @@
                 <p id="translate-key-status" class="small muted"></p>
               </div>
             </div>
-            <div class="field">
-              <label for="translate-debounce">停止输入后等待（毫秒）</label>
-              <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="200">
-            </div>
             <div class="row">
               <button type="submit" id="translate-save" class="primary">保存翻译设置</button>
               <button type="button" id="translate-test">测试翻译</button>
@@ -398,6 +342,37 @@
           </fieldset>
           <p id="translate-message" class="message small" role="status"></p>
         </form>
+        <section class="panel stack" aria-labelledby="fuzzy-heading">
+          <h2 id="fuzzy-heading">拼音纠错与标点</h2>
+          <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
+            <label class="capture-choice"><input type="checkbox" id="fuzzy-smart-corrector" checked><span>智能错打与漏打纠错<br><span class="small muted">全拼未能整段成词时，尝试 adzi → dazi、ceng → cheng 等修正，也支持邻键误触。</span></span></label>
+            <label class="capture-choice"><input type="checkbox" id="fuzzy-direct-punct" checked>标点符号直接上屏</label>
+            <label class="checkbox"><input type="checkbox" id="fuzzy-enabled" aria-controls="fuzzy-detail-wrap">启用全拼模糊音</label>
+            <div id="fuzzy-detail-wrap" class="stack" hidden>
+              <div class="row">
+                <button type="button" id="fuzzy-preset-clean">纯净：关闭模糊音</button>
+                <button type="button" id="fuzzy-preset-mild">轻度：仅平翘舌 + 前后鼻音</button>
+              </div>
+              <fieldset id="fuzzy-options" class="capture-fields fuzzy-options" aria-label="模糊音与静态纠错分项" disabled>
+                <label class="checkbox"><input type="checkbox" id="fuzzy-zh-ch-sh" checked>平翘舌 zh/ch/sh ↔ z/c/s</label>
+                <label class="checkbox"><input type="checkbox" id="fuzzy-n-l">鼻边音 n ↔ l</label>
+                <label class="checkbox"><input type="checkbox" id="fuzzy-r-l">r ↔ l</label>
+                <label class="checkbox"><input type="checkbox" id="fuzzy-f-h">f ↔ h</label>
+                <label class="checkbox"><input type="checkbox" id="fuzzy-an-ang" checked>an ↔ ang</label>
+                <label class="checkbox"><input type="checkbox" id="fuzzy-en-eng" checked>en ↔ eng</label>
+                <label class="checkbox"><input type="checkbox" id="fuzzy-in-ing" checked>in ↔ ing</label>
+                <label class="checkbox fuzzy-typo">
+                  <input type="checkbox" id="fuzzy-typo" aria-describedby="fuzzy-examples">
+                  <span>静态误打规则<br><span id="fuzzy-examples" class="small muted">例如 dagn → dang、zhon → zhong</span></span>
+                </label>
+              </fieldset>
+            </div>
+          </fieldset>
+          <div class="row">
+            <button id="fuzzy-apply" type="button" class="primary" disabled>保存并部署到小狼毫</button>
+          </div>
+          <p id="fuzzy-message" class="message small" role="status"></p>
+        </section>
       </div>
       <section class="panel stack" aria-labelledby="rime-heading">
         <h2 id="rime-heading">小狼毫状态</h2>
@@ -416,10 +391,14 @@
           <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
         </div>
         <p id="rime-message" class="message small" role="status"></p>
-        <section class="stack" aria-labelledby="rime-log-heading">
-          <h3 id="rime-log-heading">安装与部署日志</h3>
+        <div class="row">
+          <label class="checkbox"><input type="checkbox" id="capture-wechat" disabled>识别微信对话标题</label>
+          <p id="capture-message" class="message small" role="status"></p>
+        </div>
+        <details id="rime-log-details">
+          <summary>安装与部署日志</summary>
           <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
-        </section>
+        </details>
       </section>
     </section>
   </main>
@@ -443,12 +422,11 @@
     let defaultPrompts, savedPrompts;
     let currentTab = 'model';
     let daemonRunning = false;
-    let hudEnabled = false;
     let clearKey = false;
     let latestReport;
     let reportId;
     let markdown = '';
-    let setupSignature, compileSignature, statsSignature, filesSignature;
+    let setupSignature, compileSignature, statsSignature;
     let setupPhase = 'idle';
     let compileRunning = false;
     let setupRefreshPending = false;
@@ -554,11 +532,7 @@
       const model = local ? saved.local_model : saved.api_model;
       el('active-model').textContent = model ? `当前模型 · ${model}` : '当前模型未配置';
       el('register-peers').checked = saved.register_peers;
-      const hybrid = saved.capture_mode === 'rime_hybrid';
-      el('capture-hybrid').checked = hybrid;
-      el('capture-legacy').checked = !hybrid;
       el('capture-wechat').checked = !saved.disable_wechat;
-      el('capture-wechat-label').textContent = hybrid ? '识别微信对话标题' : '启用微信视觉 OCR';
       renderFuzzyConfig(saved.rime_fuzzy);
       for (const button of el('model-options').children) {
         button.setAttribute('aria-pressed', String(local && button.dataset.tag === saved.local_model));
@@ -575,31 +549,23 @@
       renderConfig(saved);
       showMode(saved.mode);
       el('select-model').disabled = false;
-      el('capture-fields').disabled = false;
+      el('capture-wechat').disabled = false;
     }
 
-    function renderHeader(running, hud, error) {
+    function renderHeader(running, error) {
       daemonRunning = running;
-      hudEnabled = hud;
       el('daemon-state').textContent = running ? '采集中' : '采集已停止';
       el('daemon-dot').classList.toggle('on', running);
       el('daemon').textContent = running ? '停止后台采集' : '启动后台采集';
-      el('hud').setAttribute('aria-checked', String(hud));
-      el('hud-state').textContent = hud ? (running && !config.disable_wechat ? '已开启' : '等待微信采集') : '已关闭';
       if (error) message('global-message', error, true);
-      for (const id of ['daemon', 'hud', 'register-peers']) {
+      for (const id of ['daemon', 'register-peers']) {
         if (!el(id).dataset.busy) el(id).disabled = false;
       }
     }
     listen('daemon', 'click', () => withButton(el('daemon'), 'global-message', async () => {
       const { daemon_running: running, daemon_error: error } = await api('/api/daemon', { action: daemonRunning ? 'stop' : 'start' });
       headerVersion++;
-      renderHeader(running, hudEnabled, error);
-    }));
-    listen('hud', 'click', () => withButton(el('hud'), 'global-message', async () => {
-      const { daemon_running: running, wechat_hud: hud } = await api('/api/wechat-hud', { enabled: !hudEnabled });
-      headerVersion++;
-      renderHeader(running, hud);
+      renderHeader(running, error);
     }));
     listen('register-peers', 'change', () => withButton(el('register-peers'), 'compile-status', async () => {
       const enabled = el('register-peers').checked;
@@ -607,34 +573,33 @@
       catch (error) { el('register-peers').checked = config.register_peers; throw error; }
     }));
 
-    async function saveCapture(update) {
-      el('capture-fields').disabled = true;
+    listen('capture-wechat', 'change', () => withButton(el('capture-wechat'), 'capture-message', async () => {
       message('capture-message', '正在保存…');
       try {
-        renderConfig(await api('/api/config', update));
-        message('capture-message', '采集设置已生效。');
-        await Promise.all([refreshRime(), refreshState()]);
+        renderConfig(await api('/api/config', { disable_wechat: !el('capture-wechat').checked }));
       } catch (error) {
-        renderConfig(config);
-        message('capture-message', error.message, true);
-      } finally {
-        el('capture-fields').disabled = false;
+        el('capture-wechat').checked = !config.disable_wechat;
+        throw error;
       }
+      message('capture-message', '采集设置已生效。');
+      await Promise.all([refreshRime(), refreshState()]);
+    }));
+
+    function syncFuzzyDetails() {
+      const hidden = !el('fuzzy-enabled').checked;
+      el('fuzzy-detail-wrap').hidden = hidden;
+      el('fuzzy-options').disabled = hidden;
     }
-    for (const id of ['capture-hybrid', 'capture-legacy']) {
-      listen(id, 'change', () => saveCapture({ capture_mode: el(id).value }));
-    }
-    listen('capture-wechat', 'change', () => saveCapture({ disable_wechat: !el('capture-wechat').checked }));
 
     function renderFuzzyConfig(saved) {
       if (fuzzyDirty) return;
       for (const [key, id] of Object.entries(fuzzyFields)) el(id).checked = saved[key];
-      el('fuzzy-options').disabled = !saved.enabled;
+      syncFuzzyDetails();
     }
 
     function markFuzzyEdited() {
       fuzzyDirty = true;
-      el('fuzzy-options').disabled = !el('fuzzy-enabled').checked;
+      syncFuzzyDetails();
       message('fuzzy-message', '有未保存的设置。');
     }
     for (const id of Object.values(fuzzyFields)) listen(id, 'change', markFuzzyEdited);
@@ -646,12 +611,18 @@
           for (const key of ['n_l', 'r_l', 'f_h', 'typo_correction']) el(fuzzyFields[key]).checked = false;
         }
         markFuzzyEdited();
+        if (preset === 'clean') el('fuzzy-enabled').focus();
       });
     }
 
     function renderRime(status, job) {
       if (status) rimeStatus = status;
-      if (job) rimeJob = job;
+      if (job) {
+        if (job.running !== rimeJob?.running || job.error !== rimeJob?.error) {
+          el('rime-log-details').open = job.running || Boolean(job.error);
+        }
+        rimeJob = job;
+      }
       if (!rimeStatus || !rimeJob) return;
       const { weasel_installed, rime_ice_installed, user_dir, patched_schemas, detected_schemas,
         plugin_deployed, pipe_listening, events_received, last_event_ms } = rimeStatus;
@@ -713,6 +684,7 @@
       rimeVersion++;
       let saved = false;
       let error;
+      let job;
       renderRime();
       try {
         if (fuzzy) {
@@ -724,13 +696,13 @@
           saved = true;
           message('fuzzy-message', '设置已保存，正在部署…');
         }
-        rimeJob = await api('/api/rime/' + action, {});
+        job = await api('/api/rime/' + action, {});
         fuzzyDeploying = Boolean(fuzzy);
       } catch (failure) {
         error = failure;
       } finally {
         rimeStarting = false;
-        renderRime();
+        renderRime(null, job);
       }
       if (error) {
         const detail = saved ? '设置已保存。部署失败：' + error.message : error.message;
@@ -1188,37 +1160,17 @@
     }
     listen('recall-form', 'submit', event => { event.preventDefault(); loadRecall(); });
 
-    function renderImportFiles(files) {
-      const signature = JSON.stringify(files);
-      if (signature === filesSignature) return;
-      filesSignature = signature;
-      if (!files.length) { el('dogfood-files').replaceChildren(node('li', '未检测到 JSONL 或 NDJSON 日志。', 'muted small')); return; }
-      el('dogfood-files').replaceChildren(...files.map(file => {
-        const li = node('li', null, 'row spread');
-        const info = node('div', null, 'file-info');
-        info.title = file.path;
-        info.append(node('strong', file.name, 'small'), node('p', `${(file.size / 1024).toFixed(1)} KiB`, 'muted small mono'));
-        const button = node('button', '导入');
-        button.type = 'button';
-        button.setAttribute('aria-label', `导入 ${file.name}`);
-        button.addEventListener('click', () => importPath(button, file.path));
-        li.append(info, button);
-        return li;
-      }));
-    }
-    function importPath(button, path) {
-      return withButton(button, 'import-message', async () => {
+    listen('import-form', 'submit', event => {
+      event.preventDefault();
+      const path = el('import-path').value.trim().replace(/^"(.*)"$/, '$1');
+      if (!path) return;
+      withButton(el('import-custom'), 'import-message', async () => {
         message('import-message', '正在导入日志…');
         const stats = await api('/api/import-ndjson', { path });
         message('import-message', `新增 ${stats.inserted} 条，重复 ${stats.duplicates} 条，合并 ${stats.superseded} 条。`);
         await refreshState();
         await loadRecall();
       });
-    }
-    listen('import-form', 'submit', event => {
-      event.preventDefault();
-      const path = el('import-path').value.trim();
-      if (path) importPath(el('import-custom'), path.replace(/^"(.*)"$/, '$1'));
     });
 
     async function refreshState() {
@@ -1247,10 +1199,9 @@
           renderConfig(data.config);
         }
         el('data-dir').textContent = data.data_dir;
-        if (version === headerVersion) renderHeader(data.daemon_running, data.wechat_hud, data.daemon_error);
+        if (version === headerVersion) renderHeader(data.daemon_running, data.daemon_error);
         renderOllama(data.ollama);
         renderStats(data.stats);
-        renderImportFiles(data.dogfood_files);
         if (data.latest_compilation && (!latestReport || data.latest_compilation.id > latestReport.id)) latestReport = data.latest_compilation;
         renderReport(latestReport);
         if (first) {

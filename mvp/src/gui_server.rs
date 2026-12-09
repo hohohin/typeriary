@@ -1,5 +1,4 @@
 use std::{
-    fs,
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -8,7 +7,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -28,7 +27,7 @@ use zeroize::Zeroizing;
 use crate::rime_setup::{RimeInstallManager, RimeSetupAction};
 use crate::{
     compile::compile_memories,
-    config::{BackendMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
+    config::{BackendMode, CaptureMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
     daemon::{DaemonController, DaemonOptions},
     ollama::{SetupManager, detect_ollama_status, parse_base_url},
     store::{MemoryStore, StoredCompilation},
@@ -59,7 +58,7 @@ impl GuiServer {
             daemon: DaemonController::new(&data_dir),
             config,
         };
-        controls.daemon.set_wechat_hud(controls.config.wechat_hud);
+        controls.daemon.set_wechat_hud(false);
         controls
             .daemon
             .set_translate_config(controls.config.clone());
@@ -130,9 +129,9 @@ impl Controls {
         let pin_state = Arc::downgrade(state);
         let state = Arc::downgrade(state);
         self.daemon.start(DaemonOptions {
-            wechat_hud: self.config.wechat_hud,
+            wechat_hud: false,
             disable_wechat: self.config.disable_wechat,
-            capture_mode: self.config.capture_mode,
+            capture_mode: CaptureMode::RimeHybrid,
             on_pin_change: Some(Arc::new(move |position| {
                 if let Some(state) = pin_state.upgrade() {
                     *state.pin_change.lock().unwrap() = Some(position);
@@ -216,9 +215,8 @@ impl AppState {
         current.translate.enter_mode = runtime.translate.enter_mode;
         current.translate.pinned_position = runtime.translate.pinned_position;
         let config = current.updated(update)?;
-        let restart = controls.daemon.is_running()
-            && (config.capture_mode != controls.config.capture_mode
-                || config.disable_wechat != controls.config.disable_wechat);
+        let restart =
+            controls.daemon.is_running() && config.disable_wechat != controls.config.disable_wechat;
         config.save(&self.data_dir)?;
         *runtime = config.clone();
         drop(runtime);
@@ -236,7 +234,7 @@ impl AppState {
             controls.daemon.stop();
         }
         controls.config = config;
-        controls.daemon.set_wechat_hud(controls.config.wechat_hud);
+        controls.daemon.set_wechat_hud(false);
         if restart {
             controls.start_daemon(self)?;
         }
@@ -269,13 +267,12 @@ impl AppState {
     }
 
     fn snapshot(&self) -> Result<Value> {
-        let (config, daemon_running, daemon_error, wechat_hud) = {
+        let (config, daemon_running, daemon_error) = {
             let controls = self.controls.lock().unwrap();
             (
                 controls.config.clone(),
                 controls.daemon.is_running(),
                 controls.daemon.last_error(),
-                controls.daemon.wechat_hud_enabled(),
             )
         };
         let store = MemoryStore::open(&self.data_dir)?;
@@ -283,7 +280,6 @@ impl AppState {
             "data_dir": self.data_dir,
             "daemon_running": daemon_running,
             "daemon_error": daemon_error,
-            "wechat_hud": wechat_hud,
             "config": config.public(),
             "default_prompts": {
                 "daily": default_prompt_instructions(Perspective::Daily),
@@ -295,7 +291,6 @@ impl AppState {
             "setup_job": self.setup.state(),
             "compile_job": &*self.compile.lock().unwrap(),
             "latest_compilation": store.latest_compilation(None)?,
-            "dogfood_files": dogfood_files(),
         });
         #[cfg(windows)]
         {
@@ -848,31 +843,6 @@ fn route(
                 json!({"daemon_running": controls.daemon.is_running(), "daemon_error": controls.daemon.last_error()}),
             )
         }
-        (&Method::Post, "/api/wechat-hud") => {
-            #[derive(Deserialize)]
-            struct HudRequest {
-                enabled: bool,
-                start_daemon_if_stopped: Option<bool>,
-            }
-            let input: HudRequest = read_json(request)?;
-            let mut controls = state.controls.lock().unwrap();
-            state.update_config(
-                &mut controls,
-                ConfigUpdate {
-                    wechat_hud: Some(input.enabled),
-                    ..Default::default()
-                },
-            )?;
-            if input.enabled
-                && input.start_daemon_if_stopped != Some(false)
-                && !controls.daemon.is_running()
-            {
-                controls.start_daemon(state)?;
-            }
-            Ok(
-                json!({"wechat_hud": controls.daemon.wechat_hud_enabled(), "daemon_running": controls.daemon.is_running()}),
-            )
-        }
         (&Method::Post, "/api/test-connection") => {
             let mut update: ConfigUpdate = read_json(request)?;
             update.mode.get_or_insert(BackendMode::CustomApi);
@@ -1025,52 +995,10 @@ fn send_json(request: Request, status: u16, body: Value) {
     let _ = request.respond(response);
 }
 
-#[derive(Serialize)]
-struct DogfoodFile {
-    path: PathBuf,
-    name: String,
-    size: u64,
-}
-
-fn dogfood_files() -> Vec<DogfoodFile> {
-    let Some(home) = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()) else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(PathBuf::from(home).join(".typeriary-dogfood")) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            let extension = path.extension()?.to_str()?;
-            if !(extension.eq_ignore_ascii_case("jsonl")
-                || extension.eq_ignore_ascii_case("ndjson"))
-            {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            Some((
-                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                DogfoodFile {
-                    path,
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    size: metadata.len(),
-                },
-            ))
-        })
-        .collect();
-    files.sort_by(|(left_time, left), (right_time, right)| {
-        right_time.cmp(left_time).then(left.name.cmp(&right.name))
-    });
-    files.into_iter().map(|(_, file)| file).collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::test_support::ScratchDir;
 
@@ -1129,9 +1057,17 @@ mod tests {
     }
 
     #[test]
-    fn authenticates_page_and_api_and_keeps_config_and_hud_in_sync() -> Result<()> {
+    fn authenticates_page_and_api_and_persists_gui_settings() -> Result<()> {
         let dir = ScratchDir::new()?;
+        GuiConfig {
+            capture_mode: CaptureMode::LegacyUiaOcr,
+            wechat_hud: true,
+            ..Default::default()
+        }
+        .save(dir.path())?;
         let server = GuiServer::start(dir.path(), false)?;
+        let controls = &server.state.controls;
+        assert!(!controls.lock().unwrap().daemon.wechat_hud_enabled());
         let client = Client::new(&server);
         for path in ["/", "/?token=wrong", "/api/state", "/api/compile"] {
             let response = client
@@ -1159,24 +1095,38 @@ mod tests {
         let html = page.body_mut().read_to_string()?;
         assert!(html.contains(&server.state.token));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
-        assert!(html.contains("tab-capture"));
         for id in [
+            "tab-capture",
             "fuzzy-apply",
             "fuzzy-smart-corrector",
             "fuzzy-direct-punct",
             "fuzzy-preset-clean",
             "fuzzy-preset-mild",
             "rime-install-ice",
+            "capture-wechat",
+            "fuzzy-detail-wrap",
+            "rime-log-details",
+            "import-form",
         ] {
-            assert!(html.contains(&format!("id=\"{id}\"")));
+            assert!(html.contains(&format!("id=\"{id}\"")), "missing {id}");
+        }
+        for removed in [
+            r#"id="hud""#,
+            r#"id="capture-legacy""#,
+            r#"id="capture-hybrid""#,
+            r#"id="dogfood-files""#,
+            "微信橙色调试框",
+            "微信视觉 OCR",
+        ] {
+            assert!(!html.contains(removed), "found {removed}");
         }
 
         let initial = client.get("/api/state")?;
         assert_eq!(initial["stats"]["active_commits"], 0);
         assert_eq!(initial["config"]["local_model"], "qwen3.5:9b");
-        assert_eq!(initial["wechat_hud"], false);
+        assert!(initial.get("wechat_hud").is_none());
+        assert!(initial.get("dogfood_files").is_none());
         assert_eq!(initial["daemon_running"], false);
-        assert_eq!(initial["config"]["capture_mode"], "rime_hybrid");
         #[cfg(windows)]
         {
             assert_eq!(initial["rime"]["pipe_listening"], false);
@@ -1189,7 +1139,7 @@ mod tests {
         let capture = client.post(
             "/api/config",
             json!({
-                "capture_mode": "legacy_uia_ocr", "disable_wechat": true,
+                "disable_wechat": true,
                 "rime_fuzzy": {"enabled": true, "n_l": true, "direct_punct": false}
             }),
         )?;
@@ -1212,7 +1162,13 @@ mod tests {
         )?;
         assert_eq!(saved["api_key_hint"], "sk-...1234");
         assert!(saved.get("api_key").is_none());
-        assert_eq!(GuiConfig::load(dir.path())?.api_key.as_deref(), Some(KEY));
+        let persisted = GuiConfig::load(dir.path())?;
+        assert_eq!(persisted.api_key.as_deref(), Some(KEY));
+        assert!(persisted.disable_wechat);
+        assert_eq!(json!(persisted.rime_fuzzy), capture["rime_fuzzy"]);
+        assert!(persisted.wechat_hud);
+        assert_eq!(persisted.capture_mode, CaptureMode::LegacyUiaOcr);
+        assert!(!controls.lock().unwrap().daemon.wechat_hud_enabled());
         let state = client.get("/api/state")?;
         assert_eq!(state["config"]["capture_mode"], "legacy_uia_ocr");
         assert_eq!(state["config"]["has_api_key"], true);
@@ -1220,17 +1176,12 @@ mod tests {
         assert_eq!(state["config"]["rime_fuzzy"], capture["rime_fuzzy"]);
         assert!(!state.to_string().contains(KEY));
 
-        for enabled in [true, false] {
-            client.post(
-                "/api/wechat-hud",
-                json!({"enabled": enabled, "start_daemon_if_stopped": false}),
-            )?;
-            let state = client.get("/api/state")?;
-            assert_eq!(state["daemon_running"], false);
-            assert_eq!(state["wechat_hud"], enabled);
-            assert_eq!(state["config"]["wechat_hud"], enabled);
-            assert_eq!(GuiConfig::load(dir.path())?.wechat_hud, enabled);
-        }
+        let removed = client
+            .agent
+            .post(format!("{}/api/wechat-hud", server.base_url))
+            .header(TOKEN_HEADER, &server.state.token)
+            .send_json(json!({"enabled": true}))?;
+        assert_eq!(removed.status(), 404);
         Ok(())
     }
 
