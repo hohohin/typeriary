@@ -7,7 +7,7 @@ use aes_gcm::{
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Result, anyhow, ensure};
 use regex::{Captures, Regex};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -18,10 +18,19 @@ static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[(?:P[1-9][0-9]*|PROJ_[1-9][0-9]*|SECRET)\]").unwrap());
 const KEY_CHECK: &[u8] = b"typeriary privacy vault v1";
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntityKind {
     Person,
     Project,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VaultEntity {
+    pub token: String,
+    pub kind: EntityKind,
+    pub canonical: String,
+    pub aliases: Vec<String>,
 }
 
 impl EntityKind {
@@ -60,12 +69,16 @@ struct Entity {
 }
 
 impl Entity {
-    fn rule(&self) -> RuleSource {
+    fn kind(&self) -> EntityKind {
         if self.token.starts_with("[PROJ_") {
-            RuleSource::EntityProject
+            EntityKind::Project
         } else {
-            RuleSource::EntityPerson
+            EntityKind::Person
         }
+    }
+
+    fn rule(&self) -> RuleSource {
+        self.kind().rule()
     }
 }
 
@@ -88,14 +101,42 @@ impl Vault {
         Self::initialize(Connection::open_in_memory()?, key)
     }
 
-    fn initialize(mut db: Connection, key: &[u8; 32]) -> Result<Self> {
+    fn cipher(key: &[u8; 32]) -> Aes256Gcm {
         let mut hash = Sha256::new();
         hash.update(b"typeriary/privacy-gateway/aes-256-gcm/v1\0");
         hash.update(key);
         let key = Zeroizing::new(<[u8; 32]>::from(hash.finalize()));
-        let cipher =
-            Aes256Gcm::new_from_slice(key.as_ref()).expect("SHA-256 produces a 256-bit key");
+        Aes256Gcm::new_from_slice(key.as_ref()).expect("SHA-256 produces a 256-bit key")
+    }
 
+    fn authenticate(db: &Connection, cipher: &Aes256Gcm) -> Result<bool> {
+        let check: Option<Sealed> = db
+            .query_row(
+                "SELECT nonce, ciphertext FROM vault_key_check WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((nonce, ciphertext)) = check else {
+            return Ok(false);
+        };
+        let opened = decrypt(cipher, KEY_CHECK, &nonce, &ciphertext)?;
+        ensure!(opened.as_slice() == KEY_CHECK, "invalid vault key check");
+        Ok(true)
+    }
+
+    /// Checks an existing vault's key without initializing or repairing its database.
+    pub fn verify_key(path: impl AsRef<Path>, key: &[u8; 32]) -> Result<()> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        ensure!(
+            Self::authenticate(&db, &Self::cipher(key))?,
+            "missing vault key check"
+        );
+        Ok(())
+    }
+
+    fn initialize(mut db: Connection, key: &[u8; 32]) -> Result<Self> {
+        let cipher = Self::cipher(key);
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -110,17 +151,7 @@ impl Vault {
                 token TEXT PRIMARY KEY, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL
             );",
         )?;
-        let check: Option<Sealed> = tx
-            .query_row(
-                "SELECT nonce, ciphertext FROM vault_key_check WHERE id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((nonce, ciphertext)) = check {
-            let opened = decrypt(&cipher, KEY_CHECK, &nonce, &ciphertext)?;
-            ensure!(opened.as_slice() == KEY_CHECK, "invalid vault key check");
-        } else {
+        if !Self::authenticate(&tx, &cipher)? {
             let (nonce, ciphertext) = encrypt(&cipher, KEY_CHECK, KEY_CHECK)?;
             tx.execute(
                 "INSERT INTO vault_key_check VALUES (1, ?1, ?2)",
@@ -206,6 +237,18 @@ impl Vault {
         )?;
         tx.commit()?;
         Ok(token)
+    }
+
+    pub fn list_entities(&self) -> Result<Vec<VaultEntity>> {
+        Ok(read_entities(&self.db, &self.cipher)?
+            .into_iter()
+            .map(|mut entity| VaultEntity {
+                kind: entity.kind(),
+                token: entity.token,
+                canonical: std::mem::take(&mut entity.names.canonical),
+                aliases: std::mem::take(&mut entity.names.aliases),
+            })
+            .collect())
     }
 
     /// Deletes a whole mapping by token, canonical name, or any alias.
@@ -347,4 +390,25 @@ fn decrypt(
         )
         .map_err(|_| anyhow!("vault authentication failed (wrong key or damaged data)"))?;
     Ok(Zeroizing::new(plaintext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_decrypted_entities_by_token() -> Result<()> {
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        assert!(vault.list_entities()?.is_empty());
+        vault.register(EntityKind::Project, "Atlas", &["Map", "A"])?;
+        vault.register(EntityKind::Person, "Alice", &["Al"])?;
+        assert_eq!(
+            serde_json::to_value(vault.list_entities()?)?,
+            serde_json::json!([
+                {"token":"[P1]","kind":"person","canonical":"Alice","aliases":["Al"]},
+                {"token":"[PROJ_1]","kind":"project","canonical":"Atlas","aliases":["Map","A"]}
+            ])
+        );
+        Ok(())
+    }
 }

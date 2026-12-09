@@ -32,7 +32,10 @@ const FIXTURE: &str = concat!(
 
 fn cli(data: &ScratchDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_typeriary"));
-    command.arg("--data-dir").arg(data.path());
+    command
+        .arg("--data-dir")
+        .arg(data.path())
+        .env_remove("TYPERIARY_VAULT_KEY");
     command
 }
 
@@ -157,12 +160,19 @@ fn cli_keeps_audit_on_stderr_and_prints_compilation_json() -> Result<()> {
     assert_success(&help);
     assert!(String::from_utf8(help.stdout)?.starts_with("Typeriary local capture and memory"));
     import_fixture(&data)?;
-    let missing_key = cli(&data)
+    let compiled = cli(&data).arg("compile").output()?;
+    assert_success(&compiled);
+    let key_file = data.path().join("vault.key");
+    let first = fs::read(&key_file)?;
+    assert_success(&cli(&data).arg("compile").output()?);
+    assert!(first == fs::read(&key_file)?);
+    let invalid = cli(&data)
         .arg("compile")
-        .env_remove("TYPERIARY_VAULT_KEY")
+        .env("TYPERIARY_VAULT_KEY", SECRET)
         .output()?;
-    assert!(!missing_key.status.success());
-    assert!(String::from_utf8(missing_key.stderr)?.contains("TYPERIARY_VAULT_KEY is required"));
+    assert!(!invalid.status.success());
+    let error = String::from_utf8(invalid.stderr)?;
+    assert!(error.contains("64 hex digits") && !error.contains(SECRET));
 
     let key = cli(&data).arg("generate-vault-key").output()?;
     assert_success(&key);
@@ -170,7 +180,6 @@ fn cli_keeps_audit_on_stderr_and_prints_compilation_json() -> Result<()> {
     assert_eq!(hex::decode(key.trim())?.len(), 32);
     let output = cli(&data)
         .args(["compile", "--audit", "--format", "json", "--register-peers"])
-        .env("TYPERIARY_VAULT_KEY", key.trim())
         .output()?;
     assert_success(&output);
     let audit = String::from_utf8(output.stderr)?;
@@ -201,5 +210,234 @@ fn cli_keeps_audit_on_stderr_and_prints_compilation_json() -> Result<()> {
     let stats = String::from_utf8(stats.stdout)?;
     assert!(stats.contains("Contacts: 2"));
     assert!(stats.contains("Weixin.exe: 1 active / 2 stored"));
+    Ok(())
+}
+
+fn json_command(data: &ScratchDir, args: &[&str]) -> Result<Value> {
+    let output = cli(data).args(args).output()?;
+    assert_success(&output);
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[test]
+fn cli_json_storage_config_vault_and_diagnostics() -> Result<()> {
+    let data = ScratchDir::new()?;
+    import_fixture(&data)?;
+    assert_eq!(
+        json_command(&data, &["stats", "--json"])?["active_commits"],
+        3
+    );
+    let hits = json_command(
+        &data,
+        &["recall", "architecture", "--app", "editor.exe", "--json"],
+    )?;
+    assert_eq!(hits[0]["text"], OTHER_LINE);
+    let id = hits[0]["id"].as_i64().unwrap().to_string();
+    assert_eq!(
+        json_command(&data, &["vault", "list", "--json"])?,
+        serde_json::json!([])
+    );
+    assert_eq!(
+        json_command(
+            &data,
+            &[
+                "vault", "register", "--kind", "project", "Mercury", "--alias", "M", "--alias",
+                "水星", "--json"
+            ]
+        )?,
+        "[PROJ_1]"
+    );
+    let list = json_command(&data, &["vault", "list", "--json"])?;
+    assert_eq!(
+        list[0],
+        serde_json::json!({"kind":"project","token":"[PROJ_1]","canonical":"Mercury","aliases":["M","水星"]})
+    );
+    assert_eq!(
+        json_command(&data, &["vault", "forget", "水星", "--json"])?,
+        true
+    );
+    assert_eq!(
+        json_command(&data, &["vault", "forget", "水星", "--json"])?,
+        false
+    );
+    let patch = serde_json::json!({"api_key":SECRET,"mode":"custom_api","api_model":"fixture","api_endpoint":"http://127.0.0.1:1","retention_days":7});
+    let public = json_command(&data, &["config", "set", &patch.to_string(), "--json"])?;
+    assert_eq!(public["has_api_key"], true);
+    assert!(public.get("api_key").is_none() && !public.to_string().contains(SECRET));
+    assert_eq!(public, json_command(&data, &["config", "show", "--json"])?);
+    let bad = cli(&data)
+        .args([
+            "config",
+            "set",
+            &serde_json::json!({"retention_days":SECRET}).to_string(),
+        ])
+        .output()?;
+    assert!(!bad.status.success());
+    assert!(!String::from_utf8(bad.stderr)?.contains(SECRET));
+    let doctor = json_command(&data, &["doctor", "--json"])?;
+    assert_eq!(doctor["ok"], true);
+    assert!(!doctor.to_string().contains(SECRET));
+    #[cfg(windows)]
+    assert!(json_command(&data, &["rime", "status", "--json"])?["weasel_installed"].is_boolean());
+    assert_eq!(
+        json_command(&data, &["memory", "delete", &id, "--json"])?,
+        true
+    );
+    assert_eq!(
+        json_command(&data, &["memory", "delete", &id, "--json"])?,
+        false
+    );
+    assert_eq!(
+        json_command(
+            &data,
+            &["memory", "purge", "--older-than-days", "1", "--json"]
+        )?,
+        3
+    );
+    assert_eq!(json_command(&data, &["stats", "--json"])?["raw_commits"], 0);
+    Ok(())
+}
+
+#[test]
+fn cli_compile_windows_and_explicit_endpoints() -> Result<()> {
+    let data = ScratchDir::new()?;
+    import_fixture(&data)?;
+    for range in ["today", "last_7_days"] {
+        let output = cli(&data).args(["compile", "--range", range]).output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)?.contains("no active memories"));
+    }
+    let report = json_command(
+        &data,
+        &[
+            "compile",
+            "--range",
+            "all",
+            "--since-ms",
+            "2000",
+            "--until-ms",
+            "2000",
+            "--format",
+            "json",
+        ],
+    )?;
+    let lines = report["main_work"].as_array().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|v| v.as_str().unwrap().contains(OTHER_LINE))
+    );
+    assert!(!report.to_string().contains("结算清单"));
+    Ok(())
+}
+
+#[test]
+fn configured_cli_backends_receive_masked_sessions_and_prompt_overrides() -> Result<()> {
+    use serde_json::json;
+    use std::time::Duration;
+    use tiny_http::{Response, Server};
+
+    for mode in ["local_ollama", "custom_api"] {
+        let data = ScratchDir::new()?;
+        import_fixture(&data)?;
+        let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let endpoint = format!("http://{}", mock.server_addr());
+        let config = json!({"mode":mode,"api_endpoint":endpoint,"ollama_base_url":endpoint,"api_key":"test-api-key",
+            "api_model":"fixture","local_model":"fixture","timeout_secs":3,"prompts":{"daily":"Highlight decisions."}});
+        json_command(&data, &["config", "set", &config.to_string(), "--json"])?;
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let next = || {
+                mock.recv_timeout(Duration::from_secs(8))?
+                    .ok_or_else(|| anyhow::anyhow!("missing backend request"))
+            };
+            let health = next()?;
+            assert_eq!(
+                health.url(),
+                if mode == "custom_api" {
+                    "/models"
+                } else {
+                    "/api/tags"
+                }
+            );
+            health.respond(Response::from_string("{}"))?;
+            let mut chat = next()?;
+            assert_eq!(
+                chat.url(),
+                if mode == "custom_api" {
+                    "/chat/completions"
+                } else {
+                    "/api/chat"
+                }
+            );
+            let payload: Value = serde_json::from_reader(chat.as_reader())?;
+            assert_eq!(payload["model"], "fixture");
+            assert!(
+                payload["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Highlight decisions.")
+            );
+            assert_protected(payload["messages"][1]["content"].as_str().unwrap());
+            let report = json!({"perspective":"daily","main_work":["configured report"],"problems":[],"side_tracks":[]});
+            let message = json!({"content":report.to_string()});
+            let result = if mode == "custom_api" {
+                json!({"choices":[{"message":message}]})
+            } else {
+                json!({"message":message})
+            };
+            chat.respond(Response::from_string(result.to_string()))?;
+            Ok(())
+        });
+        let output = cli(&data)
+            .args([
+                "compile",
+                "--use-config",
+                "--register-peers",
+                "--format",
+                "json",
+            ])
+            .output()?;
+        worker.join().unwrap()?;
+        assert_success(&output);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?["main_work"][0],
+            "configured report"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_mcp_flushes_each_reply_while_stdin_is_open() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    let data = ScratchDir::new()?;
+    let mut child = cli(&data)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )?;
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","method":"ping","id":42})
+    )?;
+    let mut line = String::new();
+    output.read_line(&mut line)?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&line)?,
+        serde_json::json!({"jsonrpc":"2.0","id":42,"result":{}})
+    );
+    drop(input);
+    assert!(child.wait()?.success());
     Ok(())
 }

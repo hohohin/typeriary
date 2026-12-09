@@ -3,6 +3,7 @@ use std::{
     fs::OpenOptions,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -15,7 +16,6 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use typeriary_poc_capture_win::{
-    adapter::Adapters,
     core::{Access, ContextSnapshot, PrivacyGuard},
     privacy::{LocalPrivacyGuard, window_access},
 };
@@ -268,7 +268,15 @@ pub fn run_rime_pipe_loop(
     on_commit: impl FnMut(NewCommit) -> Result<()>,
 ) -> Result<()> {
     run_rime_pipe_loop_with_translate(
-        pipe_name, stop, telemetry, sources, deduper, None, on_commit,
+        pipe_name,
+        stop,
+        telemetry,
+        sources,
+        deduper,
+        None,
+        Vec::new(),
+        None,
+        on_commit,
     )
 }
 
@@ -279,10 +287,13 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
     sources: RimeContextSources,
     deduper: Arc<Mutex<RecentRimeDeduper>>,
     translate: Option<Arc<dyn RimeTranslateBridge>>,
+    extra_blocked: Vec<String>,
+    adapters_path: Option<PathBuf>,
     mut on_commit: impl FnMut(NewCommit) -> Result<()>,
 ) -> Result<()> {
     let apartment = Apartment::enter().context("initialize RIME password inspection")?;
-    let inspector = ForegroundInspector::new().context("start RIME password inspection")?;
+    let inspector = ForegroundInspector::with_adapters(adapters_path.as_deref(), &extra_blocked)
+        .context("start RIME password inspection")?;
     let mut composer = RimeComposerEngine::new();
     // Keep the intercepted draft available for further editing if translation fails
     // or the user types while waiting. A successful injection invalidates it.
@@ -821,9 +832,11 @@ pub(crate) struct ForegroundInspector {
 
 impl ForegroundInspector {
     pub(crate) fn new() -> Result<Self> {
-        let mut blocked = Adapters::built_in()
-            .map_err(anyhow::Error::from_boxed)?
-            .blocked_processes;
+        Self::with_adapters(None, &[])
+    }
+
+    fn with_adapters(path: Option<&Path>, extra_blocked: &[String]) -> Result<Self> {
+        let mut blocked = crate::daemon::load_adapters(path, extra_blocked)?.blocked_processes;
         blocked.extend(EXCLUDED_PROCESSES.map(str::to_owned));
         unsafe {
             let automation: IUIAutomation =

@@ -20,6 +20,11 @@ pub struct DaemonOptions {
     pub crop_config: Option<PathBuf>,
     pub disable_wechat: bool,
     pub capture_mode: CaptureMode,
+    pub blocked_processes: Vec<String>,
+    pub adapters_path: Option<PathBuf>,
+    pub recall_hud_enabled: bool,
+    pub recall_hud_hotkey: String,
+    pub retention_days: Option<u32>,
     pub on_pin_change: Option<Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>>,
     pub on_enter_mode_change: Option<Arc<dyn Fn(TranslateEnterMode) + Send + Sync>>,
 }
@@ -162,6 +167,8 @@ pub fn run(_: &Path, _: DaemonOptions) -> Result<()> {
 #[cfg(windows)]
 pub(crate) use windows::ConsoleStop;
 #[cfg(windows)]
+pub(crate) use windows::load_adapters;
+#[cfg(windows)]
 pub use windows::run;
 
 #[cfg(windows)]
@@ -184,10 +191,12 @@ mod windows {
     use serde_json::json;
     use typeriary_poc_capture_win::{
         adapter::Adapters,
-        core::{FlushReason, InputOrigin, InputSensor},
+        core::{Access, FlushReason, InputOrigin, InputSensor, PrivacyGuard},
         diff::CommitEngine,
+        privacy::LocalPrivacyGuard,
         win_sensor::{SensorMode, WindowsSensor},
     };
+    use typeriary_poc_hud_win::{recall_store::RecallStore, win_hud::run_daemon_with_provider};
     use typeriary_poc_wechat_ocr::{WeChatWatchConfig, WeChatWatchEvent, run_watch_loop};
 
     use super::*;
@@ -215,7 +224,6 @@ mod windows {
     }
 
     pub fn run(data_dir: &Path, mut options: DaemonOptions) -> Result<()> {
-        let mut store = MemoryStore::open(data_dir)?;
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         let _console = ConsoleStop::install()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -245,7 +253,7 @@ mod windows {
             }));
         }
         capture(
-            &mut store,
+            data_dir,
             log.as_mut(),
             options,
             stop,
@@ -268,10 +276,9 @@ mod windows {
         error: Arc<Mutex<Option<String>>>,
         translate_config: Arc<Mutex<GuiConfig>>,
     ) -> Result<()> {
-        let mut store = MemoryStore::open(data_dir)?;
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         capture(
-            &mut store,
+            data_dir,
             log.as_mut(),
             options,
             stop,
@@ -285,8 +292,16 @@ mod windows {
         )
     }
 
+    fn open_capture_store(data_dir: &Path, retention_days: Option<u32>) -> Result<MemoryStore> {
+        let mut store = MemoryStore::open(data_dir)?;
+        if let Some(days) = retention_days.filter(|&days| days > 0) {
+            store.purge_older_than_days(u64::from(days))?;
+        }
+        Ok(store)
+    }
+
     fn capture(
-        store: &mut MemoryStore,
+        data_dir: &Path,
         log: Option<&mut File>,
         options: DaemonOptions,
         stop: Arc<AtomicBool>,
@@ -294,11 +309,54 @@ mod windows {
         console_stop: Option<&AtomicBool>,
         health: CaptureHealth,
     ) -> Result<()> {
+        let mut store = open_capture_store(data_dir, options.retention_days)?;
+        // Resolve exclusions before any worker (including the separate OCR watcher) starts.
+        let adapters = load_adapters(options.adapters_path.as_deref(), &options.blocked_processes)?;
+        let disable_wechat = options.disable_wechat
+            || LocalPrivacyGuard::new(adapters.blocked_processes.clone())
+                .check(WECHAT_PROCESS, false)
+                != Access::Normal;
         thread::scope(|scope| {
             let _stop_on_exit = StopOnDrop(&stop);
             let (send, receive) = mpsc::channel();
             let gui = hud.is_some();
             let hybrid = options.capture_mode == CaptureMode::RimeHybrid;
+            if options.recall_hud_enabled {
+                let hotkey = options.recall_hud_hotkey.trim();
+                let hotkey = if hotkey.is_empty() {
+                    "Alt+Shift+Space"
+                } else {
+                    hotkey
+                }
+                .to_owned();
+                let hud_data_dir = data_dir.to_owned();
+                let result = spawn_capture(
+                    scope,
+                    "Recall HUD",
+                    &stop,
+                    send.clone(),
+                    WorkerFailure::Report(health.error.clone()),
+                    move |stop, _| {
+                        run_daemon_with_provider(
+                            &hotkey,
+                            stop,
+                            Arc::new(move || {
+                                MemoryStore::open(&hud_data_dir)
+                                    .and_then(|s| s.to_hud_recall_store(200))
+                                    .unwrap_or_else(|_| RecallStore::from_memories(Vec::new()))
+                            }),
+                        )
+                        .map_err(|error| anyhow!("{error}"))
+                    },
+                );
+                if let Err(error) = result {
+                    if let Some(slot) = &health.error {
+                        *slot.lock().unwrap() = Some(format!("{error:#}"));
+                    } else {
+                        eprintln!("{error:#}");
+                    }
+                }
+            }
             let auxiliary = if hybrid {
                 WorkerFailure::Report(health.error)
             } else {
@@ -329,6 +387,8 @@ mod windows {
                             voice.sources,
                             voice.deduper,
                             Some(Arc::new(translate)),
+                            options.blocked_processes,
+                            options.adapters_path,
                             |commit| {
                                 send.send(commit)
                                     .map_err(|_| anyhow!("memory writer stopped"))
@@ -340,16 +400,15 @@ mod windows {
                 None
             };
             let uia_voice = voice.clone();
-            let disable_wechat = options.disable_wechat;
             let uia = spawn_capture(
                 scope,
                 "Windows UIA",
                 &stop,
                 send.clone(),
                 auxiliary.clone(),
-                move |stop, send| capture_uia(stop, send, gui, uia_voice, disable_wechat),
+                move |stop, send| capture_uia(stop, send, gui, uia_voice, disable_wechat, adapters),
             )?;
-            let wechat = if options.disable_wechat {
+            let wechat = if disable_wechat {
                 None
             } else {
                 let config = WeChatWatchConfig {
@@ -371,7 +430,7 @@ mod windows {
                 )?)
             };
             drop(send);
-            let writes = write_commits(store, log, receive, &stop, console_stop);
+            let writes = write_commits(&mut store, log, receive, &stop, console_stop);
             stop.store(true, Ordering::Relaxed);
             let uia_result = join_capture(uia, "Windows UIA");
             let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
@@ -437,14 +496,28 @@ mod windows {
         deduper: Arc<Mutex<RecentRimeDeduper>>,
     }
 
+    pub(crate) fn load_adapters(path: Option<&Path>, extra_blocked: &[String]) -> Result<Adapters> {
+        let mut adapters = if let Some(path) = path {
+            let json = fs::read_to_string(path)
+                .with_context(|| format!("read adapters {}", path.display()))?;
+            Adapters::from_json(&json)
+                .map_err(anyhow::Error::from_boxed)
+                .with_context(|| format!("parse adapters {}", path.display()))?
+        } else {
+            Adapters::built_in().map_err(anyhow::Error::from_boxed)?
+        };
+        adapters.blocked_processes.extend_from_slice(extra_blocked);
+        Ok(adapters)
+    }
+
     fn capture_uia(
         stop: Arc<AtomicBool>,
         send: Sender<NewCommit>,
         gui: bool,
         voice: Option<VoiceFallback>,
         disable_wechat: bool,
+        mut adapters: Adapters,
     ) -> Result<()> {
-        let mut adapters = Adapters::built_in().map_err(anyhow::Error::from_boxed)?;
         // Apply the exclusion before the sensor reads editable values.
         let exclude_weixin = voice.is_none() || disable_wechat;
         if exclude_weixin {
@@ -722,6 +795,56 @@ mod windows {
         use super::*;
         use crate::test_support::ScratchDir;
         use typeriary_poc_privacy_gateway::ingest;
+
+        #[test]
+        fn retention_at_capture_start_only_purges_expired_memories() -> Result<()> {
+            let dir = ScratchDir::new()?;
+            let mut store = MemoryStore::open(dir.path())?;
+            let now = unix_time_ms();
+            for days in [1, 10] {
+                store.insert_commit(&NewCommit {
+                    timestamp_ms: now - days * crate::compile::DAY_MS,
+                    app: "editor.exe".into(),
+                    window_title: "Notes".into(),
+                    peer_name: None,
+                    session_id: days,
+                    origin: "Typing".into(),
+                    reason: "SendClear".into(),
+                    text: format!("Project update from {days} days ago"),
+                })?;
+            }
+            drop(store);
+            for retention in [None, Some(0)] {
+                assert_eq!(
+                    open_capture_store(dir.path(), retention)?
+                        .active_commits(None)?
+                        .len(),
+                    2
+                );
+            }
+            let kept = open_capture_store(dir.path(), Some(7))?.active_commits(None)?;
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].session_id, 1);
+            Ok(())
+        }
+
+        #[test]
+        fn custom_adapters_extend_process_exclusions() -> Result<()> {
+            let dir = ScratchDir::new()?;
+            let path = dir.path().join("adapters.json");
+            fs::write(&path, r#"{"rules": [], "blocked_processes": ["file.exe"]}"#)?;
+            let adapters = load_adapters(Some(&path), &["user.exe".into()])?;
+            assert_eq!(adapters.blocked_processes, ["file.exe", "user.exe"]);
+            fs::write(&path, "{}!")?;
+            assert!(
+                load_adapters(Some(&path), &[])
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("adapters.json")
+            );
+            Ok(())
+        }
 
         #[test]
         fn shutdown_drains_pending_commits_into_sqlite_and_shared_ndjson() -> Result<()> {

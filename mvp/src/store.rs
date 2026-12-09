@@ -14,6 +14,64 @@ const COMPILATION_COLUMNS: &str =
     "id, created_at_ms, perspective, date_label, commit_count, report_json, report_markdown";
 const REPEAT_WINDOW_MS: i64 = 10_000;
 
+// Use Rust's Unicode lowercase expansion for both the index and final scoring.
+// FTS5's MATCH parser treats a NUL as the end of its input.
+fn indexed_text(value: &str) -> String {
+    value.to_lowercase().replace('\0', " ")
+}
+
+fn index_commit(
+    db: &Connection,
+    id: i64,
+    text: &str,
+    peer: Option<&str>,
+    title: &str,
+    app: &str,
+) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO commits_fts(rowid,text,peer_name,window_title,app) VALUES (?1,?2,?3,?4,?5)",
+    )?
+    .execute(params![
+        id,
+        indexed_text(text),
+        peer.map(indexed_text),
+        indexed_text(title),
+        indexed_text(app)
+    ])?;
+    Ok(())
+}
+
+fn initialize_fts(db: &mut Connection) -> Result<bool> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match tx.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS commits_fts USING fts5(text,peer_name,window_title,app,tokenize='trigram')") {
+        Ok(()) => {}
+        Err(rusqlite::Error::SqliteFailure(_, Some(msg))) if msg == "no such module: fts5" || msg == "no such tokenizer: trigram" => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    // Remove obsolete tokens from the FTS segments as well as the content table.
+    tx.execute("INSERT INTO commits_fts(commits_fts,rank) SELECT 'secure-delete',1
+                WHERE NOT EXISTS (SELECT 1 FROM commits_fts_config WHERE k='secure-delete' AND v=1)", [])?;
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id,text,peer_name,window_title,app FROM commits WHERE id IN
+            (SELECT id FROM commits EXCEPT SELECT rowid FROM commits_fts)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            index_commit(
+                &tx,
+                row.get(0)?,
+                row.get_ref(1)?.as_str()?,
+                row.get::<_, Option<String>>(2)?.as_deref(),
+                row.get_ref(3)?.as_str()?,
+                row.get_ref(4)?.as_str()?,
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 fn unsigned_column<T: TryFrom<i64>>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
     let value = row.get::<_, i64>(index)?;
     T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
@@ -150,6 +208,7 @@ impl StoredCompilation {
 
 pub struct MemoryStore {
     db: Connection,
+    has_fts: bool,
 }
 
 #[cfg(test)]
@@ -161,13 +220,14 @@ impl MemoryStore {
         fs::create_dir_all(data_dir)
             .with_context(|| format!("create data directory {}", data_dir.display()))?;
         let path = data_dir.join("memory.sqlite3");
-        let db = Connection::open(&path)
+        let mut db = Connection::open(&path)
             .with_context(|| format!("open memory database {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
              CREATE TABLE IF NOT EXISTS commits (
                  id INTEGER PRIMARY KEY,
                  timestamp_ms INTEGER NOT NULL,
@@ -200,7 +260,8 @@ impl MemoryStore {
                  report_markdown TEXT NOT NULL
              );",
         )?;
-        Ok(Self { db })
+        let has_fts = initialize_fts(&mut db)?;
+        Ok(Self { db, has_fts })
     }
 
     pub fn insert_commit(&mut self, commit: &NewCommit) -> Result<InsertOutcome> {
@@ -320,6 +381,16 @@ impl MemoryStore {
                 ],
                 |row| row.get(0),
             )?;
+            if self.has_fts {
+                index_commit(
+                    &tx,
+                    id,
+                    &commit.text,
+                    peer,
+                    &commit.window_title,
+                    &commit.app,
+                )?;
+            }
             (id, superseded_by.is_some())
         };
 
@@ -371,16 +442,81 @@ impl MemoryStore {
 
     /// Returns the most recent `limit` active entries in chronological order.
     pub fn active_commits(&self, limit: Option<usize>) -> Result<Vec<StoredCommit>> {
+        self.active_commits_in_range(None, None, limit)
+    }
+
+    pub fn active_commits_in_range(
+        &self,
+        since_ms: Option<u64>,
+        until_ms: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Vec<StoredCommit>> {
+        if since_ms.is_some_and(|v| v > i64::MAX as u64) {
+            return Ok(Vec::new());
+        }
+        let since = since_ms.map_or(i64::MIN, |v| v as i64);
+        let until = until_ms
+            .and_then(|v| i64::try_from(v).ok())
+            .unwrap_or(i64::MAX);
         let limit = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
         let mut statement = self.db.prepare(&format!(
-            "SELECT {COMMIT_COLUMNS} FROM commits WHERE superseded_by IS NULL
+            "SELECT {COMMIT_COLUMNS} FROM commits WHERE superseded_by IS NULL AND timestamp_ms BETWEEN ?2 AND ?3
              ORDER BY timestamp_ms DESC, id DESC LIMIT ?1"
         ))?;
         let mut commits = statement
-            .query_map([limit], StoredCommit::from_row)?
+            .query_map([limit, since, until], StoredCommit::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         commits.reverse();
         Ok(commits)
+    }
+
+    pub fn delete_commit(&mut self, id: i64) -> Result<bool> {
+        Ok(self.delete_matching("id = ?1", id)? != 0)
+    }
+
+    pub fn purge_older_than(&mut self, cutoff_ms: u64) -> Result<usize> {
+        let Some(last) = cutoff_ms.checked_sub(1) else {
+            return Ok(0);
+        };
+        self.delete_matching(
+            "timestamp_ms <= ?1",
+            i64::try_from(last).unwrap_or(i64::MAX),
+        )
+    }
+
+    pub fn purge_older_than_days(&mut self, days: u64) -> Result<usize> {
+        self.purge_older_than(
+            crate::unix_time_ms().saturating_sub(days.saturating_mul(crate::compile::DAY_MS)),
+        )
+    }
+
+    fn delete_matching(&mut self, predicate: &'static str, value: i64) -> Result<usize> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = format!("SELECT id FROM commits WHERE {predicate}");
+        if !tx.query_row(&format!("SELECT EXISTS({ids})"), [value], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            return Ok(0);
+        }
+        tx.execute(
+            &format!("UPDATE commits SET superseded_by=NULL WHERE superseded_by IN ({ids})"),
+            [value],
+        )?;
+        tx.execute(
+            &format!("DELETE FROM duplicate_commits WHERE commit_id IN ({ids})"),
+            [value],
+        )?;
+        if self.has_fts {
+            tx.execute(
+                &format!("DELETE FROM commits_fts WHERE rowid IN ({ids})"),
+                [value],
+            )?;
+        }
+        let deleted = tx.execute(&format!("DELETE FROM commits WHERE {predicate}"), [value])?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn stats(&self) -> Result<StoreStats> {
@@ -427,7 +563,24 @@ impl MemoryStore {
             "recall requires a query, --peer, or --app"
         );
         let mut matches = Vec::new();
-        for commit in self.active_commits(None)? {
+        let candidates =
+            if self.has_fts && !terms.is_empty() && terms.iter().all(|t| t.chars().count() >= 3) {
+                let phrases = terms
+                    .iter()
+                    .map(|t| format!("\"{}\"", t.replace('\0', " ").replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                self.db
+                    .prepare(&format!(
+                        "SELECT {COMMIT_COLUMNS} FROM commits WHERE superseded_by IS NULL
+                AND id IN (SELECT rowid FROM commits_fts WHERE commits_fts MATCH ?1)"
+                    ))?
+                    .query_map([phrases], StoredCommit::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                self.active_commits(None)?
+            };
+        for commit in candidates {
             let peer_name = commit
                 .peer_name
                 .as_deref()
@@ -520,14 +673,26 @@ impl MemoryStore {
         &self,
         perspective: Option<Perspective>,
     ) -> Result<Option<StoredCompilation>> {
-        let report = self.db.query_row(
-            &format!(
-                "SELECT {COMPILATION_COLUMNS} FROM compilations WHERE (?1 IS NULL OR perspective = ?1)
-                 ORDER BY created_at_ms DESC, id DESC LIMIT 1"
-            ),
-            [perspective.map(|perspective| perspective.to_string())],
-            StoredCompilation::from_row,
-        ).optional()?;
-        Ok(report)
+        Ok(self.list_compilations(perspective, 1)?.pop())
+    }
+
+    pub fn list_compilations(
+        &self,
+        perspective: Option<Perspective>,
+        limit: usize,
+    ) -> Result<Vec<StoredCompilation>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {COMPILATION_COLUMNS} FROM compilations WHERE (?1 IS NULL OR perspective = ?1)
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?2"
+        ))?;
+        Ok(stmt
+            .query_map(
+                params![
+                    perspective.map(|p| p.to_string()),
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                StoredCompilation::from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }

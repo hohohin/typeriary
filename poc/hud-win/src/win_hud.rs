@@ -1,6 +1,9 @@
 use std::{
     error::Error as StdError,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -64,7 +67,7 @@ pub fn run(args: impl Iterator<Item = String>) -> RunResult {
     match mode {
         Mode::CheckCaret => self_check_caret(),
         Mode::DemoWhisper => demo_whisper(),
-        Mode::Daemon => daemon(hotkey, RecallStore::default()),
+        Mode::Daemon => daemon(hotkey, RecallStore::default(), None),
     }
 }
 
@@ -72,7 +75,30 @@ pub fn run(args: impl Iterator<Item = String>) -> RunResult {
 pub fn run_daemon_with_store(hotkey_chord: &str, store: RecallStore) -> RunResult {
     let hotkey = parse_hotkey(hotkey_chord)?;
     set_process_dpi_awareness()?;
-    daemon(hotkey, store)
+    daemon(hotkey, store, None)
+}
+
+/// Runs on the calling thread until the host requests shutdown.
+pub fn run_daemon_with_provider(
+    hotkey_chord: &str,
+    stop: Arc<AtomicBool>,
+    loader: Arc<dyn Fn() -> RecallStore + Send + Sync>,
+) -> RunResult {
+    let hotkey = parse_hotkey(hotkey_chord)?;
+    set_process_dpi_awareness()?;
+    daemon(
+        hotkey,
+        loader(),
+        Some(Provider {
+            stop: &stop,
+            load: loader.as_ref(),
+        }),
+    )
+}
+
+struct Provider<'a> {
+    stop: &'a AtomicBool,
+    load: &'a dyn Fn() -> RecallStore,
 }
 
 fn set_process_dpi_awareness() -> windows::core::Result<()> {
@@ -221,7 +247,7 @@ fn self_check_caret() -> RunResult {
 fn demo_whisper() -> RunResult {
     let target = FocusTarget::capture().ok_or("No foreground window on this desktop")?;
     let instance = instance()?;
-    register_class(instance, TOAST_CLASS, toast_proc)?;
+    register_class(instance, TOAST_CLASS, toast_proc, false)?;
     let mut toast = Toast::new(instance)?;
     let _hook = ForegroundHook::new()?;
     let _timer = Timer::new(toast.window.0)?;
@@ -258,32 +284,48 @@ fn demo_whisper() -> RunResult {
     Ok(())
 }
 
-fn daemon(hotkey: Hotkey, store: RecallStore) -> RunResult {
+fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) -> RunResult {
     let instance = instance()?;
-    register_class(instance, TOAST_CLASS, toast_proc)?;
-    register_class(instance, PANEL_CLASS, panel_proc)?;
+    register_class(instance, TOAST_CLASS, toast_proc, provider.is_some())?;
+    register_class(instance, PANEL_CLASS, panel_proc, provider.is_some())?;
     let mut toast = Toast::new(instance)?;
-    let mut panel = Panel::new(instance, &store)?;
+    let mut panel = Panel::new(instance, store)?;
     let _hotkey = RegisteredHotkey::new(panel.window.0, hotkey)?;
     let _hook = ForegroundHook::new()?;
     let _timer = Timer::new(panel.window.0)?;
-    let _console = ConsoleExit::new()?;
+    let _console = provider.is_none().then(ConsoleExit::new).transpose()?;
     let probe = AnchorProbe::new()?;
     let mut whisper = Whisper::default();
     let mut foreground = Foreground::default();
     let mut injector = ClipboardInjector::new(Clipboard::new(panel.window.0));
     let start = Instant::now();
     let mut msg = MSG::default();
-    println!("Typeriary HUD ready. Press the registered hotkey to open /recall. Exit with Ctrl+C.");
+    if provider.is_none() {
+        println!(
+            "Typeriary HUD ready. Press the registered hotkey to open /recall. Exit with Ctrl+C."
+        );
+    }
     let message_loop_result = loop {
         match next_message(&mut msg) {
             Ok(true) => {}
             Ok(false) => break Ok(()),
             Err(error) => break Err(error),
         }
+        if provider
+            .as_ref()
+            .is_some_and(|p| p.stop.load(Ordering::Relaxed))
+        {
+            break Ok(());
+        }
         match msg.message {
             WM_HOTKEY if msg.hwnd == panel.window.0 && msg.wParam.0 == HOTKEY_ID as usize => {
                 if panel.session.is_none() {
+                    if let Some(provider) = &provider {
+                        panel.store = (provider.load)();
+                        if provider.stop.load(Ordering::Relaxed) {
+                            break Ok(());
+                        }
+                    }
                     if let Err(err) = panel.show(&probe) {
                         eprintln!("/recall: {err}");
                     }
@@ -312,7 +354,7 @@ fn daemon(hotkey: Hotkey, store: RecallStore) -> RunResult {
                 if whisper.observe(start.elapsed(), process, &title) {
                     toast.hide();
                 }
-                if let Some(card) = whisper.tick(start.elapsed(), &store)
+                if let Some(card) = whisper.tick(start.elapsed(), &panel.store)
                     && let Err(err) = toast.show(window, card, now)
                 {
                     eprintln!("Whisper: {err}");
@@ -349,7 +391,7 @@ fn daemon(hotkey: Hotkey, store: RecallStore) -> RunResult {
     message_loop_result.map_err(Into::into)
 }
 
-fn finish_panel(panel: &mut Panel<'_>, injector: &mut ClipboardInjector<Clipboard>, accept: bool) {
+fn finish_panel(panel: &mut Panel, injector: &mut ClipboardInjector<Clipboard>, accept: bool) {
     if unsafe { GetForegroundWindow() } != panel.window.0 {
         panel.hide();
         return;
@@ -432,27 +474,27 @@ fn process_name(pid: u32) -> Option<String> {
     image.rsplit(['\\', '/']).next().map(str::to_owned)
 }
 
-struct Session<'store> {
+struct Session {
     target: FocusTarget,
     anchor: Rect,
     query: Option<String>,
-    results: Vec<&'store Memory>,
+    results: Vec<Memory>,
 }
 
-struct Panel<'store> {
-    store: &'store RecallStore,
+struct Panel {
+    store: RecallStore,
     window: Window,
     heading: HWND,
     edit: HWND,
     list: HWND,
     help: HWND,
     fonts: Option<Fonts>,
-    session: Option<Session<'store>>,
+    session: Option<Session>,
     action_key: Option<VIRTUAL_KEY>,
 }
 
-impl<'store> Panel<'store> {
-    fn new(instance: HINSTANCE, store: &'store RecallStore) -> RunResult<Self> {
+impl Panel {
+    fn new(instance: HINSTANCE, store: RecallStore) -> RunResult<Self> {
         let window = Window::new(
             instance,
             PANEL_CLASS,
@@ -606,7 +648,7 @@ impl<'store> Panel<'store> {
         if session.query.as_ref() == Some(&query) {
             return;
         }
-        session.results = self.store.search(&query);
+        session.results = self.store.search(&query).into_iter().cloned().collect();
         session.query = Some(query);
         send(self.list, WM_SETREDRAW, 0, 0);
         send(self.list, LB_RESETCONTENT, 0, 0);
@@ -635,7 +677,7 @@ impl<'store> Panel<'store> {
 
     fn selected(&self) -> Option<&Memory> {
         let index = usize::try_from(send(self.list, LB_GETCURSEL, 0, 0)).ok()?;
-        self.session.as_ref()?.results.get(index).copied()
+        self.session.as_ref()?.results.get(index)
     }
 
     fn owns_key(&self, msg: &MSG) -> bool {
@@ -899,6 +941,7 @@ fn register_class(
     instance: HINSTANCE,
     name: PCWSTR,
     proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    allow_existing: bool,
 ) -> RunResult {
     let class = WNDCLASSW {
         hInstance: instance,
@@ -909,7 +952,13 @@ fn register_class(
         ..Default::default()
     };
     if unsafe { RegisterClassW(&class) } == 0 {
-        return Err(Error::from_thread().into());
+        let error = Error::from_thread();
+        // Window classes outlive the worker thread when the host restarts the HUD.
+        if !allow_existing
+            || error.code() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult()
+        {
+            return Err(error.into());
+        }
     }
     Ok(())
 }
@@ -1248,6 +1297,67 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl+F24").unwrap().key, u32::from(VK_F24.0));
         for invalid in ["Alt+Alt+A", "Space", "Ctrl+F25", "Alt+", "Ctrl+A+B"] {
             assert!(parse_hotkey(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn hosted_hud_reloads_on_hotkey_and_releases_the_chord_on_stop() {
+        use std::sync::mpsc;
+        // Target only our worker's hidden window. No input goes to the foreground application.
+        fn post_hotkey(thread_id: u32) -> bool {
+            let mut after = None;
+            while let Ok(hwnd) = unsafe { FindWindowExW(None, after, PANEL_CLASS, PCWSTR::null()) }
+            {
+                if unsafe { GetWindowThreadProcessId(hwnd, None) } == thread_id {
+                    return unsafe {
+                        PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(HOTKEY_ID as usize), LPARAM(0))
+                    }
+                    .is_ok();
+                }
+                after = Some(hwnd);
+            }
+            false
+        }
+
+        let timeout = Duration::from_secs(5);
+        for refresh in [true, false] {
+            let (ready, started) = mpsc::channel();
+            let (finished, done) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = stop.clone();
+            let worker = thread::spawn(move || {
+                let calls = Arc::new(AtomicU32::new(0));
+                let count = calls.clone();
+                let on_reload = worker_stop.clone();
+                let loader = Arc::new(move || {
+                    if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                        ready.send(unsafe { GetCurrentThreadId() }).unwrap();
+                    } else {
+                        on_reload.store(true, Ordering::Relaxed);
+                    }
+                    RecallStore::from_memories(vec![])
+                });
+                let result = run_daemon_with_provider("Alt+Ctrl+Shift+F23", worker_stop, loader)
+                    .map_err(|error| error.to_string());
+                finished
+                    .send((result, calls.load(Ordering::Relaxed)))
+                    .unwrap();
+            });
+            let thread_id = started.recv_timeout(timeout).unwrap();
+            if refresh {
+                let start = Instant::now();
+                while !post_hotkey(thread_id) && start.elapsed() < timeout {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                stop.store(true, Ordering::Relaxed);
+            }
+            let result = done.recv_timeout(timeout);
+            stop.store(true, Ordering::Relaxed);
+            let (result, calls) = result.expect("hosted HUD did not stop");
+            worker.join().unwrap();
+            result.unwrap();
+            assert_eq!(calls, if refresh { 2 } else { 1 });
         }
     }
 }

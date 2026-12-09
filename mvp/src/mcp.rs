@@ -1,0 +1,446 @@
+use std::{
+    io::{self, BufRead, Write},
+    path::Path,
+};
+
+use anyhow::{Result, anyhow};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use typeriary_poc_privacy_gateway::{
+    compiler::Perspective,
+    gateway::{InferenceBackend, MockBackend},
+    queue::Queue,
+    vault::EntityKind,
+};
+
+use crate::{
+    compile::{CompileRange, CompileWindow, compile_memories_in_range, configured_backend},
+    config::{GuiConfig, open_vault},
+    doctor::run_doctor,
+    store::MemoryStore,
+};
+
+pub fn run_stdio(data_dir: &Path) -> Result<()> {
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().split(b'\n') {
+        let bytes = line?;
+        if let Some(response) =
+            handle_json_line(data_dir, std::str::from_utf8(&bytes).unwrap_or(""))
+        {
+            writeln!(out, "{response}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_json_line(data_dir: &Path, line: &str) -> Option<String> {
+    let response = match serde_json::from_str::<Value>(line) {
+        Err(_) => error(&Value::Null, -32700, "Parse error"),
+        Ok(Value::Array(requests)) if !requests.is_empty() => {
+            let replies: Vec<_> = requests
+                .iter()
+                .filter_map(|r| dispatch(data_dir, r))
+                .collect();
+            if replies.is_empty() {
+                return None;
+            }
+            Value::Array(replies)
+        }
+        Ok(request) => dispatch(data_dir, &request)?,
+    };
+    Some(response.to_string())
+}
+
+fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
+}
+
+fn dispatch(data_dir: &Path, request: &Value) -> Option<Value> {
+    let method = request.get("method").and_then(Value::as_str);
+    let id = request.get("id");
+    if request["jsonrpc"] != "2.0"
+        || method.is_none()
+        || id.is_some_and(|v| !(v.is_null() || v.is_string() || v.is_number()))
+    {
+        return Some(error(&Value::Null, -32600, "Invalid Request"));
+    }
+    let id = id?;
+    let params = request.get("params");
+    if params.is_some_and(|p| !p.is_object()) {
+        return Some(error(id, -32602, "Invalid params"));
+    }
+    let result = match method? {
+        "initialize" => json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},
+            "serverInfo":{"name":"typeriary","version":"0.9.0"}}),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":tool_definitions()}),
+        "tools/call" => {
+            let Some(name) = request["params"]["name"].as_str() else {
+                return Some(error(id, -32602, "Missing tool name"));
+            };
+            let arguments = request["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let result = if arguments.is_object() {
+                serde_json::from_value::<Tool>(json!({"name":name, "arguments":arguments}))
+                    .map_err(|_| anyhow!("Unknown tool or invalid tool arguments"))
+                    .and_then(|tool| tool.execute(data_dir))
+            } else {
+                Err(anyhow!("Tool arguments must be an object"))
+            };
+            match result {
+                Ok(value) => {
+                    json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
+                }
+                Err(error) => {
+                    json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
+                }
+            }
+        }
+        _ => return Some(error(id, -32601, "Method not found")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn tool_definitions() -> Vec<Value> {
+    let string = json!({"type":"string"});
+    let unsigned = json!({"type":"integer", "minimum":0});
+    let boolean = json!({"type":"boolean"});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({
+            "name":name, "description":description, "inputSchema":{
+                "type":"object", "properties":properties, "required":required, "additionalProperties":false
+            }
+        })
+    };
+    vec![
+        tool(
+            "doctor",
+            "Check local configuration, storage and installed components.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "get_stats",
+            "Count stored and active memories by app.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "recall_memories",
+            "Search active memories by substring, peer or application.",
+            json!({
+                "query":string,"peer":string,"app":string,"limit":unsigned
+            }),
+            &[],
+        ),
+        tool(
+            "list_peers",
+            "List peers with active memories.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "compile_report",
+            "Compile a privacy-filtered report. Defaults to offline inference and peer masking. Explicit timestamps override the UTC window bounds.",
+            json!({
+                "perspective":{"type":"string","enum":["daily","weekly","handoff"]},
+                "range":{"type":"string","enum":["all","today","last_7_days"]},
+                "since_ms":unsigned,"until_ms":unsigned,"register_peers":boolean,"use_config":boolean
+            }),
+            &["perspective"],
+        ),
+        tool(
+            "vault_list",
+            "List local vault entities and aliases.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "vault_register",
+            "Register an entity or extend its aliases.",
+            json!({
+                "kind":{"type":"string","enum":["person","project"]},"canonical":string,
+                "aliases":{"type":"array","items":string}
+            }),
+            &["kind", "canonical"],
+        ),
+        tool(
+            "vault_forget",
+            "Remove an entity by token, canonical name or alias.",
+            json!({"selector":string}),
+            &["selector"],
+        ),
+        tool(
+            "memory_delete",
+            "Delete the stored commit with this ID.",
+            json!({"id":{"type":"integer"}}),
+            &["id"],
+        ),
+        tool(
+            "memory_purge",
+            "Delete commits older than the specified age in days.",
+            json!({"older_than_days":unsigned}),
+            &["older_than_days"],
+        ),
+    ]
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "name",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum Tool {
+    Doctor {},
+    GetStats {},
+    RecallMemories {
+        query: Option<String>,
+        peer: Option<String>,
+        app: Option<String>,
+        limit: Option<usize>,
+    },
+    ListPeers {},
+    CompileReport {
+        perspective: Perspective,
+        range: Option<CompileWindow>,
+        since_ms: Option<u64>,
+        until_ms: Option<u64>,
+        register_peers: Option<bool>,
+        use_config: Option<bool>,
+    },
+    VaultList {},
+    VaultRegister {
+        kind: EntityKind,
+        canonical: String,
+        aliases: Option<Vec<String>>,
+    },
+    VaultForget {
+        selector: String,
+    },
+    MemoryDelete {
+        id: i64,
+    },
+    MemoryPurge {
+        older_than_days: u64,
+    },
+}
+
+impl Tool {
+    fn execute(self, dir: &Path) -> Result<Value> {
+        let store = || MemoryStore::open(dir);
+        Ok(match self {
+            Self::Doctor {} => serde_json::to_value(run_doctor(dir))?,
+            Self::GetStats {} => serde_json::to_value(store()?.stats()?)?,
+            Self::RecallMemories {
+                query,
+                peer,
+                app,
+                limit,
+            } => serde_json::to_value(store()?.recall(
+                query.as_deref().unwrap_or_default(),
+                peer.as_deref(),
+                app.as_deref(),
+                limit.unwrap_or(20),
+            )?)?,
+            Self::ListPeers {} => json!(store()?.stats()?.peers),
+            Self::CompileReport {
+                perspective,
+                range,
+                since_ms,
+                until_ms,
+                register_peers,
+                use_config,
+            } => {
+                let range = CompileRange::resolve(range.unwrap_or_default(), since_ms, until_ms)?;
+                let backend: Box<dyn InferenceBackend> = if use_config.unwrap_or(false) {
+                    configured_backend(&GuiConfig::load(dir)?)?
+                } else {
+                    Box::new(MockBackend::default())
+                };
+                serde_json::to_value(compile_memories_in_range(
+                    &store()?,
+                    &mut open_vault(dir)?,
+                    &mut Queue::open(dir.join("queue.sqlite3"))?,
+                    backend.as_ref(),
+                    perspective,
+                    range,
+                    register_peers.unwrap_or(true),
+                    |_| Ok(()),
+                )?)?
+            }
+            Self::VaultList {} => serde_json::to_value(open_vault(dir)?.list_entities()?)?,
+            Self::VaultRegister {
+                kind,
+                canonical,
+                aliases,
+            } => {
+                let aliases = aliases.unwrap_or_default();
+                json!(open_vault(dir)?.register(
+                    kind,
+                    &canonical,
+                    &aliases.iter().map(String::as_str).collect::<Vec<_>>()
+                )?)
+            }
+            Self::VaultForget { selector } => json!(open_vault(dir)?.forget(&selector)?),
+            Self::MemoryDelete { id } => json!(store()?.delete_commit(id)?),
+            Self::MemoryPurge { older_than_days } => {
+                json!(store()?.purge_older_than_days(older_than_days)?)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{store::NewCommit, test_support::ScratchDir};
+
+    fn reply(dir: &Path, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0","id":"client-id","method":method,"params":params});
+        let response: Value =
+            serde_json::from_str(&handle_json_line(dir, &request.to_string()).unwrap()).unwrap();
+        assert_eq!(response["id"], "client-id");
+        assert_eq!(response["jsonrpc"], "2.0");
+        response
+    }
+
+    #[test]
+    fn handshake_notifications_ping_and_schemas() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let dir = dir.path();
+        let init = &reply(dir, "initialize", json!({}))["result"];
+        assert_eq!(
+            init,
+            &json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"typeriary","version":"0.9.0"}})
+        );
+        for method in ["notifications/initialized", "ping", "unknown"] {
+            assert!(
+                handle_json_line(dir, &json!({"jsonrpc":"2.0","method":method}).to_string())
+                    .is_none()
+            );
+        }
+        assert_eq!(reply(dir, "ping", json!({}))["result"], json!({}));
+        let listed = reply(dir, "tools/list", json!({}));
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+        for name in [
+            "doctor",
+            "get_stats",
+            "recall_memories",
+            "list_peers",
+            "compile_report",
+            "vault_list",
+            "vault_register",
+            "vault_forget",
+            "memory_delete",
+            "memory_purge",
+        ] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert!(tool["description"].is_string());
+            assert_eq!(tool["inputSchema"]["type"], "object");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn calls_all_tools_against_one_local_store() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let dir = dir.path();
+        GuiConfig {
+            mode: crate::config::BackendMode::CustomApi,
+            ..Default::default()
+        }
+        .save(dir)?;
+        let call = |name: &str, args: Value| -> Value {
+            let r = reply(dir, "tools/call", json!({"name":name,"arguments":args}));
+            let result = &r["result"];
+            assert_eq!(result["isError"], false, "{name}: {result}");
+            assert_eq!(result["content"][0]["type"], "text");
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        for (ts, text) in [(1, "Finish notes for Alice"), (2, "Second task")] {
+            MemoryStore::open(dir)?.insert_commit(&NewCommit {
+                timestamp_ms: ts,
+                text: text.into(),
+                app: "editor".into(),
+                window_title: "Notes".into(),
+                peer_name: Some("Alice".into()),
+                session_id: 1,
+                origin: "Typing".into(),
+                reason: "SendClear".into(),
+            })?;
+        }
+        assert_eq!(call("doctor", json!({}))["ok"], true);
+        assert_eq!(call("get_stats", json!({}))["active_commits"], 2);
+        assert_eq!(call("list_peers", json!({})), json!(["Alice"]));
+        assert_eq!(
+            call(
+                "recall_memories",
+                json!({"query":"inish","peer":"Alice","app":"editor","limit":1})
+            )[0]["id"],
+            1
+        );
+        assert_eq!(
+            call(
+                "vault_register",
+                json!({"kind":"person","canonical":"Alice","aliases":["Al"]})
+            ),
+            "[P1]"
+        );
+        assert_eq!(call("vault_list", json!({}))[0]["aliases"], json!(["Al"]));
+        let report = call(
+            "compile_report",
+            json!({"perspective":"weekly","range":"all","until_ms":1}),
+        );
+        assert_eq!(report["perspective"], "weekly");
+        assert_eq!(report["commit_count"], 1);
+        assert_eq!(call("vault_forget", json!({"selector":"Al"})), true);
+        assert!(call("vault_list", json!({})).as_array().unwrap().is_empty());
+        assert_eq!(call("memory_delete", json!({"id":1})), true);
+        assert_eq!(call("memory_purge", json!({"older_than_days":1})), 1);
+        assert_eq!(call("get_stats", json!({}))["raw_commits"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_and_tool_errors_are_distinct_and_hide_bad_inputs() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let dir = dir.path();
+        for (line, code) in [
+            ("{", -32700),
+            ("[]", -32600),
+            ("null", -32600),
+            (r#"{"jsonrpc":"1.0","method":"ping","id":1}"#, -32600),
+            (r#"{"jsonrpc":"2.0","method":"ping","id":{}}"#, -32600),
+        ] {
+            let response: Value = serde_json::from_str(&handle_json_line(dir, line).unwrap())?;
+            assert_eq!(response["error"]["code"], code);
+            assert_eq!(response["id"], Value::Null);
+        }
+        assert_eq!(reply(dir, "unknown", json!({}))["error"]["code"], -32601);
+        assert_eq!(reply(dir, "tools/call", json!({}))["error"]["code"], -32602);
+        assert_eq!(reply(dir, "tools/call", json!(42))["error"]["code"], -32602);
+        for (name, args) in [
+            ("unknown", json!({})),
+            ("memory_delete", json!({"id":"secret-fixture"})),
+            ("memory_delete", json!([1])),
+            ("memory_purge", json!({"older_than_days":-1})),
+            ("recall_memories", json!({})),
+            ("vault_register", json!({"kind":"project","canonical":""})),
+            ("compile_report", json!({"perspective":"daily"})),
+        ] {
+            let response = reply(dir, "tools/call", json!({"name":name,"arguments":args}));
+            assert_eq!(response["result"]["isError"], true);
+            assert!(!response.to_string().contains("secret-fixture"));
+        }
+        let batch = r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"ping","id":0}]"#;
+        let replies: Value = serde_json::from_str(&handle_json_line(dir, batch).unwrap())?;
+        assert_eq!(replies, json!([{"jsonrpc":"2.0","id":0,"result":{}}]));
+        Ok(())
+    }
+}

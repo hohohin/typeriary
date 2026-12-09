@@ -267,6 +267,20 @@ fn api_key_hint(key: Option<&str>) -> Option<String> {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GuiConfig {
+    #[serde(default)]
+    pub blocked_processes: Vec<String>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub adapters_path: Option<String>,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default = "enabled_by_default")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "enabled_by_default")]
+    pub recall_hud_enabled: bool,
+    #[serde(default = "default_recall_hotkey")]
+    pub recall_hud_hotkey: String,
     pub mode: BackendMode,
     #[serde(default)]
     pub capture_mode: CaptureMode,
@@ -290,6 +304,13 @@ pub struct GuiConfig {
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
+            blocked_processes: Vec::new(),
+            retention_days: None,
+            adapters_path: None,
+            autostart: false,
+            minimize_to_tray: true,
+            recall_hud_enabled: true,
+            recall_hud_hotkey: default_recall_hotkey(),
             mode: BackendMode::LocalOllama,
             capture_mode: CaptureMode::default(),
             rime_fuzzy: RimeFuzzyConfig::default(),
@@ -310,6 +331,20 @@ impl Default for GuiConfig {
 
 #[derive(Serialize)]
 pub struct PublicConfig {
+    #[serde(default)]
+    pub blocked_processes: Vec<String>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub adapters_path: Option<String>,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default = "enabled_by_default")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "enabled_by_default")]
+    pub recall_hud_enabled: bool,
+    #[serde(default = "default_recall_hotkey")]
+    pub recall_hud_hotkey: String,
     pub mode: BackendMode,
     #[serde(default)]
     pub capture_mode: CaptureMode,
@@ -332,6 +367,24 @@ pub struct PublicConfig {
 
 #[derive(Default, Deserialize)]
 pub struct ConfigUpdate {
+    #[serde(default)]
+    pub blocked_processes: Option<Vec<String>>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub adapters_path: Option<String>,
+    #[serde(default)]
+    pub autostart: Option<bool>,
+    #[serde(default)]
+    pub minimize_to_tray: Option<bool>,
+    #[serde(default)]
+    pub recall_hud_enabled: Option<bool>,
+    #[serde(default)]
+    pub recall_hud_hotkey: Option<String>,
+    #[serde(default)]
+    pub clear_retention_days: Option<bool>,
+    #[serde(default)]
+    pub clear_adapters_path: Option<bool>,
     pub mode: Option<BackendMode>,
     #[serde(default)]
     pub capture_mode: Option<CaptureMode>,
@@ -349,6 +402,13 @@ pub struct ConfigUpdate {
     pub disable_wechat: Option<bool>,
     pub register_peers: Option<bool>,
     pub prompts: Option<PromptOverrides>,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+fn default_recall_hotkey() -> String {
+    "Alt+Shift+Space".into()
 }
 
 impl GuiConfig {
@@ -387,6 +447,36 @@ impl GuiConfig {
             update_prompt(&mut prompts.handoff, update.handoff);
         }
         let config = Self {
+            blocked_processes: update.blocked_processes.map_or_else(
+                || self.blocked_processes.clone(),
+                |names| {
+                    names
+                        .iter()
+                        .map(|name| name.trim())
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                },
+            ),
+            retention_days: if update.clear_retention_days == Some(true) {
+                None
+            } else {
+                update.retention_days.or(self.retention_days)
+            },
+            adapters_path: if update.clear_adapters_path == Some(true) {
+                None
+            } else if let Some(path) = update.adapters_path {
+                let path = path.trim();
+                (!path.is_empty()).then(|| path.to_owned())
+            } else {
+                self.adapters_path.clone()
+            },
+            autostart: update.autostart.unwrap_or(self.autostart),
+            minimize_to_tray: update.minimize_to_tray.unwrap_or(self.minimize_to_tray),
+            recall_hud_enabled: update.recall_hud_enabled.unwrap_or(self.recall_hud_enabled),
+            recall_hud_hotkey: update
+                .recall_hud_hotkey
+                .unwrap_or_else(|| self.recall_hud_hotkey.clone()),
             mode: update.mode.unwrap_or(self.mode),
             capture_mode: update.capture_mode.unwrap_or(self.capture_mode),
             rime_fuzzy: self
@@ -416,6 +506,15 @@ impl GuiConfig {
 
     fn validate(&self) -> Result<()> {
         ensure!(
+            self.retention_days
+                .is_none_or(|days| (1..=3650).contains(&days)),
+            "retention_days must be between 1 and 3650"
+        );
+        ensure!(
+            !self.recall_hud_hotkey.trim().is_empty(),
+            "recall_hud_hotkey must be nonempty"
+        );
+        ensure!(
             self.timeout_secs > 0
                 && Instant::now()
                     .checked_add(Duration::from_secs(self.timeout_secs))
@@ -440,6 +539,13 @@ impl GuiConfig {
 
     pub fn public(&self) -> PublicConfig {
         PublicConfig {
+            blocked_processes: self.blocked_processes.clone(),
+            retention_days: self.retention_days,
+            adapters_path: self.adapters_path.clone(),
+            autostart: self.autostart,
+            minimize_to_tray: self.minimize_to_tray,
+            recall_hud_enabled: self.recall_hud_enabled,
+            recall_hud_hotkey: self.recall_hud_hotkey.clone(),
             mode: self.mode,
             capture_mode: self.capture_mode,
             rime_fuzzy: self.rime_fuzzy,
@@ -460,13 +566,43 @@ impl GuiConfig {
 }
 
 pub fn load_or_create_vault_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    env_vault_key()?.map_or_else(|| load_or_create_key_file(data_dir), Ok)
+}
+
+fn env_vault_key() -> Result<Option<Zeroizing<[u8; 32]>>> {
     match env::var("TYPERIARY_VAULT_KEY") {
-        Ok(encoded) => decode_key(Zeroizing::new(encoded).as_bytes(), "TYPERIARY_VAULT_KEY"),
-        Err(env::VarError::NotPresent) => load_or_create_key_file(data_dir),
+        Ok(encoded) => {
+            decode_key(Zeroizing::new(encoded).as_bytes(), "TYPERIARY_VAULT_KEY").map(Some)
+        }
+        Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => {
             Err(anyhow!("TYPERIARY_VAULT_KEY must contain 64 hex digits"))
         }
     }
+}
+
+pub(crate) fn existing_vault_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    env_vault_key()?.map_or_else(
+        || decode_key_file(Zeroizing::new(fs::read(data_dir.join("vault.key"))?)),
+        Ok,
+    )
+}
+
+pub fn vault_key_storage_status(data_dir: &Path) -> &'static str {
+    if env::var_os("TYPERIARY_VAULT_KEY").is_some() {
+        return "env";
+    }
+    match fs::read(data_dir.join("vault.key")).map(Zeroizing::new) {
+        Ok(bytes) if bytes.trim_ascii_start().starts_with(b"dpapi:") => "dpapi_file",
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "missing",
+        _ => "plaintext_file",
+    }
+}
+
+pub fn open_vault(data_dir: &Path) -> Result<Vault> {
+    fs::create_dir_all(data_dir)?;
+    let key = load_or_create_vault_key(data_dir)?;
+    Vault::open(data_dir.join("vault.sqlite3"), &key).context("open local vault")
 }
 
 fn decode_key(encoded: &[u8], source: &str) -> Result<Zeroizing<[u8; 32]>> {
@@ -479,21 +615,46 @@ fn decode_key(encoded: &[u8], source: &str) -> Result<Zeroizing<[u8; 32]>> {
 fn load_or_create_key_file(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
     let path = data_dir.join("vault.key");
     match fs::read(&path) {
-        Ok(encoded) => return decode_key(&Zeroizing::new(encoded), "vault.key"),
+        Ok(encoded) => return decode_key_file(Zeroizing::new(encoded)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("read vault.key"),
     }
     let key = Vault::generate_key();
     let encoded = Zeroizing::new(hex::encode(key.as_ref()));
+    #[cfg(windows)]
+    let encoded = Zeroizing::new(format!(
+        "dpapi:{}",
+        hex::encode(
+            protected_api_key::transform(encoded.as_bytes(), true).context("protect vault.key")?
+        )
+    ));
     match atomic_write(&path, encoded.as_bytes(), false) {
         Ok(()) => Ok(key),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let encoded =
                 Zeroizing::new(fs::read(&path).context("read concurrently created vault.key")?);
-            decode_key(&encoded, "vault.key")
+            decode_key_file(encoded)
         }
         Err(error) => Err(error).context("save vault.key"),
     }
+}
+
+fn decode_key_file(bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<[u8; 32]>> {
+    let encoded = bytes.trim_ascii();
+    #[cfg(windows)]
+    if let Some(blob) = encoded.strip_prefix(b"dpapi:") {
+        let encrypted = hex::decode(blob).map_err(|_| anyhow!("invalid protected vault.key"))?;
+        let plain = Zeroizing::new(
+            protected_api_key::transform(&encrypted, false).context("unlock vault.key")?,
+        );
+        if plain.len() == 32 {
+            let mut key = Zeroizing::new([0; 32]);
+            key.copy_from_slice(&plain);
+            return Ok(key);
+        }
+        return decode_key(plain.trim_ascii(), "vault.key");
+    }
+    decode_key(encoded, "vault.key")
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
@@ -598,7 +759,7 @@ mod protected_api_key {
             .map_err(serde::de::Error::custom)
     }
 
-    fn transform(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
+    pub(super) fn transform(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
         let input = CRYPT_INTEGER_BLOB {
             cbData: bytes.len().try_into()?,
             pbData: bytes.as_ptr().cast_mut(),
@@ -916,9 +1077,127 @@ mod tests {
             (load_or_create_key_file(path), other.join().unwrap())
         });
         let key = key?;
-        assert_eq!(*key, *other?);
-        assert_eq!(*key, *load_or_create_key_file(path)?);
-        assert_eq!(fs::read(path.join("vault.key"))?.len(), 64);
+        assert!(*key == *other?);
+        assert!(*key == *load_or_create_key_file(path)?);
+        let file = fs::read(path.join("vault.key"))?;
+        #[cfg(windows)]
+        assert!(file.starts_with(b"dpapi:"));
+        #[cfg(not(windows))]
+        assert_eq!(file.len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_defaults_and_exact_config_updates() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        fs::write(dir.path().join("config.json"), "{}")?;
+        let config = GuiConfig::load(dir.path())?;
+        let public = config.public();
+        assert!(
+            public.blocked_processes.is_empty()
+                && public.adapters_path.is_none()
+                && public.retention_days.is_none()
+        );
+        assert!(!public.autostart && public.minimize_to_tray && public.recall_hud_enabled);
+        assert_eq!(public.recall_hud_hotkey, "Alt+Shift+Space");
+        let updated = config.updated(serde_json::from_value(serde_json::json!({
+            "blocked_processes":["  blocked.exe "," "], "adapters_path":"  custom.json  ",
+            "retention_days":31, "autostart":true, "minimize_to_tray":false, "recall_hud_enabled":false, "recall_hud_hotkey":"Ctrl+F12"
+        }))?)?;
+        updated.save(dir.path())?;
+        let config = GuiConfig::load(dir.path())?;
+        assert_eq!(config.blocked_processes, ["blocked.exe"]);
+        assert_eq!(config.adapters_path.as_deref(), Some("custom.json"));
+        assert_eq!(config.retention_days, Some(31));
+        assert!(config.autostart && !config.minimize_to_tray && !config.recall_hud_enabled);
+        assert_eq!(config.recall_hud_hotkey, "Ctrl+F12");
+        assert!(
+            config
+                .updated(serde_json::from_str(r#"{"adapters_path":"  "}"#)?)?
+                .adapters_path
+                .is_none()
+        );
+        let cleared = config.updated(serde_json::from_str(r#"{"retention_days":1,"clear_retention_days":true,"adapters_path":"other","clear_adapters_path":true,"blocked_processes":[]}"#)?)?;
+        assert!(
+            cleared.blocked_processes.is_empty()
+                && cleared.adapters_path.is_none()
+                && cleared.retention_days.is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn validates_retention_and_hud_hotkey() -> Result<()> {
+        for (days, valid) in [(0, false), (1, true), (3650, true), (3651, false)] {
+            assert_eq!(
+                GuiConfig::default()
+                    .updated(ConfigUpdate {
+                        retention_days: Some(days),
+                        ..Default::default()
+                    })
+                    .is_ok(),
+                valid
+            );
+        }
+        assert!(
+            GuiConfig::default()
+                .updated(ConfigUpdate {
+                    recall_hud_hotkey: Some(" \t ".into()),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn key_file_formats_and_status() -> Result<()> {
+        // Exercise process-wide environment precedence without changing the parallel test runner.
+        const CHILD: &str = "TYPERIARY_TEST_KEY_STATUS";
+        if env::var_os(CHILD).is_none() {
+            for with_env in [false, true] {
+                let mut cmd = std::process::Command::new(env::current_exe()?);
+                cmd.args(["--exact", "config::tests::key_file_formats_and_status"])
+                    .env(CHILD, "1")
+                    .env_remove("TYPERIARY_VAULT_KEY");
+                if with_env {
+                    cmd.env("TYPERIARY_VAULT_KEY", "0d".repeat(32));
+                }
+                ensure!(
+                    cmd.output()?.status.success(),
+                    "key status subprocess failed"
+                );
+            }
+            return Ok(());
+        }
+        let dir = ScratchDir::new()?;
+        let path = dir.path().join("vault.key");
+        if env::var_os("TYPERIARY_VAULT_KEY").is_some() {
+            fs::write(&path, "invalid file")?;
+            assert_eq!(vault_key_storage_status(dir.path()), "env");
+            assert!(*load_or_create_vault_key(dir.path())? == [13; 32]);
+            return Ok(());
+        }
+        assert_eq!(vault_key_storage_status(dir.path()), "missing");
+        fs::write(&path, format!(" \n{}\r\n", "0c".repeat(32)))?;
+        assert_eq!(vault_key_storage_status(dir.path()), "plaintext_file");
+        assert!(*load_or_create_vault_key(dir.path())? == [12; 32]);
+        fs::write(&path, "dpapi:bad")?;
+        assert_eq!(vault_key_storage_status(dir.path()), "dpapi_file");
+        assert!(load_or_create_vault_key(dir.path()).is_err());
+        #[cfg(windows)]
+        {
+            for plain in [vec![8; 32], "08".repeat(32).into_bytes()] {
+                fs::write(
+                    &path,
+                    format!(
+                        "dpapi:{}",
+                        hex::encode(protected_api_key::transform(&plain, true)?)
+                    ),
+                )?;
+                assert!(*load_or_create_vault_key(dir.path())? == [8; 32]);
+            }
+        }
         Ok(())
     }
 }

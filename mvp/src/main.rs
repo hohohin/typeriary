@@ -8,17 +8,24 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow};
-use typeriary::{compile::compile_memories, daemon, store::MemoryStore};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use typeriary::{
+    compile::{CompileRange, compile_memories_in_range, configured_backend},
+    config::{GuiConfig, open_vault},
+    daemon,
+    doctor::run_doctor,
+    mcp,
+    store::MemoryStore,
+};
 use typeriary_poc_privacy_gateway::{
     compiler::SessionDiff,
     gateway::{InferenceBackend, MockBackend, OpenAiCompatBackend},
     queue::Queue,
     vault::Vault,
 };
-use zeroize::Zeroizing;
 
-use cli::{Cli, Command, CompileOptions, GuiOptions, HELP, HudOptions, ReportFormat};
+use cli::{Cli, Command, CompileOptions, GuiOptions, HELP, HudOptions, ReportFormat, RimeAction};
 
 fn main() -> ExitCode {
     let cli =
@@ -55,6 +62,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Stats => {
             let stats = MemoryStore::open(&data_dir)?.stats()?;
+            if cli.json {
+                return write_json(&mut output, &stats, true);
+            }
             writeln!(output, "Stored commits: {}", stats.raw_commits)?;
             writeln!(output, "Active commits: {}", stats.active_commits)?;
             writeln!(output, "Contacts: {}", stats.peers.len())?;
@@ -73,6 +83,9 @@ fn run(cli: Cli) -> Result<()> {
                 options.app.as_deref(),
                 options.limit,
             )?;
+            if cli.json {
+                return write_json(&mut output, &commits, true);
+            }
             if commits.is_empty() {
                 writeln!(output, "No matching memories.")?;
             }
@@ -89,12 +102,128 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Compile(options) => run_compile(&data_dir, &options, &mut output)?,
+        Command::Doctor => {
+            let report = run_doctor(&data_dir);
+            if cli.json {
+                write_json(&mut output, &report, true)?;
+            } else {
+                for check in &report.checks {
+                    writeln!(
+                        output,
+                        "{:?}  {}  {}",
+                        check.status, check.name, check.summary
+                    )?;
+                    if let Some(fix) = &check.remediation {
+                        writeln!(output, "    {fix}")?;
+                    }
+                }
+            }
+            anyhow::ensure!(report.ok, "doctor found a failed check");
+        }
+        Command::Mcp => {
+            drop(output);
+            mcp::run_stdio(&data_dir)?;
+        }
+        Command::Rime(action) => write_json(&mut output, &run_rime(&data_dir, action)?, cli.json)?,
+        Command::VaultList => write_json(
+            &mut output,
+            &open_vault(&data_dir)?.list_entities()?,
+            cli.json,
+        )?,
+        Command::VaultRegister {
+            kind,
+            canonical,
+            aliases,
+        } => {
+            let token = open_vault(&data_dir)?.register(
+                kind.context("missing entity kind")?,
+                &canonical,
+                &aliases.iter().map(String::as_str).collect::<Vec<_>>(),
+            )?;
+            if cli.json {
+                write_json(&mut output, &token, true)?;
+            } else {
+                writeln!(output, "{token}")?;
+            }
+        }
+        Command::VaultForget(selector) => write_json(
+            &mut output,
+            &open_vault(&data_dir)?.forget(&selector)?,
+            cli.json,
+        )?,
+        Command::ConfigShow => {
+            write_json(&mut output, &GuiConfig::load(&data_dir)?.public(), cli.json)?
+        }
+        Command::ConfigSet(update) => {
+            let config = GuiConfig::load(&data_dir)?.updated(*update)?;
+            config.save(&data_dir)?;
+            write_json(&mut output, &config.public(), cli.json)?;
+        }
+        Command::MemoryDelete(id) => write_json(
+            &mut output,
+            &MemoryStore::open(&data_dir)?.delete_commit(id)?,
+            cli.json,
+        )?,
+        Command::MemoryPurge(days) => write_json(
+            &mut output,
+            &MemoryStore::open(&data_dir)?
+                .purge_older_than_days(days.context("missing retention period")?)?,
+            cli.json,
+        )?,
         Command::Hud(options) => {
             drop(output);
             run_hud(&data_dir, options)?;
         }
     }
     Ok(())
+}
+
+fn write_json(output: &mut impl Write, value: &impl Serialize, compact: bool) -> Result<()> {
+    if compact {
+        serde_json::to_writer(&mut *output, value)?;
+    } else {
+        serde_json::to_writer_pretty(&mut *output, value)?;
+    }
+    writeln!(output)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_rime(dir: &Path, action: RimeAction) -> Result<serde_json::Value> {
+    use typeriary::rime_setup::{self, RimeInstallManager, RimeSetupAction};
+    Ok(match action {
+        RimeAction::Status => {
+            serde_json::to_value(rime_setup::detect_rime_status(&Default::default()))?
+        }
+        RimeAction::Deploy => serde_json::to_value(rime_setup::deploy_plugin(
+            &[],
+            &GuiConfig::load(dir)?.rime_fuzzy,
+        )?)?,
+        RimeAction::Uninstall => serde_json::to_value(rime_setup::uninstall_plugin()?)?,
+        RimeAction::InstallIce => {
+            let manager = RimeInstallManager::default();
+            manager.start(
+                RimeSetupAction::InstallRimeIce,
+                vec![],
+                GuiConfig::load(dir)?.rime_fuzzy,
+            )?;
+            loop {
+                let state = manager.state();
+                if !state.running {
+                    if let Some(error) = state.error {
+                        anyhow::bail!("{error}");
+                    }
+                    break serde_json::to_value(state)?;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn run_rime(_: &Path, _: RimeAction) -> Result<serde_json::Value> {
+    anyhow::bail!("rime commands are available only on Windows")
 }
 
 #[cfg(windows)]
@@ -109,15 +238,7 @@ fn run_gui(_: &Path, options: GuiOptions) -> Result<()> {
 }
 
 fn run_compile(data_dir: &Path, options: &CompileOptions, output: &mut impl Write) -> Result<()> {
-    let encoded = Zeroizing::new(env::var("TYPERIARY_VAULT_KEY").map_err(|error| match error {
-        env::VarError::NotPresent => anyhow!(
-            "TYPERIARY_VAULT_KEY is required. Use generate-vault-key to create a key for a new vault."
-        ),
-        env::VarError::NotUnicode(_) => anyhow!("TYPERIARY_VAULT_KEY must contain 64 hex digits"),
-    })?);
-    let mut key = Zeroizing::new([0u8; 32]);
-    hex::decode_to_slice(encoded.as_bytes(), key.as_mut())
-        .map_err(|_| anyhow!("TYPERIARY_VAULT_KEY must contain 64 hex digits"))?;
+    let range = CompileRange::resolve(options.range, options.since_ms, options.until_ms)?;
     let remote = &options.remote;
     let backend: Box<dyn InferenceBackend> = match (&remote.endpoint, &remote.model) {
         (Some(endpoint), Some(model)) => Box::new(OpenAiCompatBackend::new(
@@ -127,19 +248,20 @@ fn run_compile(data_dir: &Path, options: &CompileOptions, output: &mut impl Writ
             remote.timeout.unwrap_or(Duration::from_secs(30)),
             remote.health_url.as_deref(),
         )?),
+        _ if options.use_config => configured_backend(&GuiConfig::load(data_dir)?)?,
         _ => Box::new(MockBackend::default()),
     };
     let store = MemoryStore::open(data_dir)?;
-    let mut vault =
-        Vault::open(data_dir.join("vault.sqlite3"), &key).context("open local vault")?;
+    let mut vault = open_vault(data_dir)?;
     let mut queue =
         Queue::open(data_dir.join("queue.sqlite3")).context("open compilation queue")?;
-    let report = compile_memories(
+    let report = compile_memories_in_range(
         &store,
         &mut vault,
         &mut queue,
         backend.as_ref(),
         options.perspective,
+        range,
         options.register_peers,
         |diff| {
             if options.audit {
@@ -191,7 +313,7 @@ fn run_hud(data_dir: &Path, options: HudOptions) -> Result<()> {
         eprintln!("No active memories yet. The /recall HUD will use sample memories.");
         memories = RecallStore::default();
     }
-    run_daemon_with_store(&options.hotkey, memories).map_err(|error| anyhow!("{error}"))
+    run_daemon_with_store(&options.hotkey, memories).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 #[cfg(not(windows))]

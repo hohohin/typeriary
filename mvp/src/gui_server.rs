@@ -16,20 +16,20 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use typeriary_poc_privacy_gateway::{
     compiler::{Perspective, SessionDiff},
-    gateway::{InferenceBackend, OllamaBackend, OpenAiCompatBackend, default_prompt_instructions},
+    gateway::default_prompt_instructions,
     queue::Queue,
     scrubber::RuleSource,
-    vault::Vault,
+    vault::{EntityKind, Vault},
 };
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
 use crate::rime_setup::{RimeInstallManager, RimeSetupAction};
 use crate::{
-    compile::compile_memories,
+    compile::{CompileRange, CompileWindow, compile_memories_in_range, configured_backend},
     config::{BackendMode, CaptureMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
     daemon::{DaemonController, DaemonOptions},
-    ollama::{SetupManager, detect_ollama_status, parse_base_url},
+    ollama::{SetupManager, detect_ollama_status},
     store::{MemoryStore, StoredCompilation},
     translate::{
         StreamControl, credential_matches, local_translation_model, translate_text_stream,
@@ -91,6 +91,10 @@ impl GuiServer {
     pub fn url(&self) -> String {
         format!("{}/?token={}", self.base_url, self.state.token)
     }
+
+    pub fn minimize_to_tray(&self) -> bool {
+        self.state.controls.lock().unwrap().config.minimize_to_tray
+    }
 }
 
 impl Drop for GuiServer {
@@ -132,6 +136,11 @@ impl Controls {
             wechat_hud: false,
             disable_wechat: self.config.disable_wechat,
             capture_mode: CaptureMode::RimeHybrid,
+            blocked_processes: self.config.blocked_processes.clone(),
+            adapters_path: self.config.adapters_path.as_ref().map(PathBuf::from),
+            retention_days: self.config.retention_days,
+            recall_hud_enabled: self.config.recall_hud_enabled,
+            recall_hud_hotkey: self.config.recall_hud_hotkey.clone(),
             on_pin_change: Some(Arc::new(move |position| {
                 if let Some(state) = pin_state.upgrade() {
                     *state.pin_change.lock().unwrap() = Some(position);
@@ -215,9 +224,25 @@ impl AppState {
         current.translate.enter_mode = runtime.translate.enter_mode;
         current.translate.pinned_position = runtime.translate.pinned_position;
         let config = current.updated(update)?;
-        let restart =
-            controls.daemon.is_running() && config.disable_wechat != controls.config.disable_wechat;
+        let restart = controls.daemon.is_running()
+            && (config.disable_wechat != current.disable_wechat
+                || config.blocked_processes != current.blocked_processes
+                || config.adapters_path != current.adapters_path
+                || config.recall_hud_enabled != current.recall_hud_enabled
+                || config.recall_hud_hotkey != current.recall_hud_hotkey
+                || config
+                    .retention_days
+                    .is_some_and(|days| current.retention_days.is_none_or(|old| days < old)));
         config.save(&self.data_dir)?;
+        #[cfg(all(windows, not(test)))]
+        if config.autostart != current.autostart
+            && let Err(error) = crate::gui_window::sync_autostart(config.autostart)
+        {
+            current
+                .save(&self.data_dir)
+                .context("restore configuration after autostart failed")?;
+            return Err(error);
+        }
         *runtime = config.clone();
         drop(runtime);
         if config.translate.enabled
@@ -303,7 +328,11 @@ impl AppState {
         Ok(state)
     }
 
-    fn start_compile(self: &Arc<Self>, perspective: Perspective) -> Result<()> {
+    fn start_compile(
+        self: &Arc<Self>,
+        perspective: Perspective,
+        range: CompileRange,
+    ) -> Result<()> {
         self.check_open()?;
         let config = self.config();
         let mut job = self.compile.lock().unwrap();
@@ -318,7 +347,7 @@ impl AppState {
         if let Err(error) = thread::Builder::new()
             .name("GUI memory analysis".into())
             .spawn(move || {
-                let result = state.compile(perspective, &config);
+                let result = state.compile(perspective, range, &config);
                 let mut job = state.compile.lock().unwrap();
                 job.running = false;
                 match result {
@@ -341,20 +370,29 @@ impl AppState {
         Ok(())
     }
 
-    fn compile(&self, perspective: Perspective, config: &GuiConfig) -> Result<StoredCompilation> {
-        let backend = backend(config)?;
-        let store = MemoryStore::open(&self.data_dir)?;
+    fn vault(&self) -> Result<Vault> {
         let key = load_or_create_vault_key(&self.data_dir)?;
-        let mut vault =
-            Vault::open(self.data_dir.join("vault.sqlite3"), &key).context("open local vault")?;
+        Vault::open(self.data_dir.join("vault.sqlite3"), &key).context("open local vault")
+    }
+
+    fn compile(
+        &self,
+        perspective: Perspective,
+        range: CompileRange,
+        config: &GuiConfig,
+    ) -> Result<StoredCompilation> {
+        let backend = configured_backend(config)?;
+        let store = MemoryStore::open(&self.data_dir)?;
+        let mut vault = self.vault()?;
         let mut queue =
             Queue::open(self.data_dir.join("queue.sqlite3")).context("open compilation queue")?;
-        compile_memories(
+        compile_memories_in_range(
             &store,
             &mut vault,
             &mut queue,
             backend.as_ref(),
             perspective,
+            range,
             config.register_peers,
             |rows| {
                 self.compile.lock().unwrap().audit = rows.iter().map(AuditRow::from).collect();
@@ -415,33 +453,6 @@ impl From<&SessionDiff> for AuditRow {
     }
 }
 
-fn backend(config: &GuiConfig) -> Result<Box<dyn InferenceBackend>> {
-    let timeout = Duration::from_secs(config.timeout_secs);
-    match config.mode {
-        BackendMode::LocalOllama => {
-            parse_base_url(&config.ollama_base_url)?;
-            Ok(Box::new(
-                OllamaBackend::new(
-                    &config.ollama_base_url,
-                    config.local_model.as_str(),
-                    timeout,
-                )?
-                .with_prompts(config.prompts.clone()),
-            ))
-        }
-        BackendMode::CustomApi => Ok(Box::new(
-            OpenAiCompatBackend::new(
-                config.api_endpoint.as_str(),
-                config.api_key.as_deref(),
-                config.api_model.as_str(),
-                timeout,
-                None,
-            )?
-            .with_prompts(config.prompts.clone()),
-        )),
-    }
-}
-
 fn serve(server: Server, state: Arc<AppState>) {
     let mut requests: Vec<JoinHandle<()>> = Vec::new();
     while !state.closing.load(Ordering::Relaxed) {
@@ -475,7 +486,7 @@ fn authenticated(request: &Request, token: &str) -> bool {
     let target = request.url();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/" && request.method() == &Method::Get {
-        return query_value(query, "token").as_deref() == Some(token);
+        return query_value(query, "token").ok().flatten().as_deref() == Some(token);
     }
     !path.starts_with("/api/")
         || request
@@ -850,7 +861,7 @@ fn route(
             let result = state
                 .config()
                 .updated(update)
-                .and_then(|config| backend(&config))
+                .and_then(|config| configured_backend(&config))
                 .and_then(|backend| backend.health_check().context("connection check failed"));
             let message = result
                 .as_ref()
@@ -893,29 +904,97 @@ fn route(
             Ok(json!(state.setup.state()))
         }
         (&Method::Get, "/api/compile") => Ok(json!(&*state.compile.lock().unwrap())),
+        (&Method::Get, "/api/doctor") => Ok(json!(crate::doctor::run_doctor(&state.data_dir))),
+        (&Method::Get, "/api/vault") => Ok(json!(state.vault()?.list_entities()?)),
+        (&Method::Post, "/api/vault/register") => {
+            #[derive(Deserialize)]
+            struct Register {
+                kind: EntityKind,
+                canonical: String,
+                #[serde(default)]
+                aliases: Vec<String>,
+            }
+            let input: Register = read_json(request)?;
+            let mut vault = state.vault()?;
+            let aliases: Vec<_> = input.aliases.iter().map(String::as_str).collect();
+            let token = vault
+                .register(input.kind, &input.canonical, &aliases)
+                .map_err(ApiError::bad_request)?;
+            Ok(json!({"token": token, "entities": vault.list_entities()?}))
+        }
+        (&Method::Post, "/api/vault/forget") => {
+            #[derive(Deserialize)]
+            struct Forget {
+                selector: String,
+            }
+            let input: Forget = read_json(request)?;
+            let mut vault = state.vault()?;
+            Ok(
+                json!({"removed": vault.forget(&input.selector)?, "entities": vault.list_entities()?}),
+            )
+        }
+        (&Method::Post, "/api/commits/delete") => {
+            #[derive(Deserialize)]
+            struct Delete {
+                id: i64,
+            }
+            let input: Delete = read_json(request)?;
+            let deleted =
+                input.id > 0 && MemoryStore::open(&state.data_dir)?.delete_commit(input.id)?;
+            Ok(json!({"deleted": deleted}))
+        }
+        (&Method::Post, "/api/commits/purge") => {
+            #[derive(Deserialize)]
+            struct Purge {
+                older_than_days: u64,
+            }
+            let input: Purge = read_json(request)?;
+            if !(1..=3650).contains(&input.older_than_days) {
+                return Err(ApiError::bad_request(anyhow!(
+                    "older_than_days must be between 1 and 3650"
+                )));
+            }
+            let deleted =
+                MemoryStore::open(&state.data_dir)?.purge_older_than_days(input.older_than_days)?;
+            Ok(json!({"deleted": deleted}))
+        }
+        (&Method::Get, "/api/compilations") => {
+            let perspective = query_value(query, "perspective")?
+                .map(|p| p.parse())
+                .transpose()
+                .map_err(ApiError::bad_request)?;
+            Ok(json!(
+                MemoryStore::open(&state.data_dir)?
+                    .list_compilations(perspective, query_limit(query)?)?
+            ))
+        }
         (&Method::Post, "/api/compile") => {
             #[derive(Deserialize)]
             struct CompileRequest {
                 #[serde(default)]
                 perspective: Perspective,
+                range: Option<CompileWindow>,
+                since_ms: Option<u64>,
+                until_ms: Option<u64>,
             }
             let input: CompileRequest = read_json(request)?;
+            let window = input.range.unwrap_or(match input.perspective {
+                Perspective::Daily => CompileWindow::Today,
+                Perspective::Weekly => CompileWindow::Last7Days,
+                Perspective::Handoff => CompileWindow::All,
+            });
+            let range = CompileRange::resolve(window, input.since_ms, input.until_ms)
+                .map_err(ApiError::bad_request)?;
             state
-                .start_compile(input.perspective)
+                .start_compile(input.perspective, range)
                 .map_err(ApiError::bad_request)?;
             Ok(json!(&*state.compile.lock().unwrap()))
         }
         (&Method::Get, "/api/recall") => {
-            let term = query_value(query, "q").unwrap_or_default();
-            let peer = query_value(query, "peer").filter(|value| !value.trim().is_empty());
-            let app = query_value(query, "app").filter(|value| !value.trim().is_empty());
-            let limit = query_value(query, "limit")
-                .map_or(Ok(20), |value| value.parse::<usize>())
-                .ok()
-                .filter(|limit| *limit > 0)
-                .ok_or_else(|| {
-                    ApiError::bad_request(anyhow!("limit must be a positive integer"))
-                })?;
+            let term = query_value(query, "q")?.unwrap_or_default();
+            let peer = query_value(query, "peer")?.filter(|value| !value.trim().is_empty());
+            let app = query_value(query, "app")?.filter(|value| !value.trim().is_empty());
+            let limit = query_limit(query)?;
             let store = MemoryStore::open(&state.data_dir)?;
             let commits = if term.trim().is_empty() && peer.is_none() && app.is_none() {
                 let mut commits = store.active_commits(Some(limit))?;
@@ -965,11 +1044,27 @@ fn read_json<T: DeserializeOwned>(request: &mut Request) -> ApiResult<T> {
         .map_err(|_| ApiError::bad_request(anyhow!("invalid JSON request")))
 }
 
-fn query_value(query: &str, name: &str) -> Option<String> {
-    let raw = query
+fn query_limit(query: &str) -> ApiResult<usize> {
+    query_value(query, "limit")?
+        .map_or(Ok(20), |value| value.parse::<usize>())
+        .ok()
+        .filter(|&limit| limit > 0)
+        .ok_or_else(|| ApiError::bad_request(anyhow!("limit must be a positive integer")))
+}
+
+fn query_value(query: &str, name: &str) -> ApiResult<Option<String>> {
+    query
         .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find_map(|(key, value)| (key == name).then_some(value))?;
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .find_map(|(key, value)| (key == name).then_some(value))
+        .map(|raw| {
+            decode_query_value(raw)
+                .ok_or_else(|| ApiError::bad_request(anyhow!("invalid encoding for {name}")))
+        })
+        .transpose()
+}
+
+fn decode_query_value(raw: &str) -> Option<String> {
     let mut input = raw.as_bytes().iter().copied();
     let mut decoded = Vec::with_capacity(raw.len());
     while let Some(byte) = input.next() {
@@ -1043,7 +1138,12 @@ mod tests {
         }
 
         fn compile_daily(&self) -> Result<Value> {
-            self.post("/api/compile", json!({"perspective": "daily"}))?;
+            // These imported fixtures use epoch timestamps.
+            self.compile(json!({"perspective": "daily", "range": "all"}))
+        }
+
+        fn compile(&self, input: Value) -> Result<Value> {
+            self.post("/api/compile", input)?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let job = self.get("/api/compile")?;
@@ -1095,6 +1195,7 @@ mod tests {
         let html = page.body_mut().read_to_string()?;
         assert!(html.contains(&server.state.token));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
+        assert!(!html.contains("dogfood-files") && !html.contains(".typeriary-dogfood"));
         for id in [
             "tab-capture",
             "fuzzy-apply",
@@ -1182,6 +1283,206 @@ mod tests {
             .header(TOKEN_HEADER, &server.state.token)
             .send_json(json!({"enabled": true}))?;
         assert_eq!(removed.status(), 404);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_configuration_doctor_and_vault_round_trip() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        assert!(server.minimize_to_tray());
+        let adapters_path = dir.path().join("missing-adapters.json");
+        let update = json!({
+            "blocked_processes": ["notes.exe"], "adapters_path": adapters_path,
+            "recall_hud_enabled": false, "recall_hud_hotkey": "Ctrl+F12",
+            "autostart": true, "minimize_to_tray": false, "retention_days": 30,
+        });
+        let saved = client.post("/api/config", update.clone())?;
+        assert!(!server.minimize_to_tray());
+        let disk = json!(GuiConfig::load(dir.path())?.public());
+        for (key, value) in update.as_object().unwrap() {
+            assert_eq!(&saved[key], value);
+            assert_eq!(&disk[key], value);
+        }
+        let report = client.get("/api/doctor")?;
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "adapters_path")
+            .unwrap();
+        assert_eq!(check["status"], "fail");
+        assert!(check["remediation"].is_string());
+        assert_eq!(client.get("/api/vault")?, json!([]));
+        let registered = client.post(
+            "/api/vault/register",
+            json!({
+                "kind": "project", "canonical": "Design", "aliases": ["Design review"],
+            }),
+        )?;
+        let token = &registered["token"];
+        assert!(token.is_string());
+        assert_eq!(
+            registered["entities"],
+            json!([{
+                "kind": "project", "canonical": "Design", "aliases": ["Design review"], "token": token,
+            }])
+        );
+        assert_eq!(client.get("/api/vault")?, registered["entities"]);
+        for removed in [true, false] {
+            assert_eq!(
+                client.post("/api/vault/forget", json!({"selector": token}))?,
+                json!({"removed": removed, "entities": []})
+            );
+        }
+        Ok(())
+    }
+
+    fn seed_memories(dir: &Path) -> Result<()> {
+        let mut store = MemoryStore::open(dir)?;
+        let now = crate::unix_time_ms();
+        for days in [0, 3, 12] {
+            store.insert_commit(&crate::store::NewCommit {
+                timestamp_ms: now - days * crate::compile::DAY_MS,
+                session_id: days,
+                text: format!("Reviewed the project {days} days ago"),
+                app: "editor.exe".into(),
+                window_title: "Notes".into(),
+                peer_name: None,
+                origin: "Typing".into(),
+                reason: "SendClear".into(),
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_individual_and_expired_memories_over_http() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        seed_memories(dir.path())?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        let before = client.get("/api/recall")?;
+        assert_eq!(before.as_array().unwrap().len(), 3);
+        let target = &before[1]["id"];
+        for (id, deleted) in [
+            (target.clone(), true),
+            (target.clone(), false),
+            (json!(0), false),
+        ] {
+            assert_eq!(
+                client.post("/api/commits/delete", json!({"id": id}))?,
+                json!({"deleted": deleted})
+            );
+        }
+        for days in [0, 3651] {
+            let response = client
+                .agent
+                .post(format!("{}/api/commits/purge", server.base_url))
+                .header(TOKEN_HEADER, &server.state.token)
+                .send_json(json!({"older_than_days": days}))?;
+            assert_eq!(response.status(), 400);
+        }
+        assert_eq!(
+            client.post("/api/commits/purge", json!({"older_than_days": 7}))?,
+            json!({"deleted": 1})
+        );
+        assert_eq!(client.get("/api/recall")?, json!([before[0]]));
+        assert_eq!(client.get("/api/state")?["stats"]["raw_commits"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn compiles_perspective_windows_and_lists_filtered_history() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        seed_memories(dir.path())?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        client.post(
+            "/api/config",
+            json!({"ollama_base_url": format!("http://{}", mock.server_addr())}),
+        )?;
+        let memories = client.get("/api/recall")?;
+        let three_days_ago = &memories[1]["timestamp_ms"];
+        let cases = [
+            (json!({}), "daily", 1),
+            (json!({"perspective": "weekly"}), "weekly", 2),
+            (json!({"perspective": "handoff"}), "handoff", 3),
+            (
+                json!({"perspective": "daily", "range": "last_7_days"}),
+                "daily",
+                2,
+            ),
+            (
+                json!({"range": "all", "since_ms": three_days_ago, "until_ms": three_days_ago}),
+                "daily",
+                1,
+            ),
+        ];
+        thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                for (_, perspective, _) in &cases {
+                    let receive = || mock.recv_timeout(Duration::from_secs(6))?.context("missing model request");
+                    let health = receive()?;
+                    assert_eq!(health.url(), "/api/tags");
+                    send_json(health, 200, json!({"models": []}));
+                    let request = receive()?;
+                    assert_eq!(request.url(), "/api/chat");
+                    let report = match *perspective {
+                        "weekly" => json!({"perspective": perspective, "summary": "done", "highlights": [], "commitments": []}),
+                        "handoff" => json!({"perspective": perspective, "status": "done", "next_steps": [], "open_questions": []}),
+                        _ => json!({"perspective": perspective, "main_work": ["done"], "problems": [], "side_tracks": []}),
+                    };
+                    send_json(request, 200, json!({"message": {"content": report.to_string()}}));
+                }
+                Ok(())
+            });
+            for (input, perspective, count) in &cases {
+                let job = client.compile(input.clone())?;
+                assert_eq!(job["phase"], "ready", "{job}");
+                assert_eq!(job["report"]["commit_count"], *count);
+                assert_eq!(job["report"]["perspective"], *perspective);
+            }
+            worker.join().unwrap()
+        })?;
+        let history = client.get("/api/compilations")?;
+        assert_eq!(history.as_array().unwrap().len(), cases.len());
+        assert_eq!(
+            client.get("/api/compilations?perspective=daily&limit=1")?,
+            json!([history[0]])
+        );
+        assert_eq!(
+            client.get("/api/compilations?perspective=weekly")?[0]["commit_count"],
+            2
+        );
+        for query in [
+            "limit=0",
+            "limit=bad",
+            "limit",
+            "perspective=unknown",
+            "perspective=%FF",
+        ] {
+            assert_eq!(
+                client
+                    .agent
+                    .get(format!("{}/api/compilations?{query}", server.base_url))
+                    .header(TOKEN_HEADER, &server.state.token)
+                    .call()?
+                    .status(),
+                400
+            );
+        }
+        assert_eq!(
+            client
+                .agent
+                .post(format!("{}/api/compile", server.base_url))
+                .header(TOKEN_HEADER, &server.state.token)
+                .send_json(json!({"since_ms": 2, "until_ms": 1}))?
+                .status(),
+            400
+        );
         Ok(())
     }
 

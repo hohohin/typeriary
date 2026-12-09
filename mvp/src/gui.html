@@ -124,6 +124,11 @@
     .items li { border-bottom: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
     .items li:last-child { border: 0; }
     .memory-text { margin-top: 5px; white-space: pre-wrap; }
+    .check-status { border: 1px solid currentColor; border-radius: 6px; padding: 0 6px; font: .85rem/1.5 var(--mono); }
+    .check-status.ok { color: var(--green); }
+    .check-status.warn { color: var(--orange-light); }
+    .check-status.fail { color: var(--error); }
+    #history-list button { text-align: left; width: 100%; }
     @media (max-width: 880px) { .shell { padding-inline: 18px; } .columns { grid-template-columns: minmax(0, 1fr); } }
     @media (max-width: 460px) { .shell { padding-inline: 12px; } .panel { padding: 14px; } .filters { grid-template-columns: 1fr; } .segmented { flex-direction: column; } nav { gap: 10px; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
@@ -146,7 +151,7 @@
     <nav role="tablist" aria-label="控制台">
       <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true">模型配置与分析</button>
       <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1">记忆库</button>
-      <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1">采集与小狼毫</button>
+      <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1">采集与隐私</button>
     </nav>
 
     <section id="page-model" role="tabpanel" aria-labelledby="tab-model" class="columns">
@@ -158,11 +163,14 @@
         </div>
 
         <section id="local-panel" class="stack">
+          <p class="small muted">首次使用时，先按设备内存与显存选择千问预设，再点「一键安装并拉取模型」。安装进度显示就绪后，即可用本地记忆生成报告。</p>
           <div class="status-strip">
             <div class="row spread"><strong>Ollama</strong><span id="ollama-status" class="small muted">正在检测…</span></div>
             <div id="installed-models" class="small muted wrap"></div>
+            <p id="model-hardware" class="small muted wrap" hidden></p>
           </div>
           <div id="model-options" class="model-options" aria-label="千问预设"></div>
+          <p class="small muted">模型体积为预设估算，实际下载量以 Ollama 拉取的标签为准。</p>
           <div class="controls">
             <div class="field"><label for="local-model">模型标签</label><input id="local-model" class="mono" placeholder="qwen3.5:9b" spellcheck="false"></div>
             <button type="button" id="select-model" disabled>设为当前模型</button>
@@ -207,10 +215,11 @@
 
       <section class="panel stack" aria-labelledby="analysis-heading">
         <h2 id="analysis-heading">隐私分析</h2>
-        <div class="controls">
+        <div class="filters">
           <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
-          <button type="button" id="compile" class="primary" disabled>开始分析</button>
+          <div class="field"><label for="compile-range">记忆时间范围</label><select id="compile-range"><option value="today">今日（UTC）</option><option value="last_7_days">近 7 天</option><option value="all">全部</option></select></div>
         </div>
+        <button type="button" id="compile" class="primary" disabled>开始分析</button>
         <details id="prompt-details">
           <summary>分析 Prompt 设置 <span id="prompt-badge" class="prompt-badge small" hidden></span></summary>
           <fieldset id="prompt-controls" class="stack" disabled>
@@ -228,8 +237,12 @@
         </details>
         <label class="checkbox"><input id="register-peers" type="checkbox" disabled>自动登记联系人实体</label>
         <p id="compile-status" class="message small" role="status"></p>
+        <details><summary>近期编译历史</summary>
+          <ul id="history-list" class="items"></ul>
+          <p id="history-message" class="message small" role="status"></p>
+        </details>
         <div class="row spread"><div><h3>分析报告</h3><p id="report-meta" class="muted small"></p></div><button type="button" id="copy" class="secondary" disabled>复制 Markdown</button></div>
-        <div id="report" class="report"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
+        <div id="report" class="report" tabindex="-1"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
         <details id="audit-details">
           <summary id="audit-summary">本地隐私审计 Diff</summary>
           <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
@@ -261,6 +274,19 @@
         <div id="stats" class="stats"></div>
         <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
         <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
+        <details>
+          <summary id="retention-heading">记忆保留与清理</summary>
+          <form id="retention-form" class="controls">
+            <div class="field"><label for="memory-retention">自动保留天数（留空关闭）</label><input type="number" id="memory-retention" min="1" max="3650"></div>
+            <button id="save-retention" disabled>保存</button>
+          </form>
+          <p class="muted small">采集启动时自动清理超期记忆。采集期间缩短或首次设置保留天数会重启采集并清理。</p>
+          <form id="purge-form" class="controls">
+            <div class="field"><label for="purge-days">立即删除多少天前的记忆</label><input id="purge-days" type="number" min="1" max="3650" value="30" required></div>
+            <button id="purge">立即清理</button>
+          </form>
+          <p id="retention-message" class="message small" role="status"></p>
+        </details>
         <details>
           <summary>导入历史 NDJSON 日志</summary>
           <form id="import-form" class="stack">
@@ -374,32 +400,71 @@
           <p id="fuzzy-message" class="message small" role="status"></p>
         </section>
       </div>
-      <section class="panel stack" aria-labelledby="rime-heading">
-        <h2 id="rime-heading">小狼毫状态</h2>
-        <dl class="rime-facts small status-strip">
-          <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
-          <div><dt>雾凇拼音 (rime-ice)</dt><dd id="rime-ice-status">正在检测…</dd></div>
-          <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
-          <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
-          <div><dt>Named Pipe</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
-          <div><dt>已收到事件</dt><dd id="rime-events" class="mono">—</dd></div>
-        </dl>
-        <div class="row">
-          <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
-          <button type="button" id="rime-install-ice" disabled>安装 / 更新雾凇拼音</button>
-          <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
-          <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
-        </div>
-        <p id="rime-message" class="message small" role="status"></p>
-        <div class="row">
-          <label class="checkbox"><input type="checkbox" id="capture-wechat" disabled>识别微信对话标题</label>
-          <p id="capture-message" class="message small" role="status"></p>
-        </div>
-        <details id="rime-log-details">
-          <summary>安装与部署日志</summary>
-          <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
-        </details>
-      </section>
+      <div class="stack">
+        <section class="panel stack" aria-labelledby="rime-heading">
+          <h2 id="rime-heading">小狼毫状态</h2>
+          <dl class="rime-facts small status-strip">
+            <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
+            <div><dt>雾凇拼音 (rime-ice)</dt><dd id="rime-ice-status">正在检测…</dd></div>
+            <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
+            <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
+            <div><dt>Named Pipe</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
+            <div><dt>已收到事件</dt><dd id="rime-events" class="mono">—</dd></div>
+          </dl>
+          <div class="row">
+            <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
+            <button type="button" id="rime-install-ice" disabled>安装 / 更新雾凇拼音</button>
+            <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
+            <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
+          </div>
+          <p id="rime-message" class="message small" role="status"></p>
+          <div class="row">
+            <label class="checkbox"><input type="checkbox" id="capture-wechat" disabled>识别微信对话标题</label>
+            <p id="capture-message" class="message small" role="status"></p>
+          </div>
+          <details id="rime-log-details">
+            <summary>安装与部署日志</summary>
+            <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
+          </details>
+        </section>
+        <section class="panel stack" aria-labelledby="advanced-heading">
+          <h2 id="advanced-heading">高级采集与桌面设置</h2>
+          <form id="advanced-form">
+            <fieldset class="capture-fields" id="advanced-fields" disabled>
+              <div class="field"><label for="blocked-processes">屏蔽的进程（每行一个 .exe 名称）</label><textarea id="blocked-processes" class="mono" rows="3" spellcheck="false"></textarea></div>
+              <div class="field"><label for="adapters-path">自定义适配器 JSON 路径（留空使用内置规则）</label><input id="adapters-path" class="mono" spellcheck="false"></div>
+              <label class="checkbox"><input type="checkbox" id="recall-hud-enabled">启用 /recall 记忆浮窗</label>
+              <div class="field"><label for="recall-hud-hotkey">浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
+              <label class="checkbox"><input type="checkbox" id="minimize-to-tray">关闭窗口时保留在系统托盘</label>
+              <label class="checkbox"><input type="checkbox" id="autostart">登录 Windows 时启动 Typeriary</label>
+              <div class="field"><label for="retention-days">自动保留天数（1–3650，留空关闭）</label><input id="retention-days" type="number" min="1" max="3650" aria-describedby="retention-help">
+                <p id="retention-help" class="small muted">首次设置或缩短保留期限时，正在运行的采集会重启并删除超期记忆。</p>
+              </div>
+              <button id="save-advanced" class="primary">保存设置</button>
+            </fieldset>
+          </form>
+          <p id="advanced-message" class="message small" role="status"></p>
+        </section>
+        <section class="panel stack" aria-labelledby="vault-heading">
+          <h2 id="vault-heading">隐私词表 · Vault</h2>
+          <p class="small muted">分析前，词表会将人名、项目名和别名替换为对应的占位符。</p>
+          <form id="vault-form" class="stack">
+            <div class="filters">
+              <div class="field"><label for="vault-kind">类型</label><select id="vault-kind"><option value="person">人物</option><option value="project">项目</option></select></div>
+              <div class="field"><label for="vault-canonical">规范名</label><input id="vault-canonical" required></div>
+            </div>
+            <div class="field"><label for="vault-aliases">别名（用逗号分隔，可留空）</label><input id="vault-aliases"></div>
+            <button id="vault-register">登记实体</button>
+          </form>
+          <p id="vault-message" class="message small" role="status"></p>
+          <ul id="vault-list" class="items" aria-label="已登记实体"></ul>
+        </section>
+        <section class="panel stack" aria-labelledby="doctor-heading">
+          <div class="row spread"><h2 id="doctor-heading">系统健康自检</h2><button type="button" id="doctor">运行诊断</button></div>
+          <p id="doctor-message" class="message small" role="status"></p>
+          <ul id="doctor-checks" class="items"></ul>
+        </section>
+      </div>
     </section>
   </main>
 
@@ -427,6 +492,10 @@
     let reportId;
     let markdown = '';
     let setupSignature, compileSignature, statsSignature;
+    let viewingHistory = false;
+    let auditReportId;
+    let historyVersion = 0;
+    let vaultVersion = 0;
     let setupPhase = 'idle';
     let compileRunning = false;
     let setupRefreshPending = false;
@@ -502,7 +571,8 @@
         el(`tab-${tab}`).tabIndex = name === tab ? 0 : -1;
       }
       if (name === 'memory' && config) loadRecall();
-      if (name === 'capture') refreshRime();
+      if (name === 'capture') { refreshRime(); refreshVault(); }
+      if (name === 'model' && config) refreshHistory();
     }
     for (const [index, tab] of tabs.entries()) {
       listen(`tab-${tab}`, 'click', () => selectTab(tab));
@@ -550,6 +620,14 @@
       showMode(saved.mode);
       el('select-model').disabled = false;
       el('capture-wechat').disabled = false;
+      el('blocked-processes').value = saved.blocked_processes.join('\n');
+      el('adapters-path').value = saved.adapters_path ?? '';
+      el('recall-hud-hotkey').value = saved.recall_hud_hotkey;
+      el('recall-hud-enabled').checked = saved.recall_hud_enabled;
+      el('minimize-to-tray').checked = saved.minimize_to_tray;
+      el('autostart').checked = saved.autostart;
+      el('retention-days').value = el('memory-retention').value = saved.retention_days ?? '';
+      el('advanced-fields').disabled = el('save-retention').disabled = false;
     }
 
     function renderHeader(running, error) {
@@ -590,6 +668,108 @@
       el('fuzzy-detail-wrap').hidden = hidden;
       el('fuzzy-options').disabled = hidden;
     }
+
+    function retentionUpdate(id) {
+      const value = el(id).value;
+      return value === '' ? { clear_retention_days: true } : { retention_days: Number(value) };
+    }
+    listen('advanced-form', 'submit', event => {
+      event.preventDefault();
+      withButton(el('save-advanced'), 'advanced-message', async () => {
+        const saved = await api('/api/config', {
+          blocked_processes: el('blocked-processes').value.split(/[\r\n,，]+/).map(s => s.trim()).filter(Boolean),
+          adapters_path: el('adapters-path').value.trim(),
+          recall_hud_enabled: el('recall-hud-enabled').checked,
+          recall_hud_hotkey: el('recall-hud-hotkey').value.trim(),
+          minimize_to_tray: el('minimize-to-tray').checked, autostart: el('autostart').checked,
+          ...retentionUpdate('retention-days'),
+        });
+        renderConfig(saved);
+        el('memory-retention').value = saved.retention_days ?? '';
+        message('advanced-message', '设置已保存。');
+        await refreshState();
+      });
+    });
+    listen('retention-form', 'submit', event => {
+      event.preventDefault();
+      withButton(el('save-retention'), 'retention-message', async () => {
+        const saved = await api('/api/config', retentionUpdate('memory-retention'));
+        renderConfig(saved);
+        el('retention-days').value = saved.retention_days ?? '';
+        message('retention-message', saved.retention_days ? `已设置保留 ${saved.retention_days} 天。` : '已关闭自动清理。');
+        await refreshState();
+        await loadRecall();
+      });
+    });
+    listen('purge-form', 'submit', event => {
+      event.preventDefault();
+      const days = Number(el('purge-days').value);
+      if (!window.confirm(`永久删除 ${days} 天前的记忆？`)) return;
+      withButton(el('purge'), 'retention-message', async () => {
+        const { deleted } = await api('/api/commits/purge', { older_than_days: days });
+        message('retention-message', `已删除 ${deleted} 条记忆。`);
+        await refreshState();
+        await loadRecall();
+      });
+    });
+
+    function renderVault(entities) {
+      const items = entities.map(entity => {
+        const li = node('li');
+        const row = node('div', null, 'row spread');
+        const forget = node('button', '忘记', 'secondary');
+        forget.type = 'button';
+        forget.setAttribute('aria-label', `忘记${entity.canonical}`);
+        forget.addEventListener('click', () => {
+          if (!window.confirm(`从隐私词表移除「${entity.canonical}」及其别名？`)) return;
+          withButton(forget, 'vault-message', async () => {
+            const result = await api('/api/vault/forget', { selector: entity.token });
+            ++vaultVersion;
+            renderVault(result.entities);
+            message('vault-message', result.removed ? '已移除实体。' : '实体已不存在。');
+          });
+        });
+        row.append(node('strong', entity.canonical), forget);
+        const kind = entity.kind === 'person' ? '人物' : '项目';
+        li.append(row, node('p', `${entity.token} · ${kind} (${entity.kind})`, 'mono small muted'));
+        if (entity.aliases.length) li.append(node('p', `别名 · ${entity.aliases.join('、')}`, 'small'));
+        return li;
+      });
+      el('vault-list').replaceChildren(...(items.length ? items : [node('li', '尚未登记实体。', 'small muted')]));
+    }
+    async function refreshVault() {
+      const version = ++vaultVersion;
+      try {
+        const entities = await api('/api/vault');
+        if (version === vaultVersion) renderVault(entities);
+      } catch (error) { if (version === vaultVersion) message('vault-message', error.message, true); }
+    }
+    listen('vault-form', 'submit', event => {
+      event.preventDefault();
+      withButton(el('vault-register'), 'vault-message', async () => {
+        const result = await api('/api/vault/register', {
+          kind: el('vault-kind').value, canonical: el('vault-canonical').value.trim(),
+          aliases: el('vault-aliases').value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+        });
+        ++vaultVersion;
+        renderVault(result.entities);
+        el('vault-form').reset();
+        message('vault-message', `已登记 ${result.token}`);
+      });
+    });
+    listen('doctor', 'click', () => withButton(el('doctor'), 'doctor-message', async () => {
+      message('doctor-message', '正在检查本机环境…');
+      const report = await api('/api/doctor');
+      el('doctor-checks').replaceChildren(...report.checks.map(check => {
+        const li = node('li');
+        const row = node('div', null, 'row');
+        row.append(node('span', check.status, `check-status ${check.status}`), node('strong', check.name));
+        li.append(row, node('p', check.summary, 'small'));
+        if (check.remediation) li.append(node('p', `建议 · ${check.remediation}`, 'small muted'));
+        return li;
+      }));
+      message('doctor-message', `检查完成，共 ${report.checks.length} 项。`);
+    }));
 
     function renderFuzzyConfig(saved) {
       if (fuzzyDirty) return;
@@ -740,17 +920,19 @@
       el('ollama-status').textContent = label;
       el('ollama-status').classList.toggle('good', status.running);
       el('installed-models').textContent = status.installed_models.length ? `已下载 · ${status.installed_models.join('、')}` : '尚未检测到已下载模型';
+      const hardware = status.hardware;
+      const hardwareText = typeof hardware === 'string' ? hardware : hardware?.summary ??
+        Object.entries(hardware ?? {}).filter(([, value]) => ['string', 'number'].includes(typeof value))
+          .map(([name, value]) => `${name} ${value}`).join(' · ');
+      el('model-hardware').hidden = !hardwareText;
+      el('model-hardware').textContent = hardwareText ? `本机硬件 · ${hardwareText}` : '';
       if (el('model-options').children.length) return;
       for (const preset of status.presets) {
         const button = node('button', null, 'model-option');
         button.type = 'button';
         button.dataset.tag = preset.tag;
-        const flagship = preset.tag === 'qwen4:35b-a3b';
-        button.append(node('strong', preset.label), node('span', flagship ? '36–37 GB' : preset.size, 'model-size mono'));
-        const description = flagship
-          ? `原预设估算 ${preset.size} · 当前 Ollama 标签约 36–37 GB，实际下载体积以仓库为准。`
-          : preset.description;
-        button.append(node('span', description, 'model-desc'));
+        button.append(node('strong', preset.label), node('span', preset.size, 'model-size mono'));
+        button.append(node('span', preset.description, 'model-desc'));
         button.addEventListener('click', () => withButton(button, 'local-message', () => selectLocalModel(preset.tag)));
         el('model-options').append(button);
       }
@@ -997,6 +1179,7 @@
       badge.classList.toggle('custom', !!custom);
     }
     listen('perspective', 'change', () => {
+      el('compile-range').value = { daily: 'today', weekly: 'last_7_days', handoff: 'all' }[el('perspective').value];
       renderPrompt();
       message('prompt-message');
     });
@@ -1075,6 +1258,28 @@
       el('report').replaceChildren(renderMarkdown(markdown));
       el('report-meta').textContent = `${perspectiveLabels[report.perspective]} · ${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`;
       el('copy').disabled = false;
+      el('audit-details').hidden = viewingHistory && reportId !== auditReportId;
+    }
+
+    async function refreshHistory() {
+      const version = ++historyVersion;
+      try {
+        const reports = await api('/api/compilations');
+        if (version !== historyVersion) return;
+        el('history-list').replaceChildren(...reports.map(report => {
+          const li = node('li');
+          const button = node('button', `${perspectiveLabels[report.perspective]} · ${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`, 'secondary');
+          button.type = 'button';
+          button.addEventListener('click', () => {
+            viewingHistory = true;
+            renderReport(report);
+            el('report').focus();
+          });
+          li.append(button);
+          return li;
+        }));
+        message('history-message', reports.length ? '' : '暂无编译记录。');
+      } catch (error) { if (version === historyVersion) message('history-message', error.message, true); }
     }
 
     function renderCompile(job) {
@@ -1087,8 +1292,10 @@
       if (job.phase === 'running') message('compile-status', '正在本地脱敏并生成报告…');
       else if (job.phase === 'error') message('compile-status', job.error, true);
       else if (job.phase === 'ready') message('compile-status', '分析完成');
-      if (job.report) latestReport = job.report;
-      renderReport(latestReport);
+      auditReportId = job.report?.id;
+      if (job.report) { latestReport = job.report; refreshHistory(); }
+      if (!viewingHistory) renderReport(latestReport);
+      el('audit-details').hidden = viewingHistory && reportId !== auditReportId;
       el('audit-summary').textContent = job.audit.length ? `本地隐私审计 Diff · ${job.audit.length} 条` : '本地隐私审计 Diff';
       el('audit-empty').hidden = !!job.audit.length;
       el('audit-scroll').hidden = !job.audit.length;
@@ -1103,7 +1310,8 @@
     }
     listen('compile', 'click', async () => {
       el('compile').disabled = true;
-      try { renderCompile(await api('/api/compile', { perspective: el('perspective').value })); }
+      viewingHistory = false;
+      try { renderCompile(await api('/api/compile', { perspective: el('perspective').value, range: el('compile-range').value })); }
       catch (error) { el('compile').disabled = false; message('compile-status', error.message, true); }
     });
     listen('copy', 'click', () => withButton(el('copy'), 'compile-status', async () => {
@@ -1153,7 +1361,20 @@
         el('memories').replaceChildren(...commits.map(commit => {
           const li = node('li');
           const meta = [commit.app, commit.peer_name, commit.window_title, dateFormat.format(commit.timestamp_ms)];
-          li.append(node('p', meta.filter(Boolean).join(' · '), 'muted small'), node('p', commit.text, 'memory-text'));
+          const row = node('div', null, 'row spread');
+          const remove = node('button', '删除', 'secondary');
+          remove.type = 'button';
+          remove.setAttribute('aria-label', `删除记忆 ${commit.id}`);
+          remove.addEventListener('click', () => {
+            if (!window.confirm('永久删除这条记忆？')) return;
+            withButton(remove, 'recall-message', async () => {
+              await api('/api/commits/delete', { id: commit.id });
+              await refreshState();
+              await loadRecall();
+            });
+          });
+          row.append(node('p', meta.filter(Boolean).join(' · '), 'muted small'), remove);
+          li.append(row, node('p', commit.text, 'memory-text'));
           return li;
         }));
       } catch (error) { if (request === recallRequest) message('recall-message', error.message, true); }
@@ -1202,8 +1423,10 @@
         if (version === headerVersion) renderHeader(data.daemon_running, data.daemon_error);
         renderOllama(data.ollama);
         renderStats(data.stats);
-        if (data.latest_compilation && (!latestReport || data.latest_compilation.id > latestReport.id)) latestReport = data.latest_compilation;
-        renderReport(latestReport);
+        const newReport = data.latest_compilation && (!latestReport || data.latest_compilation.id > latestReport.id);
+        if (newReport) latestReport = data.latest_compilation;
+        if (first || newReport) refreshHistory();
+        if (!viewingHistory) renderReport(latestReport);
         if (first) {
           renderSetup(data.setup_job);
           renderCompile(data.compile_job);

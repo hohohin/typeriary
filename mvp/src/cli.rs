@@ -7,8 +7,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use typeriary::{config::CaptureMode, daemon::DaemonOptions};
-use typeriary_poc_privacy_gateway::compiler::Perspective;
+use typeriary::{
+    compile::CompileWindow,
+    config::{CaptureMode, ConfigUpdate},
+    daemon::DaemonOptions,
+};
+use typeriary_poc_privacy_gateway::{compiler::Perspective, vault::EntityKind};
 use zeroize::Zeroizing;
 
 pub(crate) const HELP: &str = "Typeriary local capture and memory
@@ -22,23 +26,35 @@ Usage: typeriary [--data-dir DIR] <command> [options]
   gui                    Open the Windows desktop control panel
     [--no-daemon] [--browser]
   import-ndjson FILE     Import a capture log into SQLite
-  stats                  Show stored and active commits, applications and peers
+  stats [--json]         Show stored and active commits, applications and peers
   recall [QUERY]         Search active memories. Provide a query, --peer or --app
-    [--peer NAME] [--app APP] [--limit N]
+    [--peer NAME] [--app APP] [--limit N] [--json]
   compile                Compile active memories through the privacy gateway
     [--perspective daily|weekly|handoff] [--audit] [--format markdown|json]
+    [--range all|today|last_7_days] [--since-ms N] [--until-ms N] [--use-config]
     [--register-peers] [--endpoint URL --model MODEL
     [--api-key KEY] [--health-url URL] [--timeout-secs N]]
   hud                    Open the Windows /recall HUD (Ctrl+C to stop)
     [--hotkey CHORD] [--limit N]
+  doctor [--json]
+  rime status|deploy|uninstall|install-ice [--json]
+  vault list [--json]
+  vault register --kind person|project CANONICAL [--alias A]... [--json]
+  vault forget SELECTOR [--json]
+  config show [--json]
+  config set JSON_PATCH [--json]
+  memory delete ID [--json]
+  memory purge --older-than-days N [--json]
+  mcp                    Serve MCP requests over stdin/stdout
 
 --data-dir DIR may also follow the command. Defaults to %USERPROFILE%\\.typeriary
 or .typeriary. Recall defaults to 20 matches; HUD defaults to 200 memories and
 Alt+Shift+Space. Compilation defaults to a daily Markdown report and uses an
-offline mock unless a compatible API base URL and model are provided.
+offline mock unless --use-config or an explicit endpoint and model are provided.
 ";
 
 pub(crate) struct Cli {
+    pub json: bool,
     pub data_dir: Option<PathBuf>,
     pub command: Command,
 }
@@ -63,9 +79,30 @@ pub(crate) enum Command {
     Gui(GuiOptions),
     ImportNdjson(PathBuf),
     Stats,
+    Doctor,
+    Rime(RimeAction),
+    VaultList,
+    VaultRegister {
+        kind: Option<EntityKind>,
+        canonical: String,
+        aliases: Vec<String>,
+    },
+    VaultForget(String),
+    ConfigShow,
+    ConfigSet(Box<ConfigUpdate>),
+    MemoryDelete(i64),
+    MemoryPurge(Option<u64>),
+    Mcp,
     Recall(RecallOptions),
     Compile(CompileOptions),
     Hud(HudOptions),
+}
+
+pub(crate) enum RimeAction {
+    Status,
+    Deploy,
+    Uninstall,
+    InstallIce,
 }
 
 #[derive(Default)]
@@ -115,6 +152,10 @@ pub(crate) enum ReportFormat {
 
 #[derive(Default)]
 pub(crate) struct CompileOptions {
+    pub range: CompileWindow,
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+    pub use_config: bool,
     pub perspective: Perspective,
     pub format: ReportFormat,
     pub audit: bool,
@@ -133,7 +174,8 @@ pub(crate) struct RemoteOptions {
 
 impl Cli {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
+        let mut json = false;
         let mut data_dir = None;
         let mut first = args.next();
         while first.as_deref() == Some(OsStr::new("--data-dir")) {
@@ -152,16 +194,44 @@ impl Cli {
             "gui" => Command::Gui(GuiOptions::default()),
             "import-ndjson" => Command::ImportNdjson(PathBuf::new()),
             "stats" => Command::Stats,
+            "doctor" => Command::Doctor,
+            "mcp" => Command::Mcp,
+            "rime" | "vault" | "config" | "memory" => {
+                while args.peek().is_some_and(|v| v == "--data-dir") {
+                    args.next();
+                    set_data_dir(&mut data_dir, &mut args)?;
+                }
+                match (name, args.next().as_deref().and_then(OsStr::to_str)) {
+                    (_, Some("--help" | "-h")) => Command::Help,
+                    ("rime", Some("status")) => Command::Rime(RimeAction::Status),
+                    ("rime", Some("deploy")) => Command::Rime(RimeAction::Deploy),
+                    ("rime", Some("uninstall")) => Command::Rime(RimeAction::Uninstall),
+                    ("rime", Some("install-ice")) => Command::Rime(RimeAction::InstallIce),
+                    ("vault", Some("list")) => Command::VaultList,
+                    ("vault", Some("register")) => Command::VaultRegister {
+                        kind: None,
+                        canonical: String::new(),
+                        aliases: Vec::new(),
+                    },
+                    ("vault", Some("forget")) => Command::VaultForget(String::new()),
+                    ("config", Some("show")) => Command::ConfigShow,
+                    ("config", Some("set")) => Command::ConfigSet(Box::default()),
+                    ("memory", Some("delete")) => Command::MemoryDelete(0),
+                    ("memory", Some("purge")) => Command::MemoryPurge(None),
+                    _ => bail!("{name} requires a valid subcommand"),
+                }
+            }
             "recall" => Command::Recall(RecallOptions::default()),
             "compile" => Command::Compile(CompileOptions::default()),
             "hud" => Command::Hud(HudOptions::default()),
-            _ => bail!(
-                "unknown command or option {}",
-                name.split('=').next().unwrap_or(name)
-            ),
+            _ => bail!("unknown command or option"),
         };
         if matches!(command, Command::Help) {
-            return Ok(Self { data_dir, command });
+            return Ok(Self {
+                data_dir,
+                command,
+                json,
+            });
         }
         let mut seen = BTreeSet::new();
         let mut positional = None;
@@ -176,7 +246,15 @@ impl Cli {
                 .filter(|arg| options && arg.starts_with('-') && *arg != "-");
             let Some(flag) = flag else {
                 ensure!(
-                    matches!(command, Command::ImportNdjson(_) | Command::Recall(_)),
+                    matches!(
+                        command,
+                        Command::ImportNdjson(_)
+                            | Command::Recall(_)
+                            | Command::VaultRegister { .. }
+                            | Command::VaultForget(_)
+                            | Command::ConfigSet(_)
+                            | Command::MemoryDelete(_)
+                    ),
                     "{name} does not take positional arguments"
                 );
                 ensure!(
@@ -189,15 +267,47 @@ impl Cli {
             if matches!(flag, "--help" | "-h") {
                 return Ok(Self {
                     data_dir,
+                    json,
                     command: Command::Help,
                 });
             }
             ensure!(
-                seen.insert(flag.to_owned()),
-                "{flag} was provided more than once"
+                flag == "--alias" || seen.insert(flag.to_owned()),
+                "option was provided more than once"
             );
             match (&mut command, flag) {
                 (_, "--data-dir") => set_data_dir(&mut data_dir, &mut args)?,
+                (
+                    Command::Doctor
+                    | Command::Stats
+                    | Command::Recall(_)
+                    | Command::VaultList
+                    | Command::VaultRegister { .. }
+                    | Command::VaultForget(_)
+                    | Command::ConfigShow
+                    | Command::ConfigSet(_)
+                    | Command::MemoryDelete(_)
+                    | Command::MemoryPurge(_)
+                    | Command::Rime(_),
+                    "--json",
+                ) => json = true,
+                (Command::VaultRegister { kind, .. }, "--kind") => {
+                    *kind = Some(match text(&mut args, flag)?.as_str() {
+                        "person" => EntityKind::Person,
+                        "project" => EntityKind::Project,
+                        _ => bail!("--kind must be person or project"),
+                    })
+                }
+                (Command::VaultRegister { aliases, .. }, "--alias") => {
+                    aliases.push(text(&mut args, flag)?)
+                }
+                (Command::MemoryPurge(days), "--older-than-days") => {
+                    *days = Some(
+                        text(&mut args, flag)?
+                            .parse()
+                            .context("invalid number of days")?,
+                    )
+                }
                 (Command::Daemon(config), "--ndjson-log") => {
                     config.ndjson_log = Some(value(&mut args, flag)?.into())
                 }
@@ -231,6 +341,29 @@ impl Cli {
                     };
                 }
                 (Command::Compile(config), "--audit") => config.audit = true,
+                (Command::Compile(config), "--range") => {
+                    config.range = match text(&mut args, flag)?.as_str() {
+                        "all" => CompileWindow::All,
+                        "today" => CompileWindow::Today,
+                        "last_7_days" => CompileWindow::Last7Days,
+                        _ => bail!("--range must be all, today or last_7_days"),
+                    }
+                }
+                (Command::Compile(config), "--since-ms") => {
+                    config.since_ms = Some(
+                        text(&mut args, flag)?
+                            .parse()
+                            .context("invalid --since-ms")?,
+                    )
+                }
+                (Command::Compile(config), "--until-ms") => {
+                    config.until_ms = Some(
+                        text(&mut args, flag)?
+                            .parse()
+                            .context("invalid --until-ms")?,
+                    )
+                }
+                (Command::Compile(config), "--use-config") => config.use_config = true,
                 (Command::Compile(config), "--register-peers") => config.register_peers = true,
                 (Command::Compile(config), "--endpoint") => {
                     config.remote.endpoint = Some(text(&mut args, flag)?)
@@ -255,14 +388,37 @@ impl Cli {
                     );
                     config.remote.timeout = Some(timeout);
                 }
-                _ => bail!(
-                    "unknown option {} for {name}",
-                    flag.split('=').next().unwrap_or(flag)
-                ),
+                _ => bail!("unknown option for {name}"),
             }
         }
 
         match &mut command {
+            Command::VaultRegister {
+                canonical, kind, ..
+            } => {
+                ensure!(kind.is_some(), "vault register requires --kind");
+                *canonical = required_argument(positional, "canonical name")?;
+            }
+            Command::VaultForget(selector) => {
+                *selector = required_argument(positional, "selector")?
+            }
+            Command::ConfigSet(update) => {
+                let patch = Zeroizing::new(required_argument(positional, "JSON patch")?);
+                ensure!(
+                    patch.trim_start().starts_with('{'),
+                    "configuration patch must be a JSON object"
+                );
+                *update = serde_json::from_str(&patch)
+                    .map_err(|_| anyhow!("invalid configuration patch"))?;
+            }
+            Command::MemoryDelete(id) => {
+                *id = required_argument(positional, "commit ID")?
+                    .parse()
+                    .context("invalid commit ID")?
+            }
+            Command::MemoryPurge(days) => {
+                ensure!(days.is_some(), "memory purge requires --older-than-days")
+            }
             Command::ImportNdjson(path) => {
                 let file = positional
                     .filter(|file| !file.is_empty())
@@ -301,8 +457,19 @@ impl Cli {
             }
             _ => {}
         }
-        Ok(Self { data_dir, command })
+        Ok(Self {
+            data_dir,
+            command,
+            json,
+        })
     }
+}
+
+fn required_argument(value: Option<OsString>, label: &str) -> Result<String> {
+    value
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| anyhow!("missing or invalid {label}"))
 }
 
 fn set_data_dir(

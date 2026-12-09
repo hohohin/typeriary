@@ -72,10 +72,12 @@ impl Options {
 }
 
 fn main() -> ExitCode {
-    match Options::parse(env::args_os().skip(1)).and_then(run) {
+    let options =
+        Options::parse(env::args_os().skip(1)).map_err(|error| anyhow!("{error:#}\n\n{HELP}"));
+    match options.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            show_message(&format!("{error:#}\n\n{HELP}"), true);
+            show_message(&format!("{error:#}"), true);
             ExitCode::FAILURE
         }
     }

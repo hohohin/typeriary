@@ -3,9 +3,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub mod compile;
 pub mod config;
 pub mod daemon;
+pub mod doctor;
 pub mod gui_server;
 #[cfg(windows)]
 pub mod gui_window;
+pub mod mcp;
 pub mod ollama;
 pub mod rime;
 #[cfg(windows)]

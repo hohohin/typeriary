@@ -28,6 +28,11 @@ fn opens_wal_database_with_required_schema() -> Result<()> {
         .db
         .pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     assert_eq!((mode.as_str(), synchronous, foreign_keys), ("wal", 1, true));
+    assert!(
+        store
+            .db
+            .pragma_query_value(None, "secure_delete", |r| r.get::<_, bool>(0))?
+    );
     assert!(data.path().join("memory.sqlite3").is_file());
     let index_count: i64 = store.db.query_row(
         "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_commits_session'",
@@ -249,5 +254,200 @@ fn hud_uses_the_most_recent_active_memories() -> Result<()> {
     assert_eq!(entries[0].tags, "Weixin.exe");
     assert_eq!(entries[0].text, "整理结算方案");
     assert_eq!(entries[0].status, Status::Memory);
+    Ok(())
+}
+
+#[test]
+fn upgrades_legacy_and_partially_indexed_databases_idempotently() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    for (ts, text) in [(1, "İstanbul archive"), (2, "Second archive")] {
+        store.insert_commit(&commit(ts, text, "SendClear"))?;
+    }
+    store.db.execute_batch("DROP TABLE commits_fts")?;
+    drop(store);
+    let mut store = MemoryStore::open(dir.path())?;
+    assert_eq!(
+        store.recall("i\u{307}sta", None, None, 1)?[0].timestamp_ms,
+        1
+    );
+    assert_eq!(store.recall("ARCHIVE", None, None, 9)?.len(), 2);
+    store
+        .db
+        .execute("DELETE FROM commits_fts WHERE rowid=2", [])?;
+    assert!(matches!(
+        store.insert_commit(&commit(3, "Second archive", "SendClear"))?,
+        InsertOutcome::Duplicate { .. }
+    ));
+    drop(store);
+    for _ in 0..2 {
+        let store = MemoryStore::open(dir.path())?;
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM commits_fts", [], |r| r
+                    .get::<_, i64>(0))?,
+            2
+        );
+        assert_eq!(store.recall("ond", None, None, 1)?[0].timestamp_ms, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn trigram_queries_and_short_or_filter_only_fallback_match_scan() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    for entry in [
+        commit(1, "会讨论 Project \"abc\" archive", "IdleTimeout"),
+        commit(2, "会讨论 Project \"abc\" archive notes", "SendClear"),
+        NewCommit {
+            peer_name: Some("ARCHIVE".into()),
+            ..commit(3, "Project priority", "SendClear")
+        },
+        NewCommit {
+            window_title: "archive".into(),
+            ..commit(4, "Project meeting", "SendClear")
+        },
+    ] {
+        store.insert_commit(&entry)?;
+    }
+    assert!(store.has_fts);
+    for (query, peer, app, times) in [
+        ("roje ARCHive", None, None, vec![2, 3, 4]),
+        ("\"abc\"", None, None, vec![2]),
+        ("roje ARCHive", Some("张三"), Some("weixin.exe"), vec![2, 4]),
+        ("会", None, None, vec![2]),
+        ("张三", None, None, vec![4, 2]),
+        ("", Some("张三"), None, vec![4, 2]),
+        ("", None, Some("weixin.exe"), vec![4, 3, 2]),
+    ] {
+        let results = store.recall(query, peer, app, 10)?;
+        store.has_fts = false;
+        assert_eq!(results, store.recall(query, peer, app, 10)?);
+        store.has_fts = true;
+        assert_eq!(
+            results.iter().map(|r| r.timestamp_ms).collect::<Vec<_>>(),
+            times
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn range_is_inclusive_and_limits_latest_active_rows_before_sorting() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    for (ts, text, reason) in [
+        (10, "draft memo", "IdleTimeout"),
+        (20, "draft memo final", "SendClear"),
+        (20, "second memo", "SendClear"),
+        (30, "latest memo", "SendClear"),
+    ] {
+        store.insert_commit(&commit(ts, text, reason))?;
+    }
+    let ids = |lo, hi, limit| -> Result<Vec<_>> {
+        Ok(store
+            .active_commits_in_range(lo, hi, limit)?
+            .into_iter()
+            .map(|c| c.id)
+            .collect())
+    };
+    assert_eq!(ids(None, Some(20), None)?, [2, 3]);
+    assert_eq!(ids(Some(20), Some(20), Some(1))?, [3]);
+    assert_eq!(ids(Some(20), None, Some(2))?, [3, 4]);
+    assert!(ids(Some(30), Some(20), None)?.is_empty());
+    assert!(ids(Some(u64::MAX), None, None)?.is_empty());
+    assert!(ids(None, None, Some(0))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn delete_releases_reverse_references_and_removes_duplicates_and_index_row() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    store.insert_commit(&commit(1, "draft memo", "IdleTimeout"))?;
+    store.insert_commit(&commit(2, "draft memo final", "SendClear"))?;
+    store.insert_commit(&commit(3, "draft memo final", "SendClear"))?;
+    assert_eq!(store.stats()?.active_commits, 1);
+    assert!(store.delete_commit(2)?);
+    assert!(!store.delete_commit(2)?);
+    assert_eq!(store.recall("memo", None, None, 4)?[0].id, 1);
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM duplicate_commits", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM commits_fts WHERE rowid=2", [], |r| {
+                r.get::<_, i64>(0)
+            })?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn purge_preserves_boundary_and_reactivates_newer_referencing_rows() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    for (ts, text) in [
+        (1, "old first"),
+        (2, "old second"),
+        (3, "old second"),
+        (10, "retain this"),
+    ] {
+        store.insert_commit(&commit(ts, text, "SendClear"))?;
+    }
+    store.db.execute(
+        "UPDATE commits SET superseded_by=2 WHERE timestamp_ms=10",
+        [],
+    )?;
+    assert_eq!(store.purge_older_than(0)?, 0);
+    assert_eq!(store.purge_older_than(10)?, 2);
+    assert_eq!(store.purge_older_than(10)?, 0);
+    assert_eq!(store.recall("retain", None, None, 10)?[0].timestamp_ms, 10);
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM commits_fts", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM duplicate_commits", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(store.purge_older_than(u64::MAX)?, 1);
+    Ok(())
+}
+
+#[test]
+fn lists_compilations_by_time_then_id_with_perspective_filter() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let store = MemoryStore::open(dir.path())?;
+    for (ts, p) in [(2, "daily"), (3, "weekly"), (2, "daily"), (1, "handoff")] {
+        store.db.execute(
+            "INSERT INTO compilations VALUES(NULL,?1,?2,'date',1,'{}','report')",
+            params![ts, p],
+        )?;
+    }
+    let ids = |p, n| -> Result<Vec<_>> {
+        Ok(store
+            .list_compilations(p, n)?
+            .into_iter()
+            .map(|r| r.id)
+            .collect())
+    };
+    assert_eq!(ids(None, 3)?, [2, 3, 1]);
+    assert_eq!(ids(Some(Perspective::Daily), 2)?, [3, 1]);
+    assert!(ids(None, 0)?.is_empty());
     Ok(())
 }
