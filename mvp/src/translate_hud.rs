@@ -1624,6 +1624,9 @@ fn draw(
     flags: DRAW_TEXT_FORMAT,
 ) {
     let mut wide: Vec<_> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return;
+    }
     unsafe {
         SetTextColor(dc, color);
         DrawTextW(dc, &mut wide, &mut area, flags | DT_NOPREFIX);
@@ -1631,12 +1634,18 @@ fn draw(
 }
 
 fn fit_body(dc: HDC, text: &str, area: RECT, flags: DRAW_TEXT_FORMAT) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
     let mut metrics = TEXTMETRICW::default();
     let _ = unsafe { GetTextMetricsW(dc, &mut metrics) };
     let max_height = (metrics.tmHeight * 4).min(area.bottom - area.top);
     let fits = |candidate: &str| {
         let mut rect = area;
         let mut wide: Vec<_> = candidate.encode_utf16().collect();
+        if wide.is_empty() {
+            return true;
+        }
         let height =
             unsafe { DrawTextW(dc, &mut wide, &mut rect, flags | DT_CALCRECT | DT_NOPREFIX) };
         height <= max_height && rect.right <= area.right
@@ -1653,6 +1662,88 @@ fn fit_body(dc: HDC, text: &str, area: RECT, flags: DRAW_TEXT_FORMAT) -> String 
 mod tests {
     use super::*;
     use crate::config::TranslateProviderMode;
+
+    #[derive(Default)]
+    struct MemoryDc {
+        dc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+    }
+
+    impl MemoryDc {
+        fn new(width: i32, height: i32) -> Self {
+            let mut surface = Self {
+                dc: unsafe { CreateCompatibleDC(None) },
+                ..Self::default()
+            };
+            assert!(!surface.dc.is_invalid(), "CreateCompatibleDC failed");
+            surface.bitmap = unsafe { CreateCompatibleBitmap(surface.dc, width, height) };
+            assert!(
+                !surface.bitmap.is_invalid(),
+                "CreateCompatibleBitmap failed"
+            );
+            surface.previous = unsafe { SelectObject(surface.dc, surface.bitmap.into()) };
+            assert!(!surface.previous.is_invalid(), "SelectObject failed");
+            surface
+        }
+    }
+
+    impl Drop for MemoryDc {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.previous.is_invalid() {
+                    SelectObject(self.dc, self.previous);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap.into());
+                }
+                if !self.dc.is_invalid() {
+                    let _ = DeleteDC(self.dc);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panel_paints_empty_short_and_overflowing_bodies() {
+        let surface = MemoryDc::new(410, 167);
+        let dc = surface.dc;
+        let mut panel = Panel {
+            rect: Some(rect(0, 0, 410, 167)),
+            dpi: 96,
+            view: Some(View {
+                generation: 1,
+                target: FocusTarget {
+                    window: (0, 0),
+                    control: 0,
+                },
+                title: "翻译中…".into(),
+                body: String::new(),
+                failed: false,
+                mode: TranslateEnterMode::Original,
+                send_enabled: false,
+            }),
+            ..Panel::default()
+        };
+        let area = panel.layout().unwrap().body;
+        let flags = DT_WORDBREAK | DT_EDITCONTROL;
+
+        panel.paint(dc);
+        assert!(fit_body(dc, "", area, flags).is_empty());
+
+        let short = "你好！";
+        panel.view.as_mut().unwrap().body = short.into();
+        panel.paint(dc);
+        assert_eq!(fit_body(dc, short, area, flags), short);
+
+        panel.view.as_mut().unwrap().body = "这是多行译文中的一行。\n".repeat(100);
+        panel.paint(dc);
+        let long = &panel.view.as_ref().unwrap().body;
+        let fitted = fit_body(dc, long, area, flags);
+        let prefix = fitted.strip_suffix('…').expect("expected an ellipsis");
+        assert!(!prefix.is_empty() && long.starts_with(prefix));
+        assert!(fitted.len() < long.len());
+    }
 
     #[test]
     fn hud_uses_nonactivating_styles_and_shuts_down() -> Result<()> {
