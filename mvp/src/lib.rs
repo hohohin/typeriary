@@ -1,5 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod app_icon;
 pub mod compile;
 pub mod config;
 pub mod daemon;

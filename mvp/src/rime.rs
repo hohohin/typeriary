@@ -11,7 +11,9 @@ use crate::{config::RimeFuzzyConfig, store::NewCommit, unix_time_ms};
 
 pub const RIME_PIPE_NAME: &str = r"\\.\pipe\typeriary-rime-v1";
 pub(crate) const MAX_EVENT_BYTES: usize = 64 * 1024;
-const MAX_DRAFT_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_DRAFT_BYTES: usize = 32 * 1024;
+const MAX_SUSPENDED: usize = 16;
+const DRAFT_TTL: Duration = Duration::from_secs(30 * 60);
 const DEDUP_WINDOW: Duration = Duration::from_secs(10);
 const CLEAR_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
 pub(crate) const PROCESSOR: &str = "lua_processor@*typeriary_capture";
@@ -29,6 +31,7 @@ const AFTER_LAST: &str = "engine/processors/@after last";
 pub enum RimeOp {
     Commit,
     Ascii,
+    Paste,
     Backspace,
     Enter,
     Clear,
@@ -85,7 +88,9 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
                     .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
         }
         RimeOp::Ascii => matches!(event.text.as_bytes(), [b' '..=b'~']),
-        RimeOp::Backspace | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => event.text.is_empty(),
+        RimeOp::Paste | RimeOp::Backspace | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => {
+            event.text.is_empty()
+        }
     };
     ensure!(valid, "invalid text for RIME event operation");
     Ok(wire)
@@ -111,6 +116,34 @@ impl RimeContext {
 #[derive(Default)]
 pub struct RimeComposerEngine {
     draft: Option<Draft>,
+    suspended: VecDeque<(DraftScopeKey, Instant, Draft)>,
+}
+
+type DraftScopeKey = (u64, u32, Option<usize>, Option<String>);
+
+fn scope_key(context: &RimeContext, focus: Option<usize>) -> DraftScopeKey {
+    (
+        context.window_id,
+        context.process_id,
+        focus,
+        context.peer_name.clone(),
+    )
+}
+
+fn bounded_prefix(text: &str, limit: usize) -> &str {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub fn reconcile_uia_with_commit(uia_text: &str, committed: &str) -> String {
+    if uia_text.ends_with(committed) {
+        uia_text.to_owned()
+    } else {
+        format!("{uia_text}{committed}")
+    }
 }
 
 struct Draft {
@@ -131,6 +164,7 @@ impl Draft {
     fn commit(&self, reason: &str) -> Option<NewCommit> {
         (!self.buffer.trim().is_empty()).then(|| NewCommit {
             timestamp_ms: unix_time_ms(),
+            dwell_ms: None,
             app: self.context.app.clone(),
             window_title: self.context.window_title.clone(),
             peer_name: self.context.peer_name.clone(),
@@ -152,34 +186,160 @@ impl RimeComposerEngine {
         Self::default()
     }
 
+    pub fn suspend(&mut self, focus: Option<usize>, now: Instant) {
+        self.expire(now);
+        if let Some(draft) = self.draft.take() {
+            let key = scope_key(&draft.context, focus);
+            self.suspended.retain(|(saved, _, _)| saved != &key);
+            if !draft.buffer.is_empty() {
+                self.suspended.push_back((key, now, draft));
+                if self.suspended.len() > MAX_SUSPENDED {
+                    self.suspended.pop_front();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant) {
+        while self
+            .suspended
+            .front()
+            .is_some_and(|(_, at, _)| now.saturating_duration_since(*at) >= DRAFT_TTL)
+        {
+            self.suspended.pop_front();
+        }
+    }
+
+    pub fn restore_or_seed(
+        &mut self,
+        context: &RimeContext,
+        focus: Option<usize>,
+        uia_text: Option<&str>,
+        now: Instant,
+    ) {
+        if self.draft.is_some() {
+            return;
+        }
+        self.expire(now);
+        if let Some(text) = uia_text {
+            self.sync_from_uia_edit(context.clone(), text, focus);
+        } else {
+            let key = scope_key(context, focus);
+            if let Some(index) = self
+                .suspended
+                .iter()
+                .position(|(saved, _, _)| *saved == key)
+            {
+                let (_, _, mut draft) = self.suspended.remove(index).unwrap();
+                draft.context = context.clone();
+                self.draft = Some(draft);
+            }
+        }
+    }
+
+    pub fn sync_from_uia_edit(
+        &mut self,
+        context: RimeContext,
+        text: &str,
+        focus: Option<usize>,
+    ) -> bool {
+        let saved_count = self.suspended.len();
+        let key = scope_key(&context, focus);
+        self.suspended.retain(|(saved, _, _)| saved != &key);
+        if text.trim().is_empty() {
+            return self.draft.take().is_some() || self.suspended.len() != saved_count;
+        }
+        self.switch_context(&context);
+        let text = bounded_prefix(text, MAX_DRAFT_BYTES);
+        let draft = self
+            .draft
+            .get_or_insert_with(|| Draft::new(context.clone()));
+        draft.context = context;
+        if draft.buffer == text {
+            return false;
+        }
+        draft.buffer.clear();
+        draft.buffer.push_str(text);
+        true
+    }
+
+    pub fn clear_scope(&mut self, context: Option<&RimeContext>, focus: Option<usize>) {
+        if let Some(context) = context.or_else(|| self.context()) {
+            let key = scope_key(context, focus);
+            self.suspended.retain(|(saved, _, _)| saved != &key);
+        }
+        self.draft = None;
+    }
+
+    pub(crate) fn forget_suspended(&mut self, context: &RimeContext, focus: Option<usize>) {
+        let key = scope_key(context, focus);
+        self.suspended.retain(|(saved, _, _)| saved != &key);
+    }
+
+    pub(crate) fn suspended_text(
+        &self,
+        context: &RimeContext,
+        focus: Option<usize>,
+        now: Instant,
+    ) -> Option<&str> {
+        let key = scope_key(context, focus);
+        self.suspended
+            .iter()
+            .find(|(saved, at, _)| *saved == key && now.saturating_duration_since(*at) < DRAFT_TTL)
+            .map(|(_, _, draft)| draft.buffer.as_str())
+    }
+
+    // A denied inspection cannot supply a trustworthy peer name.
+    pub(crate) fn reject_focus(&mut self, window: (u64, u32), focus: Option<usize>) {
+        self.suspended
+            .retain(|((hwnd, pid, saved_focus, _), _, _)| {
+                (*hwnd, *pid) != window || (focus.is_some() && focus != *saved_focus)
+            });
+        self.draft = None;
+    }
+
     pub fn ingest(
         &mut self,
         context: RimeContext,
         event: RimePipeEvent,
+        now: Instant,
+    ) -> Option<NewCommit> {
+        self.ingest_focused(context, event, None, now)
+    }
+
+    pub(crate) fn ingest_focused(
+        &mut self,
+        context: RimeContext,
+        event: RimePipeEvent,
+        focus: Option<usize>,
         _now: Instant,
     ) -> Option<NewCommit> {
         self.switch_context(&context);
-        if event.op == RimeOp::Enter {
-            return self.flush("EnterCommit");
+        if matches!(event.op, RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel) {
+            let commit = if event.op == RimeOp::Enter {
+                self.draft.as_ref().and_then(|d| d.commit("EnterCommit"))
+            } else {
+                None
+            };
+            self.clear_scope(Some(&context), focus);
+            return commit;
         }
-        if matches!(event.op, RimeOp::Clear | RimeOp::Cancel) {
-            self.discard();
+        if event.op == RimeOp::Paste {
+            // A wire hint has no payload. Only the approved pipe path can append a paste.
             return None;
         }
         let draft = self.draft.get_or_insert_with(|| Draft::new(context));
         match event.op {
             RimeOp::Commit | RimeOp::Ascii => {
                 let remaining = MAX_DRAFT_BYTES - draft.buffer.len();
-                let mut end = remaining.min(event.text.len());
-                while !event.text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                draft.buffer.push_str(&event.text[..end]);
+                draft
+                    .buffer
+                    .push_str(bounded_prefix(&event.text, remaining));
             }
             RimeOp::Backspace => {
                 draft.buffer.pop();
             }
-            RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => unreachable!(),
+            RimeOp::Paste | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => unreachable!(),
         }
         None
     }
@@ -204,10 +364,7 @@ impl RimeComposerEngine {
 
     pub fn discard(&mut self) {
         self.draft = None;
-    }
-
-    fn flush(&mut self, reason: &str) -> Option<NewCommit> {
-        self.draft.take()?.commit(reason)
+        self.suspended.clear();
     }
 }
 
@@ -356,6 +513,15 @@ function M.func(key, env)
     local code = key.keycode
     -- Modifier presses can occur between selecting and replacing the text.
     if code >= 0xffe1 and code <= 0xffee then return end
+    if (key:ctrl() and (code == 0x76 or code == 0x56))
+        or (key:shift() and code == 0xff63) then
+      if env.select_all then
+        env.select_all = false
+        send("clear")
+      end
+      send("paste")
+      return
+    end
     if key:ctrl() then
       if code == 0x61 or code == 0x41 then
         env.select_all = true
@@ -1083,6 +1249,12 @@ mod tests {
             parse_rime_event(r#"{"v":1,"op":"cancel"}"#)?,
             event(RimeOp::Cancel, "")
         );
+        for line in [
+            r#"{"v":1,"op":"paste"}"#,
+            r#"{"v":1,"op":"paste","text":""}"#,
+        ] {
+            assert_eq!(parse_rime_event(line)?, event(RimeOp::Paste, ""));
+        }
         assert!(parse_wire_event(r#"{"v":1,"op":"enter","reply":true}"#)?.reply);
         assert!(!parse_wire_event(r#"{"v":1,"op":"enter"}"#)?.reply);
         for line in [
@@ -1091,6 +1263,7 @@ mod tests {
             r#"{"v":1,"op":"enter","text":"hello"}"#,
             r#"{"v":1,"op":"clear","text":"x"}"#,
             r#"{"v":1,"op":"cancel","text":"x"}"#,
+            r#"{"v":1,"op":"paste","text":"x"}"#,
             r#"{"v":1,"op":"commit","text":""}"#,
             r#"{"v":1,"op":"commit","text":"\u0000"}"#,
             r#"{"v":1,"op":"ascii","text":"ab"}"#,
@@ -1142,6 +1315,112 @@ mod tests {
                 .ingest(scope, event(RimeOp::Enter, ""), start)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn lua_notifies_paste_after_clearing_any_select_all() {
+        let processor = RIME_LUA_SCRIPT.split_once("function M.func").unwrap().1;
+        assert!(
+            processor
+                .contains("if code == 0x61 or code == 0x41 then\n        env.select_all = true")
+        );
+        assert!(processor.contains(
+            r#"if (key:ctrl() and (code == 0x76 or code == 0x56))
+        or (key:shift() and code == 0xff63) then
+      if env.select_all then
+        env.select_all = false
+        send("clear")
+      end
+      send("paste")
+      return"#
+        ));
+    }
+
+    #[test]
+    fn suspended_drafts_restore_only_matching_window_pid_control_and_peer() {
+        let now = Instant::now();
+        let original = context(11, Some("甲"));
+        let focus = Some(12);
+        let mut drafts = RimeComposerEngine::new();
+        drafts.ingest(original.clone(), event(RimeOp::Commit, "旧稿"), now);
+        drafts.suspend(focus, now);
+        let mut other_pid = original.clone();
+        other_pid.process_id += 1;
+        for (other, hwnd) in [
+            (context(11, Some("乙")), focus),
+            (context(12, Some("甲")), focus),
+            (other_pid, focus),
+            (original.clone(), Some(14)),
+        ] {
+            drafts.restore_or_seed(&other, hwnd, None, now);
+            assert_eq!(drafts.draft_text(), None);
+        }
+        let mut updated = original;
+        updated.window_title = "新标题".into();
+        drafts.restore_or_seed(&updated, focus, None, now);
+        drafts.ingest(updated.clone(), event(RimeOp::Commit, "继续"), now);
+        let commit = drafts
+            .ingest_focused(updated, event(RimeOp::Enter, ""), focus, now)
+            .unwrap();
+        assert_eq!(
+            (commit.window_title.as_str(), commit.text.as_str()),
+            ("新标题", "旧稿继续")
+        );
+    }
+
+    #[test]
+    fn live_uia_supersedes_saved_text_and_empty_or_terminal_events_destroy_it() {
+        let now = Instant::now();
+        let scope = context(12, None);
+        let focus = Some(4);
+        let mut drafts = RimeComposerEngine::new();
+        for live in ["新的内容", "", " \n"] {
+            drafts.ingest(scope.clone(), event(RimeOp::Commit, "旧内容"), now);
+            drafts.suspend(focus, now);
+            drafts.restore_or_seed(&scope, focus, Some(live), now);
+            assert_eq!(
+                drafts.draft_text(),
+                (!live.trim().is_empty()).then_some(live)
+            );
+            drafts.restore_or_seed(&scope, focus, None, now);
+            assert_eq!(
+                drafts.draft_text(),
+                (!live.trim().is_empty()).then_some(live)
+            );
+            drafts.clear_scope(Some(&scope), focus);
+        }
+        for op in [RimeOp::Enter, RimeOp::Clear, RimeOp::Cancel] {
+            drafts.ingest(scope.clone(), event(RimeOp::Commit, "未发送"), now);
+            drafts.suspend(focus, now);
+            assert!(
+                drafts
+                    .ingest_focused(scope.clone(), event(op, ""), focus, now)
+                    .is_none()
+            );
+            drafts.restore_or_seed(&scope, focus, None, now);
+            assert!(drafts.draft_text().is_none());
+        }
+    }
+
+    #[test]
+    fn suspended_drafts_expire_and_evict_oldest_first() {
+        let now = Instant::now();
+        let mut drafts = RimeComposerEngine::new();
+        for index in 0..=MAX_SUSPENDED {
+            drafts.ingest(context(index as u64, None), event(RimeOp::Ascii, "a"), now);
+            drafts.suspend(None, now);
+        }
+        assert_eq!(drafts.suspended.len(), MAX_SUSPENDED);
+        drafts.restore_or_seed(&context(0, None), None, None, now);
+        assert!(drafts.draft_text().is_none());
+        drafts.restore_or_seed(&context(1, None), None, None, now + DRAFT_TTL);
+        assert!(drafts.draft_text().is_none() && drafts.suspended.is_empty());
+    }
+
+    #[test]
+    fn reconciles_uia_observed_before_or_after_the_host_commit() {
+        assert_eq!(reconcile_uia_with_commit("旧稿", "新字"), "旧稿新字");
+        assert_eq!(reconcile_uia_with_commit("旧稿新字", "新字"), "旧稿新字");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use typeriary_poc_privacy_gateway::{
 };
 
 use crate::{
-    compile::{CompileRange, CompileWindow, compile_memories_in_range, configured_backend},
+    compile::{CompileRange, CompileWindow, compile_memories_in_range},
     config::{GuiConfig, open_vault},
     doctor::run_doctor,
     store::MemoryStore,
@@ -258,7 +258,7 @@ impl Tool {
             } => {
                 let range = CompileRange::resolve(range.unwrap_or_default(), since_ms, until_ms)?;
                 let backend: Box<dyn InferenceBackend> = if use_config.unwrap_or(false) {
-                    configured_backend(&GuiConfig::load(dir)?)?
+                    GuiConfig::load(dir)?.analysis_backend()?
                 } else {
                     Box::new(MockBackend::default())
                 };
@@ -365,6 +365,7 @@ mod tests {
         };
         for (ts, text) in [(1, "Finish notes for Alice"), (2, "Second task")] {
             MemoryStore::open(dir)?.insert_commit(&NewCommit {
+                dwell_ms: None,
                 timestamp_ms: ts,
                 text: text.into(),
                 app: "editor".into(),
@@ -376,7 +377,20 @@ mod tests {
             })?;
         }
         assert_eq!(call("doctor", json!({}))["ok"], true);
-        assert_eq!(call("get_stats", json!({}))["active_commits"], 2);
+        MemoryStore::open(dir)?.insert_focus_dwell(&crate::store::NewFocusDwell {
+            started_at_ms: 0,
+            ended_at_ms: 2000,
+            duration_ms: 2000,
+            app: "editor".into(),
+            window_title: "Notes".into(),
+            peer_name: None,
+            control_id: 1,
+            commit_count: 0,
+        })?;
+        let stats = call("get_stats", json!({}));
+        assert_eq!(stats["active_commits"], 2);
+        assert_eq!(stats["total_dwell_ms"], 2000);
+        assert_eq!(stats["by_app"][0]["dwell_sessions"], 1);
         assert_eq!(call("list_peers", json!({})), json!(["Alice"]));
         assert_eq!(
             call(

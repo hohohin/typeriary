@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -9,7 +14,8 @@ use typeriary_poc_privacy_gateway::{
     ingest::{self, CapturedCommit},
 };
 
-const COMMIT_COLUMNS: &str = "id, timestamp_ms, app, window_title, peer_name, session_id, origin, reason, text, superseded_by";
+pub const MIN_FOCUS_DWELL_MS: u64 = 1_000;
+const COMMIT_COLUMNS: &str = "id, timestamp_ms, app, window_title, peer_name, session_id, origin, reason, text, superseded_by, dwell_ms";
 const COMPILATION_COLUMNS: &str =
     "id, created_at_ms, perspective, date_label, commit_count, report_json, report_markdown";
 const REPEAT_WINDOW_MS: i64 = 10_000;
@@ -77,9 +83,21 @@ fn unsigned_column<T: TryFrom<i64>>(row: &Row<'_>, index: usize) -> rusqlite::Re
     T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
+fn range_params(since: Option<u64>, until: Option<u64>, limit: Option<usize>) -> Option<[i64; 3]> {
+    Some([
+        limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
+        match since {
+            Some(ms) => i64::try_from(ms).ok()?,
+            None => i64::MIN,
+        },
+        i64::try_from(until.unwrap_or(u64::MAX)).unwrap_or(i64::MAX),
+    ])
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct NewCommit {
     pub timestamp_ms: u64,
+    pub dwell_ms: Option<u64>,
     pub app: String,
     pub window_title: String,
     pub peer_name: Option<String>,
@@ -93,6 +111,7 @@ impl From<CapturedCommit> for NewCommit {
     fn from(commit: CapturedCommit) -> Self {
         Self {
             timestamp_ms: commit.timestamp_ms,
+            dwell_ms: commit.dwell_ms,
             app: commit.process_name,
             window_title: commit.window_title,
             peer_name: commit.peer_name,
@@ -107,6 +126,8 @@ impl From<CapturedCommit> for NewCommit {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct StoredCommit {
     pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dwell_ms: Option<u64>,
     pub timestamp_ms: u64,
     pub app: String,
     pub window_title: String,
@@ -131,6 +152,12 @@ impl StoredCommit {
             reason: row.get(7)?,
             text: row.get(8)?,
             superseded_by: row.get(9)?,
+            dwell_ms: row
+                .get::<_, Option<i64>>(10)?
+                .map(|v| {
+                    u64::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(10, v))
+                })
+                .transpose()?,
         })
     }
 }
@@ -139,6 +166,7 @@ impl From<StoredCommit> for CapturedCommit {
     fn from(commit: StoredCommit) -> Self {
         Self {
             timestamp_ms: commit.timestamp_ms,
+            dwell_ms: commit.dwell_ms,
             process_name: commit.app,
             window_title: commit.window_title,
             peer_name: commit.peer_name,
@@ -166,17 +194,46 @@ pub struct ImportStats {
     pub active_commits: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewFocusDwell {
+    pub started_at_ms: u64,
+    pub ended_at_ms: u64,
+    pub duration_ms: u64,
+    pub app: String,
+    pub window_title: String,
+    pub peer_name: Option<String>,
+    pub control_id: u64,
+    pub commit_count: usize,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct StoredFocusDwell {
+    pub id: i64,
+    pub started_at_ms: u64,
+    pub ended_at_ms: u64,
+    pub duration_ms: u64,
+    pub app: String,
+    pub window_title: String,
+    pub peer_name: Option<String>,
+    pub control_id: u64,
+    pub commit_count: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AppBreakdown {
     pub app: String,
     pub raw_count: usize,
     pub active_count: usize,
+    pub dwell_sessions: usize,
+    pub total_dwell_ms: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct StoreStats {
     pub raw_commits: usize,
     pub active_commits: usize,
+    pub dwell_sessions: usize,
+    pub total_dwell_ms: u64,
     pub by_app: Vec<AppBreakdown>,
     pub peers: Vec<String>,
 }
@@ -239,9 +296,22 @@ impl MemoryStore {
                  reason TEXT NOT NULL,
                  text TEXT NOT NULL,
                  superseded_by INTEGER REFERENCES commits(id),
+                 dwell_ms INTEGER,
                  UNIQUE (timestamp_ms, app, session_id, text)
              );
              CREATE INDEX IF NOT EXISTS idx_commits_session ON commits(app, session_id, timestamp_ms);
+             CREATE TABLE IF NOT EXISTS focus_dwells (
+                 id INTEGER PRIMARY KEY,
+                 started_at_ms INTEGER NOT NULL,
+                 ended_at_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 app TEXT NOT NULL,
+                 window_title TEXT NOT NULL,
+                 peer_name TEXT,
+                 control_id INTEGER NOT NULL DEFAULT 0,
+                 commit_count INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_focus_dwells_time ON focus_dwells(ended_at_ms, app);
              CREATE INDEX IF NOT EXISTS idx_commits_repeat
                  ON commits(app, peer_name, text, timestamp_ms) WHERE superseded_by IS NULL;
              CREATE TABLE IF NOT EXISTS duplicate_commits (
@@ -260,6 +330,16 @@ impl MemoryStore {
                  report_markdown TEXT NOT NULL
              );",
         )?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_dwell_ms: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('commits') WHERE name = 'dwell_ms')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_dwell_ms {
+            tx.execute("ALTER TABLE commits ADD COLUMN dwell_ms INTEGER", [])?;
+        }
+        tx.commit()?;
         let has_fts = initialize_fts(&mut db)?;
         Ok(Self { db, has_fts })
     }
@@ -373,11 +453,11 @@ impl MemoryStore {
                 .map(|(id, ..)| id);
             let id = tx.query_row(
                 "INSERT INTO commits (
-                     timestamp_ms, app, window_title, peer_name, session_id, origin, reason, text, superseded_by
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
+                     timestamp_ms, app, window_title, peer_name, session_id, origin, reason, text, superseded_by, dwell_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
                 params![
                     timestamp_ms, commit.app, commit.window_title, peer, session_id,
-                    commit.origin, commit.reason, commit.text, superseded_by,
+                    commit.origin, commit.reason, commit.text, superseded_by, commit.dwell_ms.map(i64::try_from).transpose()?,
                 ],
                 |row| row.get(0),
             )?;
@@ -451,37 +531,96 @@ impl MemoryStore {
         until_ms: Option<u64>,
         limit: Option<usize>,
     ) -> Result<Vec<StoredCommit>> {
-        if since_ms.is_some_and(|v| v > i64::MAX as u64) {
+        let Some(params) = range_params(since_ms, until_ms, limit) else {
             return Ok(Vec::new());
-        }
-        let since = since_ms.map_or(i64::MIN, |v| v as i64);
-        let until = until_ms
-            .and_then(|v| i64::try_from(v).ok())
-            .unwrap_or(i64::MAX);
-        let limit = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
+        };
         let mut statement = self.db.prepare(&format!(
             "SELECT {COMMIT_COLUMNS} FROM commits WHERE superseded_by IS NULL AND timestamp_ms BETWEEN ?2 AND ?3
              ORDER BY timestamp_ms DESC, id DESC LIMIT ?1"
         ))?;
         let mut commits = statement
-            .query_map([limit, since, until], StoredCommit::from_row)?
+            .query_map(params, StoredCommit::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         commits.reverse();
         Ok(commits)
     }
 
+    pub fn insert_focus_dwell(&mut self, dwell: &NewFocusDwell) -> Result<Option<i64>> {
+        if dwell.duration_ms < MIN_FOCUS_DWELL_MS || dwell.app.trim().is_empty() {
+            return Ok(None);
+        }
+        let id = self.db.query_row(
+            "INSERT INTO focus_dwells (started_at_ms, ended_at_ms, duration_ms, app,
+             window_title, peer_name, control_id, commit_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
+            params![
+                i64::try_from(dwell.started_at_ms)?,
+                i64::try_from(dwell.ended_at_ms)?,
+                i64::try_from(dwell.duration_ms)?,
+                dwell.app,
+                dwell.window_title,
+                dwell.peer_name,
+                dwell.control_id as i64,
+                i64::try_from(dwell.commit_count)?
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(Some(id))
+    }
+
+    pub fn focus_dwells_in_range(
+        &self,
+        since_ms: Option<u64>,
+        until_ms: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Vec<StoredFocusDwell>> {
+        let Some(params) = range_params(since_ms, until_ms, limit) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.db.prepare(
+            "SELECT id, started_at_ms, ended_at_ms, duration_ms, app, window_title, peer_name, control_id, commit_count
+             FROM focus_dwells WHERE ended_at_ms BETWEEN ?2 AND ?3 ORDER BY ended_at_ms DESC, id DESC LIMIT ?1"
+        )?;
+        let mut dwells = stmt
+            .query_map(params, |row| {
+                Ok(StoredFocusDwell {
+                    id: row.get(0)?,
+                    started_at_ms: unsigned_column(row, 1)?,
+                    ended_at_ms: unsigned_column(row, 2)?,
+                    duration_ms: unsigned_column(row, 3)?,
+                    app: row.get(4)?,
+                    window_title: row.get(5)?,
+                    peer_name: row.get(6)?,
+                    control_id: row.get::<_, i64>(7)? as u64,
+                    commit_count: unsigned_column(row, 8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        dwells.reverse();
+        Ok(dwells)
+    }
+
     pub fn delete_commit(&mut self, id: i64) -> Result<bool> {
-        Ok(self.delete_matching("id = ?1", id)? != 0)
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = Self::delete_matching(&tx, self.has_fts, "id = ?1", id)?;
+        tx.commit()?;
+        Ok(deleted != 0)
     }
 
     pub fn purge_older_than(&mut self, cutoff_ms: u64) -> Result<usize> {
         let Some(last) = cutoff_ms.checked_sub(1) else {
             return Ok(0);
         };
-        self.delete_matching(
-            "timestamp_ms <= ?1",
-            i64::try_from(last).unwrap_or(i64::MAX),
-        )
+        let last = i64::try_from(last).unwrap_or(i64::MAX);
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM focus_dwells WHERE ended_at_ms <= ?1", [last])?;
+        let deleted = Self::delete_matching(&tx, self.has_fts, "timestamp_ms <= ?1", last)?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn purge_older_than_days(&mut self, days: u64) -> Result<usize> {
@@ -490,10 +629,12 @@ impl MemoryStore {
         )
     }
 
-    fn delete_matching(&mut self, predicate: &'static str, value: i64) -> Result<usize> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    fn delete_matching(
+        tx: &rusqlite::Transaction<'_>,
+        has_fts: bool,
+        predicate: &'static str,
+        value: i64,
+    ) -> Result<usize> {
         let ids = format!("SELECT id FROM commits WHERE {predicate}");
         if !tx.query_row(&format!("SELECT EXISTS({ids})"), [value], |r| {
             r.get::<_, bool>(0)
@@ -508,26 +649,53 @@ impl MemoryStore {
             &format!("DELETE FROM duplicate_commits WHERE commit_id IN ({ids})"),
             [value],
         )?;
-        if self.has_fts {
+        if has_fts {
             tx.execute(
                 &format!("DELETE FROM commits_fts WHERE rowid IN ({ids})"),
                 [value],
             )?;
         }
         let deleted = tx.execute(&format!("DELETE FROM commits WHERE {predicate}"), [value])?;
-        tx.commit()?;
         Ok(deleted)
     }
 
     pub fn stats(&self) -> Result<StoreStats> {
         let tx = self.db.unchecked_transaction()?;
-        let by_app = tx.prepare(
-            "SELECT app, COUNT(*), SUM(superseded_by IS NULL) FROM commits GROUP BY app ORDER BY app",
-        )?.query_map([], |row| Ok(AppBreakdown {
-            app: row.get(0)?,
-            raw_count: unsigned_column(row, 1)?,
-            active_count: unsigned_column(row, 2)?,
-        }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut by_app = BTreeMap::new();
+        {
+            let mut statement = tx.prepare(
+                "SELECT app, COUNT(*), SUM(superseded_by IS NULL) FROM commits GROUP BY app",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let app: String = row.get(0)?;
+                by_app.insert(
+                    app.clone(),
+                    AppBreakdown {
+                        app,
+                        raw_count: unsigned_column(row, 1)?,
+                        active_count: unsigned_column(row, 2)?,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        {
+            let mut statement = tx
+                .prepare("SELECT app, COUNT(*), SUM(duration_ms) FROM focus_dwells GROUP BY app")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let entry = by_app
+                    .entry(row.get(0)?)
+                    .or_insert_with_key(|app| AppBreakdown {
+                        app: app.clone(),
+                        ..Default::default()
+                    });
+                entry.dwell_sessions = unsigned_column(row, 1)?;
+                entry.total_dwell_ms = unsigned_column(row, 2)?;
+            }
+        }
+        let by_app: Vec<_> = by_app.into_values().collect();
         let peers = tx
             .prepare(
                 "SELECT DISTINCT peer_name FROM commits
@@ -539,6 +707,8 @@ impl MemoryStore {
         Ok(StoreStats {
             raw_commits: by_app.iter().map(|app| app.raw_count).sum(),
             active_commits: by_app.iter().map(|app| app.active_count).sum(),
+            dwell_sessions: by_app.iter().map(|app| app.dwell_sessions).sum(),
+            total_dwell_ms: by_app.iter().map(|app| app.total_dwell_ms).sum(),
             by_app,
             peers,
         })

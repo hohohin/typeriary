@@ -26,42 +26,133 @@ use windows::{
 
 use crate::{
     config::{GuiConfig, TranslateEnterMode, TranslateTarget},
-    rime::{RecentRimeDeduper, RimeContext, effective_char, next_session_id},
+    rime::{RecentRimeDeduper, RimeContext, next_session_id},
     rime_pipe::{
         AnchorRect, Apartment, ForegroundInspector, RimeContextSources, RimeTranslateBridge,
         WindowKey, foreground_window, gui_thread_info,
     },
     store::NewCommit,
     translate::{
-        StreamControl, StreamError, StreamResult, TranslationCache, provider_tag,
-        resolve_target_language, translate_with_agent, translation_agent, warmup_translation_model,
+        StreamControl, StreamError, StreamResult, TranslationCache, TranslationEvent,
+        local_translation_model, provider_tag, resolve_target_language, should_translate_draft,
+        translate_with_agent, translation_agent, warmup_translation_model,
     },
     unix_time_ms,
 };
 
+pub use crate::daemon::TranslatePauseSnapshot;
+
+pub struct TranslatePauseScope {
+    pub window_id: u64,
+    pub process_id: u32,
+    pub control_id: usize,
+    pub peer_name: Option<String>,
+    pub app: String,
+}
+
+impl TranslatePauseScope {
+    fn same_dialog(&self, window: WindowKey, control: usize, peer: Option<&str>) -> bool {
+        window == (self.window_id, self.process_id)
+            && peer == self.peer_name.as_deref()
+            && (peer.is_some()
+                || self.control_id == 0
+                || control == 0
+                || self.control_id == control)
+    }
+
+    pub fn matches(&self, window: WindowKey, control: usize, context: &RimeContext) -> bool {
+        self.same_dialog(window, control, context.peer_name.as_deref())
+    }
+}
+
+#[derive(Default)]
+pub struct TranslatePauseState {
+    pub session_paused: bool,
+    pub muted_scopes: Vec<TranslatePauseScope>,
+}
+
+impl TranslatePauseState {
+    pub fn mute_scope(&mut self, scope: TranslatePauseScope) {
+        let window = (scope.window_id, scope.process_id);
+        // A window-wide mute subsumes its individual anonymous controls.
+        if scope.peer_name.is_none() && scope.control_id == 0 {
+            self.muted_scopes.retain(|existing| {
+                existing.control_id == 0 || !existing.same_dialog(window, 0, None)
+            });
+        }
+        if self.muted_scopes.iter().any(|existing| {
+            existing.same_dialog(window, scope.control_id, scope.peer_name.as_deref())
+        }) {
+            return;
+        }
+        if self.muted_scopes.len() == 64 {
+            self.muted_scopes.remove(0);
+        }
+        self.muted_scopes.push(scope);
+    }
+
+    pub fn pause_session(&mut self) {
+        self.session_paused = true;
+    }
+
+    pub fn resume_all(&mut self) {
+        self.session_paused = false;
+        self.muted_scopes.clear();
+    }
+
+    pub fn is_paused_for(&self, window: WindowKey, control: usize, context: &RimeContext) -> bool {
+        self.session_paused
+            || self
+                .muted_scopes
+                .iter()
+                .any(|s| s.matches(window, control, context))
+    }
+
+    pub fn snapshot(&self) -> TranslatePauseSnapshot {
+        TranslatePauseSnapshot {
+            session_paused: self.session_paused,
+            muted_dialog_count: self.muted_scopes.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseOption {
+    ThisDialog,
+    UntilRestart,
+    Permanent,
+}
+
+type EnabledChange = Arc<dyn Fn(bool) + Send + Sync>;
 type ModeChange = Arc<dyn Fn(TranslateEnterMode) + Send + Sync>;
+type ThinkChange = Arc<dyn Fn(bool) + Send + Sync>;
 type PinChange = Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>;
-const MIN_CARD_WIDTH: i32 = 220;
-const MAX_CARD_WIDTH: i32 = 460;
-const MIN_CARD_HEIGHT: i32 = 34;
-const MAX_CARD_HEIGHT: i32 = 120;
-const PAD_X: i32 = 8;
-const PAD_Y: i32 = 6;
-const STATUS_W: i32 = 10;
-const STATUS_GAP: i32 = 6;
-const BODY_TOOLBAR_GAP: i32 = 6;
-const ICON_SIZE: i32 = 22;
-const ICON_GAP: i32 = 3;
-const TOOL_COUNT: i32 = 4;
+const MIN_CARD_WIDTH: i32 = 280;
+const MAX_CARD_WIDTH: i32 = 520;
+const MIN_CARD_HEIGHT: i32 = 38;
+const MAX_CARD_HEIGHT: i32 = 148;
+const PAD_X: i32 = 12;
+const PAD_Y: i32 = 9;
+const STATUS_DOT: i32 = 7;
+const STATUS_W: i32 = 12;
+const STATUS_GAP: i32 = 8;
+const DIVIDER_GAP: i32 = 10;
+const ICON_SIZE: i32 = 24;
+const ICON_GAP: i32 = 4;
+const PRIMARY_GAP: i32 = 6;
+const TOOL_COUNT: usize = 6;
+const ACTION_ROW_HEIGHT: i32 = 32;
 const SCROLLBAR_W: i32 = 6;
+const FADE_H: i32 = 14;
 const BODY_FLAGS: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0);
 const CLASS: PCWSTR = w!("TyperiaryTranslateBar");
 const TOOLTIP_CLASS: PCWSTR = w!("TyperiaryTranslateTooltip");
+const MENU_CLASS: PCWSTR = w!("TyperiaryTranslateMenu");
 // winuser.h defines this message; windows-rs exports it under UI::Controls.
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const TICK: u32 = 33;
+const WM_DRAFT_CHANGED: u32 = WM_APP + 1;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(250);
-const WEASEL_HOLD: Duration = Duration::from_millis(1200);
 
 pub struct TranslateCoordinator {
     shared: Arc<Shared>,
@@ -71,6 +162,7 @@ pub struct TranslateCoordinator {
 }
 
 struct Shared {
+    pause: Arc<Mutex<TranslatePauseState>>,
     config: Arc<Mutex<GuiConfig>>,
     commit_tx: Sender<NewCommit>,
     deduper: Arc<Mutex<RecentRimeDeduper>>,
@@ -80,7 +172,7 @@ struct Shared {
     actions: Sender<Action>,
     stopped: AtomicBool,
     injecting: AtomicBool,
-    reset_composer: AtomicBool,
+    reset_composer: Mutex<Option<(RimeContext, Option<usize>)>>,
 }
 
 #[derive(Default)]
@@ -119,7 +211,8 @@ struct Draft {
     context: RimeContext,
     original: String,
     settings: Settings,
-    edited_at: Instant,
+    // None requests an immediate translation after a language, model or thinking-mode change.
+    edited_at: Option<Instant>,
     status: Translation,
     pending_auto_send: Option<u64>,
     sending: Option<SendKind>,
@@ -130,7 +223,9 @@ struct Draft {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Settings {
     language: TranslateTarget,
-    provider: u64,
+    base_provider: u64,
+    think: bool,
+    think_delay_ms: u64,
     debounce_ms: u64,
 }
 
@@ -138,18 +233,42 @@ impl Settings {
     fn read(config: &GuiConfig) -> Self {
         Self {
             language: config.translate.target,
-            provider: provider_tag(config),
+            base_provider: provider_tag(config, false),
+            think: config.translate.think,
+            think_delay_ms: config.translate.think_delay_ms,
             debounce_ms: config.translate.debounce_ms,
         }
     }
+
+    fn same_base(self, other: Self) -> bool {
+        self.language == other.language && self.base_provider == other.base_provider
+    }
+}
+
+#[derive(Clone)]
+enum RefinePhase {
+    Waiting,
+    Thinking,
+    Streaming(String),
 }
 
 #[derive(Clone)]
 enum Translation {
     Debouncing,
+    Thinking,
     Translating(String),
+    Refining { base: String, phase: RefinePhase },
     Ready(String),
     Failed(String),
+}
+
+impl Translation {
+    fn sendable_text(&self) -> Option<&str> {
+        match self {
+            Self::Ready(text) | Self::Refining { base: text, .. } => Some(text),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,21 +281,40 @@ enum SendKind {
 enum Action {
     Send(u64, SendKind),
     ModeChanged(TranslateEnterMode),
+    ThinkChanged(bool),
+    EnabledChanged(bool),
     PinChanged(Option<(i32, i32)>),
     Stop,
 }
 
 impl TranslateCoordinator {
+    fn refresh_hud(&self) {
+        if self.window != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd(self.window)),
+                    WM_DRAFT_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+
     pub fn new(
         config: Arc<Mutex<GuiConfig>>,
+        pause: Arc<Mutex<TranslatePauseState>>,
         commit_tx: Sender<NewCommit>,
         deduper: Arc<Mutex<RecentRimeDeduper>>,
         sources: RimeContextSources,
         on_enter_mode_change: Option<ModeChange>,
+        on_think_change: Option<ThinkChange>,
         on_pin_change: Option<PinChange>,
+        on_enabled_change: Option<EnabledChange>,
     ) -> Result<Self> {
         let (actions, receive) = mpsc::channel();
         let shared = Arc::new(Shared {
+            pause,
             config,
             commit_tx,
             deduper,
@@ -186,7 +324,7 @@ impl TranslateCoordinator {
             actions,
             stopped: AtomicBool::new(false),
             injecting: AtomicBool::new(false),
-            reset_composer: AtomicBool::new(false),
+            reset_composer: Mutex::default(),
         });
         let mut coordinator = Self {
             shared,
@@ -219,7 +357,9 @@ impl TranslateCoordinator {
                         window,
                         receive,
                         on_enter_mode_change,
+                        on_think_change,
                         on_pin_change,
+                        on_enabled_change,
                     )
                 })?,
         );
@@ -301,7 +441,7 @@ impl State {
             context,
             original: original.to_owned(),
             settings: Settings::read(config),
-            edited_at: Instant::now(),
+            edited_at: Some(Instant::now()),
             status: Translation::Debouncing,
             pending_auto_send: None,
             sending: None,
@@ -310,26 +450,43 @@ impl State {
         });
     }
 
-    fn refresh(&mut self, config: &GuiConfig) {
-        let Some(draft) = &mut self.draft else { return };
+    fn refresh(&mut self, config: &GuiConfig) -> bool {
+        let Some(draft) = &mut self.draft else {
+            return false;
+        };
         if !config.translate.enabled {
             self.clear_draft();
-            return;
+            return true;
         }
         if config.translate.pinned_position.is_some() {
             self.temporary_position = None;
         }
         // Once input has started, let the same generation finish its clipboard transaction.
         if draft.sending.is_some() {
-            return;
+            return false;
         }
         let settings = Settings::read(config);
-        let changed = (settings.language, settings.provider)
-            != (draft.settings.language, draft.settings.provider);
-        if changed {
+        let settings_changed = settings != draft.settings;
+        let same_base = settings.same_base(draft.settings);
+        let retranslate = !same_base || settings.think != draft.settings.think;
+        if retranslate {
             self.generation += 1;
             draft.generation = self.generation;
-            draft.status = Translation::Debouncing;
+            draft.edited_at = None;
+            draft.status = match (&mut draft.status, same_base, settings.think) {
+                (Translation::Ready(base), true, true)
+                    if local_translation_model(config).is_some() =>
+                {
+                    Translation::Refining {
+                        base: std::mem::take(base),
+                        phase: RefinePhase::Waiting,
+                    }
+                }
+                (Translation::Refining { base, .. }, true, false) => {
+                    Translation::Ready(std::mem::take(base))
+                }
+                _ => Translation::Debouncing,
+            };
             draft.pending_auto_send = None;
             draft.send_error = None;
         }
@@ -337,19 +494,29 @@ impl State {
         if config.translate.enter_mode != TranslateEnterMode::Translation {
             draft.pending_auto_send = None;
         }
-        if changed {
+        if retranslate {
             self.cancel_request();
         }
+        settings_changed
     }
 }
 
 impl Shared {
+    fn refresh_settings(&self, state: &mut State, config: &GuiConfig) {
+        if state.refresh(config) {
+            self.wake.notify_one();
+        }
+    }
+
     fn clear(&self) {
         self.state.lock().unwrap().clear_draft();
         self.wake.notify_one();
     }
 
-    fn queue_send(&self, draft: &mut Draft, kind: SendKind) {
+    fn queue_send(&self, state: &mut State, kind: SendKind) {
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
         if draft.sending.is_some() {
             return;
         }
@@ -362,6 +529,13 @@ impl Shared {
         }
         draft.pending_auto_send = None;
         draft.send_error = None;
+        if draft.sending.is_some()
+            && let Translation::Refining { base, .. } = &mut draft.status
+        {
+            draft.status = Translation::Ready(std::mem::take(base));
+            state.cancel_request();
+            self.wake.notify_one();
+        }
     }
 
     fn alternate(&self, generation: u64, shown_mode: TranslateEnterMode) {
@@ -370,7 +544,7 @@ impl Shared {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        state.refresh(&config);
+        self.refresh_settings(&mut state, &config);
         let Some(draft) = state
             .draft
             .as_mut()
@@ -379,9 +553,9 @@ impl Shared {
             return;
         };
         match config.translate.enter_mode {
-            TranslateEnterMode::Translation => self.queue_send(draft, SendKind::Original),
-            TranslateEnterMode::Original if matches!(draft.status, Translation::Ready(_)) => {
-                self.queue_send(draft, SendKind::Translation);
+            TranslateEnterMode::Translation => self.queue_send(&mut state, SendKind::Original),
+            TranslateEnterMode::Original if draft.status.sendable_text().is_some() => {
+                self.queue_send(&mut state, SendKind::Translation);
             }
             TranslateEnterMode::Original => {}
         }
@@ -390,7 +564,7 @@ impl Shared {
     fn toggle_mode(&self, generation: u64) {
         let mut config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
-        state.refresh(&config);
+        self.refresh_settings(&mut state, &config);
         let Some(draft) = state
             .draft
             .as_mut()
@@ -406,6 +580,23 @@ impl Shared {
         let _ = self
             .actions
             .send(Action::ModeChanged(config.translate.enter_mode));
+    }
+
+    fn toggle_think(&self, generation: u64) {
+        let mut config = self.config.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        self.refresh_settings(&mut state, &config);
+        if local_translation_model(&config).is_some()
+            && state
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.generation == generation && !draft.closed)
+        {
+            let next = !config.translate.think;
+            config.translate.think = next;
+            self.refresh_settings(&mut state, &config);
+            let _ = self.actions.send(Action::ThinkChanged(next));
+        }
     }
 
     fn toggle_pin(&self, generation: u64, position: (i32, i32)) {
@@ -446,16 +637,57 @@ impl Shared {
         }
     }
 
+    fn pause_translation(&self, generation: u64, option: PauseOption) {
+        let mut config = self.config.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let Some(draft) = state
+            .draft
+            .as_ref()
+            .filter(|d| d.generation == generation && !d.closed)
+        else {
+            return;
+        };
+        match option {
+            PauseOption::ThisDialog => {
+                self.pause.lock().unwrap().mute_scope(TranslatePauseScope {
+                    window_id: draft.target.window.0,
+                    process_id: draft.target.window.1,
+                    control_id: draft.target.control,
+                    peer_name: draft.context.peer_name.clone(),
+                    app: draft.context.app.clone(),
+                });
+            }
+            PauseOption::UntilRestart => self.pause.lock().unwrap().pause_session(),
+            PauseOption::Permanent => {
+                config.translate.enabled = false;
+                let _ = self.actions.send(Action::EnabledChanged(false));
+            }
+        }
+        state.clear_draft();
+        self.wake.notify_one();
+    }
+
+    fn is_paused(&self, target: FocusTarget, context: &RimeContext) -> bool {
+        self.pause
+            .lock()
+            .unwrap()
+            .is_paused_for(target.window, target.control, context)
+    }
+
     fn dismiss(&self, generation: u64) {
         let mut state = self.state.lock().unwrap();
         if let Some(draft) = state.draft.as_mut().filter(|d| d.generation == generation) {
             draft.closed = true;
             draft.pending_auto_send = None;
-            if matches!(draft.status, Translation::Translating(_)) {
+            if matches!(
+                draft.status,
+                Translation::Thinking | Translation::Translating(_) | Translation::Refining { .. }
+            ) {
                 draft.status = Translation::Debouncing;
             }
             state.temporary_position = None;
             state.cancel_request();
+            self.wake.notify_one();
         }
     }
 }
@@ -465,12 +697,13 @@ impl RimeTranslateBridge for TranslateCoordinator {
         self.shared.injecting.load(Ordering::Acquire)
     }
 
-    fn take_draft_reset(&self) -> bool {
-        self.shared.reset_composer.swap(false, Ordering::AcqRel)
+    fn take_draft_reset(&self) -> Option<(RimeContext, Option<usize>)> {
+        self.shared.reset_composer.lock().unwrap().take()
     }
 
     fn on_clear(&self) {
         self.shared.clear();
+        self.refresh_hud();
     }
 
     fn on_draft_changed(
@@ -482,24 +715,37 @@ impl RimeTranslateBridge for TranslateCoordinator {
     ) {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
-        if config.translate.enabled && draft.chars().any(effective_char) {
-            state.set_draft(
-                FocusTarget::capture(window, anchor),
-                context.clone(),
-                draft,
-                &config,
-            );
+        let target = FocusTarget::capture(window, anchor);
+        if config.translate.enabled
+            && should_translate_draft(draft)
+            && !self.shared.is_paused(target, context)
+        {
+            state.set_draft(target, context.clone(), draft, &config);
         } else {
             state.clear_draft();
         }
         self.shared.wake.notify_one();
+        self.refresh_hud();
     }
 
-    fn should_intercept_enter(&self, window: WindowKey, draft: &str) -> bool {
+    fn should_intercept_enter(
+        &self,
+        window: WindowKey,
+        context: &RimeContext,
+        draft: &str,
+    ) -> bool {
         let config = self.shared.config.lock().unwrap();
+        if self
+            .shared
+            .is_paused(FocusTarget::capture(window, None), context)
+        {
+            self.shared.clear();
+            self.refresh_hud();
+            return false;
+        }
         config.translate.enabled
             && config.translate.enter_mode == TranslateEnterMode::Translation
-            && draft.chars().any(effective_char)
+            && should_translate_draft(draft)
             && foreground_window() == window
     }
 
@@ -512,23 +758,25 @@ impl RimeTranslateBridge for TranslateCoordinator {
     ) {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
+        let target = FocusTarget::capture(window, anchor);
+        if !should_translate_draft(&original) || self.shared.is_paused(target, &context) {
+            state.clear_draft();
+            self.shared.wake.notify_one();
+            self.refresh_hud();
+            return;
+        }
         if !config.translate.enabled
             || config.translate.enter_mode != TranslateEnterMode::Translation
         {
             return;
         }
-        state.refresh(&config);
+        self.shared.refresh_settings(&mut state, &config);
         if !state.draft.as_ref().is_some_and(|draft| {
             draft.target.window == window
                 && draft.context.same_scope(&context)
                 && draft.original == original
         }) {
-            state.set_draft(
-                FocusTarget::capture(window, anchor),
-                context,
-                &original,
-                &config,
-            );
+            state.set_draft(target, context, &original, &config);
         }
         let draft = state.draft.as_mut().unwrap();
         if draft.sending.is_some() || !draft.target.has_focus() {
@@ -536,11 +784,11 @@ impl RimeTranslateBridge for TranslateCoordinator {
         }
         draft.closed = false;
         draft.send_error = None;
-        if matches!(draft.status, Translation::Ready(_)) {
-            self.shared.queue_send(draft, SendKind::Automatic);
+        if draft.status.sendable_text().is_some() {
+            self.shared.queue_send(&mut state, SendKind::Automatic);
         } else {
             if matches!(draft.status, Translation::Failed(_)) {
-                draft.edited_at = Instant::now();
+                draft.edited_at = Some(Instant::now());
                 draft.status = Translation::Debouncing;
             }
             draft.pending_auto_send = Some(draft.generation);
@@ -552,7 +800,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
 fn translation_loop(shared: &Arc<Shared>) {
     let mut cache = TranslationCache::default();
     loop {
-        let config = shared.config.lock().unwrap();
+        let mut config = shared.config.lock().unwrap();
         let mut state = shared.state.lock().unwrap();
         if shared.stopped.load(Ordering::Acquire) {
             return;
@@ -561,37 +809,69 @@ fn translation_loop(shared: &Arc<Shared>) {
         let work = state
             .draft
             .as_mut()
-            .filter(|draft| !draft.closed && matches!(draft.status, Translation::Debouncing));
-        let Some(draft) = work else {
+            .filter(|draft| !draft.closed && draft.sending.is_none())
+            .and_then(|draft| {
+                let delay = match draft.status {
+                    Translation::Debouncing => draft.settings.debounce_ms,
+                    Translation::Refining {
+                        phase: RefinePhase::Waiting,
+                        ..
+                    } => draft.settings.think_delay_ms,
+                    _ => return None,
+                };
+                Some((draft, delay))
+            });
+        let Some((draft, delay)) = work else {
             drop(config);
             drop(shared.wake.wait(state).unwrap());
             continue;
         };
-        let due = draft.edited_at + Duration::from_millis(draft.settings.debounce_ms);
-        let wait = due.saturating_duration_since(Instant::now());
-        if !wait.is_zero() {
+        if let Some(edited_at) = draft.edited_at
+            && let wait = Duration::from_millis(delay).saturating_sub(edited_at.elapsed())
+            && !wait.is_zero()
+        {
             drop(config);
             drop(shared.wake.wait_timeout(state, wait).unwrap());
             continue;
         }
         if !draft.target.has_focus() {
             state.clear_draft();
-            shared.reset_composer.store(true, Ordering::Release);
             continue;
         }
-        draft.status = Translation::Translating(String::new());
         let generation = draft.generation;
         let original = draft.original.clone();
-        let Settings {
-            language, provider, ..
-        } = draft.settings;
-        let cached = cache.get(language, provider, &original).map(str::to_owned);
+        let language = draft.settings.language;
+        let refining = matches!(draft.status, Translation::Refining { .. });
+        let can_refine = draft.settings.think && local_translation_model(&config).is_some();
+        let refined = if can_refine && (refining || draft.edited_at.is_some()) {
+            cache
+                .get(language, provider_tag(&config, true), &original)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let refine_after_fast = can_refine && !refining && refined.is_none();
+        let fast_tag = draft.settings.base_provider;
+        let cached = refined.or_else(|| {
+            if !refining && draft.edited_at.is_some() {
+                cache.get(language, fast_tag, &original).map(str::to_owned)
+            } else {
+                None
+            }
+        });
         let result = if let Some(translated) = cached {
-            drop(state);
-            drop(config);
             Ok(translated)
         } else {
-            let request_config = config.clone();
+            if !refining {
+                draft.status = Translation::Translating(String::new());
+            }
+            let tag = if refining {
+                provider_tag(&config, true)
+            } else {
+                fast_tag
+            };
+            let mut request_config = config.clone();
+            request_config.translate.think = refining;
             let (request, receive) = DraftRequest::new(&request_config);
             state.active_request = Some(Arc::clone(&request));
             drop(state);
@@ -614,12 +894,15 @@ fn translation_loop(shared: &Arc<Shared>) {
                 Ok(_) => receive.recv().unwrap_or(Err(StreamError::Cancelled)),
                 Err(error) => Err(StreamError::Failed(error.into())),
             };
-            if shared.state.lock().unwrap().active_request.take().is_none() {
+            config = shared.config.lock().unwrap();
+            state = shared.state.lock().unwrap();
+            state.refresh(&config);
+            if state.active_request.take().is_none() {
                 continue;
             }
             match result {
                 Ok(res) => {
-                    cache.insert(language, provider, original, res.translated.clone());
+                    cache.insert(language, tag, original, res.translated.clone());
                     Ok(res.translated)
                 }
                 Err(StreamError::Cancelled) => continue,
@@ -627,14 +910,11 @@ fn translation_loop(shared: &Arc<Shared>) {
             }
         };
 
-        let config = shared.config.lock().unwrap();
-        let mut state = shared.state.lock().unwrap();
-        state.refresh(&config);
-        let Some(draft) = state.draft.as_mut().filter(|d| {
-            d.generation == generation
-                && !d.closed
-                && matches!(d.status, Translation::Translating(_))
-        }) else {
+        let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|d| d.generation == generation && !d.closed)
+        else {
             continue;
         };
         if shared.stopped.load(Ordering::Acquire) {
@@ -642,22 +922,33 @@ fn translation_loop(shared: &Arc<Shared>) {
         }
         if !draft.target.has_focus() {
             state.clear_draft();
-            shared.reset_composer.store(true, Ordering::Release);
             continue;
         }
-        match result {
-            Ok(translated) => {
-                draft.status = Translation::Ready(translated);
-                if draft.pending_auto_send == Some(generation)
-                    && config.translate.enter_mode == TranslateEnterMode::Translation
-                {
-                    shared.queue_send(draft, SendKind::Automatic);
+        draft.status = match result {
+            Ok(base)
+                if refine_after_fast
+                    && draft.pending_auto_send.is_none()
+                    && draft.sending.is_none() =>
+            {
+                Translation::Refining {
+                    base,
+                    phase: RefinePhase::Waiting,
                 }
             }
+            Ok(translated) => Translation::Ready(translated),
             Err(error) => {
-                draft.pending_auto_send = None;
-                draft.status = Translation::Failed(error.to_string());
+                if let Translation::Refining { base, .. } = &mut draft.status {
+                    Translation::Ready(std::mem::take(base))
+                } else {
+                    draft.pending_auto_send = None;
+                    Translation::Failed(error.to_string())
+                }
             }
+        };
+        if draft.pending_auto_send == Some(generation)
+            && config.translate.enter_mode == TranslateEnterMode::Translation
+        {
+            shared.queue_send(&mut state, SendKind::Automatic);
         }
     }
 }
@@ -667,7 +958,9 @@ fn action_loop(
     owner: usize,
     actions: Receiver<Action>,
     notify: Option<ModeChange>,
+    on_think_change: Option<ThinkChange>,
     on_pin_change: Option<PinChange>,
+    on_enabled_change: Option<EnabledChange>,
 ) {
     let apartment = Apartment::enter().ok();
     let inspector = apartment
@@ -683,6 +976,16 @@ fn action_loop(
             Action::PinChanged(position) => {
                 if let Some(notify) = &on_pin_change {
                     notify(position);
+                }
+            }
+            Action::EnabledChanged(enabled) => {
+                if let Some(notify) = &on_enabled_change {
+                    notify(enabled);
+                }
+            }
+            Action::ThinkChanged(enabled) => {
+                if let Some(notify) = &on_think_change {
+                    notify(enabled);
                 }
             }
             Action::Send(generation, kind) if !shared.stopped.load(Ordering::Acquire) => {
@@ -711,8 +1014,10 @@ fn send_draft(
         return;
     };
     let mode = config.translate.enter_mode;
+    let settings = Settings::read(&config);
     if !config.translate.enabled
-        || draft.settings != Settings::read(&config)
+        || !draft.settings.same_base(settings)
+        || draft.settings.think != settings.think
         || (kind == SendKind::Translation) != (mode == TranslateEnterMode::Original)
         || !draft.target.has_focus()
     {
@@ -720,18 +1025,17 @@ fn send_draft(
         shared.wake.notify_one();
         return;
     }
-    if kind != SendKind::Original && !matches!(draft.status, Translation::Ready(_)) {
+    if kind != SendKind::Original && draft.status.sendable_text().is_none() {
         draft.sending = None;
         return;
     }
     let draft = draft.clone();
-    let translated = match (&draft.status, kind) {
-        (Translation::Ready(text), SendKind::Translation | SendKind::Automatic) => {
-            Some(text.as_str())
-        }
-        _ => None,
+    let translated = match kind {
+        SendKind::Translation | SendKind::Automatic => draft.status.sendable_text(),
+        SendKind::Original => None,
     };
     shared.injecting.store(true, Ordering::Release);
+    shared.sources.set_injecting(true);
     drop(state);
     drop(config);
 
@@ -783,6 +1087,12 @@ fn send_draft(
     })();
 
     let mut state = shared.state.lock().unwrap();
+    if result.is_ok() || pasted {
+        *shared.reset_composer.lock().unwrap() = Some((
+            draft.context.clone(),
+            Some(draft.target.control).filter(|&control| control != 0),
+        ));
+    }
     if result.is_ok() {
         let context = draft.context;
         let text = translated.map_or(draft.original.clone(), |text| {
@@ -790,6 +1100,11 @@ fn send_draft(
         });
         let _ = shared.commit_tx.send(NewCommit {
             timestamp_ms: unix_time_ms(),
+            dwell_ms: shared.sources.record_commit_dwell(
+                draft.target.window,
+                context.peer_name.as_deref(),
+                Instant::now(),
+            ),
             app: context.app,
             window_title: context.window_title,
             peer_name: context.peer_name,
@@ -807,7 +1122,6 @@ fn send_draft(
         {
             state.clear_draft();
         }
-        shared.reset_composer.store(true, Ordering::Release);
     } else if let Err(error) = result
         && let Some(draft) = state.draft.as_mut().filter(|d| d.generation == generation)
     {
@@ -817,6 +1131,7 @@ fn send_draft(
     drop(state);
     shared.wake.notify_one();
     thread::sleep(Duration::from_millis(120));
+    shared.sources.set_injecting(false);
     shared.injecting.store(false, Ordering::Release);
 }
 
@@ -1004,10 +1319,10 @@ impl ClipboardSwap {
     }
 }
 
-struct OpenClipboardGuard;
+pub(crate) struct OpenClipboardGuard;
 
 impl OpenClipboardGuard {
-    fn open(owner: HWND, timeout: Duration) -> Result<Self> {
+    pub(crate) fn open(owner: HWND, timeout: Duration) -> Result<Self> {
         let deadline = Instant::now() + timeout;
         loop {
             if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
@@ -1129,6 +1444,7 @@ impl Drop for ClipboardData {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusKind {
     Loading,
+    Thinking,
     Streaming,
     Ready,
     Sending,
@@ -1144,21 +1460,37 @@ struct View {
     status_label: String,
     direction: String,
     body: String,
-    failed: bool,
     mode: TranslateEnterMode,
+    think_supported: bool,
+    think_enabled: bool,
     send_enabled: bool,
     pinned_position: Option<(i32, i32)>,
     temporary_position: Option<(i32, i32)>,
 }
 
 impl View {
-    fn display_text(&self) -> (&str, bool) {
-        if self.status_kind == StatusKind::Sending {
-            (&self.status_label, false)
-        } else if !self.body.is_empty() {
-            (&self.body, false)
+    fn display_text(&self) -> &str {
+        match self.status_kind {
+            StatusKind::Thinking if self.body.is_empty() => "思考中…",
+            StatusKind::Loading if self.body.is_empty() => "翻译中…",
+            StatusKind::Sending => &self.status_label,
+            _ => &self.body,
+        }
+    }
+
+    fn footer_label(&self) -> &str {
+        if self.status_kind == StatusKind::Ready && self.status_label == "就绪" {
+            &self.direction
         } else {
-            ("翻译中…", true)
+            &self.status_label
+        }
+    }
+
+    fn button_enabled(&self, button: Button) -> bool {
+        match button {
+            Button::Think => self.think_supported,
+            Button::Send => self.send_enabled,
+            _ => true,
         }
     }
 }
@@ -1168,7 +1500,7 @@ impl Shared {
         &self,
         generation: u64,
         request: &Arc<DraftRequest>,
-        partial: &str,
+        event: TranslationEvent<'_>,
     ) -> StreamControl {
         let mut state = self.state.lock().unwrap();
         if self.stopped.load(Ordering::Acquire)
@@ -1188,29 +1520,34 @@ impl Shared {
         };
         if !draft.target.has_focus() {
             state.clear_draft();
-            self.reset_composer.store(true, Ordering::Release);
             return StreamControl::Cancel;
         }
-        draft.status = Translation::Translating(partial.to_owned());
+        if let Translation::Refining { phase, .. } = &mut draft.status {
+            *phase = match event {
+                TranslationEvent::Thinking => RefinePhase::Thinking,
+                TranslationEvent::Content(text) => RefinePhase::Streaming(text.to_owned()),
+            };
+        } else {
+            draft.status = match event {
+                TranslationEvent::Thinking => Translation::Thinking,
+                TranslationEvent::Content(text) => Translation::Translating(text.to_owned()),
+            };
+        }
         StreamControl::Continue
     }
 
     fn view(&self) -> Option<View> {
         let config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
-        state.refresh(&config);
+        self.refresh_settings(&mut state, &config);
         let draft = state.draft.as_ref()?;
-        if !draft.target.has_focus() {
+        if self.is_paused(draft.target, &draft.context) || !draft.target.has_focus() {
             state.clear_draft();
-            self.reset_composer.store(true, Ordering::Release);
             self.wake.notify_one();
             return None;
         }
         if draft.closed || self.stopped.load(Ordering::Acquire) {
             return None;
-        }
-        if matches!(draft.status, Translation::Debouncing) {
-            self.wake.notify_one();
         }
         Some(View::from_draft(draft, &config, state.temporary_position))
     }
@@ -1224,18 +1561,29 @@ impl View {
     ) -> Self {
         let (_, direction) = resolve_target_language(&draft.original, draft.settings.language);
         let mode = config.translate.enter_mode;
+        let think_supported = local_translation_model(config).is_some();
         let (mut status_kind, mut status_label, mut body) = match &draft.status {
             Translation::Debouncing => (StatusKind::Loading, "翻译中…", ""),
+            Translation::Thinking => (StatusKind::Thinking, "思考中…", ""),
             Translation::Translating(text) if text.is_empty() => {
                 (StatusKind::Loading, "翻译中…", "")
             }
-            Translation::Translating(text) => (StatusKind::Streaming, "实时翻译…", text.as_str()),
-            Translation::Ready(text) => (StatusKind::Ready, "实时翻译", text.as_str()),
+            Translation::Translating(text) => (StatusKind::Streaming, "翻译中…", text.as_str()),
+            Translation::Refining { base, phase } => match phase {
+                RefinePhase::Waiting => (StatusKind::Ready, "待精翻", base.as_str()),
+                RefinePhase::Thinking => (StatusKind::Thinking, "思考精翻中…", base.as_str()),
+                RefinePhase::Streaming(text) => (
+                    StatusKind::Streaming,
+                    "精翻中…",
+                    if text.is_empty() { base } else { text }.as_str(),
+                ),
+            },
+            Translation::Ready(text) => (StatusKind::Ready, "就绪", text.as_str()),
             Translation::Failed(error) => (StatusKind::Failed, "翻译失败", error.as_str()),
         };
         if let Some(error) = &draft.send_error {
-            (status_kind, status_label, body) = (StatusKind::Failed, error, error);
-        } else if draft.sending.is_some() || draft.pending_auto_send.is_some() {
+            (status_kind, status_label, body) = (StatusKind::Failed, "发送失败", error);
+        } else if draft.sending.is_some() {
             status_kind = StatusKind::Sending;
             status_label = if draft.sending == Some(SendKind::Original) {
                 "正在发送原文…"
@@ -1250,14 +1598,19 @@ impl View {
             generation: draft.generation,
             target: draft.target,
             status_kind,
-            status_label: status_label.to_owned(),
+            status_label: if draft.pending_auto_send.is_some() {
+                format!("{status_label} · 待发送")
+            } else {
+                status_label.to_owned()
+            },
             direction: direction.to_owned(),
             body: body.to_owned(),
-            failed: status_kind == StatusKind::Failed,
             mode,
+            think_supported,
+            think_enabled: think_supported && config.translate.think,
             send_enabled: draft.sending.is_none()
                 && (mode == TranslateEnterMode::Translation
-                    || matches!(draft.status, Translation::Ready(_))),
+                    || draft.status.sendable_text().is_some()),
         }
     }
 }
@@ -1280,18 +1633,24 @@ struct Panel {
     scroll_drag: Option<ScrollDrag>,
     hovered: Option<HoverTarget>,
     hover_since: Option<Instant>,
-    weasel_memory: Option<WeaselMemory>,
+    weasel_anchor: Option<WeaselAnchor>,
     weasel_hwnd: Option<HWND>,
     view: Option<View>,
     rect: Option<RECT>,
     dpi: u32,
     pressed: Option<(u64, Button, TranslateEnterMode)>,
+    menu: Option<PauseMenu>,
 }
 
 struct Hud {
     shared: Arc<Shared>,
     panel: RefCell<Panel>,
+    palette: std::cell::Cell<ThemePalette>,
+    native_border: std::cell::Cell<bool>,
+    tooltip_native_border: std::cell::Cell<bool>,
     tooltip: std::cell::Cell<HWND>,
+    menu_window: std::cell::Cell<HWND>,
+    menu_native_border: std::cell::Cell<bool>,
     tip: RefCell<Option<Tip>>,
 }
 
@@ -1302,7 +1661,10 @@ fn hud_loop(shared: Arc<Shared>, ready: SyncSender<Result<usize>>) {
         let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
         let bar_class = WindowClass::register(instance, CLASS, Some(window_proc))?;
         let tip_class = WindowClass::register(instance, TOOLTIP_CLASS, Some(tooltip_proc))?;
+        let menu_class = WindowClass::register(instance, MENU_CLASS, Some(menu_proc))?;
         let window = bar_class.create(&hud, WINDOW_EX_STYLE(0))?;
+        let menu = menu_class.create(&hud, WINDOW_EX_STYLE(0))?;
+        hud.menu_window.set(menu.0);
         let tooltip = tip_class.create(&hud, WS_EX_TRANSPARENT)?;
         hud.tooltip.set(tooltip.0);
         ensure!(
@@ -1405,26 +1767,49 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             hud.reset_panel(window);
             unsafe { DefWindowProcW(window, msg, wp, lp) }
         }
-        WM_TIMER => {
+        WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            let palette = ThemePalette::system();
+            hud.palette.set(palette);
+            hud.native_border
+                .set(prefer_rounded_corners(window, palette.border));
+            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            let menu = hud.menu_window.get();
+            if !menu.is_invalid() {
+                hud.menu_native_border
+                    .set(prefer_rounded_corners(menu, palette.border));
+                let _ = unsafe { InvalidateRect(Some(menu), None, false) };
+            }
+            let tooltip = hud.tooltip.get();
+            if !tooltip.is_invalid() {
+                hud.tooltip_native_border
+                    .set(prefer_rounded_corners(tooltip, palette.border));
+                let _ = unsafe { InvalidateRect(Some(tooltip), None, false) };
+            }
+            LRESULT(0)
+        }
+        WM_TIMER | WM_DRAFT_CHANGED => {
             hud.update(window);
             LRESULT(0)
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = unsafe { BeginPaint(window, &mut ps) };
-            hud.panel.borrow().paint_buffered(dc);
+            hud.panel
+                .borrow()
+                .paint_buffered(dc, hud.palette.get(), hud.native_border.get());
             let _ = unsafe { EndPaint(window, &ps) };
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             hud.clear_hover(window);
             let point = message_point(lp);
+            if hud.panel.borrow().hover_at(point) != Some(HoverTarget::Button(Button::Pause)) {
+                hud.hide_menu();
+            }
             let mut panel = hud.panel.borrow_mut();
             panel.pressed = panel.press_at(point);
             if !panel.start_scroll_drag(point)
-                && panel
-                    .hover_at(point)
-                    .is_none_or(|t| t == HoverTarget::Status)
+                && !matches!(panel.hover_at(point), Some(HoverTarget::Button(_)))
                 && let (Some(view), Some(origin)) = (&panel.view, panel.rect)
             {
                 let mut cursor = point;
@@ -1447,14 +1832,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_MOUSEMOVE => {
             let point = message_point(lp);
-            let _ = unsafe {
-                TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: window,
-                    ..Default::default()
-                })
-            };
+            track_mouse_leave(window);
             hud.drag_to(window, point);
             if hud.panel.borrow_mut().drag_scroll_to(point.y) {
                 let _ = unsafe { InvalidateRect(Some(window), None, false) };
@@ -1469,6 +1847,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            hud.hide_menu();
             hud.clear_hover(window);
             if hud.panel.borrow_mut().wheel(((wp.0 >> 16) as i16) as i32) {
                 let _ = unsafe { InvalidateRect(Some(window), None, false) };
@@ -1498,17 +1877,20 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 pressed.filter(|pressed| Some(*pressed) == current)
             {
                 match button {
+                    Button::Think => hud.shared.toggle_think(generation),
                     Button::Mode => hud.shared.toggle_mode(generation),
                     Button::Pin => {
                         if let Some(position) = position {
                             hud.shared.toggle_pin(generation, position);
                         }
                     }
+                    Button::Pause => hud.toggle_menu(window),
                     Button::Close => hud.shared.dismiss(generation),
                     Button::Send => hud.shared.alternate(generation, mode),
                 }
             }
             hud.update(window);
+            hud.hover_at(window, message_point(lp));
             let _ = unsafe { InvalidateRect(Some(window), None, false) };
             LRESULT(0)
         }
@@ -1525,6 +1907,17 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
     }
 }
 
+fn track_mouse_leave(window: HWND) {
+    let _ = unsafe {
+        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: window,
+            ..Default::default()
+        })
+    };
+}
+
 fn message_point(lp: LPARAM) -> POINT {
     POINT {
         x: i32::from(lp.0 as i16),
@@ -1537,7 +1930,12 @@ impl Hud {
         Self {
             shared,
             panel: Default::default(),
+            palette: std::cell::Cell::new(ThemePalette::system()),
+            native_border: Default::default(),
+            tooltip_native_border: Default::default(),
             tooltip: Default::default(),
+            menu_window: Default::default(),
+            menu_native_border: Default::default(),
             tip: Default::default(),
         }
     }
@@ -1568,7 +1966,7 @@ impl Hud {
             (current.right - current.left, current.bottom - current.top),
             work,
         );
-        if current != moved && position_bar(window, moved, weasel, false).is_ok() {
+        if current != moved && position_window(window, moved, weasel, false).is_ok() {
             self.panel.borrow_mut().rect = Some(moved);
         }
     }
@@ -1576,7 +1974,6 @@ impl Hud {
     fn end_drag(&self) {
         let mut panel = self.panel.borrow_mut();
         if let Some(drag) = panel.drag.take() {
-            panel.weasel_memory = None;
             if let Some(rect) = panel.rect
                 && (rect.left, rect.top) != (drag.origin.left, drag.origin.top)
             {
@@ -1599,8 +1996,8 @@ impl Hud {
             && (view.session != drag.session || view.pinned_position != drag.pinned_position)
         {
             panel.drag = None;
-            panel.weasel_memory = None;
         }
+        let old_work = panel.work;
         let Some((bounds, dpi, weasel)) = place_window(window, &view, &mut panel) else {
             drop(panel);
             self.hide(window);
@@ -1610,6 +2007,11 @@ impl Hud {
         let show = panel.rect.is_none();
         let reorder = weasel.is_some() && panel.weasel_hwnd != weasel;
         let repaint = panel.view.as_ref() != Some(&view) || moved || panel.dpi != dpi;
+        let close_menu = panel
+            .menu
+            .is_some_and(|menu| menu.generation != view.generation);
+        let reposition_menu = panel.menu.is_some()
+            && (moved || panel.dpi != dpi || old_work != panel.work || panel.weasel_hwnd != weasel);
         panel.sync_scroll(view.generation);
         panel.view = Some(view);
         panel.rect = Some(bounds);
@@ -1617,12 +2019,18 @@ impl Hud {
         panel.dpi = dpi;
         let capture = panel.interacting();
         drop(panel);
+        if close_menu {
+            self.hide_menu();
+        }
         if !capture {
             release_capture(window);
         }
-        if (moved || reorder) && position_bar(window, bounds, weasel, show).is_err() {
+        if (moved || reorder) && position_window(window, bounds, weasel, show).is_err() {
             self.hide(window);
             return;
+        }
+        if reposition_menu && !close_menu {
+            self.show_menu(window);
         }
         if repaint {
             let _ = unsafe { InvalidateRect(Some(window), None, false) };
@@ -1645,6 +2053,7 @@ impl Hud {
     }
 
     fn reset_panel(&self, window: HWND) -> bool {
+        self.hide_menu();
         let visible = self.panel.take().rect.is_some();
         self.hide_tooltip();
         if visible {
@@ -1658,10 +2067,12 @@ impl Hud {
         let target = panel.hover_at(point);
         if panel.hovered != target {
             panel.hovered = target;
-            panel.hover_since = target.map(|_| Instant::now());
+            panel.hover_since = target
+                .filter(|t| *t != HoverTarget::Scrollbar)
+                .map(|_| Instant::now());
             drop(panel);
             let _ = unsafe { InvalidateRect(Some(window), None, false) };
-            self.update_tooltip();
+            self.hide_tooltip();
         }
     }
 
@@ -1673,6 +2084,51 @@ impl Hud {
         }
         drop(panel);
         self.hide_tooltip();
+    }
+
+    fn toggle_menu(&self, bar: HWND) {
+        if self.panel.borrow().menu.is_some() {
+            self.hide_menu();
+        } else {
+            self.show_menu(bar);
+        }
+    }
+
+    fn show_menu(&self, bar: HWND) {
+        let window = self.menu_window.get();
+        let mut panel = self.panel.borrow_mut();
+        let Some(menu) = PauseMenu::at_button(bar, &panel) else {
+            return;
+        };
+        let bounds = menu.bounds;
+        let weasel = panel.weasel_hwnd;
+        panel.menu = Some(menu);
+        drop(panel);
+        self.hide_tooltip();
+        if position_window(window, bounds, weasel, true).is_err() {
+            self.hide_menu();
+        } else {
+            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            let _ = unsafe { InvalidateRect(Some(bar), None, false) };
+        }
+    }
+
+    fn hide_menu(&self) {
+        let menu = self.panel.borrow_mut().menu.take();
+        if let Some(menu) = menu {
+            let _ = unsafe { ShowWindow(self.menu_window.get(), SW_HIDE) };
+            let _ = unsafe { InvalidateRect(Some(menu.bar), None, false) };
+        }
+    }
+
+    fn hover_menu(&self, window: HWND, point: Option<POINT>) {
+        if let Some(menu) = &mut self.panel.borrow_mut().menu {
+            let hovered = point.and_then(|p| menu.hit(p));
+            if menu.hovered != hovered {
+                menu.hovered = hovered;
+                let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            }
+        }
     }
 
     fn hide_tooltip(&self) {
@@ -1693,7 +2149,7 @@ impl Hud {
             self.hide_tooltip();
             return;
         };
-        if panel.interacting() {
+        if panel.interacting() || panel.menu.is_some() {
             self.hide_tooltip();
             return;
         }
@@ -1707,7 +2163,8 @@ impl Hud {
         let work = panel.work;
         let weasel = panel.weasel_hwnd;
         let window = self.tooltip.get();
-        let padding = scaled(6, dpi);
+        let pad_x = scaled(8, dpi);
+        let pad_y = scaled(5, dpi);
         let size = if let Some(tip) = previous
             .as_ref()
             .filter(|tip| tip.text == text && tip.dpi == dpi && tip.work == work)
@@ -1722,14 +2179,14 @@ impl Hud {
                 return;
             }
             let font = Font::select(dc, scaled(12, dpi));
-            let mut extent = rect(0, 0, (work.right - work.left - 2 * padding).max(1), 0);
+            let mut extent = rect(0, 0, (work.right - work.left - 2 * pad_x).max(1), 0);
             draw_text(dc, &text, &mut extent, DT_WORDBREAK | DT_CALCRECT);
             drop(font);
             unsafe { ReleaseDC(Some(window), dc) };
-            (extent.right + 2 * padding, extent.bottom + 2 * padding)
+            (extent.right + 2 * pad_x, extent.bottom + 2 * pad_y)
         };
         let gap = scaled(4, dpi);
-        let above = bar.top + area.top - gap - size.1;
+        let above = bar.top - gap - size.1;
         let bounds = clamp_position(
             (
                 bar.left + (area.left + area.right - size.0) / 2,
@@ -1755,20 +2212,7 @@ impl Hud {
         drop(previous);
         drop(panel);
         *self.tip.borrow_mut() = Some(tip);
-        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
-        if unsafe {
-            SetWindowPos(
-                window,
-                weasel.or(Some(HWND_TOPMOST)),
-                bounds.left,
-                bounds.top,
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
-                flags,
-            )
-        }
-        .is_err()
-        {
+        if position_window(window, bounds, weasel, true).is_err() {
             self.hide_tooltip();
         } else {
             let _ = unsafe { InvalidateRect(Some(window), None, false) };
@@ -1776,7 +2220,44 @@ impl Hud {
     }
 }
 
-fn position_bar(
+// Optional Windows 11 decoration. Older DWM versions may reject the attribute.
+fn prefer_rounded_corners(window: HWND, border: COLORREF) -> bool {
+    use windows::{
+        Win32::{
+            Foundation::FreeLibrary,
+            System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        },
+        core::s,
+    };
+    unsafe {
+        let Ok(dwm) = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            return false;
+        };
+        let applied = GetProcAddress(dwm, s!("DwmSetWindowAttribute")).is_some_and(|proc| {
+            type SetAttribute = unsafe extern "system" fn(HWND, u32, *const u32, u32) -> i32;
+            let set: SetAttribute = std::mem::transmute(proc);
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            const DWMWA_BORDER_COLOR: u32 = 34;
+            const DWMWCP_ROUND: u32 = 2;
+            set(
+                window,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &DWMWCP_ROUND,
+                size_of::<u32>() as u32,
+            );
+            set(
+                window,
+                DWMWA_BORDER_COLOR,
+                &border.0,
+                size_of::<u32>() as u32,
+            ) >= 0
+        });
+        let _ = FreeLibrary(dwm);
+        applied
+    }
+}
+
+fn position_window(
     window: HWND,
     bounds: RECT,
     weasel: Option<HWND>,
@@ -1830,6 +2311,16 @@ unsafe extern "system" fn tooltip_proc(window: HWND, msg: u32, wp: WPARAM, lp: L
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            if let Some(hud) = unsafe { hud.as_ref() } {
+                let palette = ThemePalette::system();
+                hud.palette.set(palette);
+                hud.tooltip_native_border
+                    .set(prefer_rounded_corners(window, palette.border));
+                let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1839,18 +2330,180 @@ unsafe extern "system" fn tooltip_proc(window: HWND, msg: u32, wp: WPARAM, lp: L
             {
                 let mut area = RECT::default();
                 let _ = unsafe { GetClientRect(window, &mut area) };
-                fill(dc, area, rgb(38, 40, 46), false);
-                fill(dc, area, rgb(92, 90, 88), true);
-                let pad = scaled(6, tip.dpi);
+                let palette = hud.palette.get();
+                fill(dc, area, palette.surface, false);
+                if palette.high_contrast || !hud.tooltip_native_border.get() {
+                    fill(dc, area, palette.border, true);
+                }
+                let pad_x = scaled(8, tip.dpi);
+                let pad_y = scaled(5, tip.dpi);
                 let _font = Font::select(dc, scaled(12, tip.dpi));
                 unsafe {
                     SetBkMode(dc, TRANSPARENT);
-                    SetTextColor(dc, rgb(241, 238, 233));
+                    SetTextColor(dc, palette.text_primary);
                 }
-                let mut body = rect(pad, pad, area.right - pad, area.bottom - pad);
+                let mut body = rect(pad_x, pad_y, area.right - pad_x, area.bottom - pad_y);
                 draw_text(dc, &tip.text, &mut body, DT_WORDBREAK);
             }
             let _ = unsafe { EndPaint(window, &ps) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(window, msg, wp, lp) },
+    }
+}
+
+const MENU_ITEMS: [(PauseOption, &str); 3] = [
+    (PauseOption::ThisDialog, "当前对话框暂停翻译"),
+    (PauseOption::UntilRestart, "暂停至下次重新打开"),
+    (PauseOption::Permanent, "永久停用实时翻译"),
+];
+const MENU_PAD: i32 = 10;
+const MENU_ROW: i32 = 30;
+
+#[derive(Clone, Copy)]
+struct PauseMenu {
+    bar: HWND,
+    generation: u64,
+    bounds: RECT,
+    dpi: u32,
+    hovered: Option<PauseOption>,
+}
+
+impl PauseMenu {
+    fn at_button(bar: HWND, panel: &Panel) -> Option<Self> {
+        let generation = panel.view.as_ref()?.generation;
+        let card = panel.rect?;
+        let button = panel.layout()?.pause;
+        let dpi = panel.dpi;
+        let width = scaled(166, dpi);
+        let height = 2 * scaled(MENU_PAD, dpi) + MENU_ITEMS.len() as i32 * scaled(MENU_ROW, dpi);
+        let above = card.top - height;
+        let y = if above >= panel.work.top {
+            above
+        } else {
+            card.bottom
+        };
+        let bounds = clamp_position(
+            (card.left + button.right - width, y),
+            (width, height),
+            panel.work,
+        );
+        Some(Self {
+            bar,
+            generation,
+            bounds,
+            dpi,
+            hovered: None,
+        })
+    }
+
+    fn rows(&self) -> impl Iterator<Item = (PauseOption, &'static str, RECT)> + '_ {
+        let pad = scaled(MENU_PAD, self.dpi);
+        let height = scaled(MENU_ROW, self.dpi);
+        let right = self.bounds.right - self.bounds.left - pad;
+        MENU_ITEMS
+            .into_iter()
+            .enumerate()
+            .map(move |(i, (option, label))| {
+                let top = pad + i as i32 * height;
+                (option, label, rect(pad, top, right, top + height))
+            })
+    }
+
+    fn hit(&self, point: POINT) -> Option<PauseOption> {
+        self.rows()
+            .find(|(_, _, row)| unsafe { PtInRect(row, point) }.as_bool())
+            .map(|(option, _, _)| option)
+    }
+
+    fn paint(&self, surface: &mut DibSurface, palette: ThemePalette, native_border: bool) {
+        let area = rect(0, 0, surface.width, surface.height);
+        surface.pixels_mut().fill(bgra(palette.surface));
+        if palette.high_contrast || !native_border {
+            surface.aa_round_rect(area, scaled(8, self.dpi) as f32, None, Some(palette.border));
+        }
+        let _font = Font::select(surface.dc, scaled(13, self.dpi));
+        unsafe { SetBkMode(surface.dc, TRANSPARENT) };
+        for (option, label, mut row) in self.rows() {
+            let mut fg = palette.text_primary;
+            if self.hovered == Some(option) {
+                let bg = if option == PauseOption::Permanent {
+                    fg = palette.close_hover_fg;
+                    palette.close_hover_bg
+                } else {
+                    fg = palette.active_tint_fg;
+                    palette.active_tint_bg
+                };
+                surface.aa_round_rect(row, scaled(5, self.dpi) as f32, Some(bg), None);
+            }
+            unsafe { SetTextColor(surface.dc, fg) };
+            row.left += scaled(MENU_PAD, self.dpi);
+            draw_text(
+                surface.dc,
+                label,
+                &mut row,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn menu_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(hud) = (unsafe { window_hud(window, msg, lp).as_ref() }) else {
+        return unsafe { DefWindowProcW(window, msg, wp, lp) };
+    };
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            let palette = ThemePalette::system();
+            hud.palette.set(palette);
+            hud.menu_native_border
+                .set(prefer_rounded_corners(window, palette.border));
+            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = unsafe { BeginPaint(window, &mut ps) };
+            if let Some(menu) = hud.panel.borrow().menu {
+                let w = menu.bounds.right - menu.bounds.left;
+                let h = menu.bounds.bottom - menu.bounds.top;
+                if let Some(mut surface) = DibSurface::compatible(dc, w, h) {
+                    menu.paint(
+                        &mut surface,
+                        hud.palette.get(),
+                        hud.menu_native_border.get(),
+                    );
+                    let _ = unsafe { BitBlt(dc, 0, 0, w, h, Some(surface.dc), 0, 0, SRCCOPY) };
+                }
+            }
+            let _ = unsafe { EndPaint(window, &ps) };
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            track_mouse_leave(window);
+            hud.hover_menu(window, Some(message_point(lp)));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            hud.hover_menu(window, None);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            hud.hide_menu();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let menu = hud.panel.borrow().menu;
+            if let Some(menu) = menu
+                && let Some(option) = menu.hit(message_point(lp))
+            {
+                hud.shared.pause_translation(menu.generation, option);
+                hud.hide_menu();
+                hud.update(menu.bar);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(window, msg, wp, lp) },
@@ -1877,15 +2530,14 @@ fn clamp_position((x, y): (i32, i32), (width, height): (i32, i32), work: RECT) -
 
 fn default_placement(
     target: RECT,
-    anchor: Option<RECT>,
-    caret: Option<RECT>,
+    input: Option<RECT>,
     work: RECT,
     size: (i32, i32),
     gap: i32,
     bottom_inset: i32,
 ) -> RECT {
     let (width, height) = size;
-    let position = if let Some(input) = anchor.or(caret) {
+    let position = if let Some(input) = input {
         let above = input.top.saturating_sub(height).saturating_sub(gap);
         (
             input.left,
@@ -2012,38 +2664,56 @@ fn weasel_candidate_windows(work: RECT) -> Vec<WeaselWindow> {
     search.windows
 }
 
-struct WeaselMemory {
+struct WeaselAnchor {
     session: u64,
+    target_window: WindowKey,
     rect: RECT,
+    live: bool,
     seen_at: Instant,
 }
 
-fn weasel_obstacles(
+fn observe_weasel(
     windows: &[WeaselWindow],
-    memory: &mut Option<WeaselMemory>,
+    anchor: &mut Option<WeaselAnchor>,
     session: u64,
+    target_window: WindowKey,
     now: Instant,
-) -> (Vec<RECT>, Option<HWND>) {
-    let primary = windows
-        .iter()
-        .max_by_key(|w| overlap_area(w.rect, w.rect))
-        .map(|w| w.hwnd);
-    let mut obstacles: Vec<_> = windows.iter().map(|w| w.rect).collect();
-    if let Some(rect) = obstacles.iter().copied().reduce(union_rect) {
-        *memory = Some(WeaselMemory {
+) -> Option<HWND> {
+    if let Some(primary) = windows.iter().max_by_key(|w| overlap_area(w.rect, w.rect)) {
+        *anchor = Some(WeaselAnchor {
             session,
-            rect,
+            target_window,
+            rect: primary.rect,
+            live: true,
             seen_at: now,
         });
-    } else if let Some(last) = memory
-        .as_ref()
-        .filter(|m| m.session == session && now.duration_since(m.seen_at) <= WEASEL_HOLD)
-    {
-        obstacles.push(last.rect);
+        Some(primary.hwnd)
     } else {
-        *memory = None;
+        if let Some(last) = anchor.as_mut() {
+            if last.session == session && last.target_window == target_window {
+                debug_assert!(last.seen_at <= now);
+                last.live = false;
+            } else {
+                *anchor = None;
+            }
+        }
+        None
     }
-    (obstacles, primary)
+}
+
+// A line (including a collapsed TextPattern selection) identifies the input monitor.
+// A large control may straddle monitors, so its top-left corner is not a caret.
+fn precise_input(caret: Option<RECT>, uia: Option<RECT>, dpi: u32) -> Option<RECT> {
+    caret.or_else(|| uia.filter(|r| (1..=scaled(64, dpi)).contains(&(r.bottom - r.top))))
+}
+
+// UIA supplies a selection rectangle for a caret line when available, otherwise the control bounds.
+fn placement_anchor(
+    weasel: Option<&WeaselAnchor>,
+    caret: Option<RECT>,
+    uia: Option<RECT>,
+) -> Option<RECT> {
+    weasel.map(|w| w.rect).or(caret).or(uia)
 }
 
 fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32, Option<HWND>)> {
@@ -2061,19 +2731,47 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
         .anchor
         .map(RECT::from)
         .filter(|r| overlap_area(*r, target) > 0);
-    let caret = if fixed.is_none() && anchor.is_none() {
-        gui_thread_info(view.target.window).and_then(|info| caret_rect(info, target, window))
-    } else {
-        None
-    };
-    let point = fixed.or_else(|| anchor.or(caret).map(|r| (r.left, r.top)));
-    let monitor = unsafe {
-        match point {
-            Some((x, y)) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
-            None => MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST),
+    let caret =
+        gui_thread_info(view.target.window).and_then(|info| caret_rect(info, target, window));
+    let precise = precise_input(caret, anchor, unsafe { GetDpiForWindow(window) }.max(96));
+    let input_monitor = unsafe {
+        if let Some(line) = precise {
+            MonitorFromPoint(
+                POINT {
+                    x: line.left,
+                    y: line.top,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            )
+        } else {
+            MonitorFromRect(&anchor.unwrap_or(target), MONITOR_DEFAULTTONEAREST)
         }
     };
-    let work = work_area(monitor)?;
+    let input_work = work_area(input_monitor)?;
+    let windows = weasel_candidate_windows(input_work);
+    let primary = observe_weasel(
+        &windows,
+        &mut panel.weasel_anchor,
+        view.session,
+        view.target.window,
+        Instant::now(),
+    );
+    let weasel = panel.weasel_anchor.as_ref();
+    let input = placement_anchor(weasel, precise, anchor);
+    let monitor = unsafe {
+        if let Some((x, y)) = fixed {
+            MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
+        } else if let Some(candidate) = weasel {
+            MonitorFromRect(&candidate.rect, MONITOR_DEFAULTTONEAREST)
+        } else {
+            input_monitor
+        }
+    };
+    let work = if monitor == input_monitor {
+        input_work
+    } else {
+        work_area(monitor)?
+    };
     let (mut dpi, mut dpi_y) = (96, 96);
     unsafe {
         if MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) == monitor {
@@ -2082,13 +2780,12 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         }
     }
-    let text = view.display_text().0;
+    let text = view.display_text();
     if panel.work != work
         || panel.dpi != dpi
-        || panel
-            .view
-            .as_ref()
-            .is_none_or(|old| old.display_text().0 != text)
+        || panel.view.as_ref().is_none_or(|old| {
+            old.display_text() != text || old.footer_label() != view.footer_label()
+        })
     {
         let dc = unsafe { GetDC(Some(bar)) };
         if dc.is_invalid() {
@@ -2096,7 +2793,7 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
         }
         panel.metrics = measure_card(
             dc,
-            text,
+            view,
             work.right - work.left,
             work.bottom - work.top,
             dpi,
@@ -2105,26 +2802,15 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
     }
     panel.work = work;
     let size = (panel.metrics.width, panel.metrics.height);
-    let windows = weasel_candidate_windows(work);
-    let (obstacles, primary) = weasel_obstacles(
-        &windows,
-        &mut panel.weasel_memory,
-        view.session,
-        Instant::now(),
-    );
+    let mut obstacles: Vec<_> = windows.iter().map(|w| w.rect).collect();
+    if let Some(last) = weasel.filter(|w| !w.live) {
+        obstacles.push(last.rect);
+    }
     let bounds = if let Some(position) = fixed {
         clamp_position(position, size, work)
     } else {
-        let bar = default_placement(
-            target,
-            anchor,
-            caret,
-            work,
-            size,
-            scaled(8, dpi),
-            scaled(110, dpi),
-        );
-        avoid_obstacles(bar, &obstacles, anchor.or(caret), work, scaled(10, dpi))
+        let bar = default_placement(target, input, work, size, scaled(8, dpi), scaled(110, dpi));
+        avoid_obstacles(bar, &obstacles, caret.or(anchor), work, scaled(8, dpi))
     };
     Some((bounds, dpi, primary))
 }
@@ -2174,27 +2860,43 @@ fn caret_rect(info: GUITHREADINFO, bounds: RECT, window: HWND) -> Option<RECT> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Button {
+    Think,
     Mode,
     Pin,
-    Close,
     Send,
+    Pause,
+    Close,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HoverTarget {
     Status,
+    Scrollbar,
     Button(Button),
 }
 
 fn tooltip_for(view: &View, target: HoverTarget) -> String {
     let original = view.mode == TranslateEnterMode::Original;
     match target {
+        HoverTarget::Scrollbar => return String::new(),
         HoverTarget::Status => {
+            let think = if !view.think_supported {
+                "仅Ollama"
+            } else if view.think_enabled {
+                "开"
+            } else {
+                "关"
+            };
             return format!(
-                "{} · {}（按住空白处拖动位置）",
+                "{} · {} · 思考：{think}（按住空白处拖动位置）",
                 view.status_label, view.direction
             );
         }
+        HoverTarget::Button(Button::Think) if !view.think_supported => {
+            "思考模式：仅本地 Ollama 可用"
+        }
+        HoverTarget::Button(Button::Think) if view.think_enabled => "思考模式：开启（点击关闭）",
+        HoverTarget::Button(Button::Think) => "思考模式：关闭（点击开启）",
         HoverTarget::Button(Button::Send) if !original => "发送原文（当前回车发送译文）",
         HoverTarget::Button(Button::Send) if view.send_enabled => "发送译文（当前回车发送原文）",
         HoverTarget::Button(Button::Send) => "发送译文（等待译文就绪）",
@@ -2204,6 +2906,7 @@ fn tooltip_for(view: &View, target: HoverTarget) -> String {
             "已钉住位置（点击恢复自动跟随输入框）"
         }
         HoverTarget::Button(Button::Pin) => "钉住当前位置（拖动空白处可临时移动）",
+        HoverTarget::Button(Button::Pause) => "暂停或停用实时翻译（点击选择范围）",
         HoverTarget::Button(Button::Close) => "隐藏本次翻译条",
     }
     .to_owned()
@@ -2217,30 +2920,44 @@ struct CardMetrics {
     visible_body_height: i32,
     line_height: i32,
     scrollable: bool,
+    stacked: bool,
+    label_width: i32,
 }
 
 struct Layout {
     bounds: RECT,
     status: RECT,
+    divider: RECT,
     body: RECT,
     scrollbar: Option<RECT>,
     scrollbar_thumb: Option<RECT>,
+    think: RECT,
     send: RECT,
     mode: RECT,
     pin: RECT,
+    pause: RECT,
     close: RECT,
 }
 
-const BUTTONS: [Button; TOOL_COUNT as usize] =
-    [Button::Send, Button::Mode, Button::Pin, Button::Close];
+const BUTTONS: [Button; TOOL_COUNT] = [
+    Button::Think,
+    Button::Mode,
+    Button::Pin,
+    Button::Send,
+    Button::Pause,
+    Button::Close,
+];
 
 impl Layout {
     fn target_rect(&self, target: HoverTarget) -> RECT {
         match target {
             HoverTarget::Status => self.status,
+            HoverTarget::Scrollbar => self.scrollbar_thumb.unwrap_or_default(),
+            HoverTarget::Button(Button::Think) => self.think,
             HoverTarget::Button(Button::Send) => self.send,
             HoverTarget::Button(Button::Mode) => self.mode,
             HoverTarget::Button(Button::Pin) => self.pin,
+            HoverTarget::Button(Button::Pause) => self.pause,
             HoverTarget::Button(Button::Close) => self.close,
         }
     }
@@ -2270,11 +2987,8 @@ impl Panel {
         let HoverTarget::Button(button) = self.hover_at(point)? else {
             return None;
         };
-        (button != Button::Send || view.send_enabled).then_some((
-            view.generation,
-            button,
-            view.mode,
-        ))
+        view.button_enabled(button)
+            .then_some((view.generation, button, view.mode))
     }
 
     fn interacting(&self) -> bool {
@@ -2300,7 +3014,11 @@ impl Panel {
     }
 
     fn max_scroll(&self) -> i32 {
-        (self.metrics.content_height - self.metrics.visible_body_height).max(0)
+        if self.metrics.scrollable {
+            (self.metrics.content_height - self.metrics.visible_body_height).max(0)
+        } else {
+            0
+        }
     }
 
     fn scroll_by(&mut self, dy: i32) -> bool {
@@ -2314,11 +3032,10 @@ impl Panel {
         if self.max_scroll() == 0 || self.scroll_drag.is_some() {
             return false;
         }
-        self.wheel_accum += delta;
-        let steps = self.wheel_accum / WHEEL_DELTA as i32;
+        self.wheel_accum += delta * (2 * self.metrics.line_height).max(scaled(28, self.dpi));
+        let pixels = self.wheel_accum / WHEEL_DELTA as i32;
         self.wheel_accum %= WHEEL_DELTA as i32;
-        let step = (2 * self.metrics.line_height).max(scaled(28, self.dpi));
-        self.scroll_by(-steps * step)
+        self.scroll_by(-pixels)
     }
 
     fn start_scroll_drag(&mut self, point: POINT) -> bool {
@@ -2373,27 +3090,57 @@ impl Panel {
         let height = bounds.bottom - bounds.top;
         let px = |x| scaled(x, self.dpi);
         let icon = px(ICON_SIZE);
-        let y = if self.metrics.content_height <= self.metrics.line_height {
-            (height - icon) / 2
+        let toolbar_left = width - px(PAD_X) - toolbar_width(self.dpi);
+        let stacked = self.metrics.stacked;
+        let row_top = if stacked {
+            height - px(ACTION_ROW_HEIGHT)
         } else {
-            px(PAD_Y)
+            0
         };
-        let button = |index| {
-            let right = width - px(PAD_X) - index * (icon + px(ICON_GAP));
-            rect(right - icon, y, right, y + icon)
+        let y = (row_top + height - icon) / 2;
+        let mut x = toolbar_left;
+        let [think, mode, pin, send, pause, close] = BUTTONS.map(|button| {
+            if button != Button::Think {
+                x += px(if button == Button::Send {
+                    PRIMARY_GAP
+                } else {
+                    ICON_GAP
+                });
+            }
+            let left = x;
+            x += icon;
+            rect(left, y, x, y + icon)
+        });
+        let status_left = px(PAD_X);
+        let status_end = status_left + px(STATUS_W);
+        let (status_right, divider, mut body) = if stacked {
+            let divider = rect(status_left, row_top - 1, width - px(PAD_X), row_top);
+            let end = (status_end + px(STATUS_GAP) + self.metrics.label_width)
+                .min(toolbar_left - px(ICON_GAP));
+            (
+                end,
+                divider,
+                rect(
+                    status_left,
+                    px(PAD_Y),
+                    divider.right,
+                    divider.top - px(PAD_Y),
+                ),
+            )
+        } else {
+            let x = toolbar_left - px(DIVIDER_GAP) - 1;
+            let top = (height - px(16)) / 2;
+            (
+                status_end,
+                rect(x, top, x + 1, top + px(16)),
+                rect(status_end + px(STATUS_GAP), 0, x - px(DIVIDER_GAP), height),
+            )
         };
-        let send = button(3);
-        let status = rect(px(PAD_X), y, px(PAD_X) + px(STATUS_W), y + icon);
-        let mut body = rect(
-            status.right + px(STATUS_GAP),
-            px(PAD_Y),
-            send.left - px(BODY_TOOLBAR_GAP),
-            height - px(PAD_Y),
-        );
+        let status = rect(status_left, y, status_right, y + icon);
         let (scrollbar, scrollbar_thumb) = if self.metrics.scrollable && self.max_scroll() > 0 {
             let right = body.right;
-            body.right -= px(SCROLLBAR_W);
-            let track = rect(body.right + px(2), body.top, right, body.bottom);
+            let track = rect(right - px(SCROLLBAR_W), body.top, right, body.bottom);
+            body.right = track.left - px(4);
             let h = (track.bottom - track.top).max(0);
             let thumb_h = mul_div(
                 h,
@@ -2413,13 +3160,16 @@ impl Panel {
         Some(Layout {
             bounds: rect(0, 0, width, height),
             status,
+            divider,
             body,
             scrollbar,
             scrollbar_thumb,
+            think,
             send,
-            mode: button(2),
-            pin: button(1),
-            close: button(0),
+            mode,
+            pin,
+            pause,
+            close,
         })
     }
 
@@ -2427,93 +3177,147 @@ impl Panel {
         let layout = self.layout()?;
         std::iter::once(HoverTarget::Status)
             .chain(BUTTONS.map(HoverTarget::Button))
+            .chain(layout.scrollbar_thumb.map(|_| HoverTarget::Scrollbar))
             .find(|target| unsafe { PtInRect(&layout.target_rect(*target), point) }.as_bool())
     }
 
-    fn paint_buffered(&self, dc: HDC) {
-        let Some(bounds) = self.rect else {
-            return;
-        };
-        let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-        if let Some(buffer) = MemoryDc::compatible(dc, width, height) {
-            self.paint(buffer.dc);
-            if unsafe { BitBlt(dc, 0, 0, width, height, Some(buffer.dc), 0, 0, SRCCOPY) }.is_ok() {
-                return;
-            }
+    fn paint_buffered(&self, dc: HDC, palette: ThemePalette, native_border: bool) {
+        let Some(layout) = self.layout() else { return };
+        let (w, h) = (layout.bounds.right, layout.bounds.bottom);
+        if let Some(mut surface) = DibSurface::compatible(dc, w, h) {
+            self.paint(&mut surface, &layout, palette, native_border);
+            let _ = unsafe { BitBlt(dc, 0, 0, w, h, Some(surface.dc), 0, 0, SRCCOPY) };
         }
-        self.paint(dc);
     }
 
-    fn paint(&self, dc: HDC) {
-        let (Some(view), Some(layout)) = (&self.view, self.layout()) else {
-            return;
-        };
-        fill(dc, layout.bounds, rgb(27, 28, 31), false);
-        fill(dc, layout.bounds, rgb(71, 69, 68), true);
+    fn paint(
+        &self,
+        surface: &mut DibSurface,
+        layout: &Layout,
+        palette: ThemePalette,
+        native_border: bool,
+    ) {
+        let Some(view) = &self.view else { return };
+        let px = |v| scaled(v, self.dpi);
+        surface.pixels_mut().fill(bgra(palette.surface));
+        self.draw_labels(surface.dc, view, layout, palette);
+        // GDI can batch text writes and treats the high byte of BI_RGB pixels as reserved.
+        let _ = unsafe { GdiFlush() };
+        for pixel in surface.pixels_mut() {
+            *pixel |= 0xff00_0000;
+        }
+        if self.metrics.scrollable {
+            surface.fade_edges(
+                layout.body,
+                px(FADE_H),
+                self.scroll_y > 0,
+                self.scroll_y < self.max_scroll(),
+                palette.surface,
+            );
+        }
+        surface.fill_rect(layout.divider, palette.divider);
         let dot = match view.status_kind {
-            StatusKind::Ready => rgb(109, 204, 151),
-            StatusKind::Failed => rgb(248, 131, 119),
-            _ => rgb(245, 186, 100),
+            StatusKind::Ready => palette.status_ready,
+            StatusKind::Failed => palette.status_error,
+            StatusKind::Thinking => palette.status_thinking,
+            _ => palette.status_loading,
         };
-        let diameter = scaled(7, self.dpi);
-        let left = (layout.status.left + layout.status.right - diameter) / 2;
-        let top = (layout.status.top + layout.status.bottom - diameter) / 2;
-        {
-            let _pen = Pen::select(dc, 1, dot);
-            let _brush = Brush::select(dc, dot);
-            let _ = unsafe { Ellipse(dc, left, top, left + diameter, top + diameter) };
+        let center = (
+            layout.status.left as f32 + px(STATUS_W) as f32 / 2.0,
+            (layout.status.top + layout.status.bottom) as f32 / 2.0,
+        );
+        let radius = px(STATUS_DOT) as f32 / 2.0;
+        if layout.status.right >= layout.status.left + px(STATUS_W) {
+            if matches!(view.status_kind, StatusKind::Thinking | StatusKind::Loading) {
+                surface.aa_circle(center, radius + px(2) as f32, dot, 0.20);
+            }
+            surface.aa_circle(center, radius, dot, 1.0);
+        }
+        if let Some(thumb) = layout.scrollbar_thumb {
+            let highlighted =
+                self.hovered == Some(HoverTarget::Scrollbar) || self.scroll_drag.is_some();
+            let color = if highlighted {
+                palette.scroll_thumb_hover
+            } else {
+                palette.scroll_thumb
+            };
+            surface.aa_round_rect(
+                thumb,
+                (thumb.right - thumb.left) as f32 / 2.0,
+                Some(color),
+                None,
+            );
         }
         for button in BUTTONS {
             let target = HoverTarget::Button(button);
-            let pressed = self.pressed == Some((view.generation, button, view.mode));
             paint_button(
-                dc,
+                surface,
                 layout.target_rect(target),
-                self.dpi,
                 button,
                 view,
+                palette,
                 self.hovered == Some(target),
-                pressed,
+                self.pressed == Some((view.generation, button, view.mode)),
+                self.menu.is_some(),
             );
         }
-        if let (Some(track), Some(thumb)) = (layout.scrollbar, layout.scrollbar_thumb) {
-            fill(dc, track, rgb(52, 52, 57), false);
-            fill(dc, thumb, rgb(147, 139, 132), false);
+        if palette.high_contrast || !native_border {
+            let r = layout.bounds;
+            for edge in [
+                rect(0, 0, r.right, 1),
+                rect(0, r.bottom - 1, r.right, r.bottom),
+                rect(0, 1, 1, r.bottom - 1),
+                rect(r.right - 1, 1, r.right, r.bottom - 1),
+            ] {
+                surface.fill_rect(edge, palette.border);
+            }
+        }
+    }
+
+    fn draw_labels(&self, dc: HDC, view: &View, layout: &Layout, palette: ThemePalette) {
+        unsafe { SetBkMode(dc, TRANSPARENT) };
+        if self.metrics.stacked {
+            let _font = Font::select(dc, scaled(11, self.dpi));
+            let mut label = layout.status;
+            label.left += scaled(STATUS_W, self.dpi) + scaled(STATUS_GAP, self.dpi);
+            unsafe { SetTextColor(dc, palette.text_muted) };
+            if label.right > label.left {
+                draw_text(
+                    dc,
+                    view.footer_label(),
+                    &mut label,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+            }
         }
         let body = layout.body;
         if body.right <= body.left || body.bottom <= body.top || unsafe { SaveDC(dc) } == 0 {
             return;
         }
+        let color = match view.status_kind {
+            StatusKind::Failed => palette.status_error,
+            StatusKind::Loading | StatusKind::Thinking if view.body.is_empty() => {
+                palette.text_muted
+            }
+            StatusKind::Sending => palette.text_muted,
+            _ => palette.text_primary,
+        };
         unsafe {
             IntersectClipRect(dc, body.left, body.top, body.right, body.bottom);
-            SetBkMode(dc, TRANSPARENT);
-        }
-        let (text, muted) = view.display_text();
-        let color = if muted {
-            rgb(182, 177, 171)
-        } else if view.failed {
-            rgb(248, 155, 140)
-        } else {
-            rgb(241, 238, 233)
-        };
-        unsafe {
             SetTextColor(dc, color);
         }
-        let _font = Font::select(dc, scaled(14, self.dpi));
-        let h = self.metrics.content_height;
-        let offset = if self.metrics.scrollable {
-            -self.scroll_y
-        } else {
-            ((body.bottom - body.top - h) / 2).max(0)
-        };
-        let mut area = rect(
-            body.left,
-            body.top + offset,
-            body.right,
-            body.top + offset + h,
-        );
-        draw_text(dc, text, &mut area, BODY_FLAGS);
-        drop(_font);
+        {
+            let _font = Font::select(dc, scaled(14, self.dpi));
+            let mut area = body;
+            let flags = if self.metrics.stacked {
+                area.top -= self.scroll_y;
+                area.bottom = area.top.saturating_add(self.metrics.content_height);
+                BODY_FLAGS
+            } else {
+                DT_SINGLELINE | DT_VCENTER
+            };
+            draw_text(dc, view.display_text(), &mut area, flags);
+        }
         let _ = unsafe { RestoreDC(dc, -1) };
     }
 }
@@ -2552,7 +3356,6 @@ impl<T: Copy + Into<HGDIOBJ>> Drop for SelectedObject<T> {
 }
 
 type Font = SelectedObject<HFONT>;
-type Pen = SelectedObject<HPEN>;
 type Brush = SelectedObject<HBRUSH>;
 
 impl Font {
@@ -2579,44 +3382,246 @@ impl Font {
     }
 }
 
-impl Pen {
-    fn select(dc: HDC, width: i32, color: COLORREF) -> Self {
-        Self::new(dc, unsafe { CreatePen(PS_SOLID, width, color) })
-    }
-}
-
 impl Brush {
     fn select(dc: HDC, color: COLORREF) -> Self {
         Self::new(dc, unsafe { CreateSolidBrush(color) })
     }
 }
 
+// A selected top-down DIB. GDI and the software rasterizer share these pixels on the HUD thread.
 #[derive(Default)]
-struct MemoryDc {
+struct DibSurface {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
 }
 
-impl MemoryDc {
+type PointF = (f32, f32);
+
+impl DibSurface {
     fn compatible(reference: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > isize::MAX as i64 / 4
+        {
+            return None;
+        }
         let mut surface = Self {
             dc: unsafe { CreateCompatibleDC(Some(reference)) },
+            width,
+            height,
             ..Self::default()
         };
         if surface.dc.is_invalid() {
             return None;
         }
-        surface.bitmap = unsafe { CreateCompatibleBitmap(reference, width, height) };
-        if surface.bitmap.is_invalid() {
-            return None;
-        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        surface.bitmap =
+            unsafe { CreateDIBSection(Some(reference), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+                .ok()?;
+        surface.bits = bits.cast();
         surface.previous = unsafe { SelectObject(surface.dc, surface.bitmap.into()) };
-        (!surface.previous.is_invalid()).then_some(surface)
+        (!surface.bits.is_null() && !surface.previous.is_invalid()).then_some(surface)
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        // CreateDIBSection owns height tightly packed rows of width BGRA pixels until Drop.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize)
+        }
+    }
+
+    fn clip(&self, area: RECT) -> RECT {
+        rect(
+            area.left.clamp(0, self.width),
+            area.top.clamp(0, self.height),
+            area.right.clamp(0, self.width),
+            area.bottom.clamp(0, self.height),
+        )
+    }
+
+    fn fill_rect(&mut self, area: RECT, color: COLORREF) {
+        let r = self.clip(area);
+        if r.left >= r.right {
+            return;
+        }
+        let stride = self.width as usize;
+        let pixels = self.pixels_mut();
+        for y in r.top..r.bottom {
+            let row = y as usize * stride;
+            pixels[row + r.left as usize..row + r.right as usize].fill(bgra(color));
+        }
+    }
+
+    fn raster(&mut self, area: RECT, color: COLORREF, coverage: impl Fn(f32, f32) -> f32) {
+        let r = self.clip(area);
+        let stride = self.width as usize;
+        let ink = bgra(color);
+        let pixels = self.pixels_mut();
+        for y in r.top..r.bottom {
+            for x in r.left..r.right {
+                let a = coverage(x as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0);
+                if a > 0.0 {
+                    let pixel = &mut pixels[y as usize * stride + x as usize];
+                    *pixel = blend(*pixel, ink, a);
+                }
+            }
+        }
+    }
+
+    fn aa_circle(&mut self, (cx, cy): PointF, r: f32, color: COLORREF, opacity: f32) {
+        self.raster(
+            pixel_bounds(cx - r, cy - r, cx + r, cy + r),
+            color,
+            |x, y| (r + 0.5 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0) * opacity,
+        );
+    }
+
+    fn aa_circle_ring(&mut self, (cx, cy): PointF, radius: f32, stroke: f32, color: COLORREF) {
+        let r = radius + stroke / 2.0;
+        self.raster(
+            pixel_bounds(cx - r, cy - r, cx + r, cy + r),
+            color,
+            |x, y| stroke / 2.0 + 0.5 - ((x - cx).hypot(y - cy) - radius).abs(),
+        );
+    }
+
+    fn aa_round_rect(
+        &mut self,
+        area: RECT,
+        radius: f32,
+        fill: Option<COLORREF>,
+        stroke: Option<COLORREF>,
+    ) {
+        let hw = (area.right - area.left) as f32 / 2.0;
+        let hh = (area.bottom - area.top) as f32 / 2.0;
+        if hw <= 0.0 || hh <= 0.0 {
+            return;
+        }
+        let r = radius.min(hw).min(hh);
+        let distance = |x: f32, y: f32| {
+            let dx = (x - (area.left as f32 + hw)).abs() - hw + r;
+            let dy = (y - (area.top as f32 + hh)).abs() - hh + r;
+            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+        };
+        if let Some(fill) = fill {
+            self.raster(area, fill, |x, y| 0.5 - distance(x, y));
+        }
+        if let Some(stroke) = stroke {
+            self.raster(area, stroke, |x, y| 1.0 - (distance(x, y) + 0.5).abs());
+        }
+    }
+
+    fn aa_segment(&mut self, a: PointF, b: PointF, stroke: f32, color: COLORREF) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let radius = stroke / 2.0;
+        let bounds = pixel_bounds(
+            a.0.min(b.0) - radius,
+            a.1.min(b.1) - radius,
+            a.0.max(b.0) + radius,
+            a.1.max(b.1) + radius,
+        );
+        let len_sq = (dx * dx + dy * dy).max(f32::EPSILON);
+        self.raster(bounds, color, |x, y| {
+            let t = (((x - a.0) * dx + (y - a.1) * dy) / len_sq).clamp(0.0, 1.0);
+            radius + 0.5 - (x - a.0 - t * dx).hypot(y - a.1 - t * dy)
+        });
+    }
+
+    fn aa_filled_polygon(&mut self, vertices: &[PointF], color: COLORREF) {
+        let Some(&first) = vertices.first() else {
+            return;
+        };
+        let (mut left, mut top) = first;
+        let (mut right, mut bottom) = first;
+        for &(x, y) in vertices {
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+        }
+        self.raster(pixel_bounds(left, top, right, bottom), color, |cx, cy| {
+            let mut covered = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = cx + (sx as f32 - 1.5) * 0.25;
+                    let y = cy + (sy as f32 - 1.5) * 0.25;
+                    let mut inside = false;
+                    let mut a = *vertices.last().unwrap();
+                    for &b in vertices {
+                        if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1)
+                        {
+                            inside = !inside;
+                        }
+                        a = b;
+                    }
+                    covered += u32::from(inside);
+                }
+            }
+            covered as f32 / 16.0
+        });
+    }
+
+    fn fade_edges(&mut self, body: RECT, height: i32, top: bool, bottom: bool, color: COLORREF) {
+        let h = height.min((body.bottom - body.top) / 2);
+        let ink = bgra(color);
+        let stride = self.width as usize;
+        let r = self.clip(body);
+        if r.right <= r.left {
+            return;
+        }
+        let pixels = self.pixels_mut();
+        for i in 0..h {
+            let alpha = 1.0 - i as f32 / (h - 1).max(1) as f32;
+            for (enabled, y) in [(top, body.top + i), (bottom, body.bottom - 1 - i)] {
+                if enabled && (r.top..r.bottom).contains(&y) {
+                    let row = y as usize * stride;
+                    for pixel in &mut pixels[row + r.left as usize..row + r.right as usize] {
+                        *pixel = blend(*pixel, ink, alpha);
+                    }
+                }
+            }
+        }
     }
 }
 
-impl Drop for MemoryDc {
+fn pixel_bounds(left: f32, top: f32, right: f32, bottom: f32) -> RECT {
+    rect(
+        left.floor() as i32,
+        top.floor() as i32,
+        right.ceil() as i32,
+        bottom.ceil() as i32,
+    )
+}
+
+fn bgra(color: COLORREF) -> u32 {
+    0xff00_0000 | color.0.swap_bytes() >> 8
+}
+
+fn blend(pixel: u32, ink: u32, coverage: f32) -> u32 {
+    let a = (coverage * 255.0).round() as u32;
+    let channel = |shift: u32| {
+        let src = (ink >> shift) & 255;
+        let dst = (pixel >> shift) & 255;
+        ((src * a + dst * (255 - a) + 127) / 255) << shift
+    };
+    0xff00_0000 | channel(16) | channel(8) | channel(0)
+}
+
+impl Drop for DibSurface {
     fn drop(&mut self) {
         unsafe {
             if !self.previous.is_invalid() {
@@ -2632,8 +3637,233 @@ impl Drop for MemoryDc {
     }
 }
 
-fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
+}
+
+#[derive(Clone, Copy)]
+struct ThemePalette {
+    high_contrast: bool,
+    surface: COLORREF,
+    border: COLORREF,
+    divider: COLORREF,
+    text_primary: COLORREF,
+    text_muted: COLORREF,
+    accent: COLORREF,
+    accent_hover: COLORREF,
+    accent_pressed: COLORREF,
+    on_accent: COLORREF,
+    btn_bg: COLORREF,
+    btn_hover: COLORREF,
+    btn_pressed: COLORREF,
+    btn_disabled_bg: COLORREF,
+    btn_disabled_text: COLORREF,
+    active_tint_bg: COLORREF,
+    active_tint_hover: COLORREF,
+    active_tint_fg: COLORREF,
+    think_on_bg: COLORREF,
+    think_on_hover: COLORREF,
+    think_on_fg: COLORREF,
+    close_hover_bg: COLORREF,
+    close_hover_fg: COLORREF,
+    scroll_thumb: COLORREF,
+    scroll_thumb_hover: COLORREF,
+    status_ready: COLORREF,
+    status_loading: COLORREF,
+    status_thinking: COLORREF,
+    status_error: COLORREF,
+}
+
+impl ThemePalette {
+    const LIGHT: Self = Self {
+        high_contrast: false,
+        surface: rgb(255, 255, 255),
+        border: rgb(209, 213, 219),
+        divider: rgb(229, 231, 235),
+        text_primary: rgb(17, 24, 39),
+        text_muted: rgb(75, 85, 99),
+        accent: rgb(37, 99, 235),
+        accent_hover: rgb(29, 78, 216),
+        accent_pressed: rgb(30, 64, 175),
+        on_accent: rgb(255, 255, 255),
+        btn_bg: rgb(255, 255, 255),
+        btn_hover: rgb(243, 244, 246),
+        btn_pressed: rgb(229, 231, 235),
+        btn_disabled_bg: rgb(255, 255, 255),
+        btn_disabled_text: rgb(107, 114, 128),
+        active_tint_bg: rgb(219, 234, 254),
+        active_tint_hover: rgb(191, 219, 254),
+        active_tint_fg: rgb(29, 78, 216),
+        think_on_bg: rgb(254, 243, 199),
+        think_on_hover: rgb(253, 230, 138),
+        think_on_fg: rgb(146, 64, 14),
+        close_hover_bg: rgb(254, 226, 226),
+        close_hover_fg: rgb(185, 28, 28),
+        scroll_thumb: rgb(196, 203, 214),
+        scroll_thumb_hover: rgb(148, 163, 184),
+        // Keep the ready glyph above 4.5:1 against white.
+        status_ready: rgb(2, 136, 82),
+        status_loading: rgb(37, 99, 235),
+        status_thinking: rgb(180, 83, 9),
+        status_error: rgb(185, 28, 28),
+    };
+
+    const DARK: Self = Self {
+        high_contrast: false,
+        surface: rgb(30, 32, 40),
+        border: rgb(56, 61, 76),
+        divider: rgb(46, 50, 64),
+        text_primary: rgb(243, 244, 246),
+        text_muted: rgb(156, 163, 175),
+        accent: rgb(37, 99, 235),
+        accent_hover: rgb(45, 109, 240),
+        accent_pressed: rgb(29, 78, 216),
+        on_accent: rgb(255, 255, 255),
+        btn_bg: rgb(30, 32, 40),
+        btn_hover: rgb(44, 48, 62),
+        btn_pressed: rgb(56, 61, 78),
+        btn_disabled_bg: rgb(30, 32, 40),
+        // The disabled glyph still needs 4.5:1 against the ghost surface.
+        btn_disabled_text: rgb(128, 135, 151),
+        active_tint_bg: rgb(34, 48, 78),
+        active_tint_hover: rgb(42, 60, 96),
+        active_tint_fg: rgb(147, 197, 253),
+        think_on_bg: rgb(56, 44, 24),
+        think_on_hover: rgb(72, 56, 30),
+        think_on_fg: rgb(252, 211, 77),
+        close_hover_bg: rgb(68, 36, 42),
+        close_hover_fg: rgb(252, 165, 165),
+        scroll_thumb: rgb(82, 88, 108),
+        scroll_thumb_hover: rgb(122, 130, 156),
+        status_ready: rgb(52, 211, 153),
+        status_loading: rgb(96, 165, 250),
+        status_thinking: rgb(251, 191, 36),
+        status_error: rgb(248, 113, 113),
+    };
+
+    fn high_contrast(
+        surface: COLORREF,
+        text: COLORREF,
+        accent: COLORREF,
+        on_accent: COLORREF,
+        muted: COLORREF,
+    ) -> Self {
+        let text = readable_text(text, surface);
+        let on_accent = readable_text(on_accent, accent);
+        let muted = if contrast(muted, surface) >= 4.5 {
+            muted
+        } else {
+            text
+        };
+        Self {
+            high_contrast: true,
+            surface,
+            border: text,
+            divider: muted,
+            text_primary: text,
+            text_muted: text,
+            accent,
+            on_accent,
+            accent_hover: accent,
+            accent_pressed: accent,
+            status_ready: text,
+            status_loading: readable_text(accent, surface),
+            status_thinking: muted,
+            status_error: text,
+            btn_bg: surface,
+            btn_hover: surface,
+            btn_pressed: surface,
+            btn_disabled_bg: surface,
+            btn_disabled_text: muted,
+            active_tint_bg: accent,
+            active_tint_hover: accent,
+            active_tint_fg: on_accent,
+            think_on_bg: accent,
+            think_on_hover: accent,
+            think_on_fg: on_accent,
+            close_hover_bg: text,
+            close_hover_fg: surface,
+            scroll_thumb: muted,
+            scroll_thumb_hover: text,
+        }
+    }
+
+    fn system() -> Self {
+        use windows::Win32::{
+            System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+            UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+        };
+        let mut hc = HIGHCONTRASTW {
+            cbSize: size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                hc.cbSize,
+                Some((&raw mut hc).cast()),
+                Default::default(),
+            )
+        }
+        .is_ok()
+            && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+        {
+            let color = |index| COLORREF(unsafe { GetSysColor(index) });
+            return Self::high_contrast(
+                color(COLOR_WINDOW),
+                color(COLOR_WINDOWTEXT),
+                color(COLOR_HIGHLIGHT),
+                color(COLOR_HIGHLIGHTTEXT),
+                color(COLOR_GRAYTEXT),
+            );
+        }
+        let mut light = 1u32;
+        let mut len = size_of::<u32>() as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut light).cast()),
+                Some(&mut len),
+            )
+        }
+        .is_ok();
+        if ok && light == 0 {
+            Self::DARK
+        } else {
+            Self::LIGHT
+        }
+    }
+}
+
+fn contrast(a: COLORREF, b: COLORREF) -> f64 {
+    let luminance = |color: COLORREF| {
+        let channel = |shift: u32| {
+            let x = f64::from((color.0 >> shift) & 255) / 255.0;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn readable_text(preferred: COLORREF, background: COLORREF) -> COLORREF {
+    let black = rgb(0, 0, 0);
+    if contrast(preferred, background) >= 4.5 {
+        preferred
+    } else if contrast(black, background) >= 4.5 {
+        black
+    } else {
+        rgb(255, 255, 255)
+    }
 }
 
 fn fill(dc: HDC, rect: RECT, color: COLORREF, frame: bool) {
@@ -2648,86 +3878,143 @@ fn fill(dc: HDC, rect: RECT, color: COLORREF, frame: bool) {
 }
 
 fn paint_button(
-    dc: HDC,
+    surface: &mut DibSurface,
     area: RECT,
-    dpi: u32,
     button: Button,
     view: &View,
+    p: ThemePalette,
     hovered: bool,
     pressed: bool,
+    menu_open: bool,
 ) {
+    let enabled = view.button_enabled(button);
+    let hot = hovered || pressed;
     let active = match button {
-        Button::Send => view.send_enabled,
         Button::Mode => view.mode == TranslateEnterMode::Translation,
         Button::Pin => view.pinned_position.is_some(),
-        Button::Close => false,
+        Button::Pause => menu_open,
+        _ => false,
     };
-    let bright = active && button == Button::Send;
-    let (mut background, foreground) = if bright {
-        (rgb(239, 170, 113), rgb(48, 30, 21))
-    } else if active {
-        (rgb(98, 61, 41), rgb(255, 199, 148))
+    let (mut bg, mut fg) = if !enabled {
+        (p.btn_disabled_bg, p.btn_disabled_text)
     } else if button == Button::Send {
-        (rgb(45, 46, 50), rgb(150, 151, 155))
+        let bg = if pressed {
+            p.accent_pressed
+        } else if hovered {
+            p.accent_hover
+        } else {
+            p.accent
+        };
+        (bg, p.on_accent)
+    } else if button == Button::Think && view.think_enabled {
+        (
+            if hot { p.think_on_hover } else { p.think_on_bg },
+            p.think_on_fg,
+        )
+    } else if active {
+        (
+            if hot && button != Button::Pause {
+                p.active_tint_hover
+            } else {
+                p.active_tint_bg
+            },
+            p.active_tint_fg,
+        )
+    } else if button == Button::Close && hot {
+        (p.close_hover_bg, p.close_hover_fg)
     } else {
-        (rgb(52, 53, 58), rgb(212, 212, 215))
-    };
-    if pressed {
-        background = if bright {
-            rgb(211, 142, 93)
+        let bg = if pressed {
+            p.btn_pressed
+        } else if hovered {
+            p.btn_hover
         } else {
-            rgb(108, 78, 61)
+            p.btn_bg
         };
-    } else if hovered {
-        background = if bright {
-            rgb(255, 193, 142)
-        } else if active {
-            rgb(125, 77, 49)
-        } else {
-            rgb(74, 75, 82)
-        };
-    }
-    fill(dc, area, background, false);
-    if active && button != Button::Send {
-        fill(dc, area, rgb(204, 141, 94), true);
-    }
-    let pt = |x, y| POINT {
-        x: area.left + scaled(x, dpi),
-        y: area.top + scaled(y, dpi),
+        (bg, if hot { p.text_primary } else { p.text_muted })
     };
-    let _pen = Pen::select(dc, scaled(1, dpi).max(1), foreground);
-    let stroke = |points: &[POINT]| {
-        let _ = unsafe { Polyline(dc, points) };
+    if p.high_contrast && enabled && hot && button != Button::Close {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    let scale = (area.right - area.left) as f32 / ICON_SIZE as f32;
+    let radius = if button == Button::Send { 10.0 } else { 6.0 };
+    if bg != p.surface || p.high_contrast {
+        surface.aa_round_rect(
+            area,
+            radius * scale,
+            Some(bg),
+            p.high_contrast.then_some(fg),
+        );
+    }
+    // Displace only the pressed glyph. The hit target and toolbar stay stationary.
+    let dy = if pressed && enabled { scale } else { 0.0 };
+    let pt = |x: f32, y: f32| {
+        (
+            area.left as f32 + x * scale,
+            area.top as f32 + y * scale + dy,
+        )
     };
+    let stroke = 1.5 * scale;
+    let line =
+        |s: &mut DibSurface, x1, y1, x2, y2| s.aa_segment(pt(x1, y1), pt(x2, y2), stroke, fg);
     match button {
-        Button::Send => {
-            let _brush = Brush::select(dc, foreground);
-            let _ = unsafe { Polygon(dc, &[pt(5, 5), pt(17, 11), pt(5, 17), pt(8, 11)]) };
+        Button::Think => {
+            surface.aa_circle_ring(pt(12.0, 10.5), 3.8 * scale, stroke, fg);
+            line(surface, 10.0, 14.0, 10.5, 16.0);
+            line(surface, 14.0, 14.0, 13.5, 16.0);
+            line(surface, 10.5, 16.0, 13.5, 16.0);
+            line(surface, 11.0, 18.5, 13.0, 18.5);
+            if !enabled {
+                line(surface, 5.5, 18.5, 18.5, 5.5);
+            } else if view.think_enabled {
+                line(surface, 12.0, 3.0, 12.0, 4.5);
+                line(surface, 4.5, 7.0, 6.0, 8.0);
+                line(surface, 18.0, 8.0, 19.5, 7.0);
+            }
         }
         Button::Mode => {
-            stroke(&[pt(16, 6), pt(16, 12), pt(6, 12)]);
-            stroke(&[pt(10, 8), pt(6, 12), pt(10, 16)]);
+            line(surface, 18.0, 7.0, 18.0, 13.0);
+            line(surface, 18.0, 13.0, 6.0, 13.0);
+            line(surface, 6.0, 13.0, 10.0, 9.0);
+            line(surface, 6.0, 13.0, 10.0, 17.0);
         }
         Button::Pin => {
-            let _brush = Brush::select(dc, if active { foreground } else { background });
-            let _ = unsafe {
-                Polygon(
-                    dc,
-                    &[
-                        pt(8, 5),
-                        pt(14, 5),
-                        pt(13, 9),
-                        pt(16, 13),
-                        pt(6, 13),
-                        pt(9, 9),
-                    ],
-                )
-            };
-            stroke(&[pt(11, 13), pt(11, 18)]);
+            let head = [
+                pt(8.5, 5.5),
+                pt(15.5, 5.5),
+                pt(15.0, 10.0),
+                pt(17.0, 13.5),
+                pt(7.0, 13.5),
+                pt(9.0, 10.0),
+            ];
+            if active {
+                surface.aa_filled_polygon(&head, fg);
+            } else {
+                for (a, b) in head.iter().zip(head.iter().cycle().skip(1)) {
+                    surface.aa_segment(*a, *b, stroke, fg);
+                }
+            }
+            line(surface, 12.0, 13.5, 12.0, 19.0);
+        }
+        Button::Send => {
+            let plane = [
+                pt(4.5, 10.5),
+                pt(19.5, 5.0),
+                pt(15.0, 19.0),
+                pt(11.0, 14.5),
+                pt(9.0, 17.0),
+                pt(9.0, 13.0),
+                pt(15.5, 8.5),
+                pt(8.5, 12.0),
+            ];
+            surface.aa_filled_polygon(&plane, fg);
+        }
+        Button::Pause => {
+            line(surface, 9.0, 6.5, 9.0, 17.5);
+            line(surface, 15.0, 6.5, 15.0, 17.5);
         }
         Button::Close => {
-            stroke(&[pt(6, 6), pt(16, 16)]);
-            stroke(&[pt(15, 6), pt(5, 16)]);
+            line(surface, 7.5, 7.5, 16.5, 16.5);
+            line(surface, 7.5, 16.5, 16.5, 7.5);
         }
     }
 }
@@ -2741,7 +4028,19 @@ fn draw_text(dc: HDC, text: &str, area: &mut RECT, flags: DRAW_TEXT_FORMAT) -> i
     unsafe { DrawTextW(dc, &mut wide, area, flags | DT_NOPREFIX) }
 }
 
-fn measure_card(dc: HDC, text: &str, max_work_w: i32, max_work_h: i32, dpi: u32) -> CardMetrics {
+fn toolbar_width(dpi: u32) -> i32 {
+    TOOL_COUNT as i32 * scaled(ICON_SIZE, dpi)
+        + 4 * scaled(ICON_GAP, dpi)
+        + scaled(PRIMARY_GAP, dpi)
+}
+
+fn text_width(dc: HDC, text: &str) -> i32 {
+    let mut area = RECT::default();
+    draw_text(dc, text, &mut area, DT_SINGLELINE | DT_CALCRECT);
+    area.right
+}
+
+fn measure_card(dc: HDC, view: &View, max_work_w: i32, max_work_h: i32, dpi: u32) -> CardMetrics {
     let px = |x| scaled(x, dpi);
     let _font = Font::select(dc, px(14));
     let mut metrics = TEXTMETRICW::default();
@@ -2749,39 +4048,50 @@ fn measure_card(dc: HDC, text: &str, max_work_w: i32, max_work_h: i32, dpi: u32)
     let line_height = metrics.tmHeight.max(1);
     let max_w = px(MAX_CARD_WIDTH).min(max_work_w).max(1);
     let max_h = px(MAX_CARD_HEIGHT).min(max_work_h).max(1);
-    let toolbar_w = TOOL_COUNT * px(ICON_SIZE) + (TOOL_COUNT - 1) * px(ICON_GAP);
-    let chrome_w = 2 * px(PAD_X) + px(STATUS_W) + px(STATUS_GAP) + px(BODY_TOOLBAR_GAP) + toolbar_w;
-    let widest_line = text
-        .split('\n')
-        .filter(|s| !s.is_empty())
-        .map(|line| {
-            let mut area = RECT::default();
-            draw_text(dc, line, &mut area, DT_SINGLELINE | DT_CALCRECT);
-            area.right
-        })
-        .max()
-        .unwrap_or(0);
-    let mut width = (widest_line + chrome_w + px(4)).clamp(px(MIN_CARD_WIDTH).min(max_w), max_w);
-    let measure = |body_w: i32| {
-        let mut area = rect(0, 0, body_w.max(1), 0);
+    let chrome_w = 2 * px(PAD_X)
+        + px(STATUS_W)
+        + px(STATUS_GAP)
+        + 2 * px(DIVIDER_GAP)
+        + 1
+        + toolbar_width(dpi);
+    let text = view.display_text();
+    if !text.contains(['\r', '\n']) {
+        let width = chrome_w.saturating_add(text_width(dc, text));
+        if width <= max_w {
+            let height = px(MIN_CARD_HEIGHT).min(max_h);
+            return CardMetrics {
+                width: width.max(px(MIN_CARD_WIDTH).min(max_w)),
+                height,
+                content_height: line_height,
+                visible_body_height: height,
+                line_height,
+                ..Default::default()
+            };
+        }
+    }
+
+    let measure = |width: i32| {
+        let mut area = rect(0, 0, width.max(1), 0);
         draw_text(dc, text, &mut area, BODY_FLAGS | DT_CALCRECT).max(line_height)
     };
-    let max_body_h = (max_h - 2 * px(PAD_Y)).max(line_height);
-    let mut content_height = measure(width - chrome_w);
-    let scrollable = content_height > max_body_h;
+    let body_width = max_w - 2 * px(PAD_X);
+    let chrome_h = 2 * px(PAD_Y) + 1 + px(ACTION_ROW_HEIGHT);
+    let mut content_height = measure(body_width);
+    let scrollable = content_height > (max_h - chrome_h).max(0);
     if scrollable {
-        width = (width + px(SCROLLBAR_W)).min(max_w);
-        content_height = measure(width - chrome_w - px(SCROLLBAR_W));
+        content_height = measure(body_width - px(SCROLLBAR_W) - px(4));
     }
-    let visible_body_height = content_height.min(max_body_h).max(line_height);
-    let height = (visible_body_height + 2 * px(PAD_Y)).clamp(px(MIN_CARD_HEIGHT).min(max_h), max_h);
+    let height = content_height.saturating_add(chrome_h).min(max_h);
+    let _label_font = Font::select(dc, px(11));
     CardMetrics {
-        width,
+        width: max_w,
         height,
         content_height,
-        visible_body_height,
+        visible_body_height: (height - chrome_h).max(0),
         line_height,
         scrollable,
+        stacked: true,
+        label_width: text_width(dc, view.footer_label()),
     }
 }
 
@@ -2789,8 +4099,10 @@ fn measure_card(dc: HDC, text: &str, max_work_w: i32, max_work_h: i32, dpi: u32)
 mod tests {
     use super::*;
     use crate::config::TranslateProviderMode;
+    use std::io::Write;
+    use tiny_http::{Request, Response, Server};
 
-    impl MemoryDc {
+    impl DibSurface {
         fn new(width: i32, height: i32) -> Self {
             let screen = unsafe { GetDC(None) };
             let buffer = Self::compatible(screen, width, height);
@@ -2800,18 +4112,44 @@ mod tests {
     }
 
     #[test]
-    fn placement_prefers_anchor_then_caret_then_target_input_area() {
+    fn placement_prefers_weasel_then_caret_then_uia_then_window() {
         let work = rect(0, 20, 1000, 820);
         let target = rect(100, 60, 900, 700);
-        let anchor = rect(190, 200, 710, 235);
+        let control = rect(190, 200, 710, 520);
         let caret = rect(450, 380, 451, 397);
-        let top = rect(970, 65, 985, 85);
-        let place = |a, c| default_placement(target, a, c, work, (340, 90), 8, 110);
-        assert_eq!(place(Some(anchor), Some(caret)), rect(190, 102, 530, 192));
-        assert_eq!(place(Some(top), Some(caret)), rect(660, 93, 1000, 183));
-        assert_eq!(place(None, Some(caret)), rect(450, 282, 790, 372));
-        assert_eq!(place(None, Some(top)), rect(660, 93, 1000, 183));
-        assert_eq!(place(None, None), rect(330, 500, 670, 590));
+        assert_eq!(precise_input(None, Some(control), 96), None);
+        assert_eq!(precise_input(None, Some(caret), 96), Some(caret));
+        let scaled_line = rect(450, 380, 451, 450);
+        assert_eq!(precise_input(None, Some(scaled_line), 96), None);
+        assert_eq!(
+            precise_input(None, Some(scaled_line), 144),
+            Some(scaled_line)
+        );
+        let candidate = WeaselAnchor {
+            session: 1,
+            target_window: (1, 1),
+            rect: rect(200, 250, 320, 280),
+            live: true,
+            seen_at: Instant::now(),
+        };
+        let place =
+            |w, c, a| default_placement(target, placement_anchor(w, c, a), work, (340, 90), 8, 110);
+        assert_eq!(
+            place(Some(&candidate), Some(caret), Some(control)),
+            rect(200, 152, 540, 242)
+        );
+        assert_eq!(
+            place(None, Some(caret), Some(control)),
+            rect(450, 282, 790, 372)
+        );
+        assert_eq!(place(None, None, Some(control)), rect(190, 102, 530, 192));
+        assert_eq!(place(None, None, Some(caret)), rect(450, 282, 790, 372));
+        assert_eq!(place(None, None, None), rect(330, 500, 670, 590));
+        let top = WeaselAnchor {
+            rect: rect(200, 40, 320, 75),
+            ..candidate
+        };
+        assert_eq!(place(Some(&top), None, None), rect(200, 83, 540, 173));
     }
 
     #[test]
@@ -2849,6 +4187,238 @@ mod tests {
         );
         let tiny = rect(10, 20, 170, 70);
         assert_eq!(clamp_position((400, 500), size, tiny), tiny);
+    }
+
+    fn test_coordinator(config: GuiConfig) -> (TranslateCoordinator, Receiver<Action>) {
+        let (actions, queued) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            config: Arc::new(Mutex::new(config)),
+            pause: Arc::default(),
+            commit_tx: mpsc::channel().0,
+            deduper: Default::default(),
+            sources: Default::default(),
+            state: Default::default(),
+            wake: Default::default(),
+            actions,
+            stopped: false.into(),
+            injecting: false.into(),
+            reset_composer: Mutex::default(),
+        });
+        let bar = TranslateCoordinator {
+            shared,
+            window: 0,
+            hud: None,
+            workers: vec![],
+        };
+        (bar, queued)
+    }
+
+    #[test]
+    fn symbol_prefixed_edit_clears_ready_translation_and_cannot_intercept_or_send() {
+        let mut config = GuiConfig::default();
+        config.translate.enabled = true;
+        config.translate.enter_mode = TranslateEnterMode::Translation;
+        let (bar, queued) = test_coordinator(config);
+        let window = foreground_window();
+        let context = RimeContext {
+            window_id: window.0,
+            process_id: window.1,
+            app: "test".into(),
+            window_title: String::new(),
+            peer_name: None,
+        };
+        bar.on_draft_changed(window, &context, "你好", None);
+        assert!(bar.should_intercept_enter(window, &context, "你好"));
+        bar.shared
+            .state
+            .lock()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .status = Translation::Ready("Hello".into());
+        bar.on_draft_changed(window, &context, "@你好", None);
+        assert!(bar.shared.state.lock().unwrap().draft.is_none());
+        assert!(!bar.should_intercept_enter(window, &context, "@你好"));
+        bar.request_send_translation(window, context, "/recall".into(), None);
+        assert!(bar.shared.state.lock().unwrap().draft.is_none());
+        assert!(matches!(queued.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    fn pause_fixture() -> (
+        TranslateCoordinator,
+        Receiver<Action>,
+        WindowKey,
+        RimeContext,
+    ) {
+        let mut config = GuiConfig::default();
+        config.translate.enabled = true;
+        config.translate.enter_mode = TranslateEnterMode::Translation;
+        let (bar, actions) = test_coordinator(config);
+        let window = foreground_window();
+        let context = RimeContext {
+            window_id: window.0,
+            process_id: window.1,
+            app: "fixture".into(),
+            window_title: String::new(),
+            peer_name: Some("甲".into()),
+        };
+        bar.on_draft_changed(window, &context, "你好", None);
+        (bar, actions, window, context)
+    }
+
+    #[test]
+    fn dialog_pause_survives_return_to_peer_and_leaves_other_dialogs_active() {
+        let (bar, actions, window, context) = pause_fixture();
+        let generation = {
+            let mut state = bar.shared.state.lock().unwrap();
+            let draft = state.draft.as_mut().unwrap();
+            draft.target.control = draft.target.control.wrapping_add(1);
+            draft.generation
+        };
+        bar.shared
+            .pause_translation(generation, PauseOption::ThisDialog);
+        assert!(bar.shared.state.lock().unwrap().draft.is_none());
+        let other = RimeContext {
+            peer_name: Some("乙".into()),
+            ..context.clone()
+        };
+        bar.on_draft_changed(window, &other, "其他对话", None);
+        assert!(bar.should_intercept_enter(window, &other, "其他对话"));
+        assert!(bar.shared.state.lock().unwrap().draft.is_some());
+        let other_window = (window.0, window.1.wrapping_add(1));
+        let other_app = RimeContext {
+            process_id: other_window.1,
+            app: "other".into(),
+            ..context.clone()
+        };
+        bar.on_draft_changed(other_window, &other_app, "其他应用", None);
+        assert!(bar.shared.state.lock().unwrap().draft.is_some());
+
+        bar.on_draft_changed(window, &context, "再次输入", None);
+        assert!(bar.shared.state.lock().unwrap().draft.is_none());
+        assert!(!bar.should_intercept_enter(window, &context, "再次输入"));
+        bar.request_send_translation(window, context.clone(), "再次输入".into(), None);
+        assert!(bar.shared.view().is_none());
+        assert!(bar.shared.state.lock().unwrap().draft.is_none());
+        assert!(actions.try_recv().is_err());
+        assert_eq!(
+            bar.shared
+                .pause
+                .lock()
+                .unwrap()
+                .snapshot()
+                .muted_dialog_count,
+            1
+        );
+        bar.shared.pause.lock().unwrap().resume_all();
+        bar.on_draft_changed(window, &context, "已恢复", None);
+        assert!(bar.should_intercept_enter(window, &context, "已恢复"));
+    }
+
+    #[test]
+    fn pause_scope_matches_controls_without_peers_and_evicts_in_fifo_order() {
+        let scope = |window_id, control_id| TranslatePauseScope {
+            window_id,
+            process_id: 2,
+            control_id,
+            app: "fixture".into(),
+            peer_name: None,
+        };
+        let context = RimeContext {
+            window_id: 1,
+            process_id: 2,
+            app: "fixture".into(),
+            window_title: String::new(),
+            peer_name: None,
+        };
+        assert!(scope(1, 0).matches((1, 2), 3, &context));
+        let mut pause = TranslatePauseState::default();
+        pause.mute_scope(scope(1, 3));
+        pause.mute_scope(scope(1, 3));
+        assert_eq!(pause.snapshot().muted_dialog_count, 1);
+        assert!(pause.is_paused_for((1, 2), 0, &context));
+        assert!(pause.is_paused_for((1, 2), 3, &context));
+        assert!(!pause.is_paused_for((1, 2), 4, &context));
+        assert!(!pause.is_paused_for((2, 2), 3, &context));
+        let named = RimeContext {
+            peer_name: Some("甲".into()),
+            ..context.clone()
+        };
+        assert!(!pause.is_paused_for((1, 2), 0, &named));
+        for id in 2..=65 {
+            pause.mute_scope(scope(id, 3));
+        }
+        assert_eq!(pause.snapshot().muted_dialog_count, 64);
+        assert!(!pause.is_paused_for((1, 2), 3, &context));
+        assert!(pause.is_paused_for((2, 2), 3, &context));
+        pause.mute_scope(scope(2, 0));
+        assert_eq!(pause.snapshot().muted_dialog_count, 64);
+        assert!(pause.is_paused_for((2, 2), 4, &context));
+    }
+
+    #[test]
+    fn session_pause_blocks_all_drafts_until_resume_and_keeps_enabled_setting() {
+        let (bar, actions, window, context) = pause_fixture();
+        let generation = bar.shared.state.lock().unwrap().generation;
+        bar.shared
+            .pause_translation(generation.wrapping_add(1), PauseOption::UntilRestart);
+        assert!(!bar.shared.pause.lock().unwrap().snapshot().session_paused);
+        bar.shared
+            .pause_translation(generation, PauseOption::UntilRestart);
+        assert!(bar.shared.pause.lock().unwrap().snapshot().session_paused);
+        assert!(bar.shared.config.lock().unwrap().translate.enabled);
+        let other = RimeContext {
+            peer_name: None,
+            ..context
+        };
+        bar.on_draft_changed(window, &other, "另一段", None);
+        assert!(!bar.should_intercept_enter(window, &other, "另一段"));
+        bar.request_send_translation(window, other.clone(), "另一段".into(), None);
+        assert!(bar.shared.state.lock().unwrap().draft.is_none());
+        assert!(actions.try_recv().is_err());
+        bar.shared.pause.lock().unwrap().resume_all();
+        assert_eq!(
+            bar.shared.pause.lock().unwrap().snapshot(),
+            TranslatePauseSnapshot::default()
+        );
+        bar.on_draft_changed(window, &other, "恢复", None);
+        assert!(bar.should_intercept_enter(window, &other, "恢复"));
+        assert!(bar.shared.state.lock().unwrap().draft.is_some());
+    }
+
+    #[test]
+    fn permanent_pause_notifies_enabled_change_and_only_applies_to_live_generation() -> Result<()> {
+        let (mut bar, actions, window, context) = pause_fixture();
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::clone(&bar.shared);
+        bar.workers.push(thread::spawn(move || {
+            action_loop(
+                &shared,
+                0,
+                actions,
+                None,
+                None,
+                None,
+                Some(Arc::new(move |enabled| tx.send(enabled).unwrap())),
+            )
+        }));
+        let generation = bar.shared.state.lock().unwrap().generation;
+        bar.shared.dismiss(generation);
+        bar.shared
+            .pause_translation(generation, PauseOption::Permanent);
+        assert!(bar.shared.config.lock().unwrap().translate.enabled);
+        bar.on_clear();
+        bar.on_draft_changed(window, &context, "你好", None);
+        let generation = bar.shared.state.lock().unwrap().generation;
+        bar.shared
+            .pause_translation(generation, PauseOption::Permanent);
+        assert!(!rx.recv_timeout(Duration::from_secs(5))?);
+        assert!(!bar.shared.config.lock().unwrap().translate.enabled);
+        assert!(bar.shared.state.lock().unwrap().draft.is_none());
+        bar.shared.pause.lock().unwrap().resume_all();
+        assert!(!bar.should_intercept_enter(window, &context, "你好"));
+        Ok(())
     }
 
     #[test]
@@ -2910,15 +4480,16 @@ mod tests {
             status_label: "实时翻译".into(),
             direction: "中→英".into(),
             body: text.into(),
-            failed: false,
             mode: TranslateEnterMode::Original,
+            think_supported: true,
+            think_enabled: false,
             send_enabled: true,
         }
     }
 
     fn measured_panel(dc: HDC, text: &str, dpi: u32) -> Panel {
         let view = view_with_body(text);
-        let metrics = measure_card(dc, view.display_text().0, 1600, 1200, dpi);
+        let metrics = measure_card(dc, &view, 1600, 1200, dpi);
         Panel {
             metrics,
             dpi,
@@ -2930,38 +4501,89 @@ mod tests {
 
     #[test]
     fn card_fits_text_dpi_scrollbar_and_work_area() {
-        let dc = MemoryDc::new(1000, 300);
+        let dc = DibSurface::new(1000, 550);
         for dpi in [96, 120, 144, 192] {
             let px = |v| scaled(v, dpi);
-            let measure = |s| measure_card(dc.dc, s, 1600, 1200, dpi);
-            let empty = measure("");
-            let short = measure("Hi");
-            assert!(measure_card(dc.dc, &"W".repeat(1200), 1600, 1200, dpi).scrollable);
-            assert_eq!(short, empty);
-            assert_eq!(short.width, px(MIN_CARD_WIDTH));
-            assert_eq!(short.visible_body_height, short.line_height);
-            assert!(short.height >= px(MIN_CARD_HEIGHT));
-            let medium = measure("这是一条长度适中的译文");
-            assert!(short.width < medium.width && medium.width < px(MAX_CARD_WIDTH));
-            assert_eq!(medium.height, short.height);
-            let three = measure("第一行\n第二行\n第三行");
-            assert_eq!(three.content_height, 3 * three.line_height);
-            assert!(three.height > short.height && !three.scrollable);
-            let tall = measured_panel(dc.dc, &"第一行\n".repeat(20), dpi);
-            assert_eq!(tall.metrics.width, three.width + px(SCROLLBAR_W));
-            let long = measured_panel(dc.dc, &"这是一段会换行的长译文。".repeat(180), dpi);
-            assert!(long.metrics.scrollable);
-            assert_eq!(long.metrics.width, px(MAX_CARD_WIDTH));
-            assert_eq!(long.metrics.height, px(MAX_CARD_HEIGHT));
-            let layout = long.layout().unwrap();
-            assert_eq!(layout.send.top, px(PAD_Y));
+            let measure = |text: &str, w, h| measure_card(dc.dc, &view_with_body(text), w, h, dpi);
+            let short = measured_panel(dc.dc, "Hi", dpi);
+            assert_eq!(short.metrics, measure("", 1600, 1200));
             assert_eq!(
-                layout.close.right - layout.send.left,
-                4 * px(ICON_SIZE) + 3 * px(ICON_GAP)
+                (short.metrics.width, short.metrics.height),
+                (px(280), px(38))
+            );
+            assert!(!short.metrics.stacked && !short.metrics.scrollable);
+            let bar = short.layout().unwrap();
+            assert_eq!(bar.body.left, bar.status.right + px(STATUS_GAP));
+            assert_eq!(bar.body.right + px(DIVIDER_GAP), bar.divider.left);
+            assert_eq!(bar.divider.right + px(DIVIDER_GAP), bar.think.left);
+            assert_eq!(bar.divider.bottom - bar.divider.top, px(16));
+
+            let text = "这是一条长度适中的译文";
+            let natural = measure(text, 1600, 1200);
+            assert!(short.metrics.width < natural.width && natural.width < px(520));
+            assert!(!measure(text, natural.width, 1200).stacked);
+            assert!(measure(text, natural.width - 1, 1200).stacked);
+
+            let three = measured_panel(dc.dc, "第一行\r\n第二行\n第三行", dpi);
+            assert!(three.metrics.stacked && !three.metrics.scrollable);
+            assert_eq!(three.metrics.content_height, 3 * three.metrics.line_height);
+            let card = three.layout().unwrap();
+            assert_eq!(
+                (card.body.left, card.body.right),
+                (px(PAD_X), px(520) - px(PAD_X))
+            );
+            assert_eq!(card.body.bottom + px(PAD_Y), card.divider.top);
+            assert_eq!(card.bounds.bottom - card.divider.bottom, px(32));
+            assert!(card.scrollbar.is_none());
+            assert!(card.status.right > card.status.left + px(STATUS_W));
+
+            let long = measured_panel(dc.dc, &"这是一段会换行的长译文。".repeat(180), dpi);
+            assert!(long.metrics.stacked && long.metrics.scrollable);
+            assert!(measure(&"W".repeat(1200), 1600, 1200).scrollable);
+            assert_eq!(
+                (long.metrics.width, long.metrics.height),
+                (px(520), px(148))
+            );
+            let layout = long.layout().unwrap();
+            assert_eq!(layout.body.top, px(PAD_Y));
+            assert_eq!(
+                long.metrics.visible_body_height,
+                layout.body.bottom - layout.body.top
             );
             let track = layout.scrollbar.unwrap();
-            assert_eq!(track.right - layout.body.right, px(SCROLLBAR_W));
-            let font = Font::select(dc.dc, px(14));
+            assert_eq!(track.right - track.left, px(SCROLLBAR_W));
+            assert_eq!(layout.body.right + px(4), track.left);
+            assert_eq!(track.right, layout.bounds.right - px(PAD_X));
+            assert_eq!(layout.status.top, layout.think.top);
+
+            for layout in [&bar, &layout] {
+                assert_eq!(layout.close.right - layout.think.left, toolbar_width(dpi));
+                assert_eq!(layout.close.right + px(PAD_X), layout.bounds.right);
+                let icons = [
+                    layout.think,
+                    layout.mode,
+                    layout.pin,
+                    layout.send,
+                    layout.pause,
+                    layout.close,
+                ];
+                for (index, button) in BUTTONS.into_iter().enumerate() {
+                    let r = layout.target_rect(HoverTarget::Button(button));
+                    assert_eq!(r, icons[index]);
+                    assert_eq!(r.right - r.left, px(ICON_SIZE));
+                    if index > 0 {
+                        assert_eq!(
+                            r.left - icons[index - 1].right,
+                            px(if button == Button::Send {
+                                PRIMARY_GAP
+                            } else {
+                                ICON_GAP
+                            })
+                        );
+                    }
+                }
+            }
+            let _font = Font::select(dc.dc, px(14));
             let mut area = layout.body;
             assert_eq!(
                 draw_text(
@@ -2972,20 +4594,19 @@ mod tests {
                 ),
                 long.metrics.content_height
             );
-            drop(font);
-            let small = measure_card(dc.dc, "缩小工作区", 165, 30, dpi);
-            assert_eq!(small.width, 165);
-            assert_eq!(small.height, 30);
+            let small = measure("缩小工作区", 165, 30);
+            assert_eq!((small.width, small.height), (165, 30));
         }
     }
 
     #[test]
     fn wheel_accumulates_and_stream_updates_preserve_scroll_until_generation_changes() {
-        let dc = MemoryDc::new(460, 120);
+        let dc = DibSurface::new(460, 120);
         let mut panel = measured_panel(dc.dc, &"多行文本\n".repeat(40), 96);
         let step = (panel.metrics.line_height * 2).max(28);
-        assert!(!panel.wheel(-30));
-        assert!(!panel.wheel(-60));
+        assert!(panel.wheel(-30));
+        assert!(panel.scroll_y > 0 && panel.scroll_y < step);
+        assert!(panel.wheel(-60));
         assert!(panel.wheel(-30));
         assert_eq!(panel.scroll_y, step);
         assert!(panel.wheel(-240));
@@ -2994,10 +4615,22 @@ mod tests {
         assert_eq!(panel.scroll_y, 2 * step);
         assert!(panel.scroll_by(i32::MAX));
         assert_eq!(panel.scroll_y, panel.max_scroll());
-        panel.metrics = measure_card(dc.dc, &"短一些\n".repeat(12), 1600, 1200, 96);
+        panel.metrics = measure_card(
+            dc.dc,
+            &view_with_body(&"短一些\n".repeat(12)),
+            1600,
+            1200,
+            96,
+        );
         panel.sync_scroll(1);
         assert_eq!(panel.scroll_y, panel.max_scroll());
-        panel.metrics = measure_card(dc.dc, &"继续追加\n".repeat(100), 1600, 1200, 96);
+        panel.metrics = measure_card(
+            dc.dc,
+            &view_with_body(&"继续追加\n".repeat(100)),
+            1600,
+            1200,
+            96,
+        );
         let offset = panel.scroll_y;
         panel.sync_scroll(1);
         assert_eq!(panel.scroll_y, offset);
@@ -3010,7 +4643,7 @@ mod tests {
 
     #[test]
     fn scrollbar_click_and_drag_reach_both_ends_without_moving_bar() {
-        let dc = MemoryDc::new(460, 120);
+        let dc = DibSurface::new(460, 120);
         let mut panel = measured_panel(dc.dc, &"翻译行\n".repeat(100), 96);
         let layout = panel.layout().unwrap();
         let track = layout.scrollbar.unwrap();
@@ -3045,86 +4678,271 @@ mod tests {
     }
 
     #[test]
-    fn memory_dc_renders_vector_icons_and_clips_scrolled_text() {
-        let dc = MemoryDc::new(460, 120);
-        let pixel = |x, y| unsafe { GetPixel(dc.dc, x, y) };
+    fn dib_renders_distinct_button_states_and_keeps_actions_fixed_while_scrolling() {
+        let dc = DibSurface::new(520, 148);
         let pixels = |r: RECT| {
             (r.top..r.bottom)
-                .flat_map(|y| (r.left..r.right).map(move |x| pixel(x, y)))
+                .flat_map(|y| (r.left..r.right).map(move |x| unsafe { GetPixel(dc.dc, x, y) }))
                 .collect::<Vec<_>>()
         };
-        for text in [
-            "",
-            "短译文",
-            &format!("开头\n{}结尾", "流式追加的一行\n".repeat(20)),
+        for palette in [
+            ThemePalette::LIGHT,
+            ThemePalette::DARK,
+            ThemePalette::high_contrast(
+                rgb(0, 0, 0),
+                rgb(255, 255, 255),
+                rgb(255, 255, 0),
+                rgb(0, 0, 0),
+                rgb(190, 190, 190),
+            ),
         ] {
-            let mut panel = measured_panel(dc.dc, text, 96);
+            let mut panel = measured_panel(
+                dc.dc,
+                &format!("开头\n{}结尾", "流式追加的一行\n".repeat(24)),
+                96,
+            );
             let layout = panel.layout().unwrap();
-            panel.paint(dc.dc);
-            let status_color = |r: RECT| pixel((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-            assert_eq!(status_color(layout.status), rgb(109, 204, 151));
+            panel.paint_buffered(dc.dc, palette, true);
+            let status = pixels(layout.status);
+            assert!(status.contains(&palette.status_ready));
             for button in BUTTONS {
                 let target = HoverTarget::Button(button);
                 let area = layout.target_rect(target);
-                assert!(
-                    pixels(area)
-                        .iter()
-                        .any(|p| *p != pixel(area.left, area.top)),
-                    "{button:?}"
-                );
-                assert_eq!(
-                    panel.hover_at(POINT {
-                        x: area.left,
-                        y: area.top
-                    }),
-                    Some(target)
-                );
-                let normal = pixel(area.left + 1, area.top + 1);
+                let point = POINT {
+                    x: (area.left + area.right) / 2,
+                    y: (area.top + area.bottom) / 2,
+                };
+                assert_eq!(panel.hover_at(point), Some(target));
+                assert!(panel.press_at(point).is_some());
+                let normal = pixels(area);
                 panel.hovered = Some(target);
-                panel.paint_buffered(dc.dc);
-                assert_ne!(pixel(area.left + 1, area.top + 1), normal);
+                panel.paint_buffered(dc.dc, palette, true);
+                let hover = pixels(area);
+                assert_ne!(hover, normal, "{button:?}");
+                panel.pressed = panel.press_at(point);
+                panel.paint_buffered(dc.dc, palette, true);
+                assert_ne!(pixels(area), hover, "{button:?}");
+                panel.pressed = None;
                 panel.hovered = None;
+                panel.paint_buffered(dc.dc, palette, true);
             }
-            if panel.metrics.scrollable {
-                panel.paint(dc.dc);
-                let body = pixels(layout.body);
-                let toolbar = pixels(rect(
-                    layout.send.left,
-                    0,
-                    layout.bounds.right,
-                    layout.bounds.bottom,
-                ));
-                panel.scroll_by(i32::MAX);
-                panel.paint(dc.dc);
-                assert_ne!(body, pixels(layout.body));
+            let body = pixels(layout.body);
+            let toolbar = rect(
+                layout.think.left,
+                layout.think.top,
+                layout.close.right,
+                layout.close.bottom,
+            );
+            let toolbar_pixels = pixels(toolbar);
+            assert!(panel.scroll_by(i32::MAX));
+            panel.paint_buffered(dc.dc, palette, true);
+            assert_ne!(pixels(layout.body), body);
+            assert_eq!(pixels(layout.status), status);
+            assert_eq!(pixels(toolbar), toolbar_pixels);
+
+            let off = pixels(layout.think);
+            assert!(off.contains(&palette.btn_bg) && off.contains(&palette.text_muted));
+            panel.view.as_mut().unwrap().think_enabled = true;
+            panel.paint_buffered(dc.dc, palette, true);
+            let on = pixels(layout.think);
+            assert_ne!(on, off);
+            assert!(on.contains(&palette.think_on_bg) && on.contains(&palette.think_on_fg));
+            let view = panel.view.as_mut().unwrap();
+            view.think_supported = false;
+            view.think_enabled = false;
+            panel.paint_buffered(dc.dc, palette, true);
+            let disabled = pixels(layout.think);
+            assert_ne!(disabled, off);
+            assert_ne!(disabled, on);
+            assert!(
+                disabled.contains(&palette.btn_disabled_bg)
+                    && disabled.contains(&palette.btn_disabled_text)
+            );
+        }
+    }
+
+    #[test]
+    fn scrolling_fades_only_edges_with_more_text_and_leaves_the_thumb_track_clear() {
+        let p = ThemePalette::DARK;
+        let mut raw = DibSurface::new(520, 148);
+        let mut painted = DibSurface::new(520, 148);
+        let mut panel =
+            measured_panel(raw.dc, &"密集的译文 Mixed text 0123456789\n".repeat(24), 96);
+        for offset in [0, panel.metrics.line_height / 2, panel.max_scroll()] {
+            panel.scroll_y = offset;
+            let layout = panel.layout().unwrap();
+            raw.pixels_mut().fill(bgra(p.surface));
+            panel.draw_labels(raw.dc, panel.view.as_ref().unwrap(), &layout, p);
+            let _ = unsafe { GdiFlush() };
+            panel.paint(&mut painted, &layout, p, true);
+            let body = layout.body;
+            let mut changed = [false; 2];
+            let original = raw.pixels_mut();
+            let frame = painted.pixels_mut();
+            for y in body.top..body.bottom {
+                let top = y - body.top;
+                let bottom = body.bottom - 1 - y;
+                let distance = if top < FADE_H && offset > 0 {
+                    Some(top)
+                } else if bottom < FADE_H && offset < panel.max_scroll() {
+                    Some(bottom)
+                } else {
+                    None
+                };
+                for x in body.left..body.right {
+                    let i = (y * 520 + x) as usize;
+                    let ink = original[i] | 0xff00_0000;
+                    let expected = distance.map_or(ink, |d| {
+                        blend(
+                            ink,
+                            bgra(p.surface),
+                            (FADE_H - 1 - d) as f32 / (FADE_H - 1) as f32,
+                        )
+                    });
+                    assert_eq!(frame[i], expected, "offset={offset}, x={x}, y={y}");
+                    if frame[i] != ink {
+                        changed[usize::from(bottom < top)] = true;
+                    }
+                }
+            }
+            assert_eq!(changed, [offset > 0, offset < panel.max_scroll()]);
+            let track = layout.scrollbar.unwrap();
+            let thumb = layout.scrollbar_thumb.unwrap();
+            let x = (track.left + track.right) / 2;
+            for y in track.top..track.bottom {
+                if !(thumb.top..thumb.bottom).contains(&y) {
+                    assert_eq!(frame[(y * 520 + x) as usize], bgra(p.surface));
+                }
+            }
+            let point = POINT {
+                x,
+                y: (thumb.top + thumb.bottom) / 2,
+            };
+            let i = (point.y * 520 + x) as usize;
+            assert_eq!(frame[i], bgra(p.scroll_thumb));
+            panel.hovered = panel.hover_at(point);
+            assert_eq!(panel.hovered, Some(HoverTarget::Scrollbar));
+            panel.paint(&mut painted, &layout, p, true);
+            assert_eq!(painted.pixels_mut()[i], bgra(p.scroll_thumb_hover));
+            panel.hovered = None;
+            assert!(panel.start_scroll_drag(point));
+            panel.paint(&mut painted, &layout, p, true);
+            assert_eq!(painted.pixels_mut()[i], bgra(p.scroll_thumb_hover));
+            panel.scroll_drag = None;
+        }
+    }
+
+    #[test]
+    fn status_pixels_native_border_and_active_icons_follow_the_view() {
+        let mut surface = DibSurface::new(520, 148);
+        let mut panel = measured_panel(surface.dc, "Sample", 96);
+        let layout = panel.layout().unwrap();
+        let sample = |s: &DibSurface, x, y| unsafe { GetPixel(s.dc, x, y) };
+        for p in [ThemePalette::LIGHT, ThemePalette::DARK] {
+            let x = layout.status.left + STATUS_W / 2;
+            let y = (layout.status.top + layout.status.bottom) / 2;
+            for (kind, dot, halo) in [
+                (StatusKind::Ready, p.status_ready, false),
+                (StatusKind::Loading, p.status_loading, true),
+                (StatusKind::Thinking, p.status_thinking, true),
+                (StatusKind::Failed, p.status_error, false),
+            ] {
+                panel.view.as_mut().unwrap().status_kind = kind;
+                panel.paint(&mut surface, &layout, p, true);
+                assert_eq!(sample(&surface, x, y), dot);
+                assert_eq!(sample(&surface, x + 4, y) != p.surface, halo);
+                let edge = sample(&surface, x + 3, y);
+                assert!(edge != dot && edge != p.surface);
+                assert_eq!(sample(&surface, 0, 0), p.surface);
+            }
+            let view = panel.view.as_mut().unwrap();
+            view.mode = TranslateEnterMode::Translation;
+            view.pinned_position = Some((0, 0));
+            view.send_enabled = false;
+            panel.paint(&mut surface, &layout, p, false);
+            assert_eq!(sample(&surface, 0, 0), p.border);
+            for area in [layout.mode, layout.pin] {
                 assert_eq!(
-                    toolbar,
-                    pixels(rect(
-                        layout.send.left,
-                        0,
-                        layout.bounds.right,
-                        layout.bounds.bottom
-                    ))
+                    sample(&surface, area.left + 4, area.top + 4),
+                    p.active_tint_bg
                 );
             }
-            for (kind, color) in [
-                (StatusKind::Failed, rgb(248, 131, 119)),
-                (StatusKind::Streaming, rgb(245, 186, 100)),
-            ] {
-                let view = panel.view.as_mut().unwrap();
-                view.status_kind = kind;
-                view.mode = TranslateEnterMode::Translation;
-                view.pinned_position = Some((2, 3));
-                view.send_enabled = false;
-                panel.paint(dc.dc);
-                assert_eq!(status_color(layout.status), color);
+            assert_eq!(
+                sample(&surface, layout.send.left + 4, layout.send.top + 4),
+                p.surface
+            );
+            assert!(
+                panel
+                    .press_at(POINT {
+                        x: layout.send.left + 4,
+                        y: layout.send.top + 4
+                    })
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn palette_text_contrast_includes_every_button_state() {
+        let black = rgb(0, 0, 0);
+        let white = rgb(255, 255, 255);
+        for p in [
+            ThemePalette::LIGHT,
+            ThemePalette::DARK,
+            ThemePalette::high_contrast(black, white, rgb(255, 255, 0), black, rgb(80, 80, 80)),
+            ThemePalette::high_contrast(white, black, rgb(0, 0, 110), white, rgb(200, 200, 200)),
+        ] {
+            for bg in [p.surface, p.btn_bg, p.btn_hover, p.btn_pressed] {
+                assert!(contrast(p.text_primary, bg) >= 4.5);
             }
+            for bg in [p.accent, p.accent_hover, p.accent_pressed] {
+                assert!(contrast(p.on_accent, bg) >= 4.5);
+            }
+            for (fg, bg) in [
+                (p.text_muted, p.surface),
+                (p.text_muted, p.btn_bg),
+                (p.think_on_fg, p.think_on_bg),
+                (p.think_on_fg, p.think_on_hover),
+                (p.active_tint_fg, p.active_tint_bg),
+                (p.active_tint_fg, p.active_tint_hover),
+                (p.close_hover_fg, p.close_hover_bg),
+                (p.status_ready, p.surface),
+                (p.status_loading, p.surface),
+                (p.status_thinking, p.surface),
+            ] {
+                assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+            }
+            assert!(contrast(p.status_error, p.surface) >= 4.5);
+            assert!(contrast(p.btn_disabled_text, p.btn_disabled_bg) >= 4.5);
         }
     }
 
     #[test]
     fn painting_restores_gdi_selections_and_releases_the_back_buffer() {
-        let surface = MemoryDc::new(460, 120);
+        // Process-wide GDI counts need isolation from the concurrent window and clipboard tests.
+        const ISOLATED: &str = "TYPERIARY_GDI_RESOURCE_TEST_CHILD";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use windows::Win32::System::Threading::{
+            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        let mut surface = DibSurface::new(520, 148);
         let dc = surface.dc;
         let originals = || {
             [OBJ_PEN, OBJ_BRUSH, OBJ_FONT, OBJ_BITMAP]
@@ -3132,11 +4950,18 @@ mod tests {
         };
         let before = originals();
         let panel = measured_panel(dc, &"测试\n".repeat(40), 96);
-        for _ in 0..4 {
-            panel.paint(dc);
-            panel.paint_buffered(dc);
+        let layout = panel.layout().unwrap();
+        panel.paint_buffered(dc, ThemePalette::DARK, true);
+        let _ = unsafe { GdiFlush() };
+        let baseline = count();
+        assert!(baseline > 0);
+        for _ in 0..16 {
+            panel.paint(&mut surface, &layout, ThemePalette::LIGHT, false);
+            panel.paint_buffered(dc, ThemePalette::DARK, true);
             assert_eq!(originals(), before);
         }
+        let _ = unsafe { GdiFlush() };
+        assert_eq!(count(), baseline);
         let bitmap = surface.bitmap;
         drop(surface);
         let _ = unsafe { GdiFlush() };
@@ -3155,13 +4980,65 @@ mod tests {
     }
 
     #[test]
+    fn send_hit_testing_follows_the_draft_state() {
+        let dc = DibSurface::new(400, 240);
+        let mut panel = measured_panel(dc.dc, "Hello", 96);
+        let target = panel.view.as_ref().unwrap().target;
+        let mut config = GuiConfig::default();
+        let mut state = State::default();
+        state.set_draft(
+            target,
+            RimeContext {
+                window_id: 1,
+                process_id: 1,
+                app: "test".into(),
+                window_title: String::new(),
+                peer_name: None,
+            },
+            "你好",
+            &config,
+        );
+        let draft = state.draft.as_mut().unwrap();
+        let send = panel.layout().unwrap().send;
+        let point = POINT {
+            x: send.left + 10,
+            y: send.top + 10,
+        };
+        for mode in [
+            TranslateEnterMode::Original,
+            TranslateEnterMode::Translation,
+        ] {
+            config.translate.enter_mode = mode;
+            for status in [
+                Translation::Debouncing,
+                Translation::Thinking,
+                Translation::Translating("H".into()),
+                Translation::Failed("翻译失败".into()),
+                Translation::Ready("Hello".into()),
+            ] {
+                let enabled = mode == TranslateEnterMode::Translation
+                    || matches!(status, Translation::Ready(_));
+                draft.status = status;
+                let view = View::from_draft(draft, &config, None);
+                panel.view = Some(view);
+                assert_eq!(panel.press_at(point).is_some(), enabled);
+            }
+        }
+        config.translate.pinned_position = Some((10, 20));
+        draft.sending = Some(SendKind::Original);
+        let view = View::from_draft(draft, &config, None);
+        panel.view = Some(view);
+        assert!(panel.press_at(point).is_none());
+    }
+
+    #[test]
     fn tooltips_describe_every_status_and_action() {
         let mut view = view_with_body("");
-        assert_eq!(view.display_text(), ("翻译中…", true));
+        assert!(view.body.is_empty());
         let tip = |v: &View, button| tooltip_for(v, HoverTarget::Button(button));
         assert_eq!(
             tooltip_for(&view, HoverTarget::Status),
-            "实时翻译 · 中→英（按住空白处拖动位置）"
+            "实时翻译 · 中→英 · 思考：关（按住空白处拖动位置）"
         );
         assert_eq!(tip(&view, Button::Send), "发送译文（当前回车发送原文）");
         view.send_enabled = false;
@@ -3185,7 +5062,408 @@ mod tests {
             tip(&view, Button::Pin),
             "已钉住位置（点击恢复自动跟随输入框）"
         );
+        assert_eq!(
+            tip(&view, Button::Pause),
+            "暂停或停用实时翻译（点击选择范围）"
+        );
         assert_eq!(tip(&view, Button::Close), "隐藏本次翻译条");
+    }
+
+    #[test]
+    fn think_icon_hit_and_tooltips_follow_the_effective_provider() {
+        use crate::config::BackendMode;
+        let dc = DibSurface::new(460, 120);
+        let mut panel = measured_panel(dc.dc, "Hi", 96);
+        let area = panel.layout().unwrap().think;
+        let point = POINT {
+            x: area.left + 11,
+            y: area.top + 11,
+        };
+        let target = HoverTarget::Button(Button::Think);
+        let mut config = GuiConfig::default();
+        config.translate.enabled = true;
+        config.local_model = "fixture".into();
+        let mut state = State::default();
+        state.set_draft(
+            panel.view.as_ref().unwrap().target,
+            RimeContext {
+                window_id: 1,
+                process_id: 1,
+                app: "test".into(),
+                window_title: String::new(),
+                peer_name: None,
+            },
+            "你好",
+            &config,
+        );
+        for (main, provider, enabled, supported, status, tip) in [
+            (
+                BackendMode::CustomApi,
+                TranslateProviderMode::LocalOllama,
+                false,
+                true,
+                "关",
+                "思考模式：关闭（点击开启）",
+            ),
+            (
+                BackendMode::LocalOllama,
+                TranslateProviderMode::FollowMain,
+                true,
+                true,
+                "开",
+                "思考模式：开启（点击关闭）",
+            ),
+            (
+                BackendMode::CustomApi,
+                TranslateProviderMode::FollowMain,
+                true,
+                false,
+                "仅Ollama",
+                "思考模式：仅本地 Ollama 可用",
+            ),
+            (
+                BackendMode::LocalOllama,
+                TranslateProviderMode::CustomApi,
+                true,
+                false,
+                "仅Ollama",
+                "思考模式：仅本地 Ollama 可用",
+            ),
+        ] {
+            config.mode = main;
+            config.translate.provider_mode = provider;
+            config.translate.think = enabled;
+            let view = View::from_draft(state.draft.as_ref().unwrap(), &config, None);
+            assert_eq!(
+                (view.think_supported, view.think_enabled),
+                (supported, supported && enabled)
+            );
+            assert_eq!(tooltip_for(&view, target), tip);
+            assert!(tooltip_for(&view, HoverTarget::Status).contains(&format!("思考：{status}（")));
+            panel.view = Some(view);
+            assert_eq!(panel.hover_at(point), Some(target));
+            assert_eq!(
+                panel.press_at(point).map(|(_, b, _)| b),
+                supported.then_some(Button::Think)
+            );
+        }
+    }
+
+    struct RefinementFixture {
+        bar: TranslateCoordinator,
+        actions: Receiver<Action>,
+        backend: Server,
+        window: WindowKey,
+        context: RimeContext,
+    }
+
+    impl RefinementFixture {
+        fn new(delay: u64) -> Result<Self> {
+            let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+            let mut config = GuiConfig {
+                ollama_base_url: format!("http://{}", backend.server_addr()),
+                ..Default::default()
+            };
+            config.translate.enabled = true;
+            config.translate.think = true;
+            config.translate.think_delay_ms = delay;
+            config.translate.debounce_ms = 0;
+            let (mut bar, actions) = test_coordinator(config);
+            let window = foreground_window();
+            let context = RimeContext {
+                window_id: window.0,
+                process_id: window.1,
+                app: "test".into(),
+                window_title: String::new(),
+                peer_name: None,
+            };
+            bar.on_draft_changed(window, &context, "你好", None);
+            let shared = bar.shared.clone();
+            bar.workers
+                .push(thread::spawn(move || translation_loop(&shared)));
+            Ok(Self {
+                bar,
+                actions,
+                backend,
+                window,
+                context,
+            })
+        }
+
+        fn chat(&self, original: &str, think: bool) -> Result<Request> {
+            let receive = || {
+                self.backend
+                    .recv_timeout(Duration::from_secs(3))?
+                    .context("missing Ollama request")
+            };
+            let ps = receive()?;
+            assert_eq!(ps.url(), "/api/ps");
+            ps.respond(Response::from_string("{}"))?;
+            let mut chat = receive()?;
+            assert_eq!(chat.url(), "/api/chat");
+            let body: serde_json::Value = serde_json::from_reader(chat.as_reader())?;
+            assert_eq!(body["think"], think);
+            assert_eq!(body["messages"][1]["content"], original);
+            Ok(chat)
+        }
+
+        fn fast_reply(&self) -> Result<()> {
+            self.chat("你好", false)?.respond(Response::from_string(
+                r#"{"message":{"content":"Hello"},"done":true}"#,
+            ))?;
+            Ok(())
+        }
+
+        fn thinking_stream(&self) -> Result<Box<dyn Write + Send>> {
+            let mut writer = self.chat("你好", true)?.into_writer();
+            write!(writer, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+            writeln!(writer, "{}", r#"{"message":{"thinking":"first"}}"#)?;
+            writer.flush()?;
+            Ok(writer)
+        }
+
+        fn view(&self, label: &str, text: &str) -> Result<View> {
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(view) = self.bar.shared.view()
+                    && view.status_label == label
+                    && view.display_text() == text
+                {
+                    return Ok(view);
+                }
+                ensure!(Instant::now() < until, "missing translation state {label}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_translation_stays_visible_until_refinement_streams_and_is_cached() -> Result<()> {
+        let f = RefinementFixture::new(5000)?;
+        f.fast_reply()?;
+        let waiting = f.view("待精翻", "Hello")?;
+        assert_eq!(waiting.status_kind, StatusKind::Ready);
+        assert_eq!(waiting.footer_label(), "待精翻");
+        assert!(waiting.send_enabled);
+        let edited = f
+            .bar
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .edited_at
+            .unwrap();
+        f.bar.shared.config.lock().unwrap().translate.think_delay_ms = 200;
+        assert_eq!(f.view("待精翻", "Hello")?.generation, waiting.generation);
+        let mut stream = f.thinking_stream()?;
+        assert!(edited.elapsed() >= Duration::from_millis(200));
+        let thinking = f.view("思考精翻中…", "Hello")?;
+        assert_eq!(thinking.status_kind, StatusKind::Thinking);
+        assert!(thinking.send_enabled);
+        writeln!(stream, "{}", r#"{"message":{"content":"Good"}}"#)?;
+        stream.flush()?;
+        assert_eq!(
+            f.view("精翻中…", "Good")?.status_kind,
+            StatusKind::Streaming
+        );
+        writeln!(
+            stream,
+            "{}",
+            r#"{"message":{"content":" morning!"},"done":true}"#
+        )?;
+        stream.flush()?;
+        f.view("就绪", "Good morning!")?;
+        f.bar.on_draft_changed(f.window, &f.context, "你好", None);
+        assert_ne!(
+            f.view("就绪", "Good morning!")?.generation,
+            waiting.generation
+        );
+        assert!(f.backend.try_recv()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn editing_while_thinking_disconnects_and_starts_a_new_fast_request() -> Result<()> {
+        let f = RefinementFixture::new(200)?;
+        f.fast_reply()?;
+        let mut old_stream = f.thinking_stream()?;
+        f.view("思考精翻中…", "Hello")?;
+        f.bar.on_draft_changed(f.window, &f.context, "再见", None);
+        // The new draft must start while the old response still has no final frame.
+        let new_chat = f.chat("再见", false)?;
+        let until = Instant::now() + Duration::from_secs(2);
+        while old_stream
+            .write_all(b"{\"message\":{\"thinking\":\"more\"}}\n")
+            .and_then(|_| old_stream.flush())
+            .is_ok()
+        {
+            ensure!(
+                Instant::now() < until,
+                "old Ollama stream is still connected"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        new_chat.respond(Response::from_string(
+            r#"{"message":{"content":"Goodbye"},"done":true}"#,
+        ))?;
+        f.view("待精翻", "Goodbye")?;
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_refinement_falls_back_to_the_complete_fast_translation() -> Result<()> {
+        let f = RefinementFixture::new(200)?;
+        f.fast_reply()?;
+        f.chat("你好", true)?.respond(Response::from_string(
+            r#"{"message":{"content":"Good mor"},"done":true,"done_reason":"length"}"#,
+        ))?;
+        let view = f.view("就绪", "Hello")?;
+        assert_eq!(view.status_kind, StatusKind::Ready);
+        assert!(view.send_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn sending_during_refinement_queues_the_complete_base_for_either_send_path() -> Result<()> {
+        for mode in [
+            TranslateEnterMode::Original,
+            TranslateEnterMode::Translation,
+        ] {
+            let f = RefinementFixture::new(200)?;
+            f.fast_reply()?;
+            let mut stream = f.thinking_stream()?;
+            writeln!(stream, "{}", r#"{"message":{"content":"Good mor"}}"#)?;
+            stream.flush()?;
+            let view = f.view("精翻中…", "Good mor")?;
+            f.bar.shared.config.lock().unwrap().translate.enter_mode = mode;
+            let expected = if mode == TranslateEnterMode::Original {
+                f.bar.shared.alternate(view.generation, mode);
+                SendKind::Translation
+            } else {
+                f.bar
+                    .request_send_translation(f.window, f.context.clone(), "你好".into(), None);
+                SendKind::Automatic
+            };
+            assert!(
+                matches!(f.actions.try_recv()?, Action::Send(g, kind) if g == view.generation && kind == expected)
+            );
+            let state = f.bar.shared.state.lock().unwrap();
+            assert!(state.active_request.is_none());
+            let draft = state.draft.as_ref().unwrap();
+            assert!(draft.sending == Some(expected));
+            assert_eq!(draft.status.sendable_text(), Some("Hello"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_enter_sends_the_fast_result_without_starting_refinement() -> Result<()> {
+        let f = RefinementFixture::new(200)?;
+        let fast = f.chat("你好", false)?;
+        f.bar.shared.config.lock().unwrap().translate.enter_mode = TranslateEnterMode::Translation;
+        f.bar
+            .request_send_translation(f.window, f.context.clone(), "你好".into(), None);
+        fast.respond(Response::from_string(
+            r#"{"message":{"content":"Hello"},"done":true}"#,
+        ))?;
+        assert!(matches!(
+            f.actions.recv_timeout(Duration::from_secs(3))?,
+            Action::Send(_, SendKind::Automatic)
+        ));
+        let state = f.bar.shared.state.lock().unwrap();
+        assert!(
+            matches!(&state.draft.as_ref().unwrap().status, Translation::Ready(text) if text == "Hello")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn think_toggle_notifies_and_retranslates_the_same_draft() -> Result<()> {
+        let backend = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", backend.server_addr()),
+            ..Default::default()
+        };
+        config.translate.enabled = true;
+        config.translate.debounce_ms = 0;
+        config.translate.provider_mode = TranslateProviderMode::CustomApi;
+        let (mut bar, actions) = test_coordinator(config);
+        let window = foreground_window();
+        let context = RimeContext {
+            window_id: window.0,
+            process_id: window.1,
+            app: "test".into(),
+            window_title: String::new(),
+            peer_name: None,
+        };
+        bar.on_draft_changed(window, &context, "你好", None);
+        let generation = || bar.shared.state.lock().unwrap().generation;
+        bar.shared.toggle_think(generation());
+        assert!(!bar.shared.config.lock().unwrap().translate.think);
+        assert!(matches!(actions.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        {
+            let mut config = bar.shared.config.lock().unwrap();
+            config.translate.provider_mode = TranslateProviderMode::LocalOllama;
+            config.translate.local_model = "fixture".into();
+        }
+        bar.on_draft_changed(window, &context, "你好", None);
+        let shared = Arc::clone(&bar.shared);
+        bar.workers
+            .push(thread::spawn(move || translation_loop(&shared)));
+        let (changed, changes) = mpsc::channel();
+        let shared = Arc::clone(&bar.shared);
+        bar.workers.push(thread::spawn(move || {
+            action_loop(
+                &shared,
+                0,
+                actions,
+                None,
+                Some(Arc::new(move |v| changed.send(v).unwrap())),
+                None,
+                None,
+            )
+        }));
+        let timeout = Duration::from_secs(5);
+        for (index, enabled) in [false, true, false].into_iter().enumerate() {
+            if index != 0 {
+                bar.shared.config.lock().unwrap().translate.debounce_ms = 60_000;
+                let old = generation();
+                bar.shared.toggle_think(old);
+                bar.shared.toggle_think(old); // stale button-up
+                assert_eq!(changes.recv_timeout(timeout)?, enabled);
+                assert!(changes.try_recv().is_err());
+            }
+            let ps = backend
+                .recv_timeout(timeout)?
+                .context("expected model lookup")?;
+            assert_eq!(ps.url(), "/api/ps");
+            ps.respond(Response::from_string(r#"{"models":[]}"#))?;
+            let mut chat = backend
+                .recv_timeout(timeout)?
+                .context("expected retranslation")?;
+            assert_eq!(chat.url(), "/api/chat");
+            let body: serde_json::Value = serde_json::from_reader(chat.as_reader())?;
+            assert_eq!(body["think"], enabled);
+            assert_eq!(body["messages"][1]["content"], "你好");
+            let reply = format!("Hello {index}");
+            chat.respond(Response::from_string(
+                serde_json::json!({"message":{"content":reply}, "done":true}).to_string(),
+            ))?;
+            let until = Instant::now() + timeout;
+            loop {
+                if bar.shared.view().is_some_and(|v| {
+                    v.status_kind == StatusKind::Ready && v.display_text() == reply
+                }) {
+                    break;
+                }
+                ensure!(Instant::now() < until, "expected the new translation");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3208,38 +5486,37 @@ mod tests {
     }
 
     #[test]
-    fn candidate_memory_holds_union_for_this_session_without_a_stale_hwnd() {
+    fn hidden_weasel_keeps_placement_only_for_its_session_and_window() {
         let now = Instant::now();
-        let status = WeaselWindow {
-            hwnd: hwnd(1),
-            rect: rect(25, 25, 60, 50),
-        };
-        let candidate = WeaselWindow {
+        let later = now + Duration::from_secs(300);
+        let windows = [WeaselWindow {
             hwnd: hwnd(2),
-            rect: rect(55, 60, 300, 125),
+            rect: rect(55, 180, 300, 225),
+        }];
+        let mut anchor = None;
+        let place = |a: &Option<WeaselAnchor>| {
+            default_placement(
+                rect(0, 0, 800, 600),
+                placement_anchor(a.as_ref(), None, None),
+                rect(0, 0, 800, 600),
+                (340, 90),
+                8,
+                110,
+            )
         };
-        let union = union_rect(status.rect, candidate.rect);
-        let windows = [status, candidate];
-        let mut memory = None;
-        let (obstacles, primary) = weasel_obstacles(&windows, &mut memory, 1, now);
-        assert_eq!(obstacles, vec![windows[0].rect, windows[1].rect]);
-        assert_eq!(primary, Some(hwnd(2)));
-        assert_eq!(
-            weasel_obstacles(&[], &mut memory, 1, now + WEASEL_HOLD),
-            (vec![union], None)
-        );
-        assert_eq!(
-            weasel_obstacles(
-                &[],
-                &mut memory,
-                1,
-                now + WEASEL_HOLD + Duration::from_millis(1)
-            ),
-            (vec![], None)
-        );
-        weasel_obstacles(&windows, &mut memory, 1, now);
-        assert_eq!(weasel_obstacles(&[], &mut memory, 2, now), (vec![], None));
-        assert!(memory.is_none());
+        for (session, window) in [(2, (1, 2)), (1, (3, 4))] {
+            assert_eq!(
+                observe_weasel(&windows, &mut anchor, 1, (1, 2), now),
+                Some(hwnd(2))
+            );
+            let live = place(&anchor);
+            assert_eq!(observe_weasel(&[], &mut anchor, 1, (1, 2), later), None);
+            assert_eq!(place(&anchor), live);
+            assert!(!anchor.as_ref().unwrap().live);
+            observe_weasel(&[], &mut anchor, session, window, later);
+            assert!(anchor.is_none());
+            assert_ne!(place(&anchor), live);
+        }
     }
 
     #[test]
@@ -3292,7 +5569,7 @@ mod tests {
             .collect();
         assert_eq!(windows.len(), 2);
         assert!(windows.iter().any(|w| w.hwnd == status.0));
-        let (_, primary) = weasel_obstacles(&windows, &mut None, 1, Instant::now());
+        let primary = observe_weasel(&windows, &mut None, 1, (1, 2), Instant::now());
         assert_eq!(primary, Some(main.0));
         let outside = rect(x + 260, y + 200, x + 500, y + 400);
         assert!(weasel_candidate_windows(outside).iter().all(|w| !ours(w)));
@@ -3308,10 +5585,10 @@ mod tests {
             }
             false
         };
-        position_bar(bar.0, outside, primary, true)?;
+        position_window(bar.0, outside, primary, true)?;
         assert!(unsafe { IsWindowVisible(bar.0) }.as_bool());
         assert!(is_above(main.0, bar.0));
-        position_bar(bar.0, outside, Some(status.0), false)?;
+        position_window(bar.0, outside, Some(status.0), false)?;
         assert!(is_above(status.0, bar.0));
         let resized = rect(
             outside.left,
@@ -3319,7 +5596,7 @@ mod tests {
             outside.right + 20,
             outside.bottom - 40,
         );
-        position_bar(bar.0, resized, None, false)?;
+        position_window(bar.0, resized, None, false)?;
         assert!(is_above(status.0, bar.0));
         Ok(())
     }
@@ -3330,9 +5607,12 @@ mod tests {
         let (commit, receive) = mpsc::channel();
         let bar = TranslateCoordinator::new(
             config,
+            Arc::default(),
             commit,
             Arc::default(),
             RimeContextSources::default(),
+            None,
+            None,
             None,
             None,
         )?;
@@ -3348,18 +5628,37 @@ mod tests {
             HTCLIENT as isize,
         );
         let thread = unsafe { GetWindowThreadProcessId(window, None) };
-        let mut tip = HWND::default();
-        unsafe extern "system" fn find_tip(window: HWND, param: LPARAM) -> BOOL {
+        let mut windows = [HWND::default(); 2];
+        unsafe extern "system" fn find_popups(window: HWND, param: LPARAM) -> BOOL {
             let mut name = [0; 64];
             let len = unsafe { GetClassNameW(window, &mut name) };
-            if &name[..len as usize] == unsafe { TOOLTIP_CLASS.as_wide() } {
-                unsafe { *(param.0 as *mut HWND) = window };
-                return BOOL(0);
+            let windows = unsafe { &mut *(param.0 as *mut [HWND; 2]) };
+            for (slot, class) in windows.iter_mut().zip([TOOLTIP_CLASS, MENU_CLASS]) {
+                if &name[..len as usize] == unsafe { class.as_wide() } {
+                    *slot = window;
+                }
             }
             BOOL(1)
         }
-        let _ =
-            unsafe { EnumThreadWindows(thread, Some(find_tip), LPARAM((&raw mut tip) as isize)) };
+        let _ = unsafe {
+            EnumThreadWindows(
+                thread,
+                Some(find_popups),
+                LPARAM((&raw mut windows) as isize),
+            )
+        };
+        let [tip, menu] = windows;
+        assert!(!menu.is_invalid());
+        let menu_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(menu, GWL_EXSTYLE) } as u32);
+        assert!(menu_style.contains(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST));
+        assert_eq!(
+            unsafe { SendMessageW(menu, WM_MOUSEACTIVATE, None, None) }.0,
+            MA_NOACTIVATE as isize
+        );
+        assert_eq!(
+            unsafe { SendMessageW(menu, WM_NCHITTEST, None, None) }.0,
+            HTCLIENT as isize
+        );
         assert!(!tip.is_invalid());
         let tip_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(tip, GWL_EXSTYLE) } as u32);
         assert!(
@@ -3378,8 +5677,9 @@ mod tests {
         drop(bar);
         assert!(!unsafe { IsWindow(Some(window)) }.as_bool());
         assert!(!unsafe { IsWindow(Some(tip)) }.as_bool());
+        assert!(!unsafe { IsWindow(Some(menu)) }.as_bool());
         let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
-        for class in [CLASS, TOOLTIP_CLASS] {
+        for class in [CLASS, TOOLTIP_CLASS, MENU_CLASS] {
             assert!(
                 unsafe { GetClassInfoW(Some(instance), class, &mut WNDCLASSW::default()) }.is_err()
             );
@@ -3406,6 +5706,7 @@ mod tests {
         let tip = tip_class.create(&hud, WS_EX_TRANSPARENT)?;
         hud.tooltip.set(tip.0);
         let mut view = view_with_body(&"测试正文\n".repeat(12));
+        view.think_supported = false;
         let work =
             work_area(unsafe { MonitorFromWindow(bar.0, MONITOR_DEFAULTTONEAREST) }).unwrap();
         view.target.window.0 = bar.0.0 as u64;
@@ -3416,6 +5717,14 @@ mod tests {
             let lp = LPARAM((((r.top + 1) << 16) | (r.left + 1)) as isize);
             unsafe { SendMessageW(bar.0, msg, None, Some(lp)) };
         };
+        mouse(WM_LBUTTONDOWN, layout.think);
+        assert!(!hud.panel.borrow().interacting());
+        for area in [layout.body, layout.status, layout.bounds] {
+            mouse(WM_LBUTTONDOWN, area);
+            assert!(hud.panel.borrow().drag.is_some());
+            release_capture(bar.0);
+            assert!(!hud.panel.borrow().interacting());
+        }
         mouse(WM_MOUSEMOVE, layout.mode);
         assert_eq!(
             hud.panel.borrow().hovered,
@@ -3430,6 +5739,9 @@ mod tests {
                 >= hud.panel.borrow().rect.unwrap().bottom
         );
         mouse(WM_MOUSEMOVE, layout.close);
+        assert!(!unsafe { IsWindowVisible(tip.0) }.as_bool());
+        hud.panel.borrow_mut().hover_since = Some(Instant::now() - TOOLTIP_DELAY);
+        hud.update_tooltip();
         assert_eq!(hud.tip.borrow().as_ref().unwrap().text, "隐藏本次翻译条");
         mouse(WM_MOUSEMOVE, layout.body);
         assert!(!unsafe { IsWindowVisible(tip.0) }.as_bool());
@@ -3472,12 +5784,100 @@ mod tests {
         assert!(!unsafe { IsWindowVisible(tip.0) }.as_bool());
         let panel = hud.panel.borrow();
         assert_eq!((panel.scroll_y, panel.wheel_accum), (0, 0));
-        assert!(panel.weasel_memory.is_none());
+        assert!(panel.weasel_anchor.is_none());
         Ok(())
     }
 
     #[test]
-    fn sending_and_errors_replace_the_full_display_text() {
+    fn pause_menu_handles_hover_selection_placement_and_draft_changes() -> Result<()> {
+        let (model, _actions, window, context) = pause_fixture();
+        let hud = Hud::new(model.shared.clone());
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
+        let bar_class =
+            WindowClass::register(instance, w!("TranslatePauseBarTest"), Some(window_proc))?;
+        let menu_class =
+            WindowClass::register(instance, w!("TranslatePauseMenuTest"), Some(menu_proc))?;
+        let bar = bar_class.create(&hud, WINDOW_EX_STYLE(0))?;
+        let popup = menu_class.create(&hud, WINDOW_EX_STYLE(0))?;
+        hud.menu_window.set(popup.0);
+        let work =
+            work_area(unsafe { MonitorFromWindow(bar.0, MONITOR_DEFAULTTONEAREST) }).unwrap();
+        let mut view = view_with_body("Hello");
+        view.target.window.0 = bar.0.0 as u64;
+        let visible = || unsafe { IsWindowVisible(popup.0) }.as_bool();
+        for (index, (option, _)) in MENU_ITEMS.into_iter().enumerate() {
+            model.shared.pause.lock().unwrap().resume_all();
+            model.on_draft_changed(window, &context, "你好", None);
+            view.generation = model.shared.state.lock().unwrap().generation;
+            let y = if index == 0 { work.top } else { work.bottom };
+            view.pinned_position = Some((work.left, y));
+            hud.update_view(bar.0, Some(view.clone()));
+            hud.toggle_menu(bar.0);
+            assert!(visible());
+            let menu = hud.panel.borrow().menu.unwrap();
+            let card = hud.panel.borrow().rect.unwrap();
+            assert!(menu.bounds.left >= work.left && menu.bounds.right <= work.right);
+            if index == 0 {
+                assert_eq!(menu.bounds.top, card.bottom);
+            } else {
+                assert_eq!(menu.bounds.bottom, card.top);
+            }
+            assert!(menu.hit(POINT { x: 0, y: 0 }).is_none());
+            let (_, _, row) = menu.rows().nth(index).unwrap();
+            let point = POINT {
+                x: row.left + 4,
+                y: (row.top + row.bottom) / 2,
+            };
+            let lp = LPARAM(((point.y << 16) | point.x) as isize);
+            unsafe { SendMessageW(popup.0, WM_MOUSEMOVE, None, Some(lp)) };
+            let menu = hud.panel.borrow().menu.unwrap();
+            assert_eq!(menu.hovered, Some(option));
+            let mut surface = DibSurface::new(
+                menu.bounds.right - menu.bounds.left,
+                menu.bounds.bottom - menu.bounds.top,
+            );
+            for palette in [ThemePalette::LIGHT, ThemePalette::DARK] {
+                menu.paint(&mut surface, palette, false);
+                let color = if option == PauseOption::Permanent {
+                    palette.close_hover_bg
+                } else {
+                    palette.active_tint_bg
+                };
+                assert_eq!(unsafe { GetPixel(surface.dc, point.x, point.y) }, color);
+            }
+            unsafe { SendMessageW(popup.0, WM_LBUTTONUP, None, Some(lp)) };
+            assert!(!visible());
+            assert!(hud.panel.borrow().view.is_none());
+            let pause = model.shared.pause.lock().unwrap().snapshot();
+            assert_eq!(
+                pause.muted_dialog_count,
+                usize::from(option == PauseOption::ThisDialog)
+            );
+            assert_eq!(pause.session_paused, option == PauseOption::UntilRestart);
+            assert_eq!(
+                model.shared.config.lock().unwrap().translate.enabled,
+                option != PauseOption::Permanent
+            );
+        }
+        hud.update_view(bar.0, Some(view.clone()));
+        hud.toggle_menu(bar.0);
+        hud.toggle_menu(bar.0);
+        assert!(!visible());
+        hud.toggle_menu(bar.0);
+        view.generation += 1;
+        hud.update_view(bar.0, Some(view));
+        assert!(!visible());
+        hud.toggle_menu(bar.0);
+        unsafe { SendMessageW(bar.0, WM_MOUSEWHEEL, None, None) };
+        assert!(!visible());
+        hud.toggle_menu(bar.0);
+        hud.update_view(bar.0, None);
+        assert!(!visible());
+        Ok(())
+    }
+
+    #[test]
+    fn status_distinguishes_thinking_streaming_pending_sending_and_error() {
         let config = GuiConfig::default();
         let target = view_with_body("").target;
         let context = RimeContext {
@@ -3491,21 +5891,30 @@ mod tests {
         state.set_draft(target, context, "你好", &config);
         let mut draft = state.draft.unwrap();
         let view = |d: &Draft| View::from_draft(d, &config, None);
-        assert_eq!(view(&draft).display_text(), ("翻译中…", true));
+        assert_eq!(view(&draft).display_text(), "翻译中…");
         let full = "长译文".repeat(2500);
+        draft.status = Translation::Thinking;
+        assert_eq!(view(&draft).status_label, "思考中…");
+        assert_eq!(view(&draft).status_kind, StatusKind::Thinking);
+        assert_eq!(view(&draft).display_text(), "思考中…");
+        assert!(!view(&draft).send_enabled);
         draft.status = Translation::Translating(full.clone());
-        assert_eq!(view(&draft).display_text(), (full.as_str(), false));
+        assert_eq!(view(&draft).body, full);
         assert_eq!(view(&draft).status_kind, StatusKind::Streaming);
         draft.pending_auto_send = Some(draft.generation);
-        assert_eq!(view(&draft).display_text(), ("正在发送译文…", false));
+        assert!(view(&draft).status_label.ends_with("待发送"));
+        assert_eq!(view(&draft).body, full);
         draft.sending = Some(SendKind::Original);
-        assert_eq!(view(&draft).display_text(), ("正在发送原文…", false));
+        draft.pending_auto_send = None;
+        assert_eq!(view(&draft).status_label, "正在发送原文…");
+        assert_eq!(view(&draft).display_text(), "正在发送原文…");
+        draft.sending = Some(SendKind::Translation);
+        assert_eq!(view(&draft).display_text(), "正在发送译文…");
         draft.send_error = Some("目标输入框已改变".into());
         let failed = view(&draft);
-        assert!(failed.failed);
         assert_eq!(failed.status_kind, StatusKind::Failed);
-        assert_eq!(failed.display_text(), ("目标输入框已改变", false));
-        assert_eq!(failed.status_label, failed.body);
+        assert_eq!(failed.body, "目标输入框已改变");
+        assert_eq!(failed.status_label, "发送失败");
     }
 
     #[test]

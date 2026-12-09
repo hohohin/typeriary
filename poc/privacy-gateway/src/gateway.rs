@@ -197,6 +197,7 @@ pub struct OllamaBackend {
     model: String,
     prompts: PromptOverrides,
     num_ctx: Option<u32>,
+    think: bool,
 }
 
 impl OllamaBackend {
@@ -221,11 +222,17 @@ impl OllamaBackend {
             model: model.to_owned(),
             prompts: PromptOverrides::default(),
             num_ctx: None,
+            think: false,
         })
     }
 
     pub fn with_prompts(mut self, prompts: PromptOverrides) -> Self {
         self.prompts = prompts;
+        self
+    }
+
+    pub fn with_think(mut self, think: bool) -> Self {
+        self.think = think;
         self
     }
 
@@ -291,7 +298,7 @@ impl InferenceBackend for OllamaBackend {
             .num_ctx
             .unwrap_or_else(|| choose_ollama_num_ctx(system.len() + content.len()));
         let mut payload = json!({
-            "model": self.model, "stream": false, "think": false,
+            "model": self.model, "stream": false, "think": self.think,
             "format": compilation_json_schema(perspective),
             "options": {"num_ctx": num_ctx},
             "messages": [
@@ -1083,7 +1090,10 @@ mod tests {
                 ),
             ],
             |backend| {
-                let report = backend.with_num_ctx(32_768).compile(&daily_request()?)?;
+                let report = backend
+                    .with_think(true)
+                    .with_num_ctx(32_768)
+                    .compile(&daily_request()?)?;
                 assert_eq!(report, serde_json::from_str(DAILY_JSON)?);
                 Ok(())
             },
@@ -1091,7 +1101,7 @@ mod tests {
         assert_eq!(bodies[0]["options"]["num_ctx"], 32_768);
         assert_eq!(
             bodies[0].as_object_mut().unwrap().remove("think"),
-            Some(json!(false))
+            Some(json!(true))
         );
         assert_eq!(bodies[0], bodies[1]);
         Ok(())

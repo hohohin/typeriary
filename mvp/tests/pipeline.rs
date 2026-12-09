@@ -343,6 +343,7 @@ fn configured_cli_backends_receive_masked_sessions_and_prompt_overrides() -> Res
         let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
         let endpoint = format!("http://{}", mock.server_addr());
         let config = json!({"mode":mode,"api_endpoint":endpoint,"ollama_base_url":endpoint,"api_key":"test-api-key",
+            "analysis_think":true,"translate":{"think":false},
             "api_model":"fixture","local_model":"fixture","timeout_secs":3,"prompts":{"daily":"Highlight decisions."}});
         json_command(&data, &["config", "set", &config.to_string(), "--json"])?;
         let worker = std::thread::spawn(move || -> Result<()> {
@@ -371,6 +372,11 @@ fn configured_cli_backends_receive_masked_sessions_and_prompt_overrides() -> Res
             );
             let payload: Value = serde_json::from_reader(chat.as_reader())?;
             assert_eq!(payload["model"], "fixture");
+            if mode == "local_ollama" {
+                assert_eq!(payload["think"], true);
+            } else {
+                assert!(payload.get("think").is_none());
+            }
             assert!(
                 payload["messages"][0]["content"]
                     .as_str()

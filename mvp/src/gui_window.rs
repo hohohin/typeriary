@@ -110,7 +110,11 @@ enum TrayAction {
 
 fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) -> Result<()> {
     let mut event_loop = EventLoopBuilder::<TrayAction>::with_user_event().build();
+    let window_icon = crate::app_icon::tao_icon(32).ok();
+    let taskbar_icon = crate::app_icon::tao_icon(64).ok();
     let window = WindowBuilder::new()
+        .with_window_icon(window_icon)
+        .with_taskbar_icon(taskbar_icon)
         .with_window_classname(class)
         .with_title("Typeriary · 本地记忆控制台")
         .with_inner_size(LogicalSize::new(1180, 800))
@@ -122,7 +126,7 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
     let allowed = url.to_owned();
     let _view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
-        .with_background_color((17, 18, 20, 255))
+        .with_background_color((18, 20, 26, 255))
         .with_devtools(false)
         .with_navigation_handler(move |target| target == allowed)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -172,12 +176,18 @@ struct Tray {
     menu: HMENU,
     taskbar_created: u32,
     proxy: EventLoopProxy<TrayAction>,
+    // Released after Tray::drop detaches the subclass and deletes the shell icon and window.
+    _owned_icon: Option<crate::app_icon::OwnedIcon>,
 }
 
 impl Tray {
     fn install(proxy: EventLoopProxy<TrayAction>) -> Result<Box<Self>> {
         unsafe {
-            let icon = LoadIconW(None, IDI_APPLICATION)?;
+            let owned_icon = crate::app_icon::create_tray_icon().ok();
+            let icon = match &owned_icon {
+                Some(icon) => icon.raw(),
+                None => LoadIconW(None, IDI_APPLICATION)?,
+            };
             // A hidden top-level window also receives Explorer's TaskbarCreated broadcast.
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -215,6 +225,7 @@ impl Tray {
                 registered: Cell::new(false),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 proxy,
+                _owned_icon: owned_icon,
             });
             tray.menu = CreatePopupMenu()?;
             AppendMenuW(tray.menu, MF_STRING, OPEN_PANEL, w!("打开控制面板"))?;

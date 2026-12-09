@@ -11,7 +11,13 @@ use anyhow::Result;
 
 use crate::config::{CaptureMode, GuiConfig, TranslateEnterMode};
 #[cfg(windows)]
-use crate::rime_pipe::RimeTelemetry;
+use crate::{rime_pipe::RimeTelemetry, translate_hud::TranslatePauseState};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TranslatePauseSnapshot {
+    pub session_paused: bool,
+    pub muted_dialog_count: usize,
+}
 
 #[derive(Default)]
 pub struct DaemonOptions {
@@ -27,6 +33,8 @@ pub struct DaemonOptions {
     pub retention_days: Option<u32>,
     pub on_pin_change: Option<Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>>,
     pub on_enter_mode_change: Option<Arc<dyn Fn(TranslateEnterMode) + Send + Sync>>,
+    pub on_think_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    pub on_enabled_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 pub struct DaemonController {
@@ -34,6 +42,8 @@ pub struct DaemonController {
     data_dir: PathBuf,
     hud_enabled: Arc<AtomicBool>,
     translate_config: Arc<Mutex<GuiConfig>>,
+    #[cfg(windows)]
+    pub(crate) translate_pause: Arc<Mutex<TranslatePauseState>>,
     stop: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -50,6 +60,8 @@ impl DaemonController {
             data_dir: data_dir.to_owned(),
             hud_enabled: Arc::new(AtomicBool::new(false)),
             translate_config: Arc::new(Mutex::new(GuiConfig::default())),
+            #[cfg(windows)]
+            translate_pause: Arc::default(),
             stop: None,
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
@@ -73,6 +85,7 @@ impl DaemonController {
         let telemetry = self.rime_telemetry();
         let data_dir = self.data_dir.clone();
         let translate_config = self.translate_config.clone();
+        let translate_pause = self.translate_pause.clone();
         let worker = std::thread::Builder::new()
             .name("GUI capture".into())
             .spawn(move || {
@@ -84,6 +97,7 @@ impl DaemonController {
                     telemetry,
                     Arc::clone(&error),
                     translate_config,
+                    translate_pause,
                 ) {
                     *error.lock().unwrap() = Some(format!("{failure:#}"));
                 }
@@ -119,6 +133,18 @@ impl DaemonController {
 
     pub(crate) fn lock_translate_config(&self) -> std::sync::MutexGuard<'_, GuiConfig> {
         self.translate_config.lock().unwrap()
+    }
+
+    pub(crate) fn translate_pause_snapshot(&self) -> TranslatePauseSnapshot {
+        #[cfg(windows)]
+        return self.translate_pause.lock().unwrap().snapshot();
+        #[cfg(not(windows))]
+        TranslatePauseSnapshot::default()
+    }
+
+    pub(crate) fn resume_translate_pause(&self) {
+        #[cfg(windows)]
+        self.translate_pause.lock().unwrap().resume_all();
     }
 
     pub(crate) fn translate_enter_mode(&self) -> TranslateEnterMode {
@@ -191,7 +217,9 @@ mod windows {
     use serde_json::json;
     use typeriary_poc_capture_win::{
         adapter::Adapters,
-        core::{Access, FlushReason, InputOrigin, InputSensor, PrivacyGuard},
+        core::{
+            Access, FlushReason, InputOrigin, InputSample, InputSensor, PrivacyGuard, SensorEvent,
+        },
         diff::CommitEngine,
         privacy::LocalPrivacyGuard,
         win_sensor::{SensorMode, WindowsSensor},
@@ -202,8 +230,11 @@ mod windows {
     use super::*;
     use crate::{
         rime::{RIME_PIPE_NAME, RecentRimeDeduper, effective_char},
-        rime_pipe::{EXCLUDED_PROCESSES, RimeContextSources, run_rime_pipe_loop_with_translate},
-        store::{InsertOutcome, MemoryStore, NewCommit},
+        rime_pipe::{
+            EXCLUDED_PROCESSES, FocusClock, MAX_IDLE_CUTOFF, RimeContextSources,
+            run_rime_pipe_loop_with_translate,
+        },
+        store::{InsertOutcome, MIN_FOCUS_DWELL_MS, MemoryStore, NewCommit, NewFocusDwell},
         translate_hud::TranslateCoordinator,
         unix_time_ms,
     };
@@ -215,6 +246,7 @@ mod windows {
         telemetry: Arc<RimeTelemetry>,
         error: Option<Arc<Mutex<Option<String>>>>,
         translate_config: Arc<Mutex<GuiConfig>>,
+        translate_pause: Arc<Mutex<TranslatePauseState>>,
     }
 
     #[derive(Clone)]
@@ -237,6 +269,30 @@ mod windows {
                 });
                 if saved.is_err() {
                     eprintln!("Could not save the translation Enter mode");
+                }
+            }));
+        }
+        if options.on_think_change.is_none() {
+            let data_dir = data_dir.to_owned();
+            options.on_think_change = Some(Arc::new(move |enabled| {
+                let saved = GuiConfig::load(&data_dir).and_then(|mut config| {
+                    config.translate.think = enabled;
+                    config.save(&data_dir)
+                });
+                if saved.is_err() {
+                    eprintln!("Could not save the translation thinking mode");
+                }
+            }));
+        }
+        if options.on_enabled_change.is_none() {
+            let data_dir = data_dir.to_owned();
+            options.on_enabled_change = Some(Arc::new(move |enabled| {
+                let saved = GuiConfig::load(&data_dir).and_then(|mut config| {
+                    config.translate.enabled = enabled;
+                    config.save(&data_dir)
+                });
+                if saved.is_err() {
+                    eprintln!("Could not save the live translation setting");
                 }
             }));
         }
@@ -263,6 +319,7 @@ mod windows {
                 telemetry: Arc::default(),
                 error: None,
                 translate_config,
+                translate_pause: Arc::default(),
             },
         )
     }
@@ -275,6 +332,7 @@ mod windows {
         telemetry: Arc<RimeTelemetry>,
         error: Arc<Mutex<Option<String>>>,
         translate_config: Arc<Mutex<GuiConfig>>,
+        translate_pause: Arc<Mutex<TranslatePauseState>>,
     ) -> Result<()> {
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         capture(
@@ -288,6 +346,7 @@ mod windows {
                 telemetry,
                 error: Some(error),
                 translate_config,
+                translate_pause,
             },
         )
     }
@@ -319,6 +378,7 @@ mod windows {
         thread::scope(|scope| {
             let _stop_on_exit = StopOnDrop(&stop);
             let (send, receive) = mpsc::channel();
+            let (dwell_tx, dwell_rx) = mpsc::channel();
             let gui = hud.is_some();
             let hybrid = options.capture_mode == CaptureMode::RimeHybrid;
             if options.recall_hud_enabled {
@@ -374,11 +434,14 @@ mod windows {
                     move |stop, send| {
                         let translate = TranslateCoordinator::new(
                             health.translate_config,
+                            health.translate_pause,
                             send.clone(),
                             voice.deduper.clone(),
                             voice.sources.clone(),
                             options.on_enter_mode_change,
+                            options.on_think_change,
                             options.on_pin_change,
+                            options.on_enabled_change,
                         )?;
                         run_rime_pipe_loop_with_translate(
                             RIME_PIPE_NAME,
@@ -406,7 +469,17 @@ mod windows {
                 &stop,
                 send.clone(),
                 auxiliary.clone(),
-                move |stop, send| capture_uia(stop, send, gui, uia_voice, disable_wechat, adapters),
+                move |stop, send| {
+                    capture_uia(
+                        stop,
+                        send,
+                        dwell_tx,
+                        gui,
+                        uia_voice,
+                        disable_wechat,
+                        adapters,
+                    )
+                },
             )?;
             let wechat = if disable_wechat {
                 None
@@ -430,7 +503,7 @@ mod windows {
                 )?)
             };
             drop(send);
-            let writes = write_commits(&mut store, log, receive, &stop, console_stop);
+            let writes = write_commits(&mut store, log, receive, dwell_rx, &stop, console_stop);
             stop.store(true, Ordering::Relaxed);
             let uia_result = join_capture(uia, "Windows UIA");
             let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
@@ -510,9 +583,137 @@ mod windows {
         Ok(adapters)
     }
 
+    struct FocusSession {
+        clock: FocusClock,
+        row: NewFocusDwell,
+        last_seen: Instant,
+    }
+
+    impl FocusSession {
+        fn into_row(mut self) -> NewFocusDwell {
+            self.row.commit_count = self.clock.commit_count.load(Ordering::Relaxed);
+            self.row
+        }
+    }
+
+    #[derive(Default)]
+    struct FocusDwellTracker {
+        sources: RimeContextSources,
+        active: Option<FocusSession>,
+    }
+
+    impl FocusDwellTracker {
+        fn observe(
+            &mut self,
+            now: Instant,
+            now_ms: u64,
+            idle: Duration,
+            event: &SensorEvent,
+        ) -> Option<FocusSession> {
+            if idle >= MAX_IDLE_CUTOFF {
+                return self.end_idle(now, now_ms, idle);
+            }
+            let context = &event.context;
+            let InputSample::Editable { control_id, .. } = event.input else {
+                return self.close(now, now_ms);
+            };
+            if context.access != Access::Normal {
+                return self.close(now, now_ms);
+            }
+            let window = (context.window_id, context.process_id);
+            let peer = self
+                .sources
+                .peer_name(window, now)
+                .or_else(|| context.peer_name.clone());
+            if let Some(active) = &mut self.active
+                && active.clock.window == window
+                && active.clock.peer == peer
+                && active.row.control_id == control_id
+            {
+                active.row.window_title.clone_from(&context.window_title);
+                active.last_seen = now;
+                return None;
+            }
+            let previous = self.close(now, now_ms);
+            let clock = FocusClock {
+                window,
+                peer: peer.clone(),
+                started_at: now,
+                commit_count: Arc::default(),
+            };
+            self.sources.update_focus_clock(Some((
+                window,
+                peer.clone(),
+                now,
+                Arc::clone(&clock.commit_count),
+            )));
+            self.active = Some(FocusSession {
+                clock,
+                last_seen: now,
+                row: NewFocusDwell {
+                    started_at_ms: now_ms,
+                    ended_at_ms: now_ms,
+                    duration_ms: 0,
+                    app: context.process_name.clone(),
+                    window_title: context.window_title.clone(),
+                    peer_name: peer,
+                    control_id,
+                    commit_count: 0,
+                },
+            });
+            previous
+        }
+
+        fn close(&mut self, end: Instant, end_ms: u64) -> Option<FocusSession> {
+            let mut session = self.active.take()?;
+            self.sources.update_focus_clock(None);
+            session.row.duration_ms = end
+                .saturating_duration_since(session.clock.started_at)
+                .as_millis() as u64;
+            session.row.ended_at_ms = end_ms.max(session.row.started_at_ms);
+            (session.row.duration_ms >= MIN_FOCUS_DWELL_MS).then_some(session)
+        }
+
+        fn end_idle(&mut self, now: Instant, now_ms: u64, idle: Duration) -> Option<FocusSession> {
+            let start = self.active.as_ref()?.clock.started_at;
+            let last_input = now.checked_sub(idle).unwrap_or(start);
+            let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+            let mut session = self.close(last_input, now_ms.saturating_sub(idle_ms))?;
+            session.row.duration_ms = session
+                .row
+                .duration_ms
+                .min(MAX_IDLE_CUTOFF.as_millis() as u64);
+            Some(session)
+        }
+
+        fn finish(&mut self, now: Instant, now_ms: u64) -> Option<NewFocusDwell> {
+            self.close(now, now_ms).map(FocusSession::into_row)
+        }
+    }
+
+    impl Drop for FocusDwellTracker {
+        fn drop(&mut self) {
+            self.sources.update_focus_clock(None);
+        }
+    }
+
+    fn system_idle_duration() -> Duration {
+        use ::windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut input = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        // An unavailable idle clock cannot authorize a new dwell.
+        if !unsafe { GetLastInputInfo(&mut input) }.as_bool() {
+            return Duration::MAX;
+        }
+        Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(input.dwTime).into())
+    }
+
     fn capture_uia(
         stop: Arc<AtomicBool>,
         send: Sender<NewCommit>,
+        dwell_tx: Sender<NewFocusDwell>,
         gui: bool,
         voice: Option<VoiceFallback>,
         disable_wechat: bool,
@@ -523,11 +724,9 @@ mod windows {
         if exclude_weixin {
             adapters.blocked_processes.push(WECHAT_PROCESS.into());
         }
-        if voice.is_some() {
-            adapters
-                .blocked_processes
-                .extend(EXCLUDED_PROCESSES.map(str::to_owned));
-        }
+        adapters
+            .blocked_processes
+            .extend(EXCLUDED_PROCESSES.map(str::to_owned));
         if gui {
             if let Some(name) = std::env::current_exe().ok().and_then(|path| {
                 path.file_name()
@@ -537,6 +736,7 @@ mod windows {
             }
             adapters.blocked_processes.push("msedgewebview2.exe".into());
         }
+        crate::rime_pipe::check_sensor_integrity()?;
         let sensor =
             WindowsSensor::start(SensorMode::Live, adapters).map_err(anyhow::Error::from_boxed)?;
         let mut engine = CommitEngine::new(Duration::from_secs(2), Duration::from_secs(300));
@@ -544,27 +744,78 @@ mod windows {
         static NEXT_GUI_SESSION: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let mut current_session = (0, 0);
-        let mut pending_voice = VecDeque::new();
+        let sources = voice
+            .as_ref()
+            .map(|v| v.sources.clone())
+            .unwrap_or_default();
+        let mut tracker = FocusDwellTracker {
+            sources,
+            active: None,
+        };
+        let mut pending = VecDeque::new();
+        let mut sensor_error = None;
         while !stop.load(Ordering::Relaxed) {
-            if let Some(voice) = &voice {
-                flush_voice(&mut pending_voice, voice, &send, Instant::now())?;
-            }
-            let Some(event) = sensor
-                .recv_timeout(POLL_INTERVAL)
-                .map_err(anyhow::Error::from_boxed)?
-            else {
+            flush_pending(&mut pending, &send, &dwell_tx, Instant::now())?;
+            let sample = match sensor.recv_timeout(POLL_INTERVAL) {
+                Ok(sample) => sample,
+                Err(error) => {
+                    sensor_error = Some(anyhow::Error::from_boxed(error));
+                    break;
+                }
+            };
+            let Some(mut event) = sample else {
+                let idle = system_idle_duration();
+                if idle >= MAX_IDLE_CUTOFF
+                    && let Some(session) = tracker.end_idle(Instant::now(), unix_time_ms(), idle)
+                {
+                    pending.push_back(PendingCapture::Dwell(session));
+                }
                 continue;
             };
+            let now = Instant::now();
+            let now_ms = unix_time_ms();
             if exclude_weixin
                 && event
                     .context
                     .process_name
                     .eq_ignore_ascii_case(WECHAT_PROCESS)
             {
-                continue;
+                event.context = typeriary_poc_capture_win::core::ContextSnapshot::restricted(
+                    0,
+                    0,
+                    Access::BlockedProcess,
+                );
+                event.input = InputSample::Unavailable;
             }
+            // Injection suppresses text ingestion only. The guarded sensor still
+            // observes the real focus, including a switch to a restricted control.
             if let Some(voice) = &voice {
                 voice.sources.publish_uia(&event.context, event.observed_at);
+            }
+            if let Some(session) = tracker.observe(now, now_ms, system_idle_duration(), &event) {
+                pending.push_back(PendingCapture::Dwell(session));
+            }
+            if let Some(voice) = &voice {
+                if voice.sources.ignores_event(event.observed_at) {
+                    // Reset the bulk-input baseline as well as the translation baseline.
+                    event.input = InputSample::Unavailable;
+                }
+                match &event.input {
+                    InputSample::Editable {
+                        control_id, text, ..
+                    } if event.context.access == Access::Normal => {
+                        voice.sources.publish_uia_editable(
+                            &event.context,
+                            *control_id,
+                            text,
+                            event.observed_at,
+                        );
+                    }
+                    _ => voice.sources.publish_uia_non_editable((
+                        event.context.window_id,
+                        event.context.process_id,
+                    )),
+                }
             }
             let Some(commit) = engine.ingest(event) else {
                 continue;
@@ -603,8 +854,15 @@ mod windows {
                     )
                 })
                 .or(commit.context.peer_name);
+            let window = (commit.context.window_id, commit.context.process_id);
+            let clock = tracker.active.as_ref().map(|s| &s.clock).filter(|c| {
+                commit.reason == FlushReason::SendClear && c.matches(window, peer_name.as_deref())
+            });
             let commit = NewCommit {
-                timestamp_ms: unix_time_ms(),
+                timestamp_ms: now_ms,
+                dwell_ms: clock
+                    .map(|c| c.elapsed_ms(now))
+                    .filter(|&ms| ms >= MIN_FOCUS_DWELL_MS),
                 app: commit.context.process_name,
                 window_title: commit.context.window_title,
                 peer_name,
@@ -613,42 +871,93 @@ mod windows {
                 reason: format!("{:?}", commit.reason),
                 text: commit.text,
             };
-            if voice.is_some() {
+            if let Some(voice) = &voice {
                 // Give RIME time to register a matching commit or clear.
-                pending_voice.push_back((Instant::now() + Duration::from_secs(1), commit));
+                pending.push_back(PendingCapture::Voice {
+                    deadline: now + Duration::from_secs(1),
+                    commit,
+                    count: clock.map(|c| Arc::clone(&c.commit_count)),
+                    deduper: voice.deduper.clone(),
+                });
             } else {
                 send.send(commit)
                     .map_err(|_| anyhow!("memory writer stopped"))?;
+                if let Some(clock) = clock {
+                    clock.commit_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
-        if let Some(voice) = &voice {
-            while let Some((deadline, _)) = pending_voice.front() {
+        let now = Instant::now();
+        let now_ms = unix_time_ms();
+        let idle = system_idle_duration();
+        tracker.sources.update_focus_clock(None);
+        if idle >= MAX_IDLE_CUTOFF
+            && let Some(session) = tracker.end_idle(now, now_ms, idle)
+        {
+            pending.push_back(PendingCapture::Dwell(session));
+        }
+        let end = if sensor_error.is_some() {
+            tracker.active.as_ref().map_or(now, |s| s.last_seen)
+        } else {
+            now
+        };
+        let end_ms = now_ms.saturating_sub(now.saturating_duration_since(end).as_millis() as u64);
+        while let Some(next) = pending.front() {
+            if let PendingCapture::Voice { deadline, .. } = next {
                 thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                flush_voice(&mut pending_voice, voice, &send, Instant::now())?;
             }
+            flush_pending(&mut pending, &send, &dwell_tx, Instant::now())?;
         }
-        Ok(())
+        if let Some(dwell) = tracker.finish(end, end_ms) {
+            dwell_tx
+                .send(dwell)
+                .map_err(|_| anyhow!("memory writer stopped"))?;
+        }
+        sensor_error.map_or(Ok(()), Err)
     }
 
-    fn flush_voice(
-        pending: &mut VecDeque<(Instant, NewCommit)>,
-        voice: &VoiceFallback,
+    enum PendingCapture {
+        Voice {
+            deadline: Instant,
+            commit: NewCommit,
+            count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+            deduper: Arc<Mutex<RecentRimeDeduper>>,
+        },
+        Dwell(FocusSession),
+    }
+
+    fn flush_pending(
+        pending: &mut VecDeque<PendingCapture>,
         send: &Sender<NewCommit>,
+        dwell_tx: &Sender<NewFocusDwell>,
         now: Instant,
     ) -> Result<()> {
-        while pending
-            .front()
-            .is_some_and(|(deadline, _)| *deadline <= now)
-        {
-            let (_, commit) = pending.pop_front().unwrap();
-            if !voice
-                .deduper
-                .lock()
-                .unwrap()
-                .should_suppress_voice(&commit.app, &commit.text, now)
-            {
-                send.send(commit)
-                    .map_err(|_| anyhow!("memory writer stopped"))?;
+        while let Some(next) = pending.front() {
+            if matches!(next, PendingCapture::Voice { deadline, .. } if *deadline > now) {
+                break;
+            }
+            match pending.pop_front().unwrap() {
+                PendingCapture::Dwell(session) => dwell_tx
+                    .send(session.into_row())
+                    .map_err(|_| anyhow!("memory writer stopped"))?,
+                PendingCapture::Voice {
+                    commit,
+                    count,
+                    deduper,
+                    ..
+                } => {
+                    if !deduper.lock().unwrap().should_suppress_voice(
+                        &commit.app,
+                        &commit.text,
+                        now,
+                    ) {
+                        send.send(commit)
+                            .map_err(|_| anyhow!("memory writer stopped"))?;
+                        if let Some(count) = count {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -668,6 +977,7 @@ mod windows {
                 }
             } else if let WeChatWatchEvent::Commit(commit) = record.event {
                 send.send(NewCommit {
+                    dwell_ms: None,
                     timestamp_ms: u64::try_from(record.timestamp_ms)?,
                     app: commit.context.process_name,
                     window_title: commit.context.window_title.into(),
@@ -690,6 +1000,7 @@ mod windows {
         store: &mut MemoryStore,
         mut log: Option<&mut File>,
         receive: Receiver<NewCommit>,
+        dwell_rx: Receiver<NewFocusDwell>,
         stop: &AtomicBool,
         console_stop: Option<&AtomicBool>,
     ) -> Result<()> {
@@ -709,9 +1020,20 @@ mod windows {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            for dwell in dwell_rx.try_iter() {
+                store
+                    .insert_focus_dwell(&dwell)
+                    .context("write focus dwell")?;
             }
         }
+        for dwell in dwell_rx {
+            store
+                .insert_focus_dwell(&dwell)
+                .context("write final focus dwell")?;
+        }
+        Ok(())
     }
 
     fn open_log(path: &Path) -> Result<File> {
@@ -727,7 +1049,7 @@ mod windows {
     }
 
     fn write_record(file: &mut impl Write, commit: &NewCommit) -> Result<()> {
-        let record = json!({
+        let mut record = json!({
             "timestamp_ms": commit.timestamp_ms,
             "type": "commit",
             "data": {
@@ -742,6 +1064,9 @@ mod windows {
                 },
             },
         });
+        if let Some(ms) = commit.dwell_ms {
+            record["data"]["dwell_ms"] = json!(ms);
+        }
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
         file.write_all(&line)?;
@@ -755,6 +1080,7 @@ mod windows {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetTickCount() -> u32;
         fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
     }
 
@@ -796,6 +1122,244 @@ mod windows {
         use crate::test_support::ScratchDir;
         use typeriary_poc_privacy_gateway::ingest;
 
+        fn editable(now: Instant) -> SensorEvent {
+            SensorEvent {
+                observed_at: now,
+                context: typeriary_poc_capture_win::core::ContextSnapshot {
+                    window_id: 5,
+                    process_id: 6,
+                    process_name: "chat.exe".into(),
+                    peer_name: Some("测试甲".into()),
+                    window_title: "窗口".into(),
+                    ..Default::default()
+                },
+                input: InputSample::Editable {
+                    control_id: 7,
+                    text: String::new(),
+                    origin_hint: None,
+                },
+                inspection: None,
+            }
+        }
+
+        #[test]
+        fn focus_switches_on_window_process_control_and_peer_and_counts_only_matching_commits() {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut tracker = FocusDwellTracker::default();
+            let sources = tracker.sources.clone();
+            let mut event = editable(start);
+            let observe = |tracker: &mut FocusDwellTracker, ms, event: &SensorEvent| {
+                tracker
+                    .observe(at(ms), ms, Duration::ZERO, event)
+                    .map(FocusSession::into_row)
+            };
+            assert!(observe(&mut tracker, 0, &event).is_none());
+            assert_eq!(sources.record_commit_dwell((5, 6), None, at(999)), None);
+            assert_eq!(
+                sources.record_commit_dwell((5, 6), Some("测试乙"), at(1100)),
+                None
+            );
+            assert_eq!(sources.record_commit_dwell((5, 8), None, at(1100)), None);
+            assert_eq!(
+                sources.record_commit_dwell((5, 6), Some("测试甲"), at(1200)),
+                Some(1200)
+            );
+            event.context.window_title = "新标题".into();
+            assert!(observe(&mut tracker, 1300, &event).is_none());
+            event.context.peer_name = Some("测试乙".into());
+            let first = observe(&mut tracker, 1500, &event).unwrap();
+            assert_eq!(
+                (
+                    first.duration_ms,
+                    first.commit_count,
+                    first.window_title.as_str()
+                ),
+                (1500, 2, "新标题")
+            );
+            assert_eq!(first.peer_name.as_deref(), Some("测试甲"));
+            event.context.window_id += 1;
+            assert!(observe(&mut tracker, 2499, &event).is_none()); // 999ms
+            event.context.process_id += 1;
+            let second = observe(&mut tracker, 3499, &event).unwrap();
+            assert_eq!(
+                (
+                    second.started_at_ms,
+                    second.duration_ms,
+                    second.commit_count
+                ),
+                (2499, 1000, 0)
+            );
+            event.input = InputSample::Editable {
+                control_id: 8,
+                text: String::new(),
+                origin_hint: None,
+            };
+            assert_eq!(observe(&mut tracker, 4499, &event).unwrap().control_id, 7);
+            assert_eq!(tracker.finish(at(5499), 5499).unwrap().control_id, 8);
+            assert_eq!(sources.record_commit_dwell((6, 7), None, at(6000)), None);
+        }
+
+        #[test]
+        fn idle_ends_at_last_real_input_and_only_resumes_after_activity() {
+            let start = Instant::now();
+            let mut tracker = FocusDwellTracker::default();
+            let event = editable(start);
+            let mut sample = |seconds, idle| {
+                tracker
+                    .observe(
+                        start + Duration::from_secs(seconds),
+                        seconds * 1000,
+                        Duration::from_secs(idle),
+                        &event,
+                    )
+                    .map(FocusSession::into_row)
+            };
+            assert!(sample(5, 0).is_none());
+            assert!(sample(310, 299).is_none());
+            let first = sample(311, 300).unwrap();
+            assert_eq!(
+                (first.started_at_ms, first.ended_at_ms, first.duration_ms),
+                (5000, 11000, 6000)
+            );
+            assert!(sample(800, 789).is_none());
+            assert!(sample(801, 0).is_none());
+            assert!(sample(900, 0).is_none());
+            assert!(sample(1205, 0).is_none());
+            let sources = tracker.sources.clone();
+            assert_eq!(
+                sources.record_commit_dwell((5, 6), None, start + Duration::from_secs(1205)),
+                Some(300_000)
+            );
+            let row = tracker
+                .end_idle(
+                    start + Duration::from_secs(1505),
+                    1_505_000,
+                    MAX_IDLE_CUTOFF,
+                )
+                .unwrap()
+                .into_row();
+            assert_eq!(
+                (
+                    row.started_at_ms,
+                    row.ended_at_ms,
+                    row.duration_ms,
+                    row.commit_count
+                ),
+                (801_000, 1_205_000, 300_000, 1)
+            );
+            assert!(
+                tracker
+                    .finish(start + Duration::from_secs(1600), 1_600_000)
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn restricted_or_noneditable_focus_immediately_ends_and_clears_the_clock() {
+            let start = Instant::now();
+            for (access, input) in [
+                (Access::BlockedPassword, editable(start).input),
+                (Access::BlockedProcess, editable(start).input),
+                (Access::Elevated, editable(start).input),
+                (Access::Unavailable, editable(start).input),
+                (Access::Normal, InputSample::OtherFocus),
+                (Access::Normal, InputSample::Unavailable),
+                (Access::Normal, InputSample::Inspection),
+            ] {
+                let mut tracker = FocusDwellTracker::default();
+                let mut event = editable(start);
+                assert!(tracker.observe(start, 10, Duration::ZERO, &event).is_none());
+                event.context.access = access;
+                event.context.window_title = "受限标题".into();
+                event.input = input;
+                let end = start + Duration::from_secs(3);
+                let row = tracker
+                    .observe(end, 3010, Duration::ZERO, &event)
+                    .unwrap()
+                    .into_row();
+                assert_eq!((row.window_title.as_str(), row.duration_ms), ("窗口", 3000));
+                assert!(tracker.observe(end, 3010, Duration::ZERO, &event).is_none());
+                assert_eq!(tracker.sources.record_commit_dwell((5, 6), None, end), None);
+                assert!(
+                    tracker
+                        .finish(end + Duration::from_secs(10), 13010)
+                        .is_none()
+                );
+            }
+        }
+
+        #[test]
+        fn pending_voice_keeps_its_original_focus_and_counts_only_after_deduplication() -> Result<()>
+        {
+            let start = Instant::now();
+            let mut tracker = FocusDwellTracker::default();
+            let mut event = editable(start);
+            tracker.observe(start, 0, Duration::ZERO, &event);
+            let count = tracker.active.as_ref().unwrap().clock.commit_count.clone();
+            let draft = |text: &str| NewCommit {
+                timestamp_ms: 1200,
+                dwell_ms: Some(1200),
+                app: "chat.exe".into(),
+                window_title: "窗口".into(),
+                peer_name: Some("测试甲".into()),
+                session_id: 1,
+                origin: "VoiceOrBulkInsert".into(),
+                reason: "SendClear".into(),
+                text: text.into(),
+            };
+            let deadline = start + Duration::from_millis(2200);
+            let deduper = Arc::new(Mutex::new(RecentRimeDeduper::default()));
+            let mut pending = VecDeque::new();
+            for text in ["语音输入", "重复文本"] {
+                pending.push_back(PendingCapture::Voice {
+                    deadline,
+                    commit: draft(text),
+                    count: Some(count.clone()),
+                    deduper: deduper.clone(),
+                });
+            }
+            let switch = start + Duration::from_millis(1300);
+            tracker
+                .sources
+                .record_commit_dwell((5, 6), Some("测试甲"), switch);
+            deduper
+                .lock()
+                .unwrap()
+                .record("chat.exe", "重复文本", switch);
+            event.context.peer_name = Some("测试乙".into());
+            pending.push_back(PendingCapture::Dwell(
+                tracker
+                    .observe(switch, 1300, Duration::ZERO, &event)
+                    .unwrap(),
+            ));
+            let (send, receive) = mpsc::channel();
+            let (dwell_tx, dwell_rx) = mpsc::channel();
+            flush_pending(&mut pending, &send, &dwell_tx, switch)?;
+            assert!(receive.try_recv().is_err());
+            assert!(dwell_rx.try_recv().is_err());
+            flush_pending(&mut pending, &send, &dwell_tx, deadline)?;
+            let commit = receive.try_recv()?;
+            assert_eq!(
+                (commit.text.as_str(), commit.dwell_ms),
+                ("语音输入", Some(1200))
+            );
+            assert!(receive.try_recv().is_err());
+            let first = dwell_rx.try_recv()?;
+            assert_eq!(
+                (first.commit_count, first.peer_name.as_deref()),
+                (2, Some("测试甲"))
+            );
+            assert_eq!(
+                tracker
+                    .finish(start + Duration::from_secs(3), 3000)
+                    .unwrap()
+                    .commit_count,
+                0
+            );
+            Ok(())
+        }
+
         #[test]
         fn retention_at_capture_start_only_purges_expired_memories() -> Result<()> {
             let dir = ScratchDir::new()?;
@@ -803,6 +1367,7 @@ mod windows {
             let now = unix_time_ms();
             for days in [1, 10] {
                 store.insert_commit(&NewCommit {
+                    dwell_ms: None,
                     timestamp_ms: now - days * crate::compile::DAY_MS,
                     app: "editor.exe".into(),
                     window_title: "Notes".into(),
@@ -855,6 +1420,7 @@ mod windows {
             let (send, receive) = mpsc::channel();
             let commit = NewCommit {
                 timestamp_ms: 1500,
+                dwell_ms: Some(1250),
                 app: "Weixin.exe".into(),
                 window_title: "微信".into(),
                 peer_name: Some("张三".into()),
@@ -865,6 +1431,18 @@ mod windows {
             };
             send.send(commit)?;
             drop(send);
+            let (dwell_tx, dwell_rx) = mpsc::channel();
+            dwell_tx.send(NewFocusDwell {
+                started_at_ms: 250,
+                ended_at_ms: 1500,
+                duration_ms: 1250,
+                app: "Weixin.exe".into(),
+                window_title: "微信".into(),
+                peer_name: Some("张三".into()),
+                control_id: 7,
+                commit_count: 1,
+            })?;
+            drop(dwell_tx);
 
             let stop = AtomicBool::new(false);
             assert_eq!(notify_console_stop(CTRL_C_EVENT), 1);
@@ -872,6 +1450,7 @@ mod windows {
                 &mut store,
                 Some(&mut log),
                 receive,
+                dwell_rx,
                 &stop,
                 Some(&CONSOLE_STOP),
             );
@@ -881,10 +1460,12 @@ mod windows {
 
             let records = ingest::read_ndjson_file(&path)?;
             assert_eq!(records.len(), 1);
+            assert_eq!(records[0].dwell_ms, Some(1250));
             assert_eq!(records[0].text, "确认交付\n周一发送");
             assert_eq!(records[0].peer_name.as_deref(), Some("张三"));
             assert_eq!(records[0].origin, "VisualOcr");
             assert_eq!(store.active_commits(None)?[0].timestamp_ms, 1500);
+            assert_eq!(store.stats()?.total_dwell_ms, 1250);
             assert_eq!(store.import_ndjson(&path)?.duplicates, 1);
             Ok(())
         }

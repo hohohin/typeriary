@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 #[cfg(windows)]
 use crate::rime_setup::{RimeInstallManager, RimeSetupAction};
 use crate::{
-    compile::{CompileRange, CompileWindow, compile_memories_in_range, configured_backend},
+    compile::{CompileRange, CompileWindow, compile_memories_in_range},
     config::{BackendMode, CaptureMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
     daemon::{DaemonController, DaemonOptions},
     ollama::{SetupManager, detect_ollama_status},
@@ -68,6 +68,8 @@ impl GuiServer {
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
             enter_mode_change: Mutex::new(None),
+            think_change: Mutex::new(None),
+            enabled_change: Mutex::new(None),
             pin_change: Mutex::new(None),
             setup: SetupManager::default(),
             #[cfg(windows)]
@@ -106,6 +108,8 @@ impl Drop for GuiServer {
         }
         self.state.controls.lock().unwrap().daemon.stop();
         self.state.persist_enter_mode();
+        self.state.persist_think_change();
+        self.state.persist_enabled_change();
         self.state.persist_pin_change();
     }
 }
@@ -116,6 +120,8 @@ struct AppState {
     closing: AtomicBool,
     controls: Mutex<Controls>,
     enter_mode_change: Mutex<Option<crate::config::TranslateEnterMode>>,
+    think_change: Mutex<Option<bool>>,
+    enabled_change: Mutex<Option<bool>>,
     pin_change: Mutex<Option<Option<(i32, i32)>>>,
     setup: SetupManager,
     #[cfg(windows)]
@@ -131,6 +137,8 @@ struct Controls {
 impl Controls {
     fn start_daemon(&mut self, state: &Arc<AppState>) -> Result<()> {
         let pin_state = Arc::downgrade(state);
+        let think_state = Arc::downgrade(state);
+        let enabled_state = Arc::downgrade(state);
         let state = Arc::downgrade(state);
         self.daemon.start(DaemonOptions {
             wechat_hud: false,
@@ -151,6 +159,16 @@ impl Controls {
                     *state.enter_mode_change.lock().unwrap() = Some(mode);
                 }
             })),
+            on_enabled_change: Some(Arc::new(move |enabled| {
+                if let Some(state) = enabled_state.upgrade() {
+                    *state.enabled_change.lock().unwrap() = Some(enabled);
+                }
+            })),
+            on_think_change: Some(Arc::new(move |enabled| {
+                if let Some(state) = think_state.upgrade() {
+                    *state.think_change.lock().unwrap() = Some(enabled);
+                }
+            })),
             ..Default::default()
         })
     }
@@ -163,7 +181,12 @@ impl AppState {
     }
 
     fn config(&self) -> GuiConfig {
-        self.controls.lock().unwrap().config.clone()
+        self.controls
+            .lock()
+            .unwrap()
+            .daemon
+            .lock_translate_config()
+            .clone()
     }
 
     fn persist_enter_mode(&self) {
@@ -187,6 +210,46 @@ impl AppState {
             }
             eprintln!("Could not save the translation Enter mode");
         }
+    }
+
+    fn persist_think_change(&self) {
+        let Some(enabled) = self.think_change.lock().unwrap().take() else {
+            return;
+        };
+        let mut controls = self.controls.lock().unwrap();
+        let mut runtime = controls.daemon.lock_translate_config();
+        if controls.config.translate.think == enabled || runtime.translate.think != enabled {
+            return;
+        }
+        let mut config = controls.config.clone();
+        config.translate.think = enabled;
+        if config.save(&self.data_dir).is_err() {
+            runtime.translate.think = controls.config.translate.think;
+            eprintln!("Could not save the translation thinking mode");
+            return;
+        }
+        drop(runtime);
+        controls.config = config;
+    }
+
+    fn persist_enabled_change(&self) {
+        let Some(enabled) = self.enabled_change.lock().unwrap().take() else {
+            return;
+        };
+        let mut controls = self.controls.lock().unwrap();
+        let mut runtime = controls.daemon.lock_translate_config();
+        if runtime.translate.enabled != enabled || controls.config.translate.enabled == enabled {
+            return;
+        }
+        let mut config = controls.config.clone();
+        config.translate.enabled = enabled;
+        if config.save(&self.data_dir).is_err() {
+            runtime.translate.enabled = controls.config.translate.enabled;
+            eprintln!("Could not save the live translation setting");
+            return;
+        }
+        drop(runtime);
+        controls.config = config;
     }
 
     fn persist_pin_change(&self) {
@@ -222,7 +285,13 @@ impl AppState {
         // Serialize the read/merge/save with HUD clicks and drag releases.
         let mut runtime = controls.daemon.lock_translate_config();
         current.translate.enter_mode = runtime.translate.enter_mode;
+        current.translate.think = runtime.translate.think;
+        current.translate.enabled = runtime.translate.enabled;
         current.translate.pinned_position = runtime.translate.pinned_position;
+        let resume = update
+            .translate
+            .as_ref()
+            .is_some_and(|t| t.enabled == Some(true));
         let config = current.updated(update)?;
         let restart = controls.daemon.is_running()
             && (config.disable_wechat != current.disable_wechat
@@ -244,6 +313,9 @@ impl AppState {
             return Err(error);
         }
         *runtime = config.clone();
+        if resume {
+            controls.daemon.resume_translate_pause();
+        }
         drop(runtime);
         if config.translate.enabled
             && local_translation_model(&config).is_some()
@@ -292,12 +364,13 @@ impl AppState {
     }
 
     fn snapshot(&self) -> Result<Value> {
-        let (config, daemon_running, daemon_error) = {
+        let (config, daemon_running, daemon_error, daemon_pause) = {
             let controls = self.controls.lock().unwrap();
             (
-                controls.config.clone(),
+                controls.daemon.lock_translate_config().clone(),
                 controls.daemon.is_running(),
                 controls.daemon.last_error(),
+                controls.daemon.translate_pause_snapshot(),
             )
         };
         let store = MemoryStore::open(&self.data_dir)?;
@@ -305,6 +378,7 @@ impl AppState {
             "data_dir": self.data_dir,
             "daemon_running": daemon_running,
             "daemon_error": daemon_error,
+            "translate_pause": daemon_pause,
             "config": config.public(),
             "default_prompts": {
                 "daily": default_prompt_instructions(Perspective::Daily),
@@ -381,7 +455,7 @@ impl AppState {
         range: CompileRange,
         config: &GuiConfig,
     ) -> Result<StoredCompilation> {
-        let backend = configured_backend(config)?;
+        let backend = config.analysis_backend()?;
         let store = MemoryStore::open(&self.data_dir)?;
         let mut vault = self.vault()?;
         let mut queue =
@@ -457,6 +531,8 @@ fn serve(server: Server, state: Arc<AppState>) {
     let mut requests: Vec<JoinHandle<()>> = Vec::new();
     while !state.closing.load(Ordering::Relaxed) {
         state.persist_enter_mode();
+        state.persist_think_change();
+        state.persist_enabled_change();
         state.persist_pin_change();
         let request = match server.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(request)) => request,
@@ -498,10 +574,21 @@ fn authenticated(request: &Request, token: &str) -> bool {
 fn handle(mut request: Request, state: &Arc<AppState>) {
     let target = request.url().to_owned();
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    if path == "/favicon.ico" && request.method() == &Method::Get {
+        let icon = crate::app_icon::favicon_ico_bytes();
+        let headers = vec![
+            header("Content-Type", "image/x-icon"),
+            header("Cache-Control", "public, max-age=86400"),
+            header("X-Content-Type-Options", "nosniff"),
+        ];
+        let response = Response::new(StatusCode(200), headers, icon, Some(icon.len()), None);
+        let _ = request.respond(response);
+        return;
+    }
     if path == "/" && request.method() == &Method::Get {
         let html = HTML.replace("__TYPERIARY_TOKEN__", &state.token);
         let policy = format!(
-            "default-src 'none'; script-src 'nonce-{}'; style-src 'nonce-{}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'nonce-{}'; style-src 'nonce-{}'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             state.token, state.token
         );
         let response = Response::from_string(html)
@@ -824,6 +911,13 @@ fn route(
                 .map_err(ApiError::bad_request)?;
             Ok(json!(state.rime_setup.state()))
         }
+        (&Method::Post, "/api/translate/resume") => {
+            state.check_open()?;
+            let controls = state.controls.lock().unwrap();
+            controls.daemon.resume_translate_pause();
+            Ok(json!({ "translate_pause": controls.daemon.translate_pause_snapshot() }))
+        }
+        (&Method::Get, "/api/config") => Ok(json!(state.config().public())),
         (&Method::Post, "/api/config") => {
             let update: ConfigUpdate = read_json(request)?;
             let mut controls = state.controls.lock().unwrap();
@@ -861,7 +955,7 @@ fn route(
             let result = state
                 .config()
                 .updated(update)
-                .and_then(|config| configured_backend(&config))
+                .and_then(|config| config.analysis_backend())
                 .and_then(|backend| backend.health_check().context("connection check failed"));
             let message = result
                 .as_ref()
@@ -1189,15 +1283,45 @@ mod tests {
             .send_json(json!({}))?;
         assert_eq!(denied.status(), 401);
 
+        let mut favicon = client
+            .agent
+            .get(format!("{}/favicon.ico", server.base_url))
+            .call()?;
+        assert_eq!(favicon.status(), 200);
+        assert_eq!(favicon.headers()["Content-Type"], "image/x-icon");
+        assert_eq!(favicon.headers()["Cache-Control"], "public, max-age=86400");
+        assert_eq!(favicon.headers()["X-Content-Type-Options"], "nosniff");
+        let ico = favicon.body_mut().read_to_vec()?;
+        assert!(ico.starts_with(&[0, 0, 1, 0, 3, 0]));
+        assert_eq!(ico, crate::app_icon::favicon_ico_bytes());
+
         let mut page = client.agent.get(server.url()).call()?;
         assert_eq!(page.status(), 200);
+        assert!(
+            page.headers()["Content-Security-Policy"]
+                .to_str()?
+                .split("; ")
+                .any(|directive| directive == "img-src 'self'")
+        );
         assert_eq!(server.state.token.len(), 64);
         let html = page.body_mut().read_to_string()?;
         assert!(html.contains(&server.state.token));
+        assert!(html.contains(r#"<link rel="icon" type="image/x-icon" href="/favicon.ico">"#));
+        assert!(html.contains("listen('translate-think', 'change'"));
+        assert!(!html.contains("data:image/svg"));
+        assert!(!html.contains("innerHTML"));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
         assert!(!html.contains("dogfood-files") && !html.contains(".typeriary-dogfood"));
         for id in [
             "tab-capture",
+            "tab-translate",
+            "tab-privacy",
+            "theme-toggle",
+            "analysis-think",
+            "translate-think",
+            "translate-think-delay",
+            "translate-pause-row",
+            "translate-resume",
             "fuzzy-apply",
             "fuzzy-smart-corrector",
             "fuzzy-direct-punct",
@@ -1212,6 +1336,7 @@ mod tests {
             assert!(html.contains(&format!("id=\"{id}\"")), "missing {id}");
         }
         for removed in [
+            "复用分析模型（本地关闭思考模式）",
             r#"id="hud""#,
             r#"id="capture-legacy""#,
             r#"id="capture-hybrid""#,
@@ -1287,6 +1412,43 @@ mod tests {
     }
 
     #[test]
+    fn http_config_reads_and_patches_thinking_modes_independently() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        let flags = |value: &Value| {
+            (
+                value["analysis_think"].clone(),
+                value["translate"]["think"].clone(),
+            )
+        };
+        let initial = client.get("/api/config")?;
+        assert_eq!(flags(&initial), (json!(false), json!(false)));
+        assert_eq!(initial["translate"]["think_delay_ms"], 600);
+        let saved = client.post("/api/config", json!({"translate":{"think_delay_ms":850}}))?;
+        assert_eq!(saved["translate"]["think_delay_ms"], 850);
+        for ms in [199, 5001] {
+            let response = client
+                .agent
+                .post(format!("{}/api/config", server.base_url))
+                .header(TOKEN_HEADER, &server.state.token)
+                .send_json(json!({"translate":{"think_delay_ms":ms}}))?;
+            assert_eq!(response.status(), 400);
+        }
+        for (patch, analysis, translate) in [
+            (json!({"translate":{"think":true}}), false, true),
+            (json!({"analysis_think":true}), true, true),
+            (json!({"translate":{"think":false}}), true, false),
+        ] {
+            let saved = client.post("/api/config", patch)?;
+            assert_eq!(flags(&saved), (json!(analysis), json!(translate)));
+            assert_eq!(saved["translate"]["think_delay_ms"], 850);
+            assert_eq!(flags(&client.get("/api/config")?), flags(&saved));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn desktop_configuration_doctor_and_vault_round_trip() -> Result<()> {
         let dir = ScratchDir::new()?;
         let server = GuiServer::start(dir.path(), false)?;
@@ -1344,6 +1506,7 @@ mod tests {
         let now = crate::unix_time_ms();
         for days in [0, 3, 12] {
             store.insert_commit(&crate::store::NewCommit {
+                dwell_ms: None,
                 timestamp_ms: now - days * crate::compile::DAY_MS,
                 session_id: days,
                 text: format!("Reviewed the project {days} days ago"),
@@ -1361,6 +1524,17 @@ mod tests {
     fn deletes_individual_and_expired_memories_over_http() -> Result<()> {
         let dir = ScratchDir::new()?;
         seed_memories(dir.path())?;
+        let end = crate::unix_time_ms();
+        MemoryStore::open(dir.path())?.insert_focus_dwell(&crate::store::NewFocusDwell {
+            started_at_ms: end - 2500,
+            ended_at_ms: end,
+            duration_ms: 2500,
+            app: "chat.exe".into(),
+            window_title: "Chat".into(),
+            peer_name: None,
+            control_id: 7,
+            commit_count: 0,
+        })?;
         let server = GuiServer::start(dir.path(), false)?;
         let client = Client::new(&server);
         let before = client.get("/api/recall")?;
@@ -1389,7 +1563,11 @@ mod tests {
             json!({"deleted": 1})
         );
         assert_eq!(client.get("/api/recall")?, json!([before[0]]));
-        assert_eq!(client.get("/api/state")?["stats"]["raw_commits"], 1);
+        let stats = &client.get("/api/state")?["stats"];
+        assert_eq!(stats["raw_commits"], 1);
+        assert_eq!(stats["dwell_sessions"], 1);
+        assert_eq!(stats["total_dwell_ms"], 2500);
+        assert_eq!(stats["by_app"][0]["active_count"], 0);
         Ok(())
     }
 
@@ -1536,6 +1714,178 @@ mod tests {
         assert!(cleared["translate"]["api_key_hint"].is_null());
         assert_eq!(cleared["translate"]["target"], "japanese");
         assert_eq!(GuiConfig::load(dir.path())?.translate.api_key, None);
+        Ok(())
+    }
+
+    #[test]
+    fn hud_think_changes_and_concurrent_config_updates_stay_in_sync() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let state = &server.state;
+        let client = Client::new(&server);
+        let click = |enabled| {
+            state
+                .controls
+                .lock()
+                .unwrap()
+                .daemon
+                .lock_translate_config()
+                .translate
+                .think = enabled;
+        };
+        click(true);
+        // The public view already reflects a click whose callback has not run yet.
+        assert_eq!(client.get("/api/config")?["translate"]["think"], true);
+        *state.think_change.lock().unwrap() = Some(true);
+        state.persist_think_change();
+        assert!(GuiConfig::load(dir.path())?.translate.think);
+
+        click(false);
+        let edit = serde_json::from_value(json!({"translate": {"debounce_ms": 350}}))?;
+        let barrier = std::sync::Barrier::new(2);
+        thread::scope(|scope| -> Result<()> {
+            let callback = scope.spawn(|| {
+                *state.think_change.lock().unwrap() = Some(false);
+                barrier.wait();
+                state.persist_think_change();
+            });
+            barrier.wait();
+            state.update_config(&mut state.controls.lock().unwrap(), edit)?;
+            callback.join().unwrap();
+            Ok(())
+        })?;
+        let stored = GuiConfig::load(dir.path())?.translate;
+        assert!(!stored.think);
+        assert_eq!(stored.debounce_ms, 350);
+        assert_eq!(
+            client.get("/api/state")?["config"]["translate"]["think"],
+            false
+        );
+
+        client.post("/api/config", json!({"translate": {"think": true}}))?;
+        assert!(
+            state
+                .controls
+                .lock()
+                .unwrap()
+                .daemon
+                .lock_translate_config()
+                .translate
+                .think
+        );
+        assert!(GuiConfig::load(dir.path())?.translate.think);
+        assert_eq!(
+            client.get("/api/state")?["config"]["translate"]["think"],
+            true
+        );
+
+        // An explicit console edit wins over a delayed notification for the old value.
+        *state.think_change.lock().unwrap() = Some(false);
+        state.persist_think_change();
+        assert!(state.config().translate.think);
+        assert!(GuiConfig::load(dir.path())?.translate.think);
+        Ok(())
+    }
+
+    #[test]
+    fn hud_disable_and_concurrent_config_edits_preserve_the_latest_setting() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let mut config = GuiConfig::default();
+        config.translate.enabled = true;
+        config.save(dir.path())?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let state = &server.state;
+        let client = Client::new(&server);
+        let disable = || {
+            state
+                .controls
+                .lock()
+                .unwrap()
+                .daemon
+                .lock_translate_config()
+                .translate
+                .enabled = false
+        };
+        disable();
+        assert_eq!(
+            client.get("/api/state")?["config"]["translate"]["enabled"],
+            false
+        );
+        *state.enabled_change.lock().unwrap() = Some(false);
+        state.persist_enabled_change();
+        assert!(!GuiConfig::load(dir.path())?.translate.enabled);
+
+        let enable = json!({ "translate": { "enabled": true } });
+        client.post("/api/config", enable.clone())?;
+        disable();
+        let barrier = std::sync::Barrier::new(2);
+        thread::scope(|scope| -> Result<()> {
+            let callback = scope.spawn(|| {
+                *state.enabled_change.lock().unwrap() = Some(false);
+                barrier.wait();
+                state.persist_enabled_change();
+            });
+            barrier.wait();
+            client.post(
+                "/api/config",
+                json!({ "translate": { "debounce_ms": 350 } }),
+            )?;
+            callback.join().unwrap();
+            Ok(())
+        })?;
+        let stored = GuiConfig::load(dir.path())?.translate;
+        assert!(!stored.enabled);
+        assert_eq!(stored.debounce_ms, 350);
+        assert!(!state.config().translate.enabled);
+
+        client.post("/api/config", enable)?;
+        *state.enabled_change.lock().unwrap() = Some(false);
+        state.persist_enabled_change();
+        assert!(GuiConfig::load(dir.path())?.translate.enabled);
+        assert!(state.config().translate.enabled);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pause_state_exposes_only_counts_and_both_resume_paths_clear_it() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        let clear = json!({ "session_paused": false, "muted_dialog_count": 0 });
+        let muted = json!({ "session_paused": true, "muted_dialog_count": 1 });
+        let pause = || {
+            let controls = server.state.controls.lock().unwrap();
+            let mut pause = controls.daemon.translate_pause.lock().unwrap();
+            pause.mute_scope(crate::translate_hud::TranslatePauseScope {
+                window_id: 1,
+                process_id: 2,
+                control_id: 3,
+                app: "fixture".into(),
+                peer_name: Some("甲".into()),
+            });
+            pause.pause_session();
+        };
+        assert_eq!(client.get("/api/state")?["translate_pause"], clear);
+        pause();
+        assert_eq!(client.get("/api/state")?["translate_pause"], muted);
+        assert_eq!(
+            client.post("/api/translate/resume", json!({}))?["translate_pause"],
+            clear
+        );
+        assert_eq!(client.get("/api/state")?["translate_pause"], clear);
+        assert!(!GuiConfig::load(dir.path())?.translate.enabled);
+
+        pause();
+        client.post(
+            "/api/config",
+            json!({ "translate": { "debounce_ms": 300 } }),
+        )?;
+        assert_eq!(client.get("/api/state")?["translate_pause"], muted);
+        client.post("/api/config", json!({ "translate": { "enabled": true } }))?;
+        let state = client.get("/api/state")?;
+        assert_eq!(state["translate_pause"], clear);
+        assert_eq!(state["config"]["translate"]["enabled"], true);
         Ok(())
     }
 
@@ -1881,7 +2231,7 @@ mod tests {
             "/api/config",
             json!({
                 "mode": "local_ollama", "ollama_base_url": format!("http://{}", mock.server_addr()),
-                "local_model": "qwen3.5:9b", "prompts": {"daily": "Summarize progress."}
+                "local_model": "qwen3.5:9b", "analysis_think": true, "prompts": {"daily": "Summarize progress."}
             }),
         )?;
         thread::scope(|scope| {
@@ -1899,7 +2249,7 @@ mod tests {
                 let payload: Value = serde_json::from_reader(chat.as_reader())?;
                 assert_eq!(payload["model"], "qwen3.5:9b");
                 assert_eq!(payload["stream"], false);
-                assert_eq!(payload["think"], false);
+                assert_eq!(payload["think"], true);
                 assert_eq!(payload["options"]["num_ctx"], 32_768);
                 let system = payload["messages"][0]["content"].as_str().unwrap();
                 assert!(system.contains(

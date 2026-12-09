@@ -1,472 +1,633 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>Typeriary · 本地记忆控制台</title>
+  <script nonce="__TYPERIARY_TOKEN__">
+    const themeKey = 'typeriary.theme';
+    try {
+      const savedTheme = localStorage.getItem(themeKey);
+      if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.theme = savedTheme;
+    } catch { /* System colors also work when storage is unavailable. */ }
+  </script>
   <style nonce="__TYPERIARY_TOKEN__">
     :root {
       color-scheme: dark;
-      --base: #111214; --panel: #1a1c20; --field: #131519; --raised: #24272d;
-      --line: #373b43; --text: #f5f5f6; --muted: #adb3be;
-      --orange: #f97316; --orange-light: #ffad75; --green: #76d8aa; --error: #ffa5a1;
+      --bg-app: light-dark(#f8fafc, #12141a);
+      --bg-sidebar: light-dark(#f1f5f9, #161921);
+      --bg-surface: light-dark(#ffffff, #1c1f28);
+      --bg-elevated: light-dark(#f1f5f9, #242834);
+      --bg-field: light-dark(#ffffff, #14171f);
+      --border-subtle: light-dark(rgba(15,23,42,0.09), rgba(255,255,255,0.08));
+      --border-strong: light-dark(rgba(15,23,42,0.18), rgba(255,255,255,0.16));
+      --text-primary: light-dark(#0f172a, #f3f4f6);
+      --text-secondary: light-dark(#475569, #9ca3af);
+      --text-muted: light-dark(#556274, #8b93a5);
+      --accent: #2563eb;
+      --accent-hover: light-dark(#1d4ed8, #2d6df0);
+      --accent-active: light-dark(#1e40af, #1d4ed8);
+      --on-accent: #ffffff;
+      --accent-soft: light-dark(rgba(37,99,235,0.10), rgba(37,99,235,0.16));
+      --accent-text: light-dark(#1d4ed8, #93c5fd);
+      --success: light-dark(#059669, #34d399);
+      --success-soft: light-dark(rgba(5,150,105,0.10), rgba(52,211,153,0.14));
+      --warning: light-dark(#b45309, #fbbf24);
+      --warning-soft: light-dark(rgba(180,83,9,0.10), rgba(251,191,36,0.14));
+      --danger: light-dark(#dc2626, #f87171);
+      --danger-soft: light-dark(rgba(220,38,38,0.10), rgba(248,113,113,0.14));
+      --success-text: light-dark(#04704f, var(--success));
+      --warning-text: light-dark(#92400e, var(--warning));
+      --danger-text: light-dark(#b91c1c, var(--danger));
+      --shadow: 0 2px 8px light-dark(rgba(15,23,42,.04), rgba(0,0,0,.14));
       --mono: "Cascadia Mono", Consolas, monospace;
-      font: 15px/1.55 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font: 14px/1.55 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
     }
+    @media (prefers-color-scheme: light) { :root { color-scheme: light; } }
+    html[data-theme="dark"] { color-scheme: dark; }
+    html[data-theme="light"] { color-scheme: light; }
+
     * { box-sizing: border-box; }
-    body { margin: 0; color: var(--text); background: var(--base); }
+    body { margin: 0; background: var(--bg-app); color: var(--text-primary); }
     [hidden] { display: none !important; }
     h1, h2, h3, p { margin: 0; }
-    h1 { font-size: 1.3rem; line-height: 1.15; }
-    h2 { font-size: 1.15rem; }
-    h3 { font-size: .98rem; }
-    button, input, select, textarea { font: inherit; }
-    button, input:not([type=checkbox], [type=radio]), select { min-height: 44px; border-radius: 7px; }
-    button { cursor: pointer; border: 1px solid var(--line); padding: 8px 14px; background: var(--raised); color: var(--text); }
-    button:hover:not(:disabled) { background: #2f333a; border-color: #69717f; }
-    button:active:not(:disabled) { filter: brightness(.88); }
-    button:disabled { cursor: default; opacity: .5; }
-    input:not([type=checkbox], [type=radio]), select, textarea { width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--field); padding: 8px 11px; }
-    input:is([type=checkbox], [type=radio]) { accent-color: var(--orange); width: 17px; height: 17px; margin: 0; flex: none; }
-    #api-key, #translate-api-key { flex: 1 1 140px; }
-    #translate-enter-options { border: 0; padding: 0; margin: 0; min-width: 0; }
-    #translate-enter-options legend { margin-bottom: 8px; }
-    #translate-message { white-space: pre-wrap; overflow-wrap: anywhere; }
-    :focus-visible { outline: 2px solid var(--orange-light); outline-offset: 3px; }
-    ::selection { background: #9e471e; color: white; }
-    .primary { background: #efb38a; color: #231408; border-color: transparent; font-weight: 700; }
-    .primary:hover:not(:disabled) { background: #ffd0ad; border-color: transparent; }
-    .secondary { background: transparent; }
-    .muted { color: var(--muted); }
+    h1, h2, h3 { line-height: 1.35; font-weight: 650; }
+    h1 { font-size: 1.65rem; }
+    h2 { font-size: 1.16rem; }
+    h3 { font-size: 1rem; }
+    .muted, .message, summary { color: var(--text-secondary); }
     .mono, code, pre { font-family: var(--mono); }
-    .small { font-size: .88rem; }
-    .wrap { overflow-wrap: anywhere; }
-    .stack { display: grid; gap: 16px; }
+    .small { font-size: .9rem; }
+    .wrap, .message { overflow-wrap: anywhere; }
+    .stack { display: grid; align-content: start; gap: 14px; min-width: 0; }
     .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .spread { justify-content: space-between; }
-    .controls { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 8px; }
-    .shell { max-width: 1460px; margin: 0 auto; padding: 0 28px; }
-    .app-header { border-bottom: 1px solid var(--line); background: #16181b; }
-    .header-content { min-height: 74px; display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding-block: 12px; }
-    .brand { display: flex; gap: 11px; align-items: center; margin-right: auto; }
-    .mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 9px; background: #332319; color: var(--orange-light); font: bold 1.15rem var(--mono); }
-    .brand p { font-size: .82rem; color: var(--muted); margin-top: 3px; }
-    .capture { display: flex; align-items: center; gap: 7px; }
-    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #8a909d; }
-    .dot.on { background: var(--green); }
-    .data-dir { display: flex; align-items: baseline; gap: 10px; border-bottom: 1px solid var(--line); padding: 9px 0; color: var(--muted); }
-    .data-dir strong { white-space: nowrap; font-weight: 600; }
-    nav { display: flex; gap: 22px; border-bottom: 1px solid var(--line); margin-bottom: 22px; }
-    nav button { border: 0; border-bottom: 2px solid transparent; background: transparent; border-radius: 0; padding: 11px 3px; color: var(--muted); }
-    nav button[aria-selected=true] { border-bottom-color: var(--orange); color: var(--text); font-weight: 650; }
-    .workspace { padding-bottom: 26px; }
-    .columns { display: grid; grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr); align-items: start; gap: 18px; }
-    .memory-columns { grid-template-columns: minmax(0, 1.35fr) minmax(0, .85fr); }
-    .panel { min-width: 0; border: 1px solid var(--line); background: var(--panel); border-radius: 12px; padding: 20px; }
-    .segmented { display: flex; gap: 4px; padding: 4px; background: var(--field); border: 1px solid var(--line); border-radius: 9px; }
-    .segmented button { flex: 1; min-width: 0; padding-inline: 8px; background: transparent; border-color: transparent; color: var(--muted); }
-    .segmented button[aria-pressed=true] { background: var(--raised); color: var(--text); border-color: var(--line); }
-    .status-strip { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 4px; }
-    .good { color: var(--green); }
-    .message { color: var(--muted); overflow-wrap: anywhere; }
-    .message:empty { display: none; }
-    .message.error { color: var(--error); }
-    .model-options { display: grid; gap: 8px; }
-    .model-option { display: grid; grid-template-columns: minmax(0,1fr) auto; column-gap: 8px; text-align: left; padding: 11px 12px; background: var(--field); }
-    .model-option[aria-pressed=true] { border-color: #ba764f; background: #2e231e; }
-    .model-option .model-desc { grid-column: 1/-1; color: var(--muted); font-size: .86rem; margin-top: 4px; }
-    .model-size { color: var(--orange-light); align-self: baseline; font-size: .85rem; }
+    .controls { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: end; gap: 8px; }
+    .filters { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
     .field { display: grid; gap: 5px; min-width: 0; }
-    .field > label { color: var(--muted); font-weight: 600; font-size: .91rem; }
-    .checkbox { display: flex; gap: 8px; align-items: center; min-height: 44px; cursor: pointer; }
-    progress { accent-color: var(--orange); width: 100%; height: 13px; }
-    details { border-top: 1px solid var(--line); }
-    summary { cursor: pointer; padding-block: 11px; color: var(--muted); }
-    #prompt-details > summary { min-height: 44px; }
-    .prompt-badge { display: inline-block; margin-inline-start: 6px; padding-inline: 7px; border: 1px solid var(--line); border-radius: 999px; background: var(--raised); }
-    .prompt-badge.custom { color: var(--orange-light); }
-    #prompt-controls { min-width: 0; margin: 0; padding: 0; border: 0; gap: 8px; }
-    #prompt-text { resize: vertical; border-radius: 7px; }
-    #prompt-message { margin-top: 8px; }
-    .log { margin: 0; max-height: 180px; overflow: auto; background: var(--field); padding: 10px; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .83rem; }
-    .capture-fields { min-width: 0; display: grid; gap: 8px; border: 0; padding: 0; margin: 0; }
-    .capture-fields:disabled { opacity: .6; }
-    .fuzzy-options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); }
-    .fuzzy-typo { grid-column: 1 / -1; }
-    .capture-choice { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); cursor: pointer; }
-    .capture-choice:has(:checked) { border-color: var(--orange-light); }
-    .rime-facts { display: grid; gap: 9px; margin: 0; }
-    .rime-facts > div { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(0, 2fr); gap: 12px; }
-    .rime-facts dt { color: var(--muted); }
+    .field > label, legend { color: var(--text-secondary); font-size: .92rem; font-weight: 600; }
+    button, input, select, textarea { font: inherit; }
+    button {
+      min-height: 36px; padding: 5px 12px; border: 1px solid var(--border-subtle); border-radius: 7px;
+      background: var(--bg-elevated); color: var(--text-primary); cursor: pointer;
+      transition: background-color 160ms, border-color 160ms, color 160ms;
+    }
+    button:hover:enabled { border-color: var(--border-strong); background: var(--bg-sidebar); }
+    button:active:enabled { border-color: var(--accent-text); }
+    .primary { min-height: 38px; background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 600; }
+    .primary:hover:enabled { background: var(--accent-hover); border-color: transparent; }
+    .primary:active:enabled { background: var(--accent-active); }
+    .secondary { background: transparent; }
+    input:not([type=checkbox], [type=radio]), select, textarea {
+      width: 100%; min-width: 0; min-height: 36px; border-radius: 7px; padding: 5px 10px;
+      background: var(--bg-field); color: var(--text-primary); border: 1px solid var(--border-strong);
+    }
+    textarea { resize: vertical; }
+    input::placeholder, textarea::placeholder { color: var(--text-muted); opacity: 1; }
+    input:is([type=checkbox], [type=radio]) { flex: none; margin: 0; accent-color: var(--accent); }
+    button:disabled, input:disabled, .capture-fields:disabled { opacity: .58; cursor: default; }
+    .capture-fields:disabled :disabled { opacity: 1; }
+    :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+    ::selection { background: var(--accent); color: var(--on-accent); }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 6px; }
+    svg.icon { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+    /* The workspace scrolls independently of navigation at desktop sizes. */
+    .shell { display: grid; grid-template-columns: 232px minmax(0,1fr); grid-template-rows: minmax(0,1fr); height: 100dvh; }
+    .sidebar { padding: 26px 14px 16px; display: flex; flex-direction: column; gap: 28px; overflow-y: auto; background: var(--bg-sidebar); border-right: 1px solid var(--border-subtle); }
+    .brand { display: flex; align-items: center; gap: 12px; padding-inline: 8px; }
+    .mark { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 10px; color: var(--on-accent); background: var(--accent); }
+    .brand strong { display: block; font-size: 1.32rem; line-height: 1.15; letter-spacing: -.03em; }
+    .brand p { color: var(--text-secondary); font-size: .88rem; margin-top: 3px; }
+    nav { display: grid; gap: 4px; }
+    nav button, #theme-toggle { display: flex; align-items: center; gap: 12px; text-align: left; border-color: transparent; background: transparent; color: var(--text-secondary); }
+    nav button { padding: 8px 12px; }
+    nav button:hover:enabled, #theme-toggle:hover:enabled { background: var(--bg-elevated); border-color: transparent; color: var(--text-primary); }
+    nav button[aria-selected=true], nav button[aria-selected=true]:hover { color: var(--accent-text); background: var(--accent-soft); font-weight: 650; }
+    .sidebar-footer { margin-top: auto; display: grid; gap: 12px; }
+    .daemon-card { padding: 12px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 10px; }
+    .capture { display: flex; align-items: center; gap: 8px; }
+    .daemon-card .capture { justify-content: space-between; }
+    .daemon-state { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); }
+    .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+    .dot.on { background: var(--success); box-shadow: 0 0 0 3px var(--success-soft); }
+    #daemon { width: 100%; margin-top: 10px; }
+    .data-dir { padding-inline: 8px; min-width: 0; }
+    .data-dir small { color: var(--text-muted); font-size: .86rem; }
+    #data-dir { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+    #theme-toggle { width: 100%; }
+    .workspace { min-width: 0; display: grid; grid-template-rows: auto minmax(0,1fr); }
+    .topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 18px 24px; border-bottom: 1px solid var(--border-subtle); }
+    #active-model { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; margin-left: auto; padding: 4px 10px; border-radius: 20px; background: var(--accent-soft); color: var(--accent-text); font-size: .88rem; }
+    #global-message:not(:empty) { flex-basis: 100%; }
+    .canvas { overflow: auto; padding: 20px 24px 32px; }
+    [role=tabpanel] { max-width: 1440px; margin-inline: auto; }
+    .columns { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); align-items: start; gap: 16px; }
+    .memory-columns { grid-template-columns: minmax(0,1.25fr) minmax(0,1fr); }
+    #page-translate { max-width: 880px; }
+    .panel { min-width: 0; border: 1px solid var(--border-subtle); background: var(--bg-surface); border-radius: 14px; box-shadow: var(--shadow); padding: 18px; }
+
+    .segmented { display: flex; gap: 3px; padding: 3px; background: var(--bg-elevated); border-radius: 9px; }
+    .segmented button { flex: 1; min-width: 0; padding-inline: 6px; background: transparent; border-color: transparent; color: var(--text-secondary); }
+    .segmented button[aria-pressed=true] { background: var(--bg-surface); color: var(--accent-text); box-shadow: var(--shadow); }
+    .status-strip { background: var(--bg-elevated); border-radius: 9px; padding: 10px 12px; display: grid; gap: 4px; }
+    .good, .check-status.ok { color: var(--success-text); }
+    .message:empty { display: none; }
+    .message.error { color: var(--danger-text); }
+    .model-options { display: grid; gap: 6px; }
+    .model-option { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 2px 8px; text-align: left; padding: 8px 12px; background: transparent; }
+    .model-option[aria-pressed=true] { border-color: var(--accent); background: var(--accent-soft); }
+    .model-desc { grid-column: 1/-1; color: var(--text-secondary); font-size: .9rem; }
+    .model-size { color: var(--accent-text); align-self: baseline; font-size: .88rem; }
+    #api-key, #translate-api-key { flex: 1 1 140px; }
+    .checkbox, .capture-choice, .switch-row { display: flex; align-items: center; gap: 10px; min-height: 36px; cursor: pointer; }
+    .switch-row { justify-content: space-between; }
+    .switch-row .small { display: block; font-weight: normal; }
+    .switch-row:has(:disabled) { cursor: default; }
+    .toggle-switch {
+      appearance: none; position: relative; width: 36px; height: 20px; padding: 0;
+      border: 1px solid var(--text-muted); border-radius: 999px; background: var(--bg-elevated); cursor: pointer;
+      transition: background-color 160ms, border-color 160ms;
+    }
+    .toggle-switch::before { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--text-secondary); transition: transform 160ms, background-color 160ms; }
+    .toggle-switch:checked { border-color: var(--accent); background: var(--accent); }
+    .toggle-switch:checked::before { transform: translateX(16px); background: var(--on-accent); }
+    @media (forced-colors: active) {
+      .toggle-switch { forced-color-adjust: none; border-color: ButtonText; background: Canvas; }
+      .toggle-switch::before { background: ButtonText; }
+      .toggle-switch:checked { background: Highlight; border-color: Highlight; }
+      .toggle-switch:checked::before { background: HighlightText; }
+    }
+    fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+    .capture-fields { display: grid; gap: 12px; }
+    #translate-enter-options legend { margin-bottom: 6px; }
+    #translate-enter-options { gap: 6px; }
+    .capture-choice { padding: 7px 10px; border: 1px solid var(--border-subtle); border-radius: 8px; }
+    .capture-choice:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+    #translate-pin-row, #translate-pause-row { justify-content: space-between; padding: 8px 12px; border-radius: 8px; }
+    #translate-pin-row { color: var(--accent-text); background: var(--accent-soft); }
+    #translate-pause-row { color: var(--warning-text); background: var(--warning-soft); }
+    #translate-pin-row button, #translate-pause-row button { color: inherit; }
+    #translate-message { white-space: pre-wrap; }
+    .fuzzy-options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); }
+    .fuzzy-typo { grid-column: 1/-1; }
+    .rime-facts { gap: 8px; margin: 0; }
+    .rime-facts > div { display: grid; grid-template-columns: minmax(90px,1fr) minmax(0,1.8fr); gap: 10px; }
+    .rime-facts dt { color: var(--text-secondary); }
     .rime-facts dd { margin: 0; overflow-wrap: anywhere; }
-    .rime-facts .dot { flex: none; }
-    .report { min-height: 175px; border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--field); overflow-wrap: anywhere; }
+
+    progress { accent-color: var(--accent); width: 100%; height: 10px; }
+    details { border-top: 1px solid var(--border-subtle); }
+    summary { cursor: pointer; padding-block: 8px; }
+    summary:hover { color: var(--text-primary); }
+    .prompt-badge, .check-status { display: inline-block; padding: 1px 7px; border-radius: 999px; background: var(--bg-elevated); }
+    .prompt-badge { margin-inline-start: 6px; }
+    .prompt-badge.custom { color: var(--accent-text); background: var(--accent-soft); }
+    #prompt-controls { gap: 8px; }
+    .log { margin: 0; max-height: 180px; overflow: auto; background: var(--bg-field); padding: 10px; border-radius: 7px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .9rem; }
+    #report { min-height: 132px; border-radius: 9px; padding: 14px; background: var(--bg-app); line-height: 1.65; overflow-wrap: anywhere; }
+    .report > * { margin: 0; }
     .report > * + * { margin-top: 10px; }
-    .report h1, .report h2, .report h3 { margin-bottom: 8px; }
-    .report h1 { font-size: 1.25rem; }
-    .report h2 { margin-top: 18px; font-size: 1.06rem; color: var(--orange-light); }
-    .report p { white-space: pre-line; }
-    .report ul, .report ol { padding-left: 1.4rem; }
-    .report li { white-space: pre-line; }
-    .report pre, .report code { background: var(--raised); border-radius: 4px; padding: 2px 5px; white-space: pre-wrap; }
-    .report blockquote { border-left: 2px solid var(--line); margin-left: 0; padding-left: 12px; color: var(--muted); }
+    .report :is(h1,h2,h3,h4,h5,h6) { margin-block: 16px 5px; line-height: 1.4; }
+    .report > :first-child { margin-top: 0; }
+    .report h1 { font-size: 1.3rem; }
+    .report h2 { color: var(--accent-text); }
+    .report p, .report li { white-space: pre-line; }
+    .report ul, .report ol { padding-left: 1.5rem; }
+    .report code, .report pre { background: var(--bg-elevated); border-radius: 4px; white-space: pre-wrap; }
+    .report code { padding: 1px 4px; }
+    .report pre { padding: 10px; }
+    .report pre code { padding: 0; }
+    .report blockquote { border-left: 3px solid var(--accent); padding-left: 12px; color: var(--text-secondary); }
     .table-scroll { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; text-align: left; font-size: .87rem; }
-    th, td { padding: 8px 7px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
+    th, td { padding: 7px; border-bottom: 1px solid var(--border-subtle); vertical-align: top; overflow-wrap: anywhere; }
     td { max-width: 210px; }
-    th { color: var(--muted); }
-    .stats { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; }
-    .stat { padding: 10px; background: var(--field); border: 1px solid var(--line); border-radius: 7px; }
-    .stat strong { display: block; font-size: 1.35rem; font-variant-numeric: tabular-nums; }
-    .filters { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; }
+    th { color: var(--text-secondary); }
+    .stats { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; }
+    .stat { display: grid; align-content: start; gap: 2px; padding: 10px 12px; background: var(--bg-elevated); border-radius: 9px; }
+    .stat strong { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .items { list-style: none; padding: 0; margin: 0; }
-    .items li { border-bottom: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
-    .items li:last-child { border: 0; }
-    .memory-text { margin-top: 5px; white-space: pre-wrap; }
-    .check-status { border: 1px solid currentColor; border-radius: 6px; padding: 0 6px; font: .85rem/1.5 var(--mono); }
-    .check-status.ok { color: var(--green); }
-    .check-status.warn { color: var(--orange-light); }
-    .check-status.fail { color: var(--error); }
+    .items li { padding: 8px 0; overflow-wrap: anywhere; }
+    .items li + li { border-top: 1px solid var(--border-subtle); }
+    #memories { display: grid; gap: 8px; }
+    #memories li { padding: 12px; background: var(--bg-app); border: 0; border-radius: 9px; }
+    .memory-head { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 8px; }
+    .memory-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-variant-numeric: tabular-nums; }
+    .memory-text { margin: 4px 0 8px; white-space: pre-wrap; }
+    .memory-remove { color: var(--text-secondary); background: transparent; border-color: transparent; padding-inline: 8px; }
+    .memory-remove:is(:hover,:focus-visible):enabled { color: var(--danger-text); background: var(--danger-soft); border-color: transparent; }
+    .check-status { font: .9rem/1.6 var(--mono); }
+    .check-status.ok { background: var(--success-soft); }
+    .check-status.warn { color: var(--warning-text); background: var(--warning-soft); }
+    .check-status.fail { color: var(--danger-text); background: var(--danger-soft); }
     #history-list button { text-align: left; width: 100%; }
-    @media (max-width: 880px) { .shell { padding-inline: 18px; } .columns { grid-template-columns: minmax(0, 1fr); } }
-    @media (max-width: 460px) { .shell { padding-inline: 12px; } .panel { padding: 14px; } .filters { grid-template-columns: 1fr; } .segmented { flex-direction: column; } nav { gap: 10px; } }
-    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+    @media (min-width: 881px) and (max-width: 1060px) {
+      .canvas, .topbar { padding-inline: 16px; }
+      .columns { grid-template-columns: minmax(0,1fr); }
+    }
+    @media (max-width: 880px) {
+      .shell { display: block; height: auto; }
+      .sidebar { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 12px 20px; padding: 12px 16px; overflow: visible; border: 0; border-bottom: 1px solid var(--border-subtle); }
+      .brand { padding: 0; }
+      nav { grid-column: 1/-1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 4px; }
+      nav button { flex: auto; justify-content: center; gap: 8px; padding: 5px 8px; }
+      .sidebar-footer { display: flex; align-items: center; justify-content: end; gap: 8px; margin: 0; min-width: 0; }
+      .daemon-card { display: flex; align-items: center; gap: 8px; border: 0; padding: 0; background: transparent; }
+      .daemon-card strong { display: none; }
+      #daemon, #theme-toggle { width: auto; margin: 0; }
+      .data-dir { max-width: 130px; }
+      .workspace { display: block; }
+      .canvas { overflow: visible; padding: 16px; }
+      .topbar { padding: 14px 16px; }
+      .columns { grid-template-columns: minmax(0,1fr); }
+    }
+    @media (max-width: 680px) {
+      .sidebar { display: flex; flex-direction: column; gap: 10px; }
+      .sidebar-footer { flex-wrap: wrap; justify-content: flex-start; }
+      .data-dir { flex: 1; max-width: none; }
+      #theme-toggle { position: absolute; top: 14px; right: 12px; }
+      nav button { flex: 1 0 auto; flex-direction: column; gap: 3px; padding: 5px 1px; font-size: .86rem; white-space: nowrap; }
+    }
+    @media (max-width: 460px) {
+      .canvas, .topbar, .sidebar { padding-inline: 12px; }
+      .panel { padding: 14px; }
+      .filters { grid-template-columns: minmax(0,1fr); }
+      h1 { font-size: 1.35rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+    }
   </style>
 </head>
 <body>
-  <header class="app-header">
-    <div class="shell header-content">
-      <div class="brand"><span class="mark" aria-hidden="true">T</span><div><h1>Typeriary</h1><p>本地记忆控制台</p></div></div>
-      <div class="row">
-        <span class="capture small"><span id="daemon-dot" class="dot" aria-hidden="true"></span><span id="daemon-state">正在连接</span></span>
-        <button id="daemon" type="button" disabled>启动后台采集</button>
+  <div class="shell">
+    <aside class="sidebar" aria-label="控制台导航与运行状态">
+      <div class="brand">
+        <span class="mark"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M1.5 3.5h13m-10 4H8m0-4v10m0-6 4-4"/></svg></span>
+        <div><strong>Typeriary</strong><p>本地记忆控制台</p></div>
       </div>
-    </div>
-  </header>
-
-  <main class="shell workspace">
-    <div class="data-dir small"><strong>数据目录</strong><span id="data-dir" class="mono wrap">正在读取…</span></div>
-    <p id="global-message" class="message small" role="status"></p>
-    <nav role="tablist" aria-label="控制台">
-      <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true">模型配置与分析</button>
-      <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1">记忆库</button>
-      <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1">采集与隐私</button>
-    </nav>
-
-    <section id="page-model" role="tabpanel" aria-labelledby="tab-model" class="columns">
-      <section class="panel stack" aria-labelledby="model-heading">
-        <div class="row spread"><h2 id="model-heading">模型配置</h2><span class="muted small" id="active-model"></span></div>
-        <div class="segmented" role="group" aria-label="推理后端">
-          <button type="button" id="mode-local" aria-pressed="true">本地开源模型（千问）</button>
-          <button type="button" id="mode-api" aria-pressed="false">自定义 API（OpenAI 兼容）</button>
+      <nav role="tablist" aria-label="控制台" aria-orientation="vertical">
+        <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2M6.5 6.5h3v3h-3z"/></svg><span>模型与复盘</span></button>
+        <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M2 3h3v10H2zM5 3h3v10H5zM9 3.7l2.7-.7 2.5 9.7-2.7.7z"/></svg><span>记忆库</span></button>
+        <button type="button" role="tab" id="tab-translate" aria-controls="page-translate" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M1.5 4.5h8M5.5 2v2.5m2.7 0c-.6 3.4-3 6-6.2 7.3m1.4-5.2c.8 1.7 2 3 3.6 4M8.5 14l3-7 3 7m-4.8-2.5h3.6"/></svg><span>实时翻译</span></button>
+        <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="1" y="3" width="14" height="10" rx="2"/><path d="M4 6h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M4 8.5h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M5.5 11h5"/></svg><span>输入法与采集</span></button>
+        <button type="button" role="tab" id="tab-privacy" aria-controls="page-privacy" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5l5.5 2v4c0 3.6-2.5 5.8-5.5 7-3-1.2-5.5-3.4-5.5-7v-4z"/><path d="m5.5 7.8 1.7 1.7 3.4-3.6"/></svg><span>隐私与系统</span></button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="daemon-card">
+          <div class="capture small"><strong>后台采集</strong><span class="daemon-state"><span id="daemon-dot" class="dot" aria-hidden="true"></span><span id="daemon-state">正在连接</span></span></div>
+          <button id="daemon" type="button" disabled>启动后台采集</button>
         </div>
+        <div class="data-dir"><small>数据目录</small><span id="data-dir" class="mono small">正在读取…</span></div>
+        <button id="theme-toggle" type="button"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 2v12m2-9v6m2-4.5v3"/></svg><span id="theme-label">切换主题</span></button>
+      </div>
+    </aside>
 
-        <section id="local-panel" class="stack">
-          <p class="small muted">首次使用时，先按设备内存与显存选择千问预设，再点「一键安装并拉取模型」。安装进度显示就绪后，即可用本地记忆生成报告。</p>
-          <div class="status-strip">
-            <div class="row spread"><strong>Ollama</strong><span id="ollama-status" class="small muted">正在检测…</span></div>
-            <div id="installed-models" class="small muted wrap"></div>
-            <p id="model-hardware" class="small muted wrap" hidden></p>
-          </div>
-          <div id="model-options" class="model-options" aria-label="千问预设"></div>
-          <p class="small muted">模型体积为预设估算，实际下载量以 Ollama 拉取的标签为准。</p>
-          <div class="controls">
-            <div class="field"><label for="local-model">模型标签</label><input id="local-model" class="mono" placeholder="qwen3.5:9b" spellcheck="false"></div>
-            <button type="button" id="select-model" disabled>设为当前模型</button>
-          </div>
-          <details>
-            <summary>Ollama 服务地址</summary>
-            <div class="field"><label for="ollama-url">Base URL</label><input id="ollama-url" class="mono" type="url" spellcheck="false"></div>
-          </details>
-          <button type="button" id="setup" class="primary" disabled>一键安装并拉取模型</button>
-          <p id="local-message" class="message small" role="status"></p>
-          <section id="setup-result" class="stack" aria-label="安装进度" hidden>
-            <div class="row spread small"><span id="setup-state" role="status"></span><span id="setup-percent" class="mono"></span></div>
-            <progress id="setup-progress" max="100" aria-label="模型拉取进度"></progress>
-            <p id="setup-error" class="message error small" role="status"></p>
-            <details><summary>安装日志</summary><pre id="setup-logs" class="log" tabindex="0"></pre></details>
+    <main class="workspace">
+      <header class="topbar">
+        <h1 id="page-title">模型与复盘</h1>
+        <span id="active-model">正在读取模型…</span>
+        <p id="global-message" class="message small" role="status"></p>
+      </header>
+      <div class="canvas">
+        <section id="page-model" role="tabpanel" aria-labelledby="tab-model" class="columns">
+          <section class="panel stack" aria-labelledby="model-heading">
+            <h2 id="model-heading">模型配置</h2>
+            <div class="segmented" role="group" aria-label="推理后端">
+              <button type="button" id="mode-local" aria-pressed="true">本地开源模型（千问）</button>
+              <button type="button" id="mode-api" aria-pressed="false">自定义 API（OpenAI 兼容）</button>
+            </div>
+
+            <section id="local-panel" class="stack">
+              <label class="switch-row"><span>复盘分析思考模式<span class="small muted">仅用于本地 Ollama 报告分析</span></span><input class="toggle-switch" type="checkbox" id="analysis-think" disabled></label>
+              <p class="small muted">首次使用时，先按设备内存与显存选择千问预设，再点「一键安装并拉取模型」。安装进度显示就绪后，即可用本地记忆生成报告。</p>
+              <div class="status-strip">
+                <div class="row spread"><strong>Ollama</strong><span id="ollama-status" class="small muted">正在检测…</span></div>
+                <div id="installed-models" class="small muted wrap"></div>
+                <p id="model-hardware" class="small muted wrap" hidden></p>
+              </div>
+              <div id="model-options" class="model-options" aria-label="千问预设"></div>
+              <p class="small muted">模型体积为预设估算，实际下载量以 Ollama 拉取的标签为准。</p>
+              <div class="controls">
+                <div class="field"><label for="local-model">模型标签</label><input id="local-model" class="mono" placeholder="qwen3.5:9b" spellcheck="false"></div>
+                <button type="button" id="select-model" disabled>设为当前模型</button>
+              </div>
+              <details>
+                <summary>Ollama 服务地址</summary>
+                <div class="field"><label for="ollama-url">Base URL</label><input id="ollama-url" class="mono" type="url" spellcheck="false"></div>
+              </details>
+              <button type="button" id="setup" class="primary" disabled>一键安装并拉取模型</button>
+              <p id="local-message" class="message small" role="status"></p>
+              <section id="setup-result" class="stack" aria-label="安装进度" hidden>
+                <div class="row spread small"><span id="setup-state" role="status"></span><span id="setup-percent" class="mono"></span></div>
+                <progress id="setup-progress" max="100" aria-label="模型拉取进度"></progress>
+                <p id="setup-error" class="message error small" role="status"></p>
+                <details><summary>安装日志</summary><pre id="setup-logs" class="log" tabindex="0"></pre></details>
+              </section>
+            </section>
+
+            <form id="api-panel" class="stack" autocomplete="off" hidden>
+              <div class="row" aria-label="API 快捷预设">
+                <button type="button" class="secondary" data-provider="dashscope">阿里云百炼</button>
+                <button type="button" class="secondary" data-provider="deepseek">DeepSeek</button>
+                <button type="button" class="secondary" data-provider="openai">OpenAI</button>
+                <button type="button" class="secondary" data-provider="custom">自定义</button>
+              </div>
+              <div class="field"><label for="api-url">Base URL</label><input id="api-url" class="mono" type="url" required spellcheck="false" placeholder="https://api.openai.com/v1"></div>
+              <div class="field"><label for="api-model">Model</label><input id="api-model" class="mono" required spellcheck="false"></div>
+              <div class="field">
+                <label for="api-key">API Key</label>
+                <div class="row">
+                  <input id="api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="key-status">
+                  <button type="button" class="secondary" id="key-visibility" aria-pressed="false">显示</button>
+                  <button type="button" class="secondary" id="clear-key" aria-pressed="false">清空</button>
+                </div>
+                <p id="key-status" class="muted small"></p>
+              </div>
+              <div class="field"><label for="api-timeout">超时秒数</label><input id="api-timeout" type="number" min="1" step="1" required></div>
+              <div class="row"><button type="button" id="test-api">测试连接</button><button type="submit" id="save-api" class="primary">保存配置</button></div>
+              <p id="api-message" class="message small" role="status"></p>
+            </form>
+          </section>
+
+          <section class="panel stack" aria-labelledby="analysis-heading">
+            <h2 id="analysis-heading">隐私分析</h2>
+            <div class="filters">
+              <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
+              <div class="field"><label for="compile-range">记忆时间范围</label><select id="compile-range"><option value="today">今日（UTC）</option><option value="last_7_days">近 7 天</option><option value="all">全部</option></select></div>
+            </div>
+            <button type="button" id="compile" class="primary" disabled>开始分析</button>
+            <details id="prompt-details">
+              <summary>分析 Prompt 设置 <span id="prompt-badge" class="prompt-badge small" hidden></span></summary>
+              <fieldset id="prompt-controls" class="stack" disabled>
+                <p id="prompt-help" class="muted small">底层会自动锁定「保留 [P1]/[SECRET] 隐私占位符」与 JSON 输出结构，你可以放心修改分析重点与风格。</p>
+                <div class="field">
+                  <label id="prompt-label" for="prompt-text">分析指令</label>
+                  <textarea id="prompt-text" rows="4" aria-describedby="prompt-help"></textarea>
+                </div>
+                <div class="row">
+                  <button type="button" id="save-prompt">保存 Prompt</button>
+                  <button type="button" id="reset-prompt" class="secondary">恢复默认</button>
+                </div>
+              </fieldset>
+              <p id="prompt-message" class="message small" role="status"></p>
+            </details>
+            <label class="switch-row"><span>自动登记联系人实体</span><input class="toggle-switch" id="register-peers" type="checkbox" disabled></label>
+            <p id="compile-status" class="message small" role="status"></p>
+            <details><summary>近期编译历史</summary>
+              <ul id="history-list" class="items"></ul>
+              <p id="history-message" class="message small" role="status"></p>
+            </details>
+            <div class="row spread"><div><h3>分析报告</h3><p id="report-meta" class="muted small"></p></div><button type="button" id="copy" class="secondary" disabled>复制 Markdown</button></div>
+            <div id="report" class="report" tabindex="-1"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
+            <details id="audit-details">
+              <summary id="audit-summary">本地隐私审计 Diff</summary>
+              <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
+              <div id="audit-scroll" class="table-scroll" tabindex="0" hidden>
+                <table><thead><tr><th scope="col">会话</th><th scope="col">字节</th><th scope="col">原文</th><th scope="col">掩码</th><th scope="col">规则</th></tr></thead><tbody id="audit"></tbody></table>
+              </div>
+            </details>
           </section>
         </section>
 
-        <form id="api-panel" class="stack" autocomplete="off" hidden>
-          <div class="row" aria-label="API 快捷预设">
-            <button type="button" class="secondary" data-provider="dashscope">阿里云百炼</button>
-            <button type="button" class="secondary" data-provider="deepseek">DeepSeek</button>
-            <button type="button" class="secondary" data-provider="openai">OpenAI</button>
-            <button type="button" class="secondary" data-provider="custom">自定义</button>
-          </div>
-          <div class="field"><label for="api-url">Base URL</label><input id="api-url" class="mono" type="url" required spellcheck="false" placeholder="https://api.openai.com/v1"></div>
-          <div class="field"><label for="api-model">Model</label><input id="api-model" class="mono" required spellcheck="false"></div>
-          <div class="field">
-            <label for="api-key">API Key</label>
-            <div class="row">
-              <input id="api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="key-status">
-              <button type="button" class="secondary" id="key-visibility" aria-pressed="false">显示</button>
-              <button type="button" class="secondary" id="clear-key" aria-pressed="false">清空</button>
-            </div>
-            <p id="key-status" class="muted small"></p>
-          </div>
-          <div class="field"><label for="api-timeout">超时秒数</label><input id="api-timeout" type="number" min="1" step="1" required></div>
-          <div class="row"><button type="button" id="test-api">测试连接</button><button type="submit" id="save-api" class="primary">保存配置</button></div>
-          <p id="api-message" class="message small" role="status"></p>
-        </form>
-      </section>
-
-      <section class="panel stack" aria-labelledby="analysis-heading">
-        <h2 id="analysis-heading">隐私分析</h2>
-        <div class="filters">
-          <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
-          <div class="field"><label for="compile-range">记忆时间范围</label><select id="compile-range"><option value="today">今日（UTC）</option><option value="last_7_days">近 7 天</option><option value="all">全部</option></select></div>
-        </div>
-        <button type="button" id="compile" class="primary" disabled>开始分析</button>
-        <details id="prompt-details">
-          <summary>分析 Prompt 设置 <span id="prompt-badge" class="prompt-badge small" hidden></span></summary>
-          <fieldset id="prompt-controls" class="stack" disabled>
-            <p id="prompt-help" class="muted small">底层会自动锁定「保留 [P1]/[SECRET] 隐私占位符」与 JSON 输出结构，你可以放心修改分析重点与风格。</p>
-            <div class="field">
-              <label id="prompt-label" for="prompt-text">分析指令</label>
-              <textarea id="prompt-text" rows="4" aria-describedby="prompt-help"></textarea>
-            </div>
-            <div class="row">
-              <button type="button" id="save-prompt">保存 Prompt</button>
-              <button type="button" id="reset-prompt" class="secondary">恢复默认</button>
-            </div>
-          </fieldset>
-          <p id="prompt-message" class="message small" role="status"></p>
-        </details>
-        <label class="checkbox"><input id="register-peers" type="checkbox" disabled>自动登记联系人实体</label>
-        <p id="compile-status" class="message small" role="status"></p>
-        <details><summary>近期编译历史</summary>
-          <ul id="history-list" class="items"></ul>
-          <p id="history-message" class="message small" role="status"></p>
-        </details>
-        <div class="row spread"><div><h3>分析报告</h3><p id="report-meta" class="muted small"></p></div><button type="button" id="copy" class="secondary" disabled>复制 Markdown</button></div>
-        <div id="report" class="report" tabindex="-1"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
-        <details id="audit-details">
-          <summary id="audit-summary">本地隐私审计 Diff</summary>
-          <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
-          <div id="audit-scroll" class="table-scroll" tabindex="0" hidden>
-            <table><thead><tr><th scope="col">会话</th><th scope="col">字节</th><th scope="col">原文</th><th scope="col">掩码</th><th scope="col">规则</th></tr></thead><tbody id="audit"></tbody></table>
-          </div>
-        </details>
-      </section>
-    </section>
-
-    <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory" class="columns memory-columns" hidden>
-      <section class="panel stack" aria-labelledby="recall-heading">
-        <h2 id="recall-heading">记忆检索</h2>
-        <form id="recall-form" class="stack">
-          <div class="controls">
-            <div class="field"><label for="query">关键词</label><input id="query" type="search" placeholder="搜索记忆内容、联系人或窗口标题"></div>
-            <button id="search" class="primary" type="submit">查询</button>
-          </div>
-          <div class="filters">
-            <div class="field"><label for="peer">联系人</label><select id="peer"><option value="">全部联系人</option></select></div>
-            <div class="field"><label for="app">应用</label><select id="app"><option value="">全部应用</option></select></div>
-          </div>
-        </form>
-        <p id="recall-message" class="message small" role="status"></p>
-        <ol id="memories" class="items"></ol>
-      </section>
-      <section class="panel stack" aria-labelledby="stats-heading">
-        <h2 id="stats-heading">记忆统计</h2>
-        <div id="stats" class="stats"></div>
-        <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
-        <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
-        <details>
-          <summary id="retention-heading">记忆保留与清理</summary>
-          <form id="retention-form" class="controls">
-            <div class="field"><label for="memory-retention">自动保留天数（留空关闭）</label><input type="number" id="memory-retention" min="1" max="3650"></div>
-            <button id="save-retention" disabled>保存</button>
-          </form>
-          <p class="muted small">采集启动时自动清理超期记忆。采集期间缩短或首次设置保留天数会重启采集并清理。</p>
-          <form id="purge-form" class="controls">
-            <div class="field"><label for="purge-days">立即删除多少天前的记忆</label><input id="purge-days" type="number" min="1" max="3650" value="30" required></div>
-            <button id="purge">立即清理</button>
-          </form>
-          <p id="retention-message" class="message small" role="status"></p>
-        </details>
-        <details>
-          <summary>导入历史 NDJSON 日志</summary>
-          <form id="import-form" class="stack">
-            <div class="controls">
-              <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
-              <button id="import-custom" type="submit" class="primary">导入</button>
-            </div>
-            <p id="import-message" class="message small" role="status"></p>
-          </form>
-        </details>
-      </section>
-    </section>
-    <section id="page-capture" role="tabpanel" aria-labelledby="tab-capture" class="columns" hidden>
-      <div class="stack">
-        <form id="translate-form" class="panel stack" aria-labelledby="translate-heading">
-          <h2 id="translate-heading">实时翻译</h2>
-          <fieldset id="translate-fields" class="capture-fields" aria-labelledby="translate-heading" disabled>
-            <label class="capture-choice"><input type="checkbox" id="translate-enabled">启用实时翻译与悬浮发送条</label>
-            <div id="translate-pin-row" class="row" hidden>
-              <span class="small muted">悬浮条位置已钉住</span>
-              <button type="button" id="translate-reset-position" class="secondary">恢复自动跟随输入框</button>
-            </div>
-            <fieldset id="translate-enter-options" class="capture-fields">
-              <legend>回车默认行为</legend>
-              <label class="capture-choice"><input type="radio" name="translate-enter" value="original" id="translate-enter-original"><span>按回车发送原文，悬浮条可发送译文</span></label>
-              <label class="capture-choice"><input type="radio" name="translate-enter" value="translation" id="translate-enter-translation"><span>按回车发送译文，悬浮条可发送原文</span></label>
-            </fieldset>
-            <div class="filters">
-              <div class="field">
-                <label for="translate-target">目标语言</label>
-                <select id="translate-target">
-                  <option value="auto_zh_en">中↔英自动互译</option>
-                  <option value="english">英文</option>
-                  <option value="chinese">简体中文</option>
-                  <option value="japanese">日文</option>
-                  <option value="korean">韩文</option>
-                </select>
+        <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory" class="columns memory-columns" hidden>
+          <section class="panel stack" aria-labelledby="recall-heading">
+            <h2 id="recall-heading">记忆检索</h2>
+            <form id="recall-form" class="stack">
+              <div class="controls">
+                <div class="field"><label for="query">关键词</label><input id="query" type="search" placeholder="搜索记忆内容、联系人或窗口标题"></div>
+                <button id="search" class="primary" type="submit">查询</button>
               </div>
-              <div class="field">
-                <label for="translate-debounce">停止输入后等待（毫秒）</label>
-                <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="200">
+              <div class="filters">
+                <div class="field"><label for="peer">联系人</label><select id="peer"><option value="">全部联系人</option></select></div>
+                <div class="field"><label for="app">应用</label><select id="app"><option value="">全部应用</option></select></div>
               </div>
-            </div>
-            <div class="field">
-              <label for="translate-provider">翻译引擎</label>
-              <select id="translate-provider">
-                <option value="follow_main">复用分析模型（本地关闭思考模式）</option>
-                <option value="local_ollama">指定本地 Ollama 模型</option>
-                <option value="custom_api">专用 OpenAI 兼容 API</option>
-              </select>
-            </div>
-            <div id="translate-local-fields" class="field" hidden>
-              <label for="translate-local-model">本地翻译模型</label>
-              <input id="translate-local-model" placeholder="留空时使用分析模型" autocomplete="off" spellcheck="false">
-            </div>
-            <div id="translate-api-fields" class="stack" hidden>
-              <div class="field">
-                <label for="translate-api-url">翻译 API 地址</label>
-                <input id="translate-api-url" type="url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false">
-              </div>
-              <div class="field">
-                <label for="translate-api-model">翻译 API 模型</label>
-                <input id="translate-api-model" autocomplete="off" spellcheck="false">
-              </div>
-              <div class="field">
-                <label for="translate-api-key">翻译 API Key</label>
-                <div class="row">
-                  <input id="translate-api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="translate-key-status">
-                  <button type="button" id="translate-key-visibility" aria-pressed="false">显示</button>
-                  <button type="button" id="translate-clear-key" class="secondary" aria-pressed="false">清空</button>
+            </form>
+            <p id="recall-message" class="message small" role="status"></p>
+            <ol id="memories" class="items"></ol>
+          </section>
+          <section class="panel stack" aria-labelledby="stats-heading">
+            <h2 id="stats-heading">记忆统计</h2>
+            <div id="stats" class="stats"></div>
+            <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
+            <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
+            <details>
+              <summary id="retention-heading">记忆保留与清理</summary>
+              <form id="retention-form" class="controls">
+                <div class="field"><label for="memory-retention">自动保留天数（留空关闭）</label><input type="number" id="memory-retention" min="1" max="3650"></div>
+                <button id="save-retention" disabled>保存</button>
+              </form>
+              <p class="muted small">采集启动时自动清理超期记忆。采集期间缩短或首次设置保留天数会重启采集并清理。</p>
+              <form id="purge-form" class="controls">
+                <div class="field"><label for="purge-days">立即删除多少天前的记忆</label><input id="purge-days" type="number" min="1" max="3650" value="30" required></div>
+                <button id="purge">立即清理</button>
+              </form>
+              <p id="retention-message" class="message small" role="status"></p>
+            </details>
+            <details>
+              <summary>导入历史 NDJSON 日志</summary>
+              <form id="import-form" class="stack">
+                <div class="controls">
+                  <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
+                  <button id="import-custom" type="submit" class="primary">导入</button>
                 </div>
-                <p id="translate-key-status" class="small muted"></p>
-              </div>
-            </div>
-            <div class="row">
-              <button type="submit" id="translate-save" class="primary">保存翻译设置</button>
-              <button type="button" id="translate-test">测试翻译</button>
-            </div>
-          </fieldset>
-          <p id="translate-message" class="message small" role="status"></p>
-        </form>
-        <section class="panel stack" aria-labelledby="fuzzy-heading">
-          <h2 id="fuzzy-heading">拼音纠错与标点</h2>
-          <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
-            <label class="capture-choice"><input type="checkbox" id="fuzzy-smart-corrector" checked><span>智能错打与漏打纠错<br><span class="small muted">全拼未能整段成词时，尝试 adzi → dazi、ceng → cheng 等修正，也支持邻键误触。</span></span></label>
-            <label class="capture-choice"><input type="checkbox" id="fuzzy-direct-punct" checked>标点符号直接上屏</label>
-            <label class="checkbox"><input type="checkbox" id="fuzzy-enabled" aria-controls="fuzzy-detail-wrap">启用全拼模糊音</label>
-            <div id="fuzzy-detail-wrap" class="stack" hidden>
-              <div class="row">
-                <button type="button" id="fuzzy-preset-clean">纯净：关闭模糊音</button>
-                <button type="button" id="fuzzy-preset-mild">轻度：仅平翘舌 + 前后鼻音</button>
-              </div>
-              <fieldset id="fuzzy-options" class="capture-fields fuzzy-options" aria-label="模糊音与静态纠错分项" disabled>
-                <label class="checkbox"><input type="checkbox" id="fuzzy-zh-ch-sh" checked>平翘舌 zh/ch/sh ↔ z/c/s</label>
-                <label class="checkbox"><input type="checkbox" id="fuzzy-n-l">鼻边音 n ↔ l</label>
-                <label class="checkbox"><input type="checkbox" id="fuzzy-r-l">r ↔ l</label>
-                <label class="checkbox"><input type="checkbox" id="fuzzy-f-h">f ↔ h</label>
-                <label class="checkbox"><input type="checkbox" id="fuzzy-an-ang" checked>an ↔ ang</label>
-                <label class="checkbox"><input type="checkbox" id="fuzzy-en-eng" checked>en ↔ eng</label>
-                <label class="checkbox"><input type="checkbox" id="fuzzy-in-ing" checked>in ↔ ing</label>
-                <label class="checkbox fuzzy-typo">
-                  <input type="checkbox" id="fuzzy-typo" aria-describedby="fuzzy-examples">
-                  <span>静态误打规则<br><span id="fuzzy-examples" class="small muted">例如 dagn → dang、zhon → zhong</span></span>
-                </label>
-              </fieldset>
-            </div>
-          </fieldset>
-          <div class="row">
-            <button id="fuzzy-apply" type="button" class="primary" disabled>保存并部署到小狼毫</button>
-          </div>
-          <p id="fuzzy-message" class="message small" role="status"></p>
+                <p id="import-message" class="message small" role="status"></p>
+              </form>
+            </details>
+          </section>
         </section>
-      </div>
-      <div class="stack">
-        <section class="panel stack" aria-labelledby="rime-heading">
-          <h2 id="rime-heading">小狼毫状态</h2>
-          <dl class="rime-facts small status-strip">
-            <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
-            <div><dt>雾凇拼音 (rime-ice)</dt><dd id="rime-ice-status">正在检测…</dd></div>
-            <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
-            <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
-            <div><dt>Named Pipe</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
-            <div><dt>已收到事件</dt><dd id="rime-events" class="mono">—</dd></div>
-          </dl>
-          <div class="row">
-            <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
-            <button type="button" id="rime-install-ice" disabled>安装 / 更新雾凇拼音</button>
-            <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
-            <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
-          </div>
-          <p id="rime-message" class="message small" role="status"></p>
-          <div class="row">
-            <label class="checkbox"><input type="checkbox" id="capture-wechat" disabled>识别微信对话标题</label>
-            <p id="capture-message" class="message small" role="status"></p>
-          </div>
-          <details id="rime-log-details">
-            <summary>安装与部署日志</summary>
-            <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
-          </details>
-        </section>
-        <section class="panel stack" aria-labelledby="advanced-heading">
-          <h2 id="advanced-heading">高级采集与桌面设置</h2>
-          <form id="advanced-form">
-            <fieldset class="capture-fields" id="advanced-fields" disabled>
-              <div class="field"><label for="blocked-processes">屏蔽的进程（每行一个 .exe 名称）</label><textarea id="blocked-processes" class="mono" rows="3" spellcheck="false"></textarea></div>
-              <div class="field"><label for="adapters-path">自定义适配器 JSON 路径（留空使用内置规则）</label><input id="adapters-path" class="mono" spellcheck="false"></div>
-              <label class="checkbox"><input type="checkbox" id="recall-hud-enabled">启用 /recall 记忆浮窗</label>
-              <div class="field"><label for="recall-hud-hotkey">浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
-              <label class="checkbox"><input type="checkbox" id="minimize-to-tray">关闭窗口时保留在系统托盘</label>
-              <label class="checkbox"><input type="checkbox" id="autostart">登录 Windows 时启动 Typeriary</label>
-              <div class="field"><label for="retention-days">自动保留天数（1–3650，留空关闭）</label><input id="retention-days" type="number" min="1" max="3650" aria-describedby="retention-help">
-                <p id="retention-help" class="small muted">首次设置或缩短保留期限时，正在运行的采集会重启并删除超期记忆。</p>
-              </div>
-              <button id="save-advanced" class="primary">保存设置</button>
+
+        <section id="page-translate" role="tabpanel" aria-labelledby="tab-translate" hidden>
+          <form id="translate-form" aria-labelledby="tab-translate">
+            <fieldset id="translate-fields" class="columns" aria-labelledby="tab-translate" disabled>
+              <section class="panel stack" aria-labelledby="translate-heading">
+                <h2 id="translate-heading">悬浮条与发送</h2>
+                <label class="switch-row"><span>启用实时翻译与悬浮发送条</span><input class="toggle-switch" type="checkbox" id="translate-enabled"></label>
+                <label class="switch-row"><span>实时翻译思考精翻<span class="small muted">实时输入先快翻，停顿后自动思考精翻（本地 Ollama · 与悬浮条同步）</span></span><input class="toggle-switch" type="checkbox" id="translate-think"></label>
+                <div id="translate-pin-row" class="row" hidden>
+                  <span class="small">悬浮条位置已钉住</span>
+                  <button type="button" id="translate-reset-position" class="secondary">恢复自动跟随输入框</button>
+                </div>
+                <div id="translate-pause-row" class="row" hidden>
+                  <span id="translate-pause-text" class="small" role="status"></span>
+                  <button type="button" id="translate-resume" class="secondary">立即恢复翻译</button>
+                </div>
+                <fieldset id="translate-enter-options" class="capture-fields">
+                  <legend>回车默认行为</legend>
+                  <label class="capture-choice"><input type="radio" name="translate-enter" value="original" id="translate-enter-original"><span>按回车发送原文，悬浮条可发送译文</span></label>
+                  <label class="capture-choice"><input type="radio" name="translate-enter" value="translation" id="translate-enter-translation"><span>按回车发送译文，悬浮条可发送原文</span></label>
+                </fieldset>
+              </section>
+              <section class="panel stack" aria-labelledby="translate-engine-heading">
+                <h2 id="translate-engine-heading">翻译配置</h2>
+                <div class="filters">
+                  <div class="field">
+                    <label for="translate-target">目标语言</label>
+                    <select id="translate-target">
+                      <option value="auto_zh_en">中↔英自动互译</option>
+                      <option value="english">英文</option>
+                      <option value="chinese">简体中文</option>
+                      <option value="japanese">日文</option>
+                      <option value="korean">韩文</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="translate-debounce">停顿触发快翻（毫秒）</label>
+                    <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="200">
+                  </div>
+                  <div class="field">
+                    <label for="translate-think-delay">停顿触发思考精翻（毫秒）</label>
+                    <input id="translate-think-delay" type="number" required min="200" max="5000" step="50" value="600">
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="translate-provider">翻译引擎</label>
+                  <select id="translate-provider">
+                    <option value="follow_main">复用分析模型</option>
+                    <option value="local_ollama">指定本地 Ollama 模型</option>
+                    <option value="custom_api">专用 OpenAI 兼容 API</option>
+                  </select>
+                </div>
+                <div id="translate-local-fields" class="field" hidden>
+                  <label for="translate-local-model">本地翻译模型</label>
+                  <input id="translate-local-model" placeholder="留空时使用分析模型" autocomplete="off" spellcheck="false">
+                </div>
+                <div id="translate-api-fields" class="stack" hidden>
+                  <div class="field">
+                    <label for="translate-api-url">翻译 API 地址</label>
+                    <input id="translate-api-url" type="url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="translate-api-model">翻译 API 模型</label>
+                    <input id="translate-api-model" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="translate-api-key">翻译 API Key</label>
+                    <div class="row">
+                      <input id="translate-api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="translate-key-status">
+                      <button type="button" id="translate-key-visibility" aria-pressed="false">显示</button>
+                      <button type="button" id="translate-clear-key" class="secondary" aria-pressed="false">清空</button>
+                    </div>
+                    <p id="translate-key-status" class="small muted"></p>
+                  </div>
+                </div>
+                <div class="row">
+                  <button type="submit" id="translate-save" class="primary">保存翻译设置</button>
+                  <button type="button" id="translate-test">测试翻译</button>
+                </div>
+                <p id="translate-message" class="message small" role="status"></p>
+              </section>
             </fieldset>
           </form>
-          <p id="advanced-message" class="message small" role="status"></p>
         </section>
-        <section class="panel stack" aria-labelledby="vault-heading">
-          <h2 id="vault-heading">隐私词表 · Vault</h2>
-          <p class="small muted">分析前，词表会将人名、项目名和别名替换为对应的占位符。</p>
-          <form id="vault-form" class="stack">
-            <div class="filters">
-              <div class="field"><label for="vault-kind">类型</label><select id="vault-kind"><option value="person">人物</option><option value="project">项目</option></select></div>
-              <div class="field"><label for="vault-canonical">规范名</label><input id="vault-canonical" required></div>
+
+        <section id="page-capture" role="tabpanel" aria-labelledby="tab-capture" class="columns" hidden>
+          <section class="panel stack" aria-labelledby="rime-heading">
+            <h2 id="rime-heading">小狼毫状态</h2>
+            <dl class="rime-facts small status-strip">
+              <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
+              <div><dt>雾凇拼音 (rime-ice)</dt><dd id="rime-ice-status">正在检测…</dd></div>
+              <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
+              <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
+              <div><dt>Named Pipe</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
+              <div><dt>已收到事件</dt><dd id="rime-events" class="mono">—</dd></div>
+            </dl>
+            <div class="row">
+              <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
+              <button type="button" id="rime-install-ice" disabled>安装 / 更新雾凇拼音</button>
+              <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
+              <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
             </div>
-            <div class="field"><label for="vault-aliases">别名（用逗号分隔，可留空）</label><input id="vault-aliases"></div>
-            <button id="vault-register">登记实体</button>
-          </form>
-          <p id="vault-message" class="message small" role="status"></p>
-          <ul id="vault-list" class="items" aria-label="已登记实体"></ul>
+            <p id="rime-message" class="message small" role="status"></p>
+            <label class="switch-row"><span>识别微信对话标题</span><input class="toggle-switch" type="checkbox" id="capture-wechat" disabled></label>
+            <p id="capture-message" class="message small" role="status"></p>
+            <details id="rime-log-details">
+              <summary>安装与部署日志</summary>
+              <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
+            </details>
+          </section>
+          <section class="panel stack" aria-labelledby="fuzzy-heading">
+            <h2 id="fuzzy-heading">拼音纠错与标点</h2>
+            <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
+              <label class="switch-row"><span>智能错打与漏打纠错<span class="small muted">全拼未能整段成词时，尝试 adzi → dazi、ceng → cheng 等修正，也支持邻键误触。</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-smart-corrector" checked></label>
+              <label class="switch-row"><span>标点符号直接上屏</span><input class="toggle-switch" type="checkbox" id="fuzzy-direct-punct" checked></label>
+              <label class="switch-row"><span>启用全拼模糊音</span><input class="toggle-switch" type="checkbox" id="fuzzy-enabled" aria-controls="fuzzy-detail-wrap"></label>
+              <div id="fuzzy-detail-wrap" class="stack" hidden>
+                <div class="row">
+                  <button type="button" id="fuzzy-preset-clean">纯净：关闭模糊音</button>
+                  <button type="button" id="fuzzy-preset-mild">轻度：仅平翘舌 + 前后鼻音</button>
+                </div>
+                <fieldset id="fuzzy-options" class="capture-fields fuzzy-options" aria-label="模糊音与静态纠错分项" disabled>
+                  <label class="checkbox"><input type="checkbox" id="fuzzy-zh-ch-sh" checked>平翘舌 zh/ch/sh ↔ z/c/s</label>
+                  <label class="checkbox"><input type="checkbox" id="fuzzy-n-l">鼻边音 n ↔ l</label>
+                  <label class="checkbox"><input type="checkbox" id="fuzzy-r-l">r ↔ l</label>
+                  <label class="checkbox"><input type="checkbox" id="fuzzy-f-h">f ↔ h</label>
+                  <label class="checkbox"><input type="checkbox" id="fuzzy-an-ang" checked>an ↔ ang</label>
+                  <label class="checkbox"><input type="checkbox" id="fuzzy-en-eng" checked>en ↔ eng</label>
+                  <label class="checkbox"><input type="checkbox" id="fuzzy-in-ing" checked>in ↔ ing</label>
+                  <label class="checkbox fuzzy-typo">
+                    <input type="checkbox" id="fuzzy-typo" aria-describedby="fuzzy-examples">
+                    <span>静态误打规则<br><span id="fuzzy-examples" class="small muted">例如 dagn → dang、zhon → zhong</span></span>
+                  </label>
+                </fieldset>
+              </div>
+            </fieldset>
+            <div class="row">
+              <button id="fuzzy-apply" type="button" class="primary" disabled>保存并部署到小狼毫</button>
+            </div>
+            <p id="fuzzy-message" class="message small" role="status"></p>
+          </section>
         </section>
-        <section class="panel stack" aria-labelledby="doctor-heading">
-          <div class="row spread"><h2 id="doctor-heading">系统健康自检</h2><button type="button" id="doctor">运行诊断</button></div>
-          <p id="doctor-message" class="message small" role="status"></p>
-          <ul id="doctor-checks" class="items"></ul>
+
+        <section id="page-privacy" role="tabpanel" aria-labelledby="tab-privacy" class="columns" hidden>
+          <div class="stack">
+            <section class="panel stack" aria-labelledby="vault-heading">
+              <h2 id="vault-heading">隐私词表 · Vault</h2>
+              <p class="small muted">分析前，词表会将人名、项目名和别名替换为对应的占位符。</p>
+              <form id="vault-form" class="stack">
+                <div class="filters">
+                  <div class="field"><label for="vault-kind">类型</label><select id="vault-kind"><option value="person">人物</option><option value="project">项目</option></select></div>
+                  <div class="field"><label for="vault-canonical">规范名</label><input id="vault-canonical" required></div>
+                </div>
+                <div class="field"><label for="vault-aliases">别名（用逗号分隔，可留空）</label><input id="vault-aliases"></div>
+                <button id="vault-register">登记实体</button>
+              </form>
+              <p id="vault-message" class="message small" role="status"></p>
+              <ul id="vault-list" class="items" aria-label="已登记实体"></ul>
+            </section>
+            <section class="panel stack" aria-labelledby="doctor-heading">
+              <div class="row spread"><h2 id="doctor-heading">系统健康自检</h2><button type="button" id="doctor">运行诊断</button></div>
+              <p id="doctor-message" class="message small" role="status"></p>
+              <ul id="doctor-checks" class="items"></ul>
+            </section>
+          </div>
+          <section class="panel stack" aria-labelledby="advanced-heading">
+            <h2 id="advanced-heading">高级采集与桌面设置</h2>
+            <form id="advanced-form">
+              <fieldset class="capture-fields" id="advanced-fields" disabled>
+                <div class="field"><label for="blocked-processes">屏蔽的进程（每行一个 .exe 名称）</label><textarea id="blocked-processes" class="mono" rows="3" spellcheck="false"></textarea></div>
+                <div class="field"><label for="adapters-path">自定义适配器 JSON 路径（留空使用内置规则）</label><input id="adapters-path" class="mono" spellcheck="false"></div>
+                <label class="switch-row"><span>启用 /recall 记忆浮窗</span><input class="toggle-switch" type="checkbox" id="recall-hud-enabled"></label>
+                <div class="field"><label for="recall-hud-hotkey">浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
+                <label class="switch-row"><span>关闭窗口时保留在系统托盘</span><input class="toggle-switch" type="checkbox" id="minimize-to-tray"></label>
+                <label class="switch-row"><span>登录 Windows 时启动 Typeriary</span><input class="toggle-switch" type="checkbox" id="autostart"></label>
+                <div class="field"><label for="retention-days">自动保留天数（1–3650，留空关闭）</label><input id="retention-days" type="number" min="1" max="3650" aria-describedby="retention-help">
+                  <p id="retention-help" class="small muted">首次设置或缩短保留期限时，正在运行的采集会重启并删除超期记忆。</p>
+                </div>
+                <button id="save-advanced" class="primary">保存设置</button>
+              </fieldset>
+            </form>
+            <p id="advanced-message" class="message small" role="status"></p>
+          </section>
         </section>
       </div>
-    </section>
-  </main>
+    </main>
+  </div>
 
   <script nonce="__TYPERIARY_TOKEN__">
     'use strict';
@@ -503,7 +664,7 @@
     let headerVersion = 0;
     let recallRequest = 0;
     let checkingJobs = false;
-    const tabs = ['model', 'memory', 'capture'];
+    const tabs = ['model', 'memory', 'translate', 'capture', 'privacy'];
     const rimeActions = { install: '安装', install_ice: '安装 / 更新雾凇拼音', deploy: '部署', uninstall: '卸载' };
     const fuzzyFields = {
       enabled: 'fuzzy-enabled', zh_ch_sh: 'fuzzy-zh-ch-sh', n_l: 'fuzzy-n-l',
@@ -563,6 +724,29 @@
       }
     }
 
+    const systemLight = matchMedia('(prefers-color-scheme: light)');
+    function currentTheme() {
+      return document.documentElement.dataset.theme || (systemLight.matches ? 'light' : 'dark');
+    }
+    function updateThemeLabel() {
+      el('theme-label').textContent = currentTheme() === 'light' ? '切换至深色' : '切换至浅色';
+    }
+    listen('theme-toggle', 'click', () => {
+      const theme = currentTheme() === 'light' ? 'dark' : 'light';
+      document.documentElement.dataset.theme = theme;
+      try { localStorage.setItem(themeKey, theme); } catch { /* Keep the in-memory choice. */ }
+      updateThemeLabel();
+    });
+    systemLight.addEventListener('change', updateThemeLabel);
+    updateThemeLabel();
+
+    const compactNav = matchMedia('(max-width: 880px)');
+    function updateOrientation() {
+      document.querySelector('nav[role="tablist"]').setAttribute('aria-orientation', compactNav.matches ? 'horizontal' : 'vertical');
+    }
+    compactNav.addEventListener('change', updateOrientation);
+    updateOrientation();
+
     function selectTab(name) {
       currentTab = name;
       for (const tab of tabs) {
@@ -570,16 +754,19 @@
         el(`tab-${tab}`).setAttribute('aria-selected', String(name === tab));
         el(`tab-${tab}`).tabIndex = name === tab ? 0 : -1;
       }
+      el('page-title').textContent = el(`tab-${name}`).textContent.trim();
+      document.querySelector('.canvas').scrollTop = 0;
       if (name === 'memory' && config) loadRecall();
-      if (name === 'capture') { refreshRime(); refreshVault(); }
+      if (name === 'capture') refreshRime();
+      if (name === 'privacy') refreshVault();
       if (name === 'model' && config) refreshHistory();
     }
     for (const [index, tab] of tabs.entries()) {
       listen(`tab-${tab}`, 'click', () => selectTab(tab));
       listen(`tab-${tab}`, 'keydown', event => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
-        const direction = event.key === 'ArrowRight' ? 1 : -1;
+        const direction = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : -1;
         const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1) : tabs[(index + direction + tabs.length) % tabs.length];
         selectTab(next);
         el(`tab-${next}`).focus();
@@ -601,6 +788,7 @@
       const local = saved.mode === 'local_ollama';
       const model = local ? saved.local_model : saved.api_model;
       el('active-model').textContent = model ? `当前模型 · ${model}` : '当前模型未配置';
+      el('analysis-think').checked = saved.analysis_think;
       el('register-peers').checked = saved.register_peers;
       el('capture-wechat').checked = !saved.disable_wechat;
       renderFuzzyConfig(saved.rime_fuzzy);
@@ -608,6 +796,7 @@
         button.setAttribute('aria-pressed', String(local && button.dataset.tag === saved.local_model));
       }
       renderKeyStatus();
+      if (savedTranslate) renderTranslateFields();
     }
 
     function loadConfig(saved) {
@@ -619,6 +808,7 @@
       renderConfig(saved);
       showMode(saved.mode);
       el('select-model').disabled = false;
+      el('analysis-think').disabled = false;
       el('capture-wechat').disabled = false;
       el('blocked-processes').value = saved.blocked_processes.join('\n');
       el('adapters-path').value = saved.adapters_path ?? '';
@@ -644,6 +834,10 @@
       const { daemon_running: running, daemon_error: error } = await api('/api/daemon', { action: daemonRunning ? 'stop' : 'start' });
       headerVersion++;
       renderHeader(running, error);
+    }));
+    listen('analysis-think', 'change', () => withButton(el('analysis-think'), 'local-message', async () => {
+      try { renderConfig(await api('/api/config', { analysis_think: el('analysis-think').checked })); }
+      catch (error) { el('analysis-think').checked = config.analysis_think; throw error; }
     }));
     listen('register-peers', 'change', () => withButton(el('register-peers'), 'compile-status', async () => {
       const enabled = el('register-peers').checked;
@@ -1044,6 +1238,9 @@
       el('translate-local-fields').hidden = !local;
       el('translate-api-fields').hidden = !custom;
       el('translate-local-model').disabled = !local;
+      const thinkSupported = local || (provider === 'follow_main' && config?.mode === 'local_ollama');
+      el('translate-think').disabled = !!el('translate-think').dataset.busy || !thinkSupported;
+      el('translate-think-delay').disabled = !thinkSupported;
       el('translate-api-url').disabled = !custom;
       el('translate-api-model').disabled = !custom;
       el('translate-api-key').disabled = !custom;
@@ -1055,30 +1252,45 @@
         : translateEndpointChanged() ? '服务地址的来源已变更，请填写该服务的密钥。'
         : `已保存 · ${savedTranslate.api_key_hint}`;
     }
+    function renderTranslatePause(pause) {
+      const messages = [];
+      if (pause?.session_paused) messages.push('实时翻译已暂停（直至下次重启）');
+      if (pause?.muted_dialog_count > 0) messages.push(`已有 ${pause.muted_dialog_count} 个对话框暂停翻译`);
+      el('translate-pause-row').hidden = messages.length === 0;
+      const label = el('translate-pause-text');
+      const text = messages.join('；');
+      if (label.textContent !== text) label.textContent = text;
+    }
     function renderTranslate(saved) {
       if (!saved) return;
+      if (!translateDirty || (savedTranslate && saved.enabled !== savedTranslate.enabled)) {
+        el('translate-enabled').checked = saved.enabled;
+      }
       savedTranslate = saved;
       el('translate-pin-row').hidden = savedTranslate.pinned_position == null;
       if (!translateModeDirty) el('translate-enter-' + saved.enter_mode).checked = true;
+      if (!el('translate-think').dataset.busy) el('translate-think').checked = saved.think;
       if (!translateDirty) {
-        el('translate-enabled').checked = saved.enabled;
         el('translate-provider').value = saved.provider_mode;
         el('translate-target').value = saved.target;
         el('translate-local-model').value = saved.local_model;
         el('translate-api-url').value = saved.api_endpoint;
         el('translate-api-model').value = saved.api_model;
         el('translate-debounce').value = saved.debounce_ms;
+        el('translate-think-delay').value = saved.think_delay_ms;
       }
       renderTranslateFields();
       if (!el('translate-save').dataset.busy) el('translate-fields').disabled = false;
     }
-    function translateFields() {
+    function collectTranslate(includeThink = false) {
       const translate = {
         enabled: el('translate-enabled').checked, target: el('translate-target').value,
         provider_mode: el('translate-provider').value, local_model: el('translate-local-model').value.trim(),
         api_endpoint: el('translate-api-url').value.trim(), api_model: el('translate-api-model').value.trim(),
         debounce_ms: Number(el('translate-debounce').value),
+        think_delay_ms: Number(el('translate-think-delay').value),
       };
+      if (includeThink) translate.think = el('translate-think').checked;
       if (translateModeDirty) translate.enter_mode = el('translate-enter-translation').checked ? 'translation' : 'original';
       const key = el('translate-api-key').value.trim();
       if (key) translate.api_key = key;
@@ -1086,10 +1298,26 @@
       return translate;
     }
     listen('translate-fields', 'input', event => {
+      if (event.target.id === 'translate-think') return;
       if (event.target.name === 'translate-enter') translateModeDirty = true;
       else translateDirty = true;
       if (event.target.id === 'translate-api-key') translateClearKey = false;
       renderTranslateFields();
+    });
+    listen('translate-think', 'change', () => {
+      if (!savedTranslate) return;
+      const enabled = el('translate-think').checked;
+      withButton(el('translate-think'), 'translate-message', async () => {
+        try {
+          const saved = await api('/api/config', { translate: { think: enabled } });
+          stateRequest++;
+          renderTranslate(saved.translate);
+          message('translate-message', saved.translate.think ? '实时翻译思考模式已开启' : '实时翻译思考模式已关闭');
+        } catch (error) {
+          el('translate-think').checked = savedTranslate.think;
+          throw error;
+        }
+      }).finally(renderTranslateFields);
     });
     listen('translate-key-visibility', 'click', () => {
       showKey(el('translate-key-visibility').getAttribute('aria-pressed') !== 'true', 'translate-');
@@ -1100,6 +1328,14 @@
       translateDirty = true;
       translateClearKey = !translateClearKey;
       renderTranslateFields();
+    });
+    listen('translate-resume', 'click', () => {
+      withButton(el('translate-resume'), 'translate-message', async () => {
+        const result = await api('/api/translate/resume', {});
+        stateRequest++;
+        renderTranslatePause(result.translate_pause);
+        message('translate-message', '已恢复实时翻译');
+      });
     });
     listen('translate-reset-position', 'click', () => {
       withButton(el('translate-reset-position'), 'translate-message', async () => {
@@ -1113,7 +1349,7 @@
       event.preventDefault();
       if (!savedTranslate) return;
       withButton(el('translate-save'), 'translate-message', async () => {
-        const update = translateFields();
+        const update = collectTranslate(false);
         el('translate-fields').disabled = true;
         try {
           const saved = await api('/api/config', { translate: update });
@@ -1123,6 +1359,7 @@
           translateDirty = translateModeDirty = translateClearKey = false;
           renderTranslate(saved.translate);
           message('translate-message', '翻译设置已保存');
+          if (update.enabled) refreshState();
         } finally { el('translate-fields').disabled = false; }
       });
     });
@@ -1133,7 +1370,7 @@
         const response = await fetch('/api/translate/test/stream', {
           method: 'POST', cache: 'no-store',
           headers: { 'X-Typeriary-Token': sessionToken, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ translate: translateFields() }),
+          body: JSON.stringify({ translate: collectTranslate(true) }),
         });
         if (!response.ok) {
           const result = await response.json();
@@ -1336,16 +1573,26 @@
       select.replaceChildren(new Option(all, ''), ...items.map(item => new Option(item, item)));
       select.value = items.includes(previous) ? previous : '';
     }
+    function formatDuration(ms) {
+      const seconds = Math.floor(ms / 1000);
+      if (seconds < 60) return `${seconds} 秒`;
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+      return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+    }
     function renderStats(stats) {
       const signature = JSON.stringify(stats);
       if (signature === statsSignature) return;
       statsSignature = signature;
-      el('stats').replaceChildren(...[['当前记忆', stats.active_commits], ['历史记录', stats.raw_commits], ['联系人', stats.peers.length]].map(([label, value]) => {
+      el('stats').replaceChildren(...[['当前记忆', stats.active_commits], ['历史记录', stats.raw_commits], ['联系人', stats.peers.length], ['思考停留', formatDuration(stats.total_dwell_ms ?? 0)]].map(([label, value]) => {
         const card = node('div', null, 'stat');
         card.append(node('strong', value), node('span', label, 'muted small'));
         return card;
       }));
-      el('app-stats').replaceChildren(...stats.by_app.map(item => node('li', `${item.app} · ${item.active_count} 条当前 / ${item.raw_count} 条历史`, 'small')));
+      el('app-stats').replaceChildren(...stats.by_app.map(item => {
+        const dwell = item.total_dwell_ms > 0 ? ` · 停留 ${formatDuration(item.total_dwell_ms)}（${item.dwell_sessions} 次）` : '';
+        return node('li', `${item.app} · ${item.active_count} 条当前 / ${item.raw_count} 条历史${dwell}`, 'small');
+      }));
       el('peer-stats').replaceChildren(...stats.peers.map(peer => node('li', peer, 'small')));
       replaceOptions('peer', stats.peers, '全部联系人');
       replaceOptions('app', stats.by_app.map(item => item.app), '全部应用');
@@ -1360,9 +1607,15 @@
         message('recall-message', commits.length ? `显示 ${commits.length} 条记忆` : '没有匹配的记忆。');
         el('memories').replaceChildren(...commits.map(commit => {
           const li = node('li');
-          const meta = [commit.app, commit.peer_name, commit.window_title, dateFormat.format(commit.timestamp_ms)];
-          const row = node('div', null, 'row spread');
-          const remove = node('button', '删除', 'secondary');
+          const source = [commit.app, commit.peer_name].filter(Boolean).join(' · ');
+          const row = node('div', null, 'memory-head');
+          const meta = node('div', null, 'memory-meta muted small');
+          const time = node('time', dateFormat.format(commit.timestamp_ms));
+          time.dateTime = new Date(commit.timestamp_ms).toISOString();
+          meta.append(time);
+          if (commit.dwell_ms >= 1000) meta.append(node('span', `思考停留 ${formatDuration(commit.dwell_ms)}`));
+          if (commit.window_title) meta.append(node('span', commit.window_title));
+          const remove = node('button', '删除', 'memory-remove');
           remove.type = 'button';
           remove.setAttribute('aria-label', `删除记忆 ${commit.id}`);
           remove.addEventListener('click', () => {
@@ -1373,8 +1626,8 @@
               await loadRecall();
             });
           });
-          row.append(node('p', meta.filter(Boolean).join(' · '), 'muted small'), remove);
-          li.append(row, node('p', commit.text, 'memory-text'));
+          row.append(node('strong', source), remove);
+          li.append(row, node('p', commit.text, 'memory-text'), meta);
           return li;
         }));
       } catch (error) { if (request === recallRequest) message('recall-message', error.message, true); }
@@ -1413,13 +1666,14 @@
         }
         if (!rimeStatus) renderRime(data.rime, data.rime_setup_job);
         renderTranslate(data.config.translate);
+        renderTranslatePause(data.translate_pause);
         if (refreshSetup) {
           setupRefreshPending = false;
           el('local-model').value = data.config.local_model;
           el('ollama-url').value = data.config.ollama_base_url;
           renderConfig(data.config);
         }
-        el('data-dir').textContent = data.data_dir;
+        el('data-dir').textContent = el('data-dir').title = data.data_dir;
         if (version === headerVersion) renderHeader(data.daemon_running, data.daemon_error);
         renderOllama(data.ollama);
         renderStats(data.stats);

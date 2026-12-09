@@ -11,6 +11,13 @@ use ureq::{Agent, http::Uri};
 
 use crate::config::{BackendMode, GuiConfig, TranslateProviderMode, TranslateTarget};
 
+pub fn should_translate_draft(draft: &str) -> bool {
+    draft
+        .chars()
+        .find(|&ch| crate::rime::effective_char(ch))
+        .is_some_and(char::is_alphanumeric)
+}
+
 pub fn resolve_target_language(
     text: &str,
     target: TranslateTarget,
@@ -150,10 +157,11 @@ fn provider(config: &GuiConfig) -> Provider<'_> {
 }
 
 #[cfg(windows)]
-pub(crate) fn provider_tag(config: &GuiConfig) -> u64 {
+pub(crate) fn provider_tag(config: &GuiConfig, think: bool) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut tag = DefaultHasher::new();
     (config.translate.provider_mode as u8).hash(&mut tag);
+    think.hash(&mut tag);
     match provider(config) {
         Provider::Ollama { base, model } => (0, base, model).hash(&mut tag),
         Provider::OpenAi {
@@ -208,6 +216,8 @@ pub struct StreamResult {
 }
 
 const RESPONSE_LIMIT: u64 = 1024 * 1024;
+const NORMAL_NUM_PREDICT: u32 = 256;
+const THINK_NUM_PREDICT: u32 = 4096;
 
 fn query_ollama_loaded_num_ctx(base: &str, model: &str) -> Option<u32> {
     let timeout = Some(Duration::from_millis(300));
@@ -297,12 +307,18 @@ pub(crate) fn translation_agent(config: &GuiConfig) -> Agent {
             })
         }),
     };
+    let (response_secs, body_secs) = if config.translate.think {
+        (30, 90)
+    } else {
+        (15, 20)
+    };
     let builder = Agent::config_builder()
         .max_redirects(0)
         .timeout_resolve(Some(Duration::from_secs(3)))
         .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(20)));
+        .timeout_recv_response(Some(Duration::from_secs(response_secs)))
+        .timeout_recv_body(Some(Duration::from_secs(body_secs)))
+        .http_status_as_error(false);
     (if direct { builder.proxy(None) } else { builder })
         .build()
         .into()
@@ -312,19 +328,25 @@ fn request_translation(
     agent: &Agent,
     selected: Provider<'_>,
     messages: Value,
+    think: bool,
 ) -> Result<ureq::http::Response<ureq::Body>> {
-    let (url, body, key) = match selected {
+    let (url, mut body, key) = match selected {
         Provider::Ollama { base, model } => {
             crate::ollama::parse_base_url(base)?;
             ensure!(!model.is_empty(), "请填写 Ollama 翻译模型");
-            let mut options = json!({"temperature": 0.1, "num_predict": 256});
+            let num_predict = if think {
+                THINK_NUM_PREDICT
+            } else {
+                NORMAL_NUM_PREDICT
+            };
+            let mut options = json!({"temperature": 0.1, "num_predict": num_predict});
             if let Some(ctx) = query_ollama_loaded_num_ctx(base, model) {
                 options["num_ctx"] = json!(ctx);
             }
             (
                 format!("{}/api/chat", base.trim_end_matches('/')),
                 json!({
-                    "model": model, "stream": true, "think": false, "keep_alive": "15m",
+                    "model": model, "stream": true, "think": think, "keep_alive": "15m",
                     "options": options, "messages": messages
                 }),
                 None,
@@ -352,16 +374,32 @@ fn request_translation(
             )
         }
     };
-    let mut request = agent.post(url);
-    if let Some(key) = key {
-        let key = key.strip_prefix("Bearer ").unwrap_or(key);
-        request = request.header("Authorization", format!("Bearer {key}"));
+    let post = |body: &Value| {
+        let mut request = agent.post(&url);
+        if let Some(key) = key {
+            let key = key.strip_prefix("Bearer ").unwrap_or(key);
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        request.send_json(body).map_err(|error| match error {
+            ureq::Error::Timeout(_) => anyhow!("翻译请求超时"),
+            _ => anyhow!("无法连接翻译服务"),
+        })
+    };
+    let mut response = post(&body)?;
+    if matches!(selected, Provider::Ollama { .. })
+        && response.status().as_u16() == 400
+        && response
+            .body_mut()
+            .with_config()
+            .limit(RESPONSE_LIMIT)
+            .read_to_string()
+            .is_ok_and(|error| error.to_ascii_lowercase().contains("think"))
+    {
+        body.as_object_mut()
+            .expect("Ollama chat payload")
+            .remove("think");
+        response = post(&body)?;
     }
-    let response = request.send_json(body).map_err(|error| match error {
-        ureq::Error::StatusCode(code) => anyhow!("翻译服务返回 HTTP {code}"),
-        ureq::Error::Timeout(_) => anyhow!("翻译请求超时"),
-        _ => anyhow!("无法连接翻译服务"),
-    })?;
     ensure!(
         response.status().is_success(),
         "翻译服务返回 HTTP {}",
@@ -419,11 +457,23 @@ pub(crate) fn without_key_prefix<'a>(text: &'a str, key: &str) -> &'a str {
     text
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TranslationEvent<'a> {
+    Thinking,
+    Content(&'a str),
+}
+
+#[derive(Default)]
+struct StreamMeta {
+    truncated_by_length: bool,
+}
+
 fn read_frames(
     response: ureq::http::Response<ureq::Body>,
     ollama: bool,
-    mut content: impl FnMut(&str) -> std::result::Result<(), StreamError>,
-) -> std::result::Result<(), StreamError> {
+    mut content: impl FnMut(TranslationEvent<'_>) -> std::result::Result<(), StreamError>,
+) -> std::result::Result<StreamMeta, StreamError> {
+    let mut meta = StreamMeta::default();
     let mut sse = response
         .headers()
         .get("Content-Type")
@@ -431,10 +481,15 @@ fn read_frames(
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
     let mut reader = BufReader::new(response.into_body().into_reader()).take(RESPONSE_LIMIT + 1);
     let invalid = || anyhow!("翻译服务返回了无效响应");
+    let read_error = |error| match ureq::Error::from(error) {
+        ureq::Error::Timeout(_) => anyhow!("翻译请求超时"),
+        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => anyhow!("翻译请求超时"),
+        _ => invalid(),
+    };
     let mut line = String::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line).map_err(|_| invalid())? == 0 {
+        if reader.read_line(&mut line).map_err(read_error)? == 0 {
             break;
         }
         if reader.limit() == 0 {
@@ -452,10 +507,18 @@ fn read_frames(
             {
                 return Err(anyhow!("Ollama 翻译服务返回错误").into());
             }
+            if value
+                .pointer("/message/thinking")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                content(TranslationEvent::Thinking)?;
+            }
             if let Some(text) = value.pointer("/message/content").and_then(Value::as_str) {
-                content(text)?;
+                content(TranslationEvent::Content(text))?;
             }
             if value["done"] == true {
+                meta.truncated_by_length = value["done_reason"].as_str() == Some("length");
                 break;
             }
         } else {
@@ -477,7 +540,7 @@ fn read_frames(
                 if !frame.starts_with('{') {
                     return Err(invalid().into());
                 }
-                reader.read_to_string(&mut line).map_err(|_| invalid())?;
+                reader.read_to_string(&mut line).map_err(read_error)?;
                 if reader.limit() == 0 {
                     return Err(anyhow!("翻译服务响应超过 1 MiB").into());
                 }
@@ -485,6 +548,13 @@ fn read_frames(
             };
             if value.pointer("/error/message").is_some() {
                 return Err(anyhow!("翻译 API 返回错误").into());
+            }
+            if value
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                == Some("length")
+            {
+                meta.truncated_by_length = true;
             }
             let text = value
                 .pointer("/choices/0/delta/content")
@@ -495,32 +565,40 @@ fn read_frames(
                         .and_then(Value::as_str)
                 });
             if let Some(text) = text {
-                content(text)?;
+                content(TranslationEvent::Content(text))?;
             }
             if !sse {
                 break;
             }
         }
     }
-    Ok(())
+    Ok(meta)
 }
 
 pub fn translate_text_stream<F>(
     config: &GuiConfig,
     text: &str,
-    on_partial: F,
+    mut on_partial: F,
 ) -> std::result::Result<StreamResult, StreamError>
 where
     F: FnMut(&str) -> StreamControl,
 {
-    translate_with_agent(&translation_agent(config), config, text, on_partial)
+    translate_with_agent(
+        &translation_agent(config),
+        config,
+        text,
+        |event| match event {
+            TranslationEvent::Thinking => StreamControl::Continue,
+            TranslationEvent::Content(visible) => on_partial(visible),
+        },
+    )
 }
 
 pub(crate) fn translate_with_agent(
     agent: &Agent,
     config: &GuiConfig,
     text: &str,
-    mut on_partial: impl FnMut(&str) -> StreamControl,
+    mut on_event: impl FnMut(TranslationEvent<'_>) -> StreamControl,
 ) -> std::result::Result<StreamResult, StreamError> {
     let started = Instant::now();
     if text.trim().is_empty() {
@@ -541,25 +619,37 @@ pub(crate) fn translate_with_agent(
         Provider::OpenAi { key, .. } => key.map(|k| k.strip_prefix("Bearer ").unwrap_or(k)),
         Provider::Ollama { .. } => None,
     };
-    let response = request_translation(agent, selected, messages)?;
+    let response = request_translation(agent, selected, messages, config.translate.think)?;
     let mut filter = ThinkFilter::default();
     let mut ttft_ms = None;
     let mut shown = 0;
-    let mut publish = |preview: &str| {
-        let preview = preview.trim_start();
-        if preview.len() > shown {
-            ttft_ms.get_or_insert_with(|| started.elapsed().as_millis());
-            shown = preview.len();
-            if on_partial(preview) == StreamControl::Cancel {
-                return Err(StreamError::Cancelled);
+    let mut thinking_reported = false;
+    let mut publish = |event: TranslationEvent<'_>, thinking_reported: &mut bool| {
+        let event = match event {
+            TranslationEvent::Thinking => {
+                *thinking_reported = true;
+                event
             }
+            TranslationEvent::Content(visible) if visible.trim_start().len() > shown => {
+                let preview = visible.trim_start();
+                ttft_ms.get_or_insert_with(|| started.elapsed().as_millis());
+                shown = preview.len();
+                TranslationEvent::Content(preview)
+            }
+            _ => return Ok(()),
+        };
+        if on_event(event) == StreamControl::Cancel {
+            return Err(StreamError::Cancelled);
         }
         Ok(())
     };
-    read_frames(
+    let meta = read_frames(
         response,
         matches!(selected, Provider::Ollama { .. }),
-        |chunk| {
+        |event| {
+            let TranslationEvent::Content(chunk) = event else {
+                return publish(event, &mut thinking_reported);
+            };
             let previous = filter.visible.len();
             filter.push(chunk);
             if filter.visible.len() != previous {
@@ -568,20 +658,33 @@ pub(crate) fn translate_with_agent(
                 let preview = key.map_or(filter.visible.as_str(), |k| {
                     without_key_prefix(&filter.visible, k)
                 });
-                publish(preview)?;
+                publish(TranslationEvent::Content(preview), &mut thinking_reported)?;
+            }
+            if filter.depth > 0 {
+                publish(TranslationEvent::Thinking, &mut thinking_reported)?;
             }
             Ok(())
         },
     )?;
+    let saw_thinking = thinking_reported || filter.depth > 0;
     let visible = filter.finish();
     check_controls(&visible)?;
     check_credential(&visible, key)?;
     let translated = unquote(&visible);
     if translated.is_empty() {
+        if meta.truncated_by_length && saw_thinking {
+            return Err(anyhow!("思考输出超出长度上限，未生成译文").into());
+        }
         return Err(anyhow!("翻译服务返回了空译文").into());
     }
     check_credential(translated, key)?;
-    publish(&visible)?;
+    if meta.truncated_by_length
+        && config.translate.think
+        && matches!(selected, Provider::Ollama { .. })
+    {
+        return Err(anyhow!("思考输出超出长度上限，译文不完整").into());
+    }
+    publish(TranslationEvent::Content(&visible), &mut thinking_reported)?;
     Ok(StreamResult {
         translated: translated.to_owned(),
         ttft_ms,
@@ -635,6 +738,31 @@ mod tests {
     use super::*;
     use std::thread;
     use tiny_http::{Response, Server};
+
+    #[test]
+    fn draft_must_start_with_an_effective_letter_or_number() {
+        for draft in [
+            "",
+            "　 ",
+            "\u{200b}\u{feff}",
+            "/recall",
+            "@张三 你好",
+            "#tag",
+            "   /cmd",
+            "，你好",
+            "...",
+            "—",
+            "【标题",
+            "：备注",
+            "🙂hello",
+            "\u{200b} /cmd",
+        ] {
+            assert!(!should_translate_draft(draft), "{draft:?}");
+        }
+        for draft in ["你好，世界", "Hello!", "3点开会", " \u{200b}\u{feff}你好"] {
+            assert!(should_translate_draft(draft), "{draft:?}");
+        }
+    }
 
     #[test]
     fn direction_counts_han_and_ascii_letters() {
@@ -747,6 +875,268 @@ mod tests {
             mock.join().unwrap()?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn ollama_retries_without_think_and_only_publishes_visible_content() -> Result<()> {
+        let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", server.server_addr()),
+            ..Default::default()
+        };
+        config.translate.think = true;
+        thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                let receive = || {
+                    server
+                        .recv_timeout(Duration::from_secs(3))?
+                        .ok_or_else(|| anyhow!("missing request"))
+                };
+                let ps = receive()?;
+                assert_eq!(ps.url(), "/api/ps");
+                ps.respond(Response::from_string("{}"))?;
+                let mut first = receive()?;
+                let mut expected: Value = serde_json::from_reader(first.as_reader())?;
+                assert_eq!(expected["options"]["num_predict"], 4096);
+                assert_eq!(
+                    expected.as_object_mut().unwrap().remove("think"),
+                    Some(json!(true))
+                );
+                first.respond(
+                    Response::from_string("Unsupported THINK option").with_status_code(400),
+                )?;
+                let mut retry = receive()?;
+                assert_eq!(retry.url(), "/api/chat");
+                assert_eq!(
+                    serde_json::from_reader::<_, Value>(retry.as_reader())?,
+                    expected
+                );
+                retry.respond(Response::from_string(concat!(
+                    r#"{"message":{"thinking":"internal","content":""}}"#,
+                    "\n",
+                    r#"{"message":{"content":"<think>hidden</think>Hello"}}"#,
+                    "\n",
+                    r#"{"message":{"thinking":"more","content":"!"},"done":true}"#
+                )))?;
+                Ok(())
+            });
+            let mut thinking = 0;
+            let mut previews = Vec::new();
+            let result =
+                translate_with_agent(&translation_agent(&config), &config, "你好", |event| {
+                    match event {
+                        TranslationEvent::Thinking => {
+                            thinking += 1;
+                        }
+                        TranslationEvent::Content(text) => previews.push(text.to_owned()),
+                    }
+                    StreamControl::Continue
+                })?;
+            worker.join().unwrap()?;
+            assert_eq!(thinking, 2);
+            assert_eq!(previews, ["Hello", "Hello!"]);
+            assert_eq!(result.translated, "Hello!");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ollama_thinking_stream_reports_thinking_then_translation() -> Result<()> {
+        let mut thinking = false;
+        let result = mock_thinking_ollama("Hello", "stop", |event| {
+            match event {
+                TranslationEvent::Thinking => thinking = true,
+                TranslationEvent::Content(text) => {
+                    assert!(thinking);
+                    assert_eq!(text, "Hello");
+                }
+            }
+            StreamControl::Continue
+        })?;
+        assert!(thinking);
+        assert_eq!(result.translated, "Hello");
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_the_second_thinking_frame_does_not_wait_for_completion() -> Result<()> {
+        use std::{io::Write, sync::mpsc};
+
+        for frames in [
+            [
+                r#"{"message":{"thinking":"first"}}"#,
+                r#"{"message":{"thinking":"second"}}"#,
+            ],
+            [
+                r#"{"message":{"content":"<think>first"}}"#,
+                r#"{"message":{"content":"second"}}"#,
+            ],
+        ] {
+            let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+            let mut config = GuiConfig {
+                ollama_base_url: format!("http://{}", server.server_addr()),
+                ..Default::default()
+            };
+            config.translate.think = true;
+            thread::scope(|scope| -> Result<()> {
+                let (finished, result) = mpsc::channel();
+                scope.spawn(move || {
+                    let mut count = 0;
+                    let outcome = translate_with_agent(
+                        &translation_agent(&config),
+                        &config,
+                        "你好",
+                        |event| {
+                            assert_eq!(event, TranslationEvent::Thinking);
+                            count += 1;
+                            if count == 1 {
+                                StreamControl::Continue
+                            } else {
+                                StreamControl::Cancel
+                            }
+                        },
+                    );
+                    let _ = finished.send((count, outcome));
+                });
+                let receive = || {
+                    server
+                        .recv_timeout(Duration::from_secs(5))?
+                        .ok_or_else(|| anyhow!("missing Ollama request"))
+                };
+                let ps = receive()?;
+                assert_eq!(ps.url(), "/api/ps");
+                ps.respond(Response::from_string("{}"))?;
+                let chat = receive()?;
+                assert_eq!(chat.url(), "/api/chat");
+                let mut stream = chat.into_writer();
+                // Leave the final frame outstanding until the client has returned.
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}\n{}\n",
+                    frames[0], frames[1]
+                )?;
+                stream.flush()?;
+                let (count, outcome) = result.recv_timeout(Duration::from_secs(3))?;
+                assert_eq!(count, 2);
+                assert!(matches!(outcome, Err(StreamError::Cancelled)));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ollama_empty_translation_distinguishes_thinking_limit_from_stop() {
+        for (reason, expected) in [
+            ("length", "思考输出超出长度上限，未生成译文"),
+            ("stop", "翻译服务返回了空译文"),
+        ] {
+            let error = mock_thinking_ollama("", reason, |event| {
+                assert_eq!(event, TranslationEvent::Thinking);
+                StreamControl::Continue
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    fn mock_thinking_ollama(
+        content: &str,
+        reason: &str,
+        on_event: impl FnMut(TranslationEvent<'_>) -> StreamControl,
+    ) -> std::result::Result<StreamResult, StreamError> {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", server.server_addr()),
+            ..Default::default()
+        };
+        config.translate.think = true;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let receive = || {
+                    server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap()
+                };
+                let ps = receive();
+                assert_eq!(ps.url(), "/api/ps");
+                ps.respond(Response::from_string("{}")).unwrap();
+                let mut chat = receive();
+                assert_eq!(chat.url(), "/api/chat");
+                let request: Value = serde_json::from_reader(chat.as_reader()).unwrap();
+                assert_eq!(request["think"], true);
+                assert_eq!(request["options"]["num_predict"], 4096);
+                let thinking = json!({"message": {"thinking": "internal"}, "done": false});
+                let done =
+                    json!({"message": {"content": content}, "done": true, "done_reason": reason});
+                chat.respond(Response::from_string(format!("{thinking}\n{done}\n")))
+                    .unwrap();
+            });
+            translate_with_agent(&translation_agent(&config), &config, "你好", on_event)
+        })
+    }
+
+    #[test]
+    fn ollama_error_retry_is_specific_bounded_and_does_not_echo_the_body() -> Result<()> {
+        for replies in [
+            vec!["synthetic detail"],
+            vec!["THINK synthetic detail", "THINK synthetic detail"],
+        ] {
+            let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+            let config = GuiConfig {
+                ollama_base_url: format!("http://{}", server.server_addr()),
+                ..Default::default()
+            };
+            thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| -> Result<()> {
+                    let receive = || {
+                        server
+                            .recv_timeout(Duration::from_secs(3))?
+                            .ok_or_else(|| anyhow!("missing request"))
+                    };
+                    receive()?.respond(Response::from_string("{}"))?;
+                    for reply in replies {
+                        receive()?.respond(Response::from_string(reply).with_status_code(400))?;
+                    }
+                    Ok(())
+                });
+                assert_eq!(
+                    translate_text(&config, "你好").unwrap_err().to_string(),
+                    "翻译服务返回 HTTP 400"
+                );
+                worker.join().unwrap()
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn translation_cache_is_scoped_to_translation_thinking_only() {
+        let mut config = GuiConfig::default();
+        let tag = provider_tag(&config, config.translate.think);
+        let mut cache = TranslationCache::default();
+        cache.insert(config.translate.target, tag, "你好".into(), "Hello".into());
+        config.analysis_think = true;
+        assert_eq!(
+            cache.get(
+                config.translate.target,
+                provider_tag(&config, config.translate.think),
+                "你好"
+            ),
+            Some("Hello")
+        );
+        config.translate.think = true;
+        assert!(
+            cache
+                .get(
+                    config.translate.target,
+                    provider_tag(&config, config.translate.think),
+                    "你好"
+                )
+                .is_none()
+        );
     }
 
     #[test]
@@ -879,6 +1269,43 @@ mod tests {
         );
         assert_eq!(result.translated, "翻译sk-etch sk-");
         assert!(result.ttft_ms.is_some());
+    }
+
+    #[test]
+    fn body_read_timeout_is_reported_for_streaming_and_json_responses() {
+        struct TimeoutReader;
+        impl Read for TimeoutReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+        }
+
+        for prefix in [b"".as_slice(), b"{\n"] {
+            let body = ureq::Body::builder().reader(prefix.chain(TimeoutReader));
+            let response = ureq::http::Response::new(body);
+            let error = read_frames(response, false, |_| panic!("unexpected frame"))
+                .err()
+                .expect("expected body read timeout");
+            assert_eq!(error.to_string(), "翻译请求超时");
+        }
+    }
+
+    #[test]
+    fn openai_length_without_visible_content_requires_evidence_of_thinking() {
+        for (content, expected) in [
+            ("<think>internal", "思考输出超出长度上限，未生成译文"),
+            ("", "翻译服务返回了空译文"),
+        ] {
+            let frame =
+                json!({"choices": [{"delta": {"content": content}, "finish_reason": "length"}]});
+            let error = mock_openai(
+                format!("data: {frame}\n\ndata: [DONE]\n"),
+                "text/event-stream",
+                |_| panic!("unexpected preview"),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]

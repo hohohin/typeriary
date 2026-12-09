@@ -5,8 +5,10 @@
 页面使用 `Cache-Control: no-store`、`Referrer-Policy: no-referrer` 和 `X-Content-Type-Options: nosniff`。页面的 CSP 如下，`<nonce>` 对应当前会话值。
 
 ```text
-default-src 'none'; script-src 'nonce-<nonce>'; style-src 'nonce-<nonce>'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
+default-src 'none'; script-src 'nonce-<nonce>'; style-src 'nonce-<nonce>'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
 ```
+
+`GET /favicon.ico` 无需令牌，返回静态应用图标（`image/x-icon`），允许缓存一天（`Cache-Control: public, max-age=86400`）。
 
 JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，仅提供分析/翻译 API Key 的存在标记和掩码提示。普通 JSON 响应过滤已保存凭据，翻译测试也过滤本次覆盖的凭据；流式预览保留可能是密钥前缀的末尾片段。检索结果、报告和本机实体数据仍可能含个人原文。解析 JSON 请求体的上限为 64 KiB。常规成功状态为 200，错误对象含 `error`；常见错误为 400 参数错误、401 令牌错误、404 未匹配方法/路径、413 请求体超限、503 并发请求已满。
 
@@ -14,15 +16,20 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/state` | 无请求体。返回 `data_dir`、后台状态、公开 `config`、`stats`、`ollama`、`setup_job`、`compile_job`、`default_prompts` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`。C2 移除内部 `dogfood_files`。 |
-| `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。例如 `{"translate":{"enabled":false}}`。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config`。 |
+| `GET /api/state` | 无请求体。返回 `data_dir`、后台状态、`translate_pause`、公开 `config`、`stats`、`ollama`、`setup_job`、`compile_job`、`default_prompts` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`。C2 移除内部 `dogfood_files`。 |
+| `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。例如 `{"translate":{"enabled":false}}` 永久停用实时翻译。显式保存 `{"translate":{"enabled":true}}` 同时清除本次运行的全部翻译暂停状态。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config`。 |
 | `POST /api/daemon` | `{"action":"start"}` 或 `{"action":"stop"}`，返回 `daemon_running`、`daemon_error`。 |
 | `POST /api/wechat-hud` | `{"enabled":true}` 切换微信 OCR HUD；可选 `start_daemon_if_stopped:false` 抑制启用时自动启动后台。返回 `wechat_hud`、`daemon_running`。 |
 | `POST /api/test-connection` | JSON 为临时模型配置覆盖，省略 `mode` 时测试 `custom_api`。返回 `ok`、`latency_ms`、`message`；连接失败也可为 HTTP 200，检查 `ok`。 |
+| `POST /api/translate/resume` | 可发送空请求体或 `{}`。清除本次运行的全局暂停和所有已静音对话框，返回 `{"translate_pause":{"session_paused":false,"muted_dialog_count":0}}`。磁盘上的实时翻译开关由 `/api/config` 管理。 |
 | `POST /api/translate/test` | `{"text":"示例","translate":{}}`，两项均可省略，`{}` 使用默认样句与已保存的设置。`translate` 为临时翻译配置覆盖。返回 `ok`、`translated`、`ttft_ms`、`latency_ms`、`message`。测试会将待译文本交给所选后端。 |
 | `POST /api/translate/test/stream` | 同上。返回 `application/x-ndjson`。`event:"delta"` 携带累计 `translated` 预览及两个计时字段；`event:"done"` 携带最终结果。每行解析一次，用最新预览替换已有显示。 |
 | `GET /api/ollama/setup` | 读取安装/拉取任务状态。 |
 | `POST /api/ollama/setup` | `{}` 使用已保存设置，或传 `model`、`base_url`。启动本机准备任务，返回任务状态；轮询同一路径的 GET 查看进度。 |
+
+`POST /api/config` 接受 `translate.think_delay_ms`，默认 `600` 毫秒，范围 `200..=5000`。启用 `translate.think` 并使用本地 Ollama 时，实时翻译先给出快翻结果。精翻从最后一次编辑起计时，快翻完成且停顿达到设定时长后自动开始。精翻完成前仍可发送完整的快翻译文。
+
+状态中的 `translate_pause.session_paused` 表示是否已暂停至下次重开，`translate_pause.muted_dialog_count` 是单独静音的对话框数。两者均只保存在内存中。翻译条的「永久停用实时翻译」会将 `config.translate.enabled` 保存为 `false`，可在 GUI 中重新勾选并保存。
 
 ## 输入法部署（Windows）
 

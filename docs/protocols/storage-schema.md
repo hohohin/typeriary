@@ -12,7 +12,7 @@ CREATE TABLE commits (
   timestamp_ms INTEGER NOT NULL, app TEXT NOT NULL, window_title TEXT NOT NULL,
   peer_name TEXT, session_id INTEGER NOT NULL, origin TEXT NOT NULL,
   reason TEXT NOT NULL, text TEXT NOT NULL,
-  superseded_by INTEGER REFERENCES commits(id),
+  superseded_by INTEGER REFERENCES commits(id), dwell_ms INTEGER,
   UNIQUE (timestamp_ms, app, session_id, text)
 );
 CREATE INDEX idx_commits_session ON commits(app, session_id, timestamp_ms);
@@ -23,6 +23,13 @@ CREATE TABLE duplicate_commits (
   commit_id INTEGER NOT NULL REFERENCES commits(id),
   PRIMARY KEY (timestamp_ms, session_id, commit_id)
 );
+CREATE TABLE focus_dwells (
+  id INTEGER PRIMARY KEY,
+  started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+  app TEXT NOT NULL, window_title TEXT NOT NULL, peer_name TEXT,
+  control_id INTEGER NOT NULL DEFAULT 0, commit_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_focus_dwells_time ON focus_dwells(ended_at_ms, app);
 CREATE TABLE compilations (
   id INTEGER PRIMARY KEY, created_at_ms INTEGER NOT NULL,
   perspective TEXT NOT NULL, date_label TEXT NOT NULL, commit_count INTEGER NOT NULL,
@@ -31,6 +38,14 @@ CREATE TABLE compilations (
 ```
 
 `superseded_by IS NULL` 表示有效提交。唯一约束和 `duplicate_commits` 支持幂等导入，`session_id` 保留原始 64 位位型。`compilations` 是已保存的报告快照。
+
+打开旧库时自动补建 `focus_dwells` 表和索引，并给 `commits` 增加可空的 `dwell_ms` 列。Rime 提交、翻译条发送、UIA 清空提交都可附带从本次聚焦开始到发送时的毫秒数，最多 300000 ms。旧记录、无法匹配焦点或发送时不足 1000 ms 的记录使用 NULL。导出的 NDJSON 仅在有值时写入 `data.dwell_ms`，旧日志可直接导入。
+
+每次正常权限的可编辑焦点持续至少 1000 ms，写入一条独立的停留记录。窗口、进程、控件或联系人切换会结算上一条，标题更新可沿用同一条。密码框、黑名单、自排除进程、高权限窗口和不可编辑焦点都会结束计时。系统键鼠空闲满 5 分钟时，结束时间回溯到最后一次系统输入，此次计入的时长上限为 5 分钟。恢复操作后重新计时。后台停止时结算当前会话。
+
+`started_at_ms` 和 `ended_at_ms` 使用 Unix 毫秒，`duration_ms` 来自单调时钟。`commit_count` 记录该次聚焦内的发送次数，可以为零。全局及按应用的 `dwell_sessions` 和 `total_dwell_ms` 只汇总独立停留记录，避免重复累加每次提交的时长。区间查询按结束时间取闭区间，设置上限时取最近的若干条并按时间正序返回。保留期清理删除结束时间早于截止点的停留，返回值仍为删除的提交数。
+
+复盘按应用与联系人汇总选定区间内的停留时长、次数与发送数。联系人缺失时依次采用窗口标题和应用名。原始语境留在本机，汇总与提交共同经过隐私网关后入队。启用联系人登记时，两种记录中的联系人均参与假名替换。停留复盘关闭自动登记时，已识别且未登记的联系人使用不可还原的 `[SECRET]` 掩码。
 
 **v0.9 C1 扩展**在连接上设置 `PRAGMA secure_delete = ON`，并增加以下全文索引。仅有 Track A 的构建仍使用基础三表。FTS5 可用时按 `rowid = commits.id` 写入并补索引；每个查询词都至少三个字符时可用 trigram 筛出候选，短词或缺少 FTS5/trigram 时回退到有效记录匹配。删除提交和按保留期清理同步维护重复记录引用与 FTS 索引。`CompileRange` 使用毫秒时间边界选择有效提交。
 

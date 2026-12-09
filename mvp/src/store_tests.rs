@@ -4,6 +4,7 @@ use crate::test_support::ScratchDir;
 fn commit(timestamp_ms: u64, text: &str, reason: &str) -> NewCommit {
     NewCommit {
         timestamp_ms,
+        dwell_ms: None,
         app: "Weixin.exe".into(),
         window_title: "项目群".into(),
         peer_name: Some("张三".into()),
@@ -42,6 +43,132 @@ fn opens_wal_database_with_required_schema() -> Result<()> {
     assert_eq!(index_count, 1);
     assert!(store.active_commits(None)?.is_empty());
     assert!(store.latest_compilation(None)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn upgrades_pre_dwell_database_and_round_trips_optional_commit_duration() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let db = Connection::open(data.path().join("memory.sqlite3"))?;
+    db.execute_batch("CREATE TABLE commits (
+        id INTEGER PRIMARY KEY, timestamp_ms INTEGER NOT NULL, app TEXT NOT NULL,
+        window_title TEXT NOT NULL, peer_name TEXT, session_id INTEGER NOT NULL,
+        origin TEXT NOT NULL, reason TEXT NOT NULL, text TEXT NOT NULL,
+        superseded_by INTEGER REFERENCES commits(id), UNIQUE(timestamp_ms,app,session_id,text));
+        INSERT INTO commits VALUES (1,10,'old','window',NULL,1,'Typing','SendClear','legacy memo',NULL);")?;
+    drop(db);
+    let mut store = MemoryStore::open(data.path())?;
+    let legacy = &store.recall("legacy", None, None, 1)?[0];
+    assert_eq!(legacy.dwell_ms, None);
+    assert!(serde_json::to_value(legacy)?.get("dwell_ms").is_none());
+    store.insert_commit(&NewCommit {
+        dwell_ms: Some(1250),
+        ..commit(20, "new memo", "SendClear")
+    })?;
+    store.insert_focus_dwell(&dwell("old", 2000, 1250))?;
+    drop(store);
+    let store = MemoryStore::open(data.path())?;
+    assert_eq!(store.recall("new", None, None, 1)?[0].dwell_ms, Some(1250));
+    assert_eq!(
+        store.focus_dwells_in_range(None, None, None)?[0].duration_ms,
+        1250
+    );
+    Ok(())
+}
+
+fn dwell(app: &str, end: u64, duration: u64) -> NewFocusDwell {
+    NewFocusDwell {
+        started_at_ms: end - duration,
+        ended_at_ms: end,
+        duration_ms: duration,
+        app: app.into(),
+        window_title: "合成窗口".into(),
+        peer_name: None,
+        control_id: u64::MAX,
+        commit_count: 0,
+    }
+}
+
+#[test]
+fn dwell_range_and_stats_include_unsent_sessions_without_double_counting_commits() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    assert_eq!(store.insert_focus_dwell(&dwell("editor", 1500, 999))?, None);
+    assert_eq!(store.insert_focus_dwell(&dwell(" ", 1500, 1000))?, None);
+    store.insert_commit(&NewCommit {
+        dwell_ms: Some(1200),
+        ..commit(1500, "memo", "SendClear")
+    })?;
+    for entry in [
+        dwell("Weixin.exe", 3000, 1500),
+        dwell("editor", 2000, 1000),
+        dwell("editor", 3000, 2000),
+    ] {
+        assert!(store.insert_focus_dwell(&entry)?.is_some());
+    }
+    let rows = store.focus_dwells_in_range(Some(2000), Some(3000), None)?;
+    assert_eq!(rows.iter().map(|d| d.id).collect::<Vec<_>>(), [2, 1, 3]);
+    assert_eq!(rows[0].control_id, u64::MAX);
+    assert_eq!(
+        store.focus_dwells_in_range(Some(3000), Some(3000), Some(1))?,
+        rows[2..]
+    );
+    assert!(
+        store
+            .focus_dwells_in_range(Some(u64::MAX), None, None)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .focus_dwells_in_range(None, Some(u64::MAX), Some(0))?
+            .is_empty()
+    );
+    let stats = store.stats()?;
+    assert_eq!(
+        (
+            stats.dwell_sessions,
+            stats.total_dwell_ms,
+            stats.active_commits
+        ),
+        (3, 4500, 1)
+    );
+    assert_eq!(
+        stats.by_app,
+        [
+            AppBreakdown {
+                app: "Weixin.exe".into(),
+                raw_count: 1,
+                active_count: 1,
+                dwell_sessions: 1,
+                total_dwell_ms: 1500
+            },
+            AppBreakdown {
+                app: "editor".into(),
+                raw_count: 0,
+                active_count: 0,
+                dwell_sessions: 2,
+                total_dwell_ms: 3000
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn retention_purges_dwells_even_without_commits_and_keeps_the_cutoff() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    for end in [1999, 2000] {
+        store.insert_focus_dwell(&dwell("editor", end, 1000))?;
+    }
+    assert_eq!(store.purge_older_than(0)?, 0);
+    assert_eq!(store.purge_older_than(2000)?, 0);
+    let remaining = store.focus_dwells_in_range(None, None, None)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].ended_at_ms, 2000);
+    store.insert_commit(&commit(2000, "memo", "SendClear"))?;
+    assert_eq!(store.purge_older_than(2001)?, 1);
+    assert_eq!(store.stats()?.dwell_sessions, 0);
     Ok(())
 }
 

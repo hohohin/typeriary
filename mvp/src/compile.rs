@@ -1,11 +1,15 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use typeriary_poc_privacy_gateway::{
     compiler::{Perspective, PreparedCompilation, SessionDiff},
     gateway::{InferenceBackend, OllamaBackend, OpenAiCompatBackend},
-    ingest::{CapturedCommit, format_sessions},
+    ingest::{self, CapturedCommit},
     queue::Queue,
     scrubber::RuleSource,
     vault::{EntityKind, Vault},
@@ -14,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     config::{BackendMode, GuiConfig},
-    store::{MemoryStore, StoredCompilation},
+    store::{MemoryStore, StoredCompilation, StoredFocusDwell},
     unix_time_ms,
 };
 
@@ -140,6 +144,36 @@ pub fn compile_memories(
     )
 }
 
+fn format_focus_dwells(dwells: &[StoredFocusDwell]) -> String {
+    let mut groups = BTreeMap::new();
+    for dwell in dwells {
+        let app = dwell.app.as_str();
+        let label = [
+            dwell.peer_name.as_deref(),
+            Some(dwell.window_title.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(app);
+        let (duration, sessions, commits) =
+            groups.entry((app, label)).or_insert((0u64, 0usize, 0usize));
+        *duration = duration.saturating_add(dwell.duration_ms);
+        *sessions += 1;
+        *commits = commits.saturating_add(dwell.commit_count);
+    }
+    let mut summary = String::from("[思考停留汇总]");
+    for ((app, label), (duration, sessions, commits)) in groups {
+        write!(
+            summary,
+            "\n- {app} | {label}: 停留 {}（{sessions} 次聚焦，发送 {commits} 条）",
+            ingest::format_dwell_duration(duration)
+        )
+        .expect("writing to String");
+    }
+    summary
+}
+
 pub fn compile_memories_in_range(
     store: &MemoryStore,
     vault: &mut Vault,
@@ -157,13 +191,23 @@ pub fn compile_memories_in_range(
         .collect();
     let commits = select_commits_within_budget(commits, MAX_COMPILE_SESSION_BYTES);
     ensure!(!commits.is_empty(), "no active memories to compile");
+    let dwells = store.focus_dwells_in_range(range.since_ms, range.until_ms, None)?;
+    let has_dwell_context = !dwells.is_empty() || commits.iter().any(|c| c.dwell_ms.is_some());
+    let peers: BTreeSet<_> = commits
+        .iter()
+        .filter_map(|c| c.peer_name.as_deref())
+        .chain(dwells.iter().filter_map(|d| d.peer_name.as_deref()))
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    let mut anonymous_peers = BTreeSet::new();
     if register_peers {
-        let peers: BTreeSet<_> = commits
-            .iter()
-            .filter_map(|commit| commit.peer_name.as_deref())
-            .collect();
-        for peer in peers {
+        for &peer in &peers {
             let protected = vault.protect(peer)?;
+            if has_dwell_context && protected.diff.iter().any(|hit| hit.rule_source.is_secret()) {
+                // Adapter labels can themselves contain credentials. Never register those.
+                anonymous_peers.insert(peer);
+                continue;
+            }
             let already_registered = protected.diff.iter().any(|hit| {
                 hit.rule_source == RuleSource::EntityPerson
                     && hit.start_byte == 0
@@ -175,9 +219,23 @@ pub fn compile_memories_in_range(
                     .context("register captured peer in vault")?;
             }
         }
+    } else if has_dwell_context {
+        anonymous_peers = peers;
     }
-    let sessions = Zeroizing::new(format_sessions(&commits));
-    let (prepared, diff) = PreparedCompilation::prepare(vault, perspective, &sessions)?;
+    let mut sessions = Zeroizing::new(ingest::format_sessions(&commits));
+    if !dwells.is_empty() {
+        sessions.push(format_focus_dwells(&dwells));
+    }
+    let mut anonymous_diff = if !anonymous_peers.is_empty() {
+        ingest::mask_unregistered_peers(vault, &mut sessions, &anonymous_peers)?
+    } else {
+        Vec::new()
+    };
+    let (prepared, mut diff) = PreparedCompilation::prepare(vault, perspective, &sessions)?;
+    if !anonymous_diff.is_empty() {
+        diff.append(&mut anonymous_diff);
+        diff.sort_by_key(|row| (row.session_index, row.hit.start_byte));
+    }
     audit(&diff)?;
     let id = queue.enqueue(&prepared)?;
     queue.drain(vault, backend)?;
@@ -198,6 +256,7 @@ mod tests {
     fn commit(timestamp_ms: u64, text: &str) -> CapturedCommit {
         CapturedCommit {
             timestamp_ms,
+            dwell_ms: None,
             text: text.into(),
             process_name: "app".into(),
             window_title: "会".into(),
@@ -265,6 +324,122 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn compilation_queues_only_masked_in_range_dwell_totals() -> Result<()> {
+        use crate::store::NewFocusDwell;
+        use typeriary_poc_privacy_gateway::gateway::MockBackend;
+        let dir = crate::test_support::ScratchDir::new()?;
+        let mut store = MemoryStore::open(dir.path())?;
+        let mut memory = commit(1000, "周报");
+        memory.peer_name = None;
+        store.insert_commit(&memory.into())?;
+        let queue_path = dir.path().join("queue.sqlite3");
+        let mut queue = Queue::open(&queue_path)?;
+        let db = rusqlite::Connection::open(queue_path)?;
+        let payload = || -> Result<Vec<String>> {
+            let json: String = db.query_row(
+                "SELECT payload FROM jobs ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(
+                serde_json::from_str::<serde_json::Value>(&json)?["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        };
+        let backend = MockBackend::default();
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        let range = CompileRange {
+            since_ms: Some(1000),
+            until_ms: Some(7000),
+        };
+        compile_memories_in_range(
+            &store,
+            &mut vault,
+            &mut queue,
+            &backend,
+            Perspective::Daily,
+            range,
+            true,
+            |_| Ok(()),
+        )?;
+        assert_eq!(payload()?, ["[app | 会]\n- 周报"]);
+        for (end, duration, peer, title, count) in [
+            (2000, 1000, Some("合成甲"), "标题一", 0),
+            (4000, 2000, Some("合成甲"), "标题二", 2),
+            (5000, 1000, None, "sk-testFixture01", 0),
+            (6000, 1000, None, "", 0),
+            (7000, 1500, Some("测试 sk-privateFixture02"), "", 1),
+            (8000, 2000, Some("范围外"), "", 1),
+        ] {
+            store.insert_focus_dwell(&NewFocusDwell {
+                started_at_ms: end - duration,
+                ended_at_ms: end,
+                duration_ms: duration,
+                peer_name: peer.map(str::to_owned),
+                app: "chat".into(),
+                control_id: 1,
+                window_title: title.into(),
+                commit_count: count,
+            })?;
+        }
+        for (register, label) in [(false, "[SECRET]"), (true, "[P1]")] {
+            compile_memories_in_range(
+                &store,
+                &mut vault,
+                &mut queue,
+                &backend,
+                Perspective::Daily,
+                range,
+                register,
+                |diff| {
+                    assert!(diff.iter().any(|d| d.session_index == 1
+                        && d.hit.original_span == "合成甲"
+                        && d.hit.masked_token == label));
+                    Ok(())
+                },
+            )?;
+            let sessions = payload()?;
+            assert_eq!(sessions.len(), 2);
+            let summary = &sessions[1];
+            assert!(summary.starts_with("[思考停留汇总]\n"));
+            assert!(summary.contains(&format!("- chat | {label}: 停留 3s（2 次聚焦，发送 2 条）")));
+            assert!(summary.contains("- chat | [SECRET]: 停留 1s（1 次聚焦，发送 0 条）"));
+            assert!(summary.contains("- chat | chat: 停留 1s（1 次聚焦，发送 0 条）"));
+            assert!(summary.contains("- chat | [SECRET]: 停留 1s（1 次聚焦，发送 1 条）"));
+            for private in [
+                "合成甲",
+                "sk-testFixture01",
+                "sk-privateFixture02",
+                "范围外",
+                "标题",
+            ] {
+                assert!(!summary.contains(private));
+            }
+            assert_eq!(vault.list_entities()?.len(), usize::from(register));
+        }
+        let err = compile_memories_in_range(
+            &store,
+            &mut vault,
+            &mut queue,
+            &backend,
+            Perspective::Daily,
+            CompileRange {
+                since_ms: Some(8000),
+                until_ms: None,
+            },
+            true,
+            |_| panic!("empty commit range reached audit"),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no active memories to compile");
+        Ok(())
     }
 
     #[test]

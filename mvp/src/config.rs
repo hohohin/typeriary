@@ -7,7 +7,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use typeriary_poc_privacy_gateway::{gateway::PromptOverrides, vault::Vault};
+use typeriary_poc_privacy_gateway::{
+    gateway::{InferenceBackend, OllamaBackend, PromptOverrides},
+    vault::Vault,
+};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -124,6 +127,8 @@ pub enum TranslateProviderMode {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct TranslateConfig {
+    #[serde(default)]
+    pub think: bool,
     pub enabled: bool,
     pub enter_mode: TranslateEnterMode,
     pub target: TranslateTarget,
@@ -134,14 +139,21 @@ pub struct TranslateConfig {
     #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
     pub api_key: Option<String>,
     pub debounce_ms: u64,
+    #[serde(default = "default_think_delay_ms")]
+    pub think_delay_ms: u64,
     #[serde(default)]
     pub pinned_position: Option<(i32, i32)>,
+}
+
+fn default_think_delay_ms() -> u64 {
+    600
 }
 
 impl Default for TranslateConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            think: false,
             enter_mode: TranslateEnterMode::Original,
             target: TranslateTarget::AutoZhEn,
             provider_mode: TranslateProviderMode::FollowMain,
@@ -150,6 +162,7 @@ impl Default for TranslateConfig {
             api_model: String::new(),
             api_key: None,
             debounce_ms: 200,
+            think_delay_ms: default_think_delay_ms(),
             pinned_position: None,
         }
     }
@@ -157,6 +170,8 @@ impl Default for TranslateConfig {
 
 #[derive(Serialize)]
 pub struct PublicTranslateConfig {
+    #[serde(default)]
+    pub think: bool,
     pub enabled: bool,
     pub enter_mode: TranslateEnterMode,
     pub target: TranslateTarget,
@@ -167,12 +182,15 @@ pub struct PublicTranslateConfig {
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
     pub debounce_ms: u64,
+    pub think_delay_ms: u64,
     #[serde(default)]
     pub pinned_position: Option<(i32, i32)>,
 }
 
 #[derive(Default, Deserialize)]
 pub struct TranslateUpdate {
+    #[serde(default)]
+    pub think: Option<bool>,
     pub enabled: Option<bool>,
     pub enter_mode: Option<TranslateEnterMode>,
     pub target: Option<TranslateTarget>,
@@ -183,6 +201,7 @@ pub struct TranslateUpdate {
     pub api_key: Option<String>,
     pub clear_api_key: Option<bool>,
     pub debounce_ms: Option<u64>,
+    pub think_delay_ms: Option<u64>,
     pub pinned_position: Option<(i32, i32)>,
     pub clear_pinned_position: Option<bool>,
 }
@@ -191,6 +210,7 @@ impl TranslateConfig {
     fn updated(&self, update: TranslateUpdate) -> Self {
         Self {
             enabled: update.enabled.unwrap_or(self.enabled),
+            think: update.think.unwrap_or(self.think),
             enter_mode: update.enter_mode.unwrap_or(self.enter_mode),
             target: update.target.unwrap_or(self.target),
             provider_mode: update.provider_mode.unwrap_or(self.provider_mode),
@@ -203,6 +223,7 @@ impl TranslateConfig {
             api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
             api_key: updated_key(&self.api_key, update.api_key, update.clear_api_key),
             debounce_ms: update.debounce_ms.unwrap_or(self.debounce_ms),
+            think_delay_ms: update.think_delay_ms.unwrap_or(self.think_delay_ms),
             pinned_position: if update.clear_pinned_position == Some(true) {
                 None
             } else {
@@ -214,6 +235,7 @@ impl TranslateConfig {
     fn public(&self) -> PublicTranslateConfig {
         PublicTranslateConfig {
             enabled: self.enabled,
+            think: self.think,
             enter_mode: self.enter_mode,
             target: self.target,
             provider_mode: self.provider_mode,
@@ -223,6 +245,7 @@ impl TranslateConfig {
             has_api_key: self.api_key.is_some(),
             api_key_hint: api_key_hint(self.api_key.as_deref()),
             debounce_ms: self.debounce_ms,
+            think_delay_ms: self.think_delay_ms,
             pinned_position: self.pinned_position,
         }
     }
@@ -268,6 +291,8 @@ fn api_key_hint(key: Option<&str>) -> Option<String> {
 #[serde(default)]
 pub struct GuiConfig {
     #[serde(default)]
+    pub analysis_think: bool,
+    #[serde(default)]
     pub blocked_processes: Vec<String>,
     #[serde(default)]
     pub retention_days: Option<u32>,
@@ -304,6 +329,7 @@ pub struct GuiConfig {
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
+            analysis_think: false,
             blocked_processes: Vec::new(),
             retention_days: None,
             adapters_path: None,
@@ -331,6 +357,8 @@ impl Default for GuiConfig {
 
 #[derive(Serialize)]
 pub struct PublicConfig {
+    #[serde(default)]
+    pub analysis_think: bool,
     #[serde(default)]
     pub blocked_processes: Vec<String>,
     #[serde(default)]
@@ -367,6 +395,8 @@ pub struct PublicConfig {
 
 #[derive(Default, Deserialize)]
 pub struct ConfigUpdate {
+    #[serde(default)]
+    pub analysis_think: Option<bool>,
     #[serde(default)]
     pub blocked_processes: Option<Vec<String>>,
     #[serde(default)]
@@ -412,6 +442,25 @@ fn default_recall_hotkey() -> String {
 }
 
 impl GuiConfig {
+    pub fn analysis_backend(&self) -> Result<Box<dyn InferenceBackend>> {
+        match self.mode {
+            BackendMode::LocalOllama => {
+                crate::ollama::parse_base_url(&self.ollama_base_url)
+                    .map_err(|_| anyhow!("invalid Ollama base URL"))?;
+                Ok(Box::new(
+                    OllamaBackend::new(
+                        &self.ollama_base_url,
+                        &self.local_model,
+                        Duration::from_secs(self.timeout_secs),
+                    )?
+                    .with_think(self.analysis_think)
+                    .with_prompts(self.prompts.clone()),
+                ))
+            }
+            BackendMode::CustomApi => crate::compile::configured_backend(self),
+        }
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self> {
         let content = match fs::read(data_dir.join("config.json")) {
             Ok(content) => Zeroizing::new(content),
@@ -447,6 +496,7 @@ impl GuiConfig {
             update_prompt(&mut prompts.handoff, update.handoff);
         }
         let config = Self {
+            analysis_think: update.analysis_think.unwrap_or(self.analysis_think),
             blocked_processes: update.blocked_processes.map_or_else(
                 || self.blocked_processes.clone(),
                 |names| {
@@ -534,11 +584,16 @@ impl GuiConfig {
             (100..=3000).contains(&self.translate.debounce_ms),
             "translation debounce_ms must be between 100 and 3000"
         );
+        ensure!(
+            (200..=5000).contains(&self.translate.think_delay_ms),
+            "translation think_delay_ms must be between 200 and 5000"
+        );
         Ok(())
     }
 
     pub fn public(&self) -> PublicConfig {
         PublicConfig {
+            analysis_think: self.analysis_think,
             blocked_processes: self.blocked_processes.clone(),
             retention_days: self.retention_days,
             adapters_path: self.adapters_path.clone(),
@@ -803,6 +858,70 @@ mod tests {
     use crate::test_support::ScratchDir;
 
     #[test]
+    fn thinking_flags_default_independently_and_survive_partial_updates() -> Result<()> {
+        let old: GuiConfig = serde_json::from_str(r#"{"translate":{"enabled":true}}"#)?;
+        assert!(!old.analysis_think && !old.translate.think);
+        let dir = ScratchDir::new()?;
+        let mut config = old;
+        for (patch, analysis, translation) in [
+            (serde_json::json!({"analysis_think":true}), true, false),
+            (serde_json::json!({"translate":{"think":true}}), true, true),
+            (
+                serde_json::json!({"translate":{"enabled":false}}),
+                true,
+                true,
+            ),
+            (serde_json::json!({"analysis_think":false}), false, true),
+            (
+                serde_json::json!({"translate":{"think":false}}),
+                false,
+                false,
+            ),
+        ] {
+            config
+                .updated(serde_json::from_value(patch)?)?
+                .save(dir.path())?;
+            config = GuiConfig::load(dir.path())?;
+            assert_eq!(
+                (config.analysis_think, config.translate.think),
+                (analysis, translation)
+            );
+            let public = config.public();
+            assert_eq!(
+                (public.analysis_think, public.translate.think),
+                (analysis, translation)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn think_delay_defaults_validates_and_survives_partial_updates() -> Result<()> {
+        let legacy: GuiConfig = serde_json::from_str(r#"{"translate":{"enabled":true}}"#)?;
+        assert_eq!(GuiConfig::default().translate.think_delay_ms, 600);
+        assert_eq!(legacy.translate.think_delay_ms, 600);
+        let dir = ScratchDir::new()?;
+        for ms in [199, 200, 600, 5000, 5001] {
+            let patch = serde_json::json!({"translate":{"think_delay_ms":ms}});
+            let result = legacy.updated(serde_json::from_value(patch)?);
+            if (200..=5000).contains(&ms) {
+                let config =
+                    result?.updated(serde_json::from_str(r#"{"translate":{"think":true}}"#)?)?;
+                config.save(dir.path())?;
+                let saved = GuiConfig::load(dir.path())?;
+                assert!(saved.translate.enabled && saved.translate.think);
+                assert_eq!(saved.public().translate.think_delay_ms, ms);
+            } else {
+                assert_eq!(
+                    result.err().unwrap().to_string(),
+                    "translation think_delay_ms must be between 200 and 5000"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_config_defaults_translate_and_dedicated_key_round_trips() -> Result<()> {
         let dir = ScratchDir::new()?;
         let path = dir.path().join("config.json");
@@ -811,10 +930,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(initial.public().translate)?,
             serde_json::json!({
-                "enabled": false, "enter_mode": "original", "target": "auto_zh_en",
+                "enabled": false, "think": false, "enter_mode": "original", "target": "auto_zh_en",
                 "provider_mode": "follow_main", "local_model": "", "api_endpoint": "",
                 "api_model": "", "has_api_key": false, "api_key_hint": null, "debounce_ms": 200,
-                "pinned_position": null
+                "think_delay_ms": 600, "pinned_position": null
             })
         );
         let key = "sk-translate-fixture-4567";

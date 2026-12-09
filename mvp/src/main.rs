@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use typeriary::{
-    compile::{CompileRange, compile_memories_in_range, configured_backend},
+    compile::{CompileRange, compile_memories_in_range},
     config::{GuiConfig, open_vault},
     daemon,
     doctor::run_doctor,
@@ -248,7 +248,7 @@ fn run_compile(data_dir: &Path, options: &CompileOptions, output: &mut impl Writ
             remote.timeout.unwrap_or(Duration::from_secs(30)),
             remote.health_url.as_deref(),
         )?),
-        _ if options.use_config => configured_backend(&GuiConfig::load(data_dir)?)?,
+        _ if options.use_config => GuiConfig::load(data_dir)?.analysis_backend()?,
         _ => Box::new(MockBackend::default()),
     };
     let store = MemoryStore::open(data_dir)?;

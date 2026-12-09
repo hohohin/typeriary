@@ -14,11 +14,17 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::compiler::Compilation;
+use crate::{
+    compiler::{Compilation, SessionDiff},
+    scrubber::{self, Hit, RuleSource},
+    vault::Vault,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedCommit {
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dwell_ms: Option<u64>,
     pub text: String,
     pub origin: String,
     pub reason: String,
@@ -72,6 +78,7 @@ fn parse_commit(line: &[u8]) -> Option<CapturedCommit> {
     let context = &data["context"];
     Some(CapturedCommit {
         timestamp_ms: record["timestamp_ms"].as_u64().unwrap_or_default(),
+        dwell_ms: data["dwell_ms"].as_u64(),
         text: data["text"].as_str().unwrap_or_default().to_owned(),
         origin: data["origin"].as_str().unwrap_or_default().to_owned(),
         reason: data["reason"].as_str().unwrap_or_default().to_owned(),
@@ -182,6 +189,105 @@ pub fn coalesce_commits(commits: Vec<CapturedCommit>) -> CoalesceReport {
     }
 }
 
+pub fn format_dwell_duration(ms: u64) -> String {
+    let seconds = ms / 1000;
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 if seconds % 60 == 0 => format!("{}m", seconds / 60),
+        60..3600 => format!("{}m{:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h{:02}m", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+/// Protect known contact names without creating persistent vault mappings.
+/// Combine hits on the original bytes so an overlapping name cannot break a credential mask.
+pub fn mask_unregistered_peers(
+    vault: &Vault,
+    sessions: &mut [String],
+    peers: &BTreeSet<&str>,
+) -> Result<Vec<SessionDiff>> {
+    use aho_corasick::{AhoCorasick, MatchKind};
+    use zeroize::Zeroize;
+
+    let redactor = vault.redactor()?;
+    let (names, rules): (Vec<_>, Vec<_>) = peers
+        .iter()
+        .copied()
+        .filter(|peer| !peer.trim().is_empty())
+        .filter_map(|peer| {
+            let protected = redactor.protect(peer);
+            if protected.diff.iter().any(|hit| {
+                !hit.rule_source.is_secret() && hit.start_byte == 0 && hit.end_byte == peer.len()
+            }) {
+                return None;
+            }
+            let rule = protected
+                .diff
+                .iter()
+                .find(|hit| hit.rule_source.is_secret())
+                .map_or(RuleSource::EntityPerson, |hit| hit.rule_source);
+            Some((peer, rule))
+        })
+        .unzip();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let matcher = AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(names)?;
+    let mut audit = Vec::new();
+    for (session_index, session) in sessions.iter_mut().enumerate() {
+        if !matcher.is_match(session.as_str()) {
+            continue;
+        }
+        let protected = redactor.protect(session);
+        let mut hits: Vec<_> = matcher
+            .find_iter(session.as_str())
+            .filter(|m| {
+                let i = protected
+                    .diff
+                    .partition_point(|hit| hit.end_byte <= m.start());
+                !protected
+                    .diff
+                    .get(i)
+                    .is_some_and(|hit| hit.start_byte <= m.start() && m.end() <= hit.end_byte)
+            })
+            .map(|m| Hit {
+                range: m.range(),
+                token: scrubber::SECRET.into(),
+                rule: rules[m.pattern().as_usize()],
+            })
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        hits.extend(
+            session
+                .match_indices(scrubber::SECRET)
+                .map(|(start, token)| Hit {
+                    range: start..start + token.len(),
+                    token: token.into(),
+                    rule: RuleSource::RegexSecret,
+                }),
+        );
+        hits.extend(protected.diff.iter().map(|h| Hit {
+            range: h.start_byte..h.end_byte,
+            token: h.masked_token.clone(),
+            rule: h.rule_source,
+        }));
+        let masked = scrubber::apply(session, hits);
+        session.zeroize();
+        *session = masked.text;
+        audit.extend(
+            masked
+                .diff
+                .into_iter()
+                .map(|hit| SessionDiff { session_index, hit }),
+        );
+    }
+    Ok(audit)
+}
+
 pub fn format_sessions(commits: &[CapturedCommit]) -> Vec<String> {
     let mut sessions: Vec<String> = Vec::new();
     let mut previous_group = None;
@@ -212,6 +318,9 @@ pub fn format_sessions(commits: &[CapturedCommit]) -> Vec<String> {
         let session = sessions.last_mut().expect("session for the current group");
         session.push_str("\n- ");
         session.push_str(&commit.text);
+        if let Some(ms) = commit.dwell_ms.filter(|&ms| ms >= 1000) {
+            session.push_str(&format!(" (停留 {})", format_dwell_duration(ms)));
+        }
     }
     sessions
 }
@@ -277,6 +386,7 @@ mod tests {
     fn commit(timestamp_ms: u64, text: &str, reason: &str) -> CapturedCommit {
         CapturedCommit {
             timestamp_ms,
+            dwell_ms: None,
             text: text.into(),
             origin: "Keyboard".into(),
             reason: reason.into(),
@@ -284,6 +394,33 @@ mod tests {
             process_name: "Weixin.exe".into(),
             window_title: "微信".into(),
             peer_name: Some("张三".into()),
+        }
+    }
+
+    #[test]
+    fn renders_optional_ndjson_dwell_only_for_whole_seconds() {
+        let commits = parse_ndjson_str(concat!(
+            r#"{"type":"commit","data":{"text":"一","dwell_ms":65000}}"#,
+            "\n",
+            r#"{"type":"commit","data":{"text":"二","dwell_ms":999}}"#,
+            "\n",
+            r#"{"type":"commit","data":{"text":"三"}}"#,
+        ));
+        assert_eq!(
+            commits.iter().map(|c| c.dwell_ms).collect::<Vec<_>>(),
+            [Some(65000), Some(999), None]
+        );
+        assert_eq!(
+            format_sessions(&commits),
+            ["[Unknown process | Unknown process]\n- 一 (停留 1m05s)\n- 二\n- 三"]
+        );
+        for (ms, expected) in [
+            (45_999, "45s"),
+            (60_000, "1m"),
+            (3_600_000, "1h00m"),
+            (3_719_999, "1h01m"),
+        ] {
+            assert_eq!(format_dwell_duration(ms), expected);
         }
     }
 
