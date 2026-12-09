@@ -337,6 +337,10 @@
           <h2 id="translate-heading">实时翻译</h2>
           <fieldset id="translate-fields" class="capture-fields" aria-labelledby="translate-heading" disabled>
             <label class="capture-choice"><input type="checkbox" id="translate-enabled">启用实时翻译与悬浮发送条</label>
+            <div id="translate-pin-row" class="row" hidden>
+              <span class="small muted">悬浮条位置已钉住</span>
+              <button type="button" id="translate-reset-position" class="secondary">恢复自动跟随输入框</button>
+            </div>
             <fieldset id="translate-enter-options" class="capture-fields">
               <legend>回车默认行为</legend>
               <label class="capture-choice"><input type="radio" name="translate-enter" value="original" id="translate-enter-original"><span>按回车发送原文，悬浮条可发送译文</span></label>
@@ -900,6 +904,7 @@
     function renderTranslate(saved) {
       if (!saved) return;
       savedTranslate = saved;
+      el('translate-pin-row').hidden = savedTranslate.pinned_position == null;
       if (!translateModeDirty) el('translate-enter-' + saved.enter_mode).checked = true;
       if (!translateDirty) {
         el('translate-enabled').checked = saved.enabled;
@@ -941,6 +946,14 @@
       translateDirty = true;
       translateClearKey = !translateClearKey;
       renderTranslateFields();
+    });
+    listen('translate-reset-position', 'click', () => {
+      withButton(el('translate-reset-position'), 'translate-message', async () => {
+        const saved = await api('/api/config', { translate: { clear_pinned_position: true } });
+        stateRequest++;
+        renderTranslate(saved.translate);
+        message('translate-message', '悬浮条已恢复自动跟随输入框');
+      });
     });
     listen('translate-form', 'submit', event => {
       event.preventDefault();

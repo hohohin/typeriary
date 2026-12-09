@@ -20,6 +20,7 @@ pub struct DaemonOptions {
     pub crop_config: Option<PathBuf>,
     pub disable_wechat: bool,
     pub capture_mode: CaptureMode,
+    pub on_pin_change: Option<Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>>,
     pub on_enter_mode_change: Option<Arc<dyn Fn(TranslateEnterMode) + Send + Sync>>,
 }
 
@@ -111,8 +112,20 @@ impl DaemonController {
         *self.translate_config.lock().unwrap() = config;
     }
 
+    pub(crate) fn lock_translate_config(&self) -> std::sync::MutexGuard<'_, GuiConfig> {
+        self.translate_config.lock().unwrap()
+    }
+
     pub(crate) fn translate_enter_mode(&self) -> TranslateEnterMode {
         self.translate_config.lock().unwrap().translate.enter_mode
+    }
+
+    pub(crate) fn translate_pinned_position(&self) -> Option<(i32, i32)> {
+        self.translate_config
+            .lock()
+            .unwrap()
+            .translate
+            .pinned_position
     }
 
     pub fn wechat_hud_enabled(&self) -> bool {
@@ -219,6 +232,18 @@ mod windows {
                 }
             }));
         }
+        if options.on_pin_change.is_none() {
+            let data_dir = data_dir.to_owned();
+            options.on_pin_change = Some(Arc::new(move |position| {
+                let saved = GuiConfig::load(&data_dir).and_then(|mut config| {
+                    config.translate.pinned_position = position;
+                    config.save(&data_dir)
+                });
+                if saved.is_err() {
+                    eprintln!("Could not save the translation bar position");
+                }
+            }));
+        }
         capture(
             &mut store,
             log.as_mut(),
@@ -295,6 +320,7 @@ mod windows {
                             voice.deduper.clone(),
                             voice.sources.clone(),
                             options.on_enter_mode_change,
+                            options.on_pin_change,
                         )?;
                         run_rime_pipe_loop_with_translate(
                             RIME_PIPE_NAME,

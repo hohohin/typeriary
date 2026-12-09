@@ -21,15 +21,15 @@ use windows::{
         System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::*},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 use crate::{
     config::{GuiConfig, TranslateEnterMode, TranslateTarget},
     rime::{RecentRimeDeduper, RimeContext, effective_char, next_session_id},
     rime_pipe::{
-        Apartment, ForegroundInspector, RimeContextSources, RimeTranslateBridge, WindowKey,
-        foreground_window, gui_thread_info,
+        AnchorRect, Apartment, ForegroundInspector, RimeContextSources, RimeTranslateBridge,
+        WindowKey, foreground_window, gui_thread_info,
     },
     store::NewCommit,
     translate::{
@@ -40,6 +40,12 @@ use crate::{
 };
 
 type ModeChange = Arc<dyn Fn(TranslateEnterMode) + Send + Sync>;
+type PinChange = Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>;
+const CARD_WIDTH: i32 = 340;
+const INSET: i32 = 10;
+const BODY_TOP: i32 = 33;
+const BODY_BOTTOM: i32 = 35;
+const BODY_FLAGS: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0);
 const CLASS: PCWSTR = w!("TyperiaryTranslateBar");
 const TICK: u32 = 50;
 
@@ -67,6 +73,7 @@ struct Shared {
 struct State {
     generation: u64,
     draft: Option<Draft>,
+    temporary_position: Option<(i32, i32)>,
     active_request: Option<Arc<DraftRequest>>,
 }
 
@@ -93,6 +100,7 @@ impl DraftRequest {
 #[derive(Clone)]
 struct Draft {
     generation: u64,
+    session: u64,
     target: FocusTarget,
     context: RimeContext,
     original: String,
@@ -140,6 +148,7 @@ enum SendKind {
 enum Action {
     Send(u64, SendKind),
     ModeChanged(TranslateEnterMode),
+    PinChanged(Option<(i32, i32)>),
     Stop,
 }
 
@@ -150,6 +159,7 @@ impl TranslateCoordinator {
         deduper: Arc<Mutex<RecentRimeDeduper>>,
         sources: RimeContextSources,
         on_enter_mode_change: Option<ModeChange>,
+        on_pin_change: Option<PinChange>,
     ) -> Result<Self> {
         let (actions, receive) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -189,7 +199,15 @@ impl TranslateCoordinator {
         coordinator.workers.push(
             thread::Builder::new()
                 .name("RIME translation actions".into())
-                .spawn(move || action_loop(&shared, window, receive, on_enter_mode_change))?,
+                .spawn(move || {
+                    action_loop(
+                        &shared,
+                        window,
+                        receive,
+                        on_enter_mode_change,
+                        on_pin_change,
+                    )
+                })?,
         );
         let config = coordinator.shared.config.lock().unwrap();
         if config.translate.enabled {
@@ -239,6 +257,7 @@ impl State {
     fn clear_draft(&mut self) {
         self.cancel_request();
         self.draft = None;
+        self.temporary_position = None;
     }
 
     fn set_draft(
@@ -248,12 +267,21 @@ impl State {
         original: &str,
         config: &GuiConfig,
     ) {
-        let closed = self.draft.as_ref().is_some_and(|previous| {
-            previous.closed && previous.target == target && previous.context.same_scope(&context)
-        });
         self.cancel_request();
         self.generation += 1;
+        let (session, closed) = match &self.draft {
+            Some(previous)
+                if previous.target.same_focus(target) && previous.context.same_scope(&context) =>
+            {
+                (previous.session, previous.closed)
+            }
+            _ => {
+                self.temporary_position = None;
+                (self.generation, false)
+            }
+        };
         self.draft = Some(Draft {
+            session,
             generation: self.generation,
             target,
             context,
@@ -273,6 +301,9 @@ impl State {
         if !config.translate.enabled {
             self.clear_draft();
             return;
+        }
+        if config.translate.pinned_position.is_some() {
+            self.temporary_position = None;
         }
         // Once input has started, let the same generation finish its clipboard transaction.
         if draft.sending.is_some() {
@@ -363,6 +394,44 @@ impl Shared {
             .send(Action::ModeChanged(config.translate.enter_mode));
     }
 
+    fn toggle_pin(&self, generation: u64, position: (i32, i32)) {
+        let mut config = self.config.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if state
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.generation == generation && !d.closed)
+        {
+            state.temporary_position = None;
+            let position = config
+                .translate
+                .pinned_position
+                .is_none()
+                .then_some(position);
+            config.translate.pinned_position = position;
+            let _ = self.actions.send(Action::PinChanged(position));
+        }
+    }
+
+    fn finish_drag(&self, drag: Drag, position: (i32, i32)) {
+        let mut config = self.config.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if !state
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.session == drag.session && !d.closed && d.target.has_focus())
+            || config.translate.pinned_position != drag.pinned_position
+        {
+            return;
+        }
+        if drag.pinned_position.is_some() {
+            config.translate.pinned_position = Some(position);
+            let _ = self.actions.send(Action::PinChanged(Some(position)));
+        } else {
+            state.temporary_position = Some(position);
+        }
+    }
+
     fn dismiss(&self, generation: u64) {
         let mut state = self.state.lock().unwrap();
         if let Some(draft) = state.draft.as_mut().filter(|d| d.generation == generation) {
@@ -371,6 +440,7 @@ impl Shared {
             if matches!(draft.status, Translation::Translating(_)) {
                 draft.status = Translation::Debouncing;
             }
+            state.temporary_position = None;
             state.cancel_request();
         }
     }
@@ -389,12 +459,18 @@ impl RimeTranslateBridge for TranslateCoordinator {
         self.shared.clear();
     }
 
-    fn on_draft_changed(&self, window: WindowKey, context: &RimeContext, draft: &str) {
+    fn on_draft_changed(
+        &self,
+        window: WindowKey,
+        context: &RimeContext,
+        draft: &str,
+        anchor: Option<AnchorRect>,
+    ) {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
         if config.translate.enabled && draft.chars().any(effective_char) {
             state.set_draft(
-                FocusTarget::capture(window),
+                FocusTarget::capture(window, anchor),
                 context.clone(),
                 draft,
                 &config,
@@ -413,7 +489,13 @@ impl RimeTranslateBridge for TranslateCoordinator {
             && foreground_window() == window
     }
 
-    fn request_send_translation(&self, window: WindowKey, context: RimeContext, original: String) {
+    fn request_send_translation(
+        &self,
+        window: WindowKey,
+        context: RimeContext,
+        original: String,
+        anchor: Option<AnchorRect>,
+    ) {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
         if !config.translate.enabled
@@ -427,7 +509,12 @@ impl RimeTranslateBridge for TranslateCoordinator {
                 && draft.context.same_scope(&context)
                 && draft.original == original
         }) {
-            state.set_draft(FocusTarget::capture(window), context, &original, &config);
+            state.set_draft(
+                FocusTarget::capture(window, anchor),
+                context,
+                &original,
+                &config,
+            );
         }
         let draft = state.draft.as_mut().unwrap();
         if draft.sending.is_some() || !draft.target.has_focus() {
@@ -566,6 +653,7 @@ fn action_loop(
     owner: usize,
     actions: Receiver<Action>,
     notify: Option<ModeChange>,
+    on_pin_change: Option<PinChange>,
 ) {
     let apartment = Apartment::enter().ok();
     let inspector = apartment
@@ -576,6 +664,11 @@ fn action_loop(
             Action::ModeChanged(mode) => {
                 if let Some(notify) = &notify {
                     notify(mode);
+                }
+            }
+            Action::PinChanged(position) => {
+                if let Some(notify) = &on_pin_change {
+                    notify(position);
                 }
             }
             Action::Send(generation, kind) if !shared.stopped.load(Ordering::Acquire) => {
@@ -717,17 +810,26 @@ fn send_draft(
 struct FocusTarget {
     window: WindowKey,
     control: usize,
+    anchor: Option<AnchorRect>,
 }
 
 impl FocusTarget {
-    fn capture(window: WindowKey) -> Self {
+    fn capture(window: WindowKey, anchor: Option<AnchorRect>) -> Self {
         let control = gui_thread_info(window).map_or(0, |info| info.hwndFocus.0 as usize);
-        Self { window, control }
+        Self {
+            window,
+            control,
+            anchor,
+        }
+    }
+
+    fn same_focus(self, other: Self) -> bool {
+        self.window == other.window && self.control == other.control
     }
 
     fn has_focus(self) -> bool {
         foreground_window() == self.window
-            && (self.control == 0 || Self::capture(self.window).control == self.control)
+            && (self.control == 0 || Self::capture(self.window, None).control == self.control)
     }
 }
 
@@ -1013,12 +1115,15 @@ impl Drop for ClipboardData {
 #[derive(Clone, PartialEq, Eq)]
 struct View {
     generation: u64,
+    session: u64,
     target: FocusTarget,
     title: String,
     body: String,
     failed: bool,
     mode: TranslateEnterMode,
     send_enabled: bool,
+    pinned_position: Option<(i32, i32)>,
+    temporary_position: Option<(i32, i32)>,
 }
 
 impl Shared {
@@ -1089,6 +1194,9 @@ impl Shared {
             title
         };
         Some(View {
+            session: draft.session,
+            pinned_position: config.translate.pinned_position,
+            temporary_position: state.temporary_position,
             generation: draft.generation,
             target: draft.target,
             title: format!("{title} · {direction}"),
@@ -1102,8 +1210,18 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Drag {
+    session: u64,
+    pinned_position: Option<(i32, i32)>,
+    cursor: POINT,
+    origin: RECT,
+}
+
 #[derive(Default)]
 struct Panel {
+    drag: Option<Drag>,
+    measured_height: i32,
     view: Option<View>,
     rect: Option<RECT>,
     dpi: u32,
@@ -1196,16 +1314,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
     };
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_NCHITTEST => {
-            let mut point = message_point(lp);
-            let _ = unsafe { ScreenToClient(window, &mut point) };
-            let client = hud.panel.borrow().button_at(point).is_some();
-            LRESULT(if client {
-                HTCLIENT as isize
-            } else {
-                HTTRANSPARENT as isize
-            })
-        }
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
             hud.update(window);
@@ -1219,22 +1328,61 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let point = message_point(lp);
             let mut panel = hud.panel.borrow_mut();
-            panel.pressed = panel.press_at(message_point(lp));
+            panel.pressed = panel.press_at(point);
+            if panel.button_at(point).is_none()
+                && let (Some(view), Some(origin)) = (&panel.view, panel.rect)
+            {
+                let mut cursor = point;
+                if unsafe { ClientToScreen(window, &mut cursor) }.as_bool() {
+                    panel.drag = Some(Drag {
+                        session: view.session,
+                        pinned_position: view.pinned_position,
+                        cursor,
+                        origin,
+                    });
+                }
+            }
+            let capture = panel.drag.is_some() || panel.pressed.is_some();
             drop(panel);
+            if capture {
+                unsafe { SetCapture(window) };
+            }
+            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            hud.drag_to(window, message_point(lp));
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            hud.end_drag();
+            hud.panel.borrow_mut().pressed = None;
             let _ = unsafe { InvalidateRect(Some(window), None, false) };
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            hud.drag_to(window, message_point(lp));
+            hud.end_drag();
             let mut panel = hud.panel.borrow_mut();
             let pressed = panel.pressed.take();
             let current = panel.press_at(message_point(lp));
+            let position = panel.rect.map(|r| (r.left, r.top));
             drop(panel);
+            if unsafe { GetCapture() } == window {
+                let _ = unsafe { ReleaseCapture() };
+            }
             if let Some((generation, button, mode)) =
                 pressed.filter(|pressed| Some(*pressed) == current)
             {
                 match button {
                     Button::Mode => hud.shared.toggle_mode(generation),
+                    Button::Pin => {
+                        if let Some(position) = position {
+                            hud.shared.toggle_pin(generation, position);
+                        }
+                    }
                     Button::Close => hud.shared.dismiss(generation),
                     Button::Send => hud.shared.alternate(generation, mode),
                 }
@@ -1264,18 +1412,86 @@ fn message_point(lp: LPARAM) -> POINT {
 }
 
 impl Hud {
+    fn drag_to(&self, window: HWND, mut cursor: POINT) {
+        let Some(drag) = self.panel.borrow().drag else {
+            return;
+        };
+        if !unsafe { ClientToScreen(window, &mut cursor) }.as_bool() {
+            return;
+        }
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        let Some(work) = work_area(monitor) else {
+            return;
+        };
+        let origin = drag.origin;
+        let moved = clamp_position(
+            (
+                origin.left + (cursor.x - drag.cursor.x),
+                origin.top + (cursor.y - drag.cursor.y),
+            ),
+            (origin.right - origin.left, origin.bottom - origin.top),
+            work,
+        );
+        if self.panel.borrow().rect == Some(moved) {
+            return;
+        }
+        if unsafe {
+            SetWindowPos(
+                window,
+                Some(HWND_TOPMOST),
+                moved.left,
+                moved.top,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            )
+        }
+        .is_ok()
+        {
+            self.panel.borrow_mut().rect = Some(moved);
+        }
+    }
+
+    fn end_drag(&self) {
+        let mut panel = self.panel.borrow_mut();
+        if let (Some(drag), Some(rect)) = (panel.drag.take(), panel.rect)
+            && (rect.left, rect.top) != (drag.origin.left, drag.origin.top)
+        {
+            self.shared.finish_drag(drag, (rect.left, rect.top));
+        }
+    }
+
     fn update(&self, window: HWND) {
         let view = self.shared.view();
-        let placement = view
-            .as_ref()
-            .and_then(|view| place_window(window, view.target));
         let mut panel = self.panel.borrow_mut();
+        if let Some(drag) = panel.drag
+            && !view.as_ref().is_some_and(|v| {
+                v.session == drag.session && v.pinned_position == drag.pinned_position
+            })
+        {
+            panel.drag = None;
+            drop(panel);
+            if unsafe { GetCapture() } == window {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            panel = self.panel.borrow_mut();
+        }
+        let placement = if panel.drag.is_some() {
+            panel.measured_height = 0;
+            panel.rect.map(|r| (r, panel.dpi))
+        } else {
+            view.as_ref()
+                .and_then(|view| place_window(window, view, &mut panel))
+        };
         let Some((rect, dpi)) = placement else {
             let was_visible = panel.rect.take().is_some();
             panel.view = None;
             panel.pressed = None;
             drop(panel);
             if was_visible {
+                if unsafe { GetCapture() } == window {
+                    let _ = unsafe { ReleaseCapture() };
+                }
                 let _ = unsafe { ShowWindow(window, SW_HIDE) };
             }
             return;
@@ -1309,35 +1525,138 @@ impl Hud {
     }
 }
 
-fn place_window(bar: HWND, target: FocusTarget) -> Option<(RECT, u32)> {
-    let window = hwnd(target.window.0 as usize);
-    let mut target_rect = RECT::default();
-    unsafe { GetWindowRect(window, &mut target_rect) }.ok()?;
-    let caret =
-        gui_thread_info(target.window).and_then(|info| caret_rect(info, target_rect, window));
-    let fallback = POINT {
-        x: target_rect.right - 24,
-        y: target_rect.bottom - 96,
-    };
-    let monitor = unsafe {
-        match caret {
-            Some(caret) => MonitorFromPoint(
-                POINT {
-                    x: caret.left,
-                    y: caret.top,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            ),
-            None => MonitorFromRect(&target_rect, MONITOR_DEFAULTTONEAREST),
-        }
-    };
+fn work_area(monitor: HMONITOR) -> Option<RECT> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return None;
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info.rcWork)
+}
+
+fn clamp_position((x, y): (i32, i32), (width, height): (i32, i32), work: RECT) -> RECT {
+    let width = width.min(work.right - work.left);
+    let height = height.min(work.bottom - work.top);
+    let x = x.clamp(work.left, work.right - width);
+    let y = y.clamp(work.top, work.bottom - height);
+    rect(x, y, x + width, y + height)
+}
+
+fn default_placement(
+    target: RECT,
+    anchor: Option<RECT>,
+    caret: Option<RECT>,
+    work: RECT,
+    size: (i32, i32),
+    gap: i32,
+    bottom_inset: i32,
+) -> RECT {
+    let (width, height) = size;
+    let position = if let Some(input) = anchor.or(caret) {
+        let above = input.top.saturating_sub(height).saturating_sub(gap);
+        (
+            input.left,
+            if above >= work.top {
+                above
+            } else {
+                input.bottom.saturating_add(gap)
+            },
+        )
+    } else {
+        (
+            target.left + (target.right - target.left - width) / 2,
+            target.bottom - height - bottom_inset,
+        )
+    };
+    clamp_position(position, size, work)
+}
+
+fn overlap_area(a: RECT, b: RECT) -> i64 {
+    let width = i64::from(a.right.min(b.right)) - i64::from(a.left.max(b.left));
+    let height = i64::from(a.bottom.min(b.bottom)) - i64::from(a.top.max(b.top));
+    width.max(0) * height.max(0)
+}
+
+fn avoid_rect(bar: RECT, obstacle: RECT, work: RECT, gap: i32) -> RECT {
+    let size = (bar.right - bar.left, bar.bottom - bar.top);
+    let bar = clamp_position((bar.left, bar.top), size, work);
+    if overlap_area(bar, obstacle) == 0 {
+        return bar;
     }
+    let choices = [
+        (
+            bar.left,
+            obstacle.top.saturating_sub(size.1).saturating_sub(gap),
+        ),
+        (bar.left, obstacle.bottom.saturating_add(gap)),
+        (
+            obstacle.left.saturating_sub(size.0).saturating_sub(gap),
+            bar.top,
+        ),
+        (obstacle.right.saturating_add(gap), bar.top),
+    ];
+    let mut best = bar;
+    for position in choices {
+        let candidate = clamp_position(position, size, work);
+        if (candidate.left, candidate.top) == position {
+            return candidate;
+        }
+        if overlap_area(candidate, obstacle) < overlap_area(best, obstacle) {
+            best = candidate;
+        }
+    }
+    best
+}
+
+fn weasel_candidate_rect() -> Option<RECT> {
+    unsafe extern "system" fn visit(window: HWND, param: LPARAM) -> BOOL {
+        let mut name = [0; 32];
+        let mut bounds = RECT::default();
+        unsafe {
+            if !IsWindowVisible(window).as_bool() {
+                return BOOL(1);
+            }
+            let length = GetClassNameW(window, &mut name);
+            if &name[..length as usize] == w!("Weasel").as_wide()
+                && GetWindowRect(window, &mut bounds).is_ok()
+                && bounds.right - bounds.left >= 20
+                && bounds.bottom - bounds.top >= 16
+            {
+                *(param.0 as *mut Option<RECT>) = Some(bounds);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut found = None;
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut found) as isize)) };
+    found
+}
+
+fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32)> {
+    let window = hwnd(view.target.window.0 as usize);
+    let mut target = RECT::default();
+    unsafe { GetWindowRect(window, &mut target) }.ok()?;
+    let fixed = view.pinned_position.or(view.temporary_position);
+    let anchor = view
+        .target
+        .anchor
+        .map(RECT::from)
+        .filter(|r| overlap_area(*r, target) > 0);
+    let caret = if fixed.is_none() && anchor.is_none() {
+        gui_thread_info(view.target.window).and_then(|info| caret_rect(info, target, window))
+    } else {
+        None
+    };
+    let point = fixed.or_else(|| anchor.or(caret).map(|r| (r.left, r.top)));
+    let monitor = unsafe {
+        match point {
+            Some((x, y)) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST),
+        }
+    };
+    let work = work_area(monitor)?;
     let (mut dpi, mut dpi_y) = (96, 96);
     unsafe {
         if MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) == monitor {
@@ -1346,25 +1665,28 @@ fn place_window(bar: HWND, target: FocusTarget) -> Option<(RECT, u32)> {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         }
     }
-    let scale = |value| scaled(value, dpi);
-    let work = info.rcWork;
-    let width = scale(410).min(work.right - work.left);
-    let height = scale(167).min(work.bottom - work.top);
-    let (x, y) = match caret {
-        Some(caret) => {
-            let below = caret.bottom + scale(9);
-            let y = if below + height <= work.bottom {
-                below
-            } else {
-                caret.top - height - scale(9)
-            };
-            (caret.left, y)
+    let width = scaled(CARD_WIDTH, dpi).min(work.right - work.left);
+    if panel.measured_height == 0
+        || panel.dpi != dpi
+        || panel.rect.is_none_or(|r| r.right - r.left != width)
+        || panel.view.as_ref().is_none_or(|old| old.body != view.body)
+    {
+        let dc = unsafe { GetDC(Some(bar)) };
+        if dc.is_invalid() {
+            return None;
         }
-        None => (fallback.x - width, fallback.y - height),
+        panel.measured_height = card_height(dc, &view.body, width, dpi);
+        unsafe { ReleaseDC(Some(bar), dc) };
+    }
+    let size = (width, panel.measured_height.min(work.bottom - work.top));
+    let gap = scaled(8, dpi);
+    let bounds = if let Some(position) = fixed {
+        clamp_position(position, size, work)
+    } else {
+        let bar = default_placement(target, anchor, caret, work, size, gap, scaled(110, dpi));
+        weasel_candidate_rect().map_or(bar, |obstacle| avoid_rect(bar, obstacle, work, gap))
     };
-    let x = x.clamp(work.left, work.right - width);
-    let y = y.clamp(work.top, work.bottom - height);
-    Some((rect(x, y, x + width, y + height), dpi))
+    Some((bounds, dpi))
 }
 
 fn caret_rect(info: GUITHREADINFO, bounds: RECT, window: HWND) -> Option<RECT> {
@@ -1413,6 +1735,7 @@ fn caret_rect(info: GUITHREADINFO, bounds: RECT, window: HWND) -> Option<RECT> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Button {
     Mode,
+    Pin,
     Close,
     Send,
 }
@@ -1421,6 +1744,7 @@ struct Layout {
     bounds: RECT,
     title: RECT,
     mode: RECT,
+    pin: RECT,
     close: RECT,
     body: RECT,
     hint: RECT,
@@ -1456,22 +1780,24 @@ impl Panel {
         let width = bounds.right - bounds.left;
         let height = bounds.bottom - bounds.top;
         let px = |x| scaled(x, self.dpi);
-        let inset = px(12);
+        let inset = px(INSET);
         let right = width - inset;
-        let close = rect(right - px(29), px(8), right, px(36));
-        let mode = rect(
-            close.left - px(99),
+        let close = rect(right - px(24), px(3), right, px(29));
+        let pin = rect(
+            close.left - px(56),
             close.top,
-            close.left - px(7),
+            close.left - px(4),
             close.bottom,
         );
-        let send = rect(right - px(104), height - px(40), right, height - px(8));
+        let mode = rect(pin.left - px(78), close.top, pin.left - px(4), close.bottom);
+        let send = rect(right - px(80), height - px(31), right, height - px(3));
         Some(Layout {
             bounds: rect(0, 0, width, height),
-            title: rect(inset, px(8), mode.left - px(8), px(36)),
+            title: rect(inset, close.top, mode.left - px(4), close.bottom),
             mode,
+            pin,
             close,
-            body: rect(inset, px(42), right, send.top - px(6)),
+            body: rect(inset, px(BODY_TOP), right, height - px(BODY_BOTTOM)),
             hint: rect(inset, send.top, send.left - px(8), send.bottom),
             send,
         })
@@ -1482,6 +1808,7 @@ impl Panel {
         let layout = self.layout()?;
         [
             (layout.mode, Button::Mode),
+            (layout.pin, Button::Pin),
             (layout.close, Button::Close),
             (layout.send, Button::Send),
         ]
@@ -1507,7 +1834,7 @@ impl Panel {
             ("回车: 译文", "Enter 发送译文", "发送原文")
         };
         let single = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-        let small = Font::select(dc, scaled(13, self.dpi));
+        let small = Font::select(dc, scaled(12, self.dpi));
         draw(
             dc,
             &view.title,
@@ -1519,6 +1846,21 @@ impl Panel {
 
         for (button, area, label, foreground, background) in [
             (Button::Mode, layout.mode, mode, text, Some(rgb(55, 53, 52))),
+            (
+                Button::Pin,
+                layout.pin,
+                if view.pinned_position.is_some() {
+                    "已钉住"
+                } else {
+                    "钉住"
+                },
+                if view.pinned_position.is_some() {
+                    accent
+                } else {
+                    text
+                },
+                Some(rgb(55, 53, 52)),
+            ),
             (Button::Close, layout.close, "×", muted, None),
             (
                 Button::Send,
@@ -1545,8 +1887,8 @@ impl Panel {
         }
         drop(small);
 
-        let _body = Font::select(dc, scaled(15, self.dpi));
-        let flags = DT_WORDBREAK | DT_EDITCONTROL;
+        let _body = Font::select(dc, scaled(14, self.dpi));
+        let flags = BODY_FLAGS;
         let display = fit_body(dc, &view.body, layout.body, flags);
         draw(
             dc,
@@ -1633,13 +1975,35 @@ fn draw(
     }
 }
 
+fn card_height(dc: HDC, text: &str, width: i32, dpi: u32) -> i32 {
+    let _font = Font::select(dc, scaled(14, dpi));
+    let mut metrics = TEXTMETRICW::default();
+    let _ = unsafe { GetTextMetricsW(dc, &mut metrics) };
+    let mut area = rect(0, 0, (width - 2 * scaled(INSET, dpi)).max(1), 0);
+    let mut wide: Vec<_> = text.encode_utf16().collect();
+    let height = if wide.is_empty() {
+        metrics.tmHeight
+    } else {
+        unsafe {
+            DrawTextW(
+                dc,
+                &mut wide,
+                &mut area,
+                BODY_FLAGS | DT_CALCRECT | DT_NOPREFIX,
+            )
+        }
+    };
+    let chrome = scaled(BODY_TOP, dpi) + scaled(BODY_BOTTOM, dpi);
+    (chrome + height.min(metrics.tmHeight * 3)).clamp(scaled(86, dpi), scaled(132, dpi))
+}
+
 fn fit_body(dc: HDC, text: &str, area: RECT, flags: DRAW_TEXT_FORMAT) -> String {
     if text.is_empty() {
         return String::new();
     }
     let mut metrics = TEXTMETRICW::default();
     let _ = unsafe { GetTextMetricsW(dc, &mut metrics) };
-    let max_height = (metrics.tmHeight * 4).min(area.bottom - area.top);
+    let max_height = (metrics.tmHeight * 3).min(area.bottom - area.top);
     let fits = |candidate: &str| {
         let mut rect = area;
         let mut wide: Vec<_> = candidate.encode_utf16().collect();
@@ -1705,17 +2069,134 @@ mod tests {
     }
 
     #[test]
+    fn placement_prefers_anchor_then_caret_then_target_input_area() {
+        let work = rect(0, 20, 1000, 820);
+        let target = rect(100, 60, 900, 700);
+        let anchor = rect(190, 200, 710, 235);
+        let caret = rect(450, 380, 451, 397);
+        let top = rect(970, 65, 985, 85);
+        let place = |a, c| default_placement(target, a, c, work, (340, 90), 8, 110);
+        assert_eq!(place(Some(anchor), Some(caret)), rect(190, 102, 530, 192));
+        assert_eq!(place(Some(top), Some(caret)), rect(660, 93, 1000, 183));
+        assert_eq!(place(None, Some(caret)), rect(450, 282, 790, 372));
+        assert_eq!(place(None, Some(top)), rect(660, 93, 1000, 183));
+        assert_eq!(place(None, None), rect(330, 500, 670, 590));
+    }
+
+    #[test]
+    fn candidate_avoidance_tries_above_below_and_both_sides() {
+        let work = rect(0, 0, 800, 400);
+        let bar = rect(300, 100, 500, 180);
+        let avoid = |obstacle| avoid_rect(bar, obstacle, work, 8);
+        assert_eq!(avoid(rect(500, 100, 600, 180)), bar);
+        assert_eq!(avoid(rect(380, 160, 470, 200)), rect(300, 72, 500, 152));
+        assert_eq!(avoid(rect(380, 40, 470, 140)), rect(300, 148, 500, 228));
+        assert_eq!(avoid(rect(380, 0, 470, 390)), rect(172, 100, 372, 180));
+        assert_eq!(avoid(rect(0, 0, 470, 390)), rect(478, 100, 678, 180));
+        assert_eq!(
+            avoid_rect(rect(-10, -10, 190, 70), work, work, 8),
+            rect(0, 0, 200, 80)
+        );
+    }
+
+    #[test]
+    fn pinned_position_clamps_on_negative_coordinates_and_after_monitor_removal() {
+        let secondary = rect(-1920, -300, 0, 740);
+        let size = (340, 92);
+        assert_eq!(
+            clamp_position((-1800, -200), size, secondary),
+            rect(-1800, -200, -1460, -108)
+        );
+        assert_eq!(
+            clamp_position((i32::MAX, i32::MIN), size, secondary),
+            rect(-340, -300, 0, -208)
+        );
+        let remaining = rect(0, 0, 1920, 1040);
+        assert_eq!(
+            clamp_position((-1800, -200), size, remaining),
+            rect(0, 0, 340, 92)
+        );
+        let tiny = rect(10, 20, 170, 70);
+        assert_eq!(clamp_position((400, 500), size, tiny), tiny);
+    }
+
+    #[test]
+    fn temporary_position_belongs_to_the_input_session() {
+        let config = GuiConfig::default();
+        let mut target = FocusTarget {
+            window: (1, 2),
+            control: 3,
+            anchor: None,
+        };
+        let mut context = RimeContext {
+            window_id: 1,
+            process_id: 2,
+            app: "editor.exe".into(),
+            window_title: "Editor".into(),
+            peer_name: None,
+        };
+        let mut state = State::default();
+        state.set_draft(target, context.clone(), "你", &config);
+        let first = state.generation;
+        let position = Some((-100, 50));
+        state.temporary_position = position;
+        target.anchor = Some(AnchorRect {
+            left: 100,
+            top: 200,
+            right: 101,
+            bottom: 220,
+        });
+        state.set_draft(target, context.clone(), "你好", &config);
+        assert_ne!(state.generation, first);
+        assert_eq!(state.draft.as_ref().unwrap().session, first);
+        assert_eq!(state.temporary_position, position);
+
+        target.control += 1;
+        state.set_draft(target, context.clone(), "新输入框", &config);
+        assert_eq!(state.temporary_position, None);
+        state.temporary_position = position;
+        context.peer_name = Some("新会话".into());
+        state.set_draft(target, context.clone(), "新会话", &config);
+        assert_eq!(state.temporary_position, None);
+        state.temporary_position = position;
+        state.clear_draft();
+        state.set_draft(target, context, "重新输入", &config);
+        assert_eq!(state.temporary_position, None);
+    }
+
+    #[test]
+    fn gdi_measures_up_to_three_lines_at_the_monitor_dpi() {
+        let surface = MemoryDc::new(680, 264);
+        for dpi in [96, 144, 192] {
+            let width = scaled(CARD_WIDTH, dpi);
+            let measure = |text: &str| card_height(surface.dc, text, width, dpi);
+            let empty = measure("");
+            let short = measure("你好");
+            let three = measure("第一行\n第二行\n第三行");
+            let long = measure(&"这是一段会换行的长译文。".repeat(200));
+            assert!((scaled(86, dpi)..=scaled(92, dpi)).contains(&empty));
+            assert_eq!(short, empty);
+            assert!(short < three && three <= scaled(132, dpi));
+            assert_eq!(long, three);
+        }
+    }
+
+    #[test]
     fn panel_paints_empty_short_and_overflowing_bodies() {
-        let surface = MemoryDc::new(410, 167);
+        let surface = MemoryDc::new(CARD_WIDTH, 132);
         let dc = surface.dc;
         let mut panel = Panel {
-            rect: Some(rect(0, 0, 410, 167)),
+            rect: Some(rect(0, 0, CARD_WIDTH, 132)),
             dpi: 96,
             view: Some(View {
                 generation: 1,
+                session: 1,
+                pinned_position: None,
+                temporary_position: None,
                 target: FocusTarget {
                     window: (0, 0),
                     control: 0,
+                    anchor: None,
                 },
                 title: "翻译中…".into(),
                 body: String::new(),
@@ -1726,11 +2207,19 @@ mod tests {
             ..Panel::default()
         };
         let area = panel.layout().unwrap().body;
-        let flags = DT_WORDBREAK | DT_EDITCONTROL;
+        let flags = BODY_FLAGS;
 
         panel.paint(dc);
         assert!(fit_body(dc, "", area, flags).is_empty());
 
+        panel.view.as_mut().unwrap().pinned_position = Some((0, 0));
+        let pin = panel.layout().unwrap().pin;
+        let pressed = panel.press_at(POINT {
+            x: pin.left + 1,
+            y: pin.top + 1,
+        });
+        assert!(matches!(pressed, Some((1, Button::Pin, _))));
+        panel.pressed = pressed;
         let short = "你好！";
         panel.view.as_mut().unwrap().body = short.into();
         panel.paint(dc);
@@ -1755,6 +2244,7 @@ mod tests {
             Arc::default(),
             RimeContextSources::default(),
             None,
+            None,
         )?;
         let window = hwnd(bar.window);
         let styles = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32);
@@ -1762,6 +2252,10 @@ mod tests {
         assert_eq!(
             unsafe { SendMessageW(window, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) }.0,
             MA_NOACTIVATE as isize,
+        );
+        assert_eq!(
+            unsafe { SendMessageW(window, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(0))) }.0,
+            HTCLIENT as isize,
         );
         drop(bar);
         assert!(!unsafe { IsWindow(Some(window)) }.as_bool());
@@ -1785,6 +2279,7 @@ mod tests {
         let target = FocusTarget {
             window: (1, 2),
             control: 3,
+            anchor: None,
         };
         let context = RimeContext {
             window_id: 1,

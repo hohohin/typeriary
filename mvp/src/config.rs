@@ -134,6 +134,8 @@ pub struct TranslateConfig {
     #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
     pub api_key: Option<String>,
     pub debounce_ms: u64,
+    #[serde(default)]
+    pub pinned_position: Option<(i32, i32)>,
 }
 
 impl Default for TranslateConfig {
@@ -148,6 +150,7 @@ impl Default for TranslateConfig {
             api_model: String::new(),
             api_key: None,
             debounce_ms: 200,
+            pinned_position: None,
         }
     }
 }
@@ -164,6 +167,8 @@ pub struct PublicTranslateConfig {
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
     pub debounce_ms: u64,
+    #[serde(default)]
+    pub pinned_position: Option<(i32, i32)>,
 }
 
 #[derive(Default, Deserialize)]
@@ -178,6 +183,8 @@ pub struct TranslateUpdate {
     pub api_key: Option<String>,
     pub clear_api_key: Option<bool>,
     pub debounce_ms: Option<u64>,
+    pub pinned_position: Option<(i32, i32)>,
+    pub clear_pinned_position: Option<bool>,
 }
 
 impl TranslateConfig {
@@ -196,6 +203,11 @@ impl TranslateConfig {
             api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
             api_key: updated_key(&self.api_key, update.api_key, update.clear_api_key),
             debounce_ms: update.debounce_ms.unwrap_or(self.debounce_ms),
+            pinned_position: if update.clear_pinned_position == Some(true) {
+                None
+            } else {
+                update.pinned_position.or(self.pinned_position)
+            },
         }
     }
 
@@ -211,6 +223,7 @@ impl TranslateConfig {
             has_api_key: self.api_key.is_some(),
             api_key_hint: api_key_hint(self.api_key.as_deref()),
             debounce_ms: self.debounce_ms,
+            pinned_position: self.pinned_position,
         }
     }
 }
@@ -639,7 +652,8 @@ mod tests {
             serde_json::json!({
                 "enabled": false, "enter_mode": "original", "target": "auto_zh_en",
                 "provider_mode": "follow_main", "local_model": "", "api_endpoint": "",
-                "api_model": "", "has_api_key": false, "api_key_hint": null, "debounce_ms": 200
+                "api_model": "", "has_api_key": false, "api_key_hint": null, "debounce_ms": 200,
+                "pinned_position": null
             })
         );
         let key = "sk-translate-fixture-4567";
@@ -686,6 +700,34 @@ mod tests {
         );
         assert!(!cleared.public().translate.has_api_key);
         assert_eq!(cleared.public().translate.api_key_hint, None);
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_position_round_trips_and_explicit_clear_wins() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"translate":{"enabled":true}}"#,
+        )?;
+        let legacy = GuiConfig::load(dir.path())?;
+        assert_eq!(legacy.translate.pinned_position, None);
+        let pinned = legacy.updated(serde_json::from_str(
+            r#"{"translate":{"pinned_position":[-640,80]}}"#,
+        )?)?;
+        pinned.save(dir.path())?;
+        let loaded = GuiConfig::load(dir.path())?;
+        assert_eq!(loaded.public().translate.pinned_position, Some((-640, 80)));
+        let updated = loaded.updated(serde_json::from_str(
+            r#"{"translate":{"debounce_ms":300,"clear_pinned_position":false}}"#,
+        )?)?;
+        assert_eq!(updated.translate.pinned_position, Some((-640, 80)));
+        updated
+            .updated(serde_json::from_str(
+                r#"{"translate":{"pinned_position":[0,0],"clear_pinned_position":true}}"#,
+            )?)?
+            .save(dir.path())?;
+        assert_eq!(GuiConfig::load(dir.path())?.translate.pinned_position, None);
         Ok(())
     }
 

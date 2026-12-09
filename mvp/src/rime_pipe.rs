@@ -21,7 +21,9 @@ use typeriary_poc_capture_win::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HWND, WAIT_OBJECT_0},
+        Foundation::{
+            E_FAIL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HWND, RECT, WAIT_OBJECT_0,
+        },
         Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
@@ -33,9 +35,13 @@ use windows::{
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize,
+                CoUninitialize, SAFEARRAY,
             },
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Ole::{
+                SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound,
+                SafeArrayGetUBound, SafeArrayGetVartype,
+            },
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
                 PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -45,15 +51,16 @@ use windows::{
                 PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResetEvent,
                 SetEvent, WaitForMultipleObjects,
             },
-            Variant::VT_BOOL,
+            Variant::{VT_BOOL, VT_R8},
         },
         UI::{
             Accessibility::{
-                CUIAutomation8, IUIAutomation, IUIAutomation2, UIA_IsPasswordPropertyId,
+                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+                IUIAutomationTextPattern, UIA_IsPasswordPropertyId, UIA_TextPatternId,
             },
             WindowsAndMessaging::{
-                GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW,
-                GetWindowThreadProcessId,
+                GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
+                GetWindowTextW, GetWindowThreadProcessId,
             },
         },
     },
@@ -107,12 +114,49 @@ impl RimeTelemetry {
 }
 
 pub type WindowKey = (u64, u32);
-pub trait RimeTranslateBridge: Send + Sync {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnchorRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl From<AnchorRect> for RECT {
+    fn from(value: AnchorRect) -> Self {
+        Self {
+            left: value.left,
+            top: value.top,
+            right: value.right,
+            bottom: value.bottom,
+        }
+    }
+}
+
+pub(crate) struct InspectedWindow {
+    pub app: String,
+    pub title: String,
+    pub anchor: Option<AnchorRect>,
+}
+
+pub(crate) trait RimeTranslateBridge: Send + Sync {
     fn is_injecting(&self) -> bool;
-    fn on_draft_changed(&self, window: WindowKey, context: &RimeContext, draft: &str);
+    fn on_draft_changed(
+        &self,
+        window: WindowKey,
+        context: &RimeContext,
+        draft: &str,
+        anchor: Option<AnchorRect>,
+    );
     fn on_clear(&self);
     fn should_intercept_enter(&self, window: WindowKey, draft: &str) -> bool;
-    fn request_send_translation(&self, window: WindowKey, context: RimeContext, draft: String);
+    fn request_send_translation(
+        &self,
+        window: WindowKey,
+        context: RimeContext,
+        draft: String,
+        anchor: Option<AnchorRect>,
+    );
 
     // Button sends bypass the physical Enter event that normally empties the composer.
     fn take_draft_reset(&self) -> bool {
@@ -228,7 +272,7 @@ pub fn run_rime_pipe_loop(
     )
 }
 
-pub fn run_rime_pipe_loop_with_translate(
+pub(crate) fn run_rime_pipe_loop_with_translate(
     pipe_name: &str,
     stop: Arc<AtomicBool>,
     telemetry: Arc<RimeTelemetry>,
@@ -244,8 +288,10 @@ pub fn run_rime_pipe_loop_with_translate(
     // or the user types while waiting. A successful injection invalidates it.
     let mut deferred: Option<RimeComposerEngine> = None;
     let mut approved_focus = None;
+    let mut approved_anchor = None;
     let bridge = translate.as_deref();
-    let clear = |composer: &mut RimeComposerEngine| {
+    let clear = |composer: &mut RimeComposerEngine, anchor: &mut Option<AnchorRect>| {
+        *anchor = None;
         composer.discard();
         if let Some(bridge) = bridge {
             bridge.on_clear();
@@ -274,6 +320,7 @@ pub fn run_rime_pipe_loop_with_translate(
                             if bridge.take_draft_reset() {
                                 composer.discard();
                                 deferred = None;
+                                approved_anchor = None;
                             }
                             if bridge.is_injecting() {
                                 if let Some(reply) = reply {
@@ -294,7 +341,7 @@ pub fn run_rime_pipe_loop_with_translate(
                             (active.window_id, active.process_id) != foreground
                                 || approved_focus != focus
                         }) {
-                            clear(&mut composer);
+                            clear(&mut composer, &mut approved_anchor);
                         }
                         if foreground != window {
                             continue;
@@ -302,21 +349,23 @@ pub fn run_rime_pipe_loop_with_translate(
                         // An IME waiting on this reply can also hold the target's UI thread.
                         // Reuse the inspection that authorized this draft for the same focus.
                         let inspected = if reply.is_some() {
-                            Ok(composer
-                                .context()
-                                .map(|active| (active.app.clone(), window_title(window))))
+                            Ok(composer.context().map(|active| InspectedWindow {
+                                app: active.app.clone(),
+                                title: window_title(window),
+                                anchor: approved_anchor,
+                            }))
                         } else {
                             inspector.inspect(window)
                         };
                         match inspected {
-                            Ok(Some((app, title))) => {
+                            Ok(Some(InspectedWindow { app, title, anchor })) => {
                                 approved_focus = focus;
                                 let context = sources.resolve(window, app, title, now);
                                 if composer
                                     .context()
                                     .is_some_and(|active| !active.same_scope(&context))
                                 {
-                                    clear(&mut composer);
+                                    clear(&mut composer, &mut approved_anchor);
                                 }
                                 match wire.event.op {
                                     RimeOp::Clear | RimeOp::Cancel => {
@@ -326,7 +375,7 @@ pub fn run_rime_pipe_loop_with_translate(
                                         }
                                         deduper.record_clear(&context.app, now);
                                         drop(deduper);
-                                        clear(&mut composer);
+                                        clear(&mut composer, &mut approved_anchor);
                                     }
                                     RimeOp::Enter => {
                                         let draft = composer.draft_text().unwrap_or("");
@@ -338,8 +387,11 @@ pub fn run_rime_pipe_loop_with_translate(
                                             let draft = draft.to_owned();
                                             deferred = Some(std::mem::take(&mut composer));
                                             deduper.lock().unwrap().record_clear(&context.app, now);
-                                            bridge.request_send_translation(window, context, draft);
+                                            bridge.request_send_translation(
+                                                window, context, draft, anchor,
+                                            );
                                         } else {
+                                            approved_anchor = None;
                                             if let Some(reply) = reply {
                                                 let _ = reply.send(false);
                                             }
@@ -365,9 +417,13 @@ pub fn run_rime_pipe_loop_with_translate(
                                         if let Some(bridge) = bridge {
                                             let draft = composer.draft_text().unwrap_or("");
                                             if draft.trim().is_empty() {
+                                                approved_anchor = None;
                                                 bridge.on_clear();
                                             } else {
-                                                bridge.on_draft_changed(window, &context, draft);
+                                                approved_anchor = anchor;
+                                                bridge.on_draft_changed(
+                                                    window, &context, draft, anchor,
+                                                );
                                             }
                                         }
                                     }
@@ -375,7 +431,7 @@ pub fn run_rime_pipe_loop_with_translate(
                             }
                             Ok(None) | Err(_) => {
                                 drop(reply);
-                                clear(&mut composer);
+                                clear(&mut composer, &mut approved_anchor);
                             }
                         }
                     }
@@ -393,6 +449,7 @@ pub fn run_rime_pipe_loop_with_translate(
                 if bridge.is_some_and(RimeTranslateBridge::take_draft_reset) {
                     composer.discard();
                     deferred = None;
+                    approved_anchor = None;
                 }
                 let active_composer = deferred.as_mut().unwrap_or(&mut composer);
                 if let Some(active) = active_composer.context() {
@@ -400,7 +457,7 @@ pub fn run_rime_pipe_loop_with_translate(
                     if (active.window_id, active.process_id) != foreground
                         || approved_focus != focus
                     {
-                        clear(active_composer);
+                        clear(active_composer, &mut approved_anchor);
                     } else {
                         let title = window_title(foreground);
                         let mut updated =
@@ -410,7 +467,7 @@ pub fn run_rime_pipe_loop_with_translate(
                             updated.peer_name = active.peer_name.clone();
                         }
                         if !active.same_scope(&updated) {
-                            clear(active_composer);
+                            clear(active_composer, &mut approved_anchor);
                         }
                     }
                 }
@@ -789,7 +846,7 @@ impl ForegroundInspector {
         }
     }
 
-    pub(crate) fn inspect(&self, window: WindowKey) -> WinResult<Option<(String, String)>> {
+    pub(crate) fn inspect(&self, window: WindowKey) -> WinResult<Option<InspectedWindow>> {
         if window.1 == 0 || window.1 == std::process::id() {
             return Ok(None);
         }
@@ -799,30 +856,116 @@ impl ForegroundInspector {
         {
             return Ok(None);
         }
-        if self.password(window)? {
-            return Err(Error::from(E_FAIL));
-        }
+        let focused = self.approved_element(window)?;
+        let anchor = focused_anchor(&focused, window);
         let title = window_title(window);
         if foreground_window() != window {
             return Err(Error::from(E_FAIL));
         }
-        Ok(Some((process, title)))
+        Ok(Some(InspectedWindow {
+            app: process,
+            title,
+            anchor,
+        }))
     }
 
-    fn password(&self, window: WindowKey) -> WinResult<bool> {
+    fn approved_element(&self, window: WindowKey) -> WinResult<IUIAutomationElement> {
         unsafe {
             let focused = self.automation.GetFocusedElement()?;
             let value = focused.GetCurrentPropertyValue(UIA_IsPasswordPropertyId)?;
             let value = &value.Anonymous.Anonymous;
             if value.vt != VT_BOOL
+                || value.Anonymous.boolVal.as_bool()
                 || focused.CurrentProcessId()? as u32 != window.1
                 || foreground_window() != window
             {
                 return Err(Error::from(E_FAIL));
             }
-            Ok(value.Anonymous.boolVal.as_bool())
+            Ok(focused)
         }
     }
+}
+
+fn validated_anchor(bounds: RECT, window: RECT) -> Option<AnchorRect> {
+    (bounds.left.max(window.left) < bounds.right.min(window.right)
+        && bounds.top.max(window.top) < bounds.bottom.min(window.bottom))
+    .then_some(AnchorRect {
+        left: bounds.left,
+        top: bounds.top,
+        right: bounds.right,
+        bottom: bounds.bottom,
+    })
+}
+
+fn focused_anchor(focused: &IUIAutomationElement, window: WindowKey) -> Option<AnchorRect> {
+    let _dpi = typeriary_poc_wechat_ocr::window::PerMonitorDpi::enter().ok()?;
+    let mut bounds = RECT::default();
+    unsafe { GetWindowRect(HWND(window.0 as usize as _), &mut bounds) }.ok()?;
+    let element = validated_anchor(unsafe { focused.CurrentBoundingRectangle() }.ok()?, bounds)?;
+    if element.bottom.saturating_sub(element.top) > 220
+        && let Some(line) = selection_anchor(focused, bounds)
+    {
+        return Some(line);
+    }
+    Some(element)
+}
+
+struct BoundingRectangles(*mut SAFEARRAY);
+
+impl Drop for BoundingRectangles {
+    fn drop(&mut self) {
+        let _ = unsafe { SafeArrayDestroy(self.0) };
+    }
+}
+
+fn selection_anchor(focused: &IUIAutomationElement, window: RECT) -> Option<AnchorRect> {
+    unsafe {
+        let pattern = focused
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()?;
+        let range = pattern.GetSelection().ok()?.GetElement(0).ok()?;
+        let raw = range.GetBoundingRectangles().ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let array = BoundingRectangles(raw);
+        if SafeArrayGetDim(array.0) != 1 || SafeArrayGetVartype(array.0).ok()? != VT_R8 {
+            return None;
+        }
+        let low = SafeArrayGetLBound(array.0, 1).ok()?;
+        let high = SafeArrayGetUBound(array.0, 1).ok()?;
+        for first in (low..=high.checked_sub(3)?).step_by(4) {
+            let mut values = [0.0_f64; 4];
+            for (index, value) in (first..=first + 3).zip(&mut values) {
+                SafeArrayGetElement(array.0, &index, (value as *mut f64).cast()).ok()?;
+            }
+            if let Some(anchor) = line_anchor(values, window) {
+                return Some(anchor);
+            }
+        }
+        None
+    }
+}
+
+fn line_anchor([left, top, width, height]: [f64; 4], window: RECT) -> Option<AnchorRect> {
+    let right = left + width.max(1.0);
+    let bottom = top + height;
+    if !(width >= 0.0 && height > 0.0)
+        || ![left, top, right, bottom]
+            .iter()
+            .all(|v| v.is_finite() && (i32::MIN as f64..=i32::MAX as f64).contains(v))
+    {
+        return None;
+    }
+    validated_anchor(
+        RECT {
+            left: left.round() as i32,
+            top: top.floor() as i32,
+            right: right.round() as i32,
+            bottom: bottom.ceil() as i32,
+        },
+        window,
+    )
 }
 
 fn process_identity(pid: u32) -> WinResult<(String, u32)> {
@@ -886,6 +1029,35 @@ fn integrity_level(process: HANDLE) -> WinResult<u32> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn selection_rectangles_accept_collapsed_carets_and_require_window_overlap() {
+        let window = RECT {
+            left: -400,
+            top: 0,
+            right: 80,
+            bottom: 600,
+        };
+        assert_eq!(
+            line_anchor([-310.25, 41.5, 0.0, 18.0], window),
+            Some(AnchorRect {
+                left: -310,
+                top: 41,
+                right: -309,
+                bottom: 60
+            })
+        );
+        assert!(line_anchor([75.0, 40.0, 90.0, 16.0], window).is_some());
+        for values in [
+            [80.0, 50.0, 0.0, 16.0],
+            [0.0, 90.0, -1.0, 16.0],
+            [0.0, 90.0, 1.0, 0.0],
+            [f64::NAN, 90.0, 1.0, 16.0],
+            [0.0, 90.0, 1.0, f64::INFINITY],
+        ] {
+            assert_eq!(line_anchor(values, window), None);
+        }
+    }
 
     #[test]
     fn foreground_inspector_initializes_in_mta_apartment() {

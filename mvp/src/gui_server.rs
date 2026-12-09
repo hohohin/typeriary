@@ -69,6 +69,7 @@ impl GuiServer {
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
             enter_mode_change: Mutex::new(None),
+            pin_change: Mutex::new(None),
             setup: SetupManager::default(),
             #[cfg(windows)]
             rime_setup: RimeInstallManager::default(),
@@ -102,6 +103,7 @@ impl Drop for GuiServer {
         }
         self.state.controls.lock().unwrap().daemon.stop();
         self.state.persist_enter_mode();
+        self.state.persist_pin_change();
     }
 }
 
@@ -111,6 +113,7 @@ struct AppState {
     closing: AtomicBool,
     controls: Mutex<Controls>,
     enter_mode_change: Mutex<Option<crate::config::TranslateEnterMode>>,
+    pin_change: Mutex<Option<Option<(i32, i32)>>>,
     setup: SetupManager,
     #[cfg(windows)]
     rime_setup: RimeInstallManager,
@@ -124,11 +127,17 @@ struct Controls {
 
 impl Controls {
     fn start_daemon(&mut self, state: &Arc<AppState>) -> Result<()> {
+        let pin_state = Arc::downgrade(state);
         let state = Arc::downgrade(state);
         self.daemon.start(DaemonOptions {
             wechat_hud: self.config.wechat_hud,
             disable_wechat: self.config.disable_wechat,
             capture_mode: self.config.capture_mode,
+            on_pin_change: Some(Arc::new(move |position| {
+                if let Some(state) = pin_state.upgrade() {
+                    *state.pin_change.lock().unwrap() = Some(position);
+                }
+            })),
             on_enter_mode_change: Some(Arc::new(move |mode| {
                 if let Some(state) = state.upgrade() {
                     *state.enter_mode_change.lock().unwrap() = Some(mode);
@@ -164,10 +173,34 @@ impl AppState {
         if config.save(&self.data_dir).is_ok() {
             controls.config = config;
         } else {
-            controls
-                .daemon
-                .set_translate_config(controls.config.clone());
+            let mut runtime = controls.daemon.lock_translate_config();
+            if runtime.translate.enter_mode == mode {
+                runtime.translate.enter_mode = controls.config.translate.enter_mode;
+            }
             eprintln!("Could not save the translation Enter mode");
+        }
+    }
+
+    fn persist_pin_change(&self) {
+        let mut controls = self.controls.lock().unwrap();
+        let Some(position) = self.pin_change.lock().unwrap().take() else {
+            return;
+        };
+        if controls.config.translate.pinned_position == position
+            || controls.daemon.translate_pinned_position() != position
+        {
+            return;
+        }
+        let mut config = controls.config.clone();
+        config.translate.pinned_position = position;
+        if config.save(&self.data_dir).is_ok() {
+            controls.config = config;
+        } else {
+            let mut runtime = controls.daemon.lock_translate_config();
+            if runtime.translate.pinned_position == position {
+                runtime.translate.pinned_position = controls.config.translate.pinned_position;
+            }
+            eprintln!("Could not save the translation bar position");
         }
     }
 
@@ -178,12 +211,17 @@ impl AppState {
     ) -> Result<()> {
         self.check_open()?;
         let mut current = controls.config.clone();
-        current.translate.enter_mode = controls.daemon.translate_enter_mode();
+        // Serialize the read/merge/save with HUD clicks and drag releases.
+        let mut runtime = controls.daemon.lock_translate_config();
+        current.translate.enter_mode = runtime.translate.enter_mode;
+        current.translate.pinned_position = runtime.translate.pinned_position;
         let config = current.updated(update)?;
         let restart = controls.daemon.is_running()
             && (config.capture_mode != controls.config.capture_mode
                 || config.disable_wechat != controls.config.disable_wechat);
         config.save(&self.data_dir)?;
+        *runtime = config.clone();
+        drop(runtime);
         if config.translate.enabled
             && local_translation_model(&config).is_some()
             && (!current.translate.enabled
@@ -199,9 +237,6 @@ impl AppState {
         }
         controls.config = config;
         controls.daemon.set_wechat_hud(controls.config.wechat_hud);
-        controls
-            .daemon
-            .set_translate_config(controls.config.clone());
         if restart {
             controls.start_daemon(self)?;
         }
@@ -416,6 +451,7 @@ fn serve(server: Server, state: Arc<AppState>) {
     let mut requests: Vec<JoinHandle<()>> = Vec::new();
     while !state.closing.load(Ordering::Relaxed) {
         state.persist_enter_mode();
+        state.persist_pin_change();
         let request = match server.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(request)) => request,
             Ok(None) => continue,
@@ -1248,6 +1284,59 @@ mod tests {
         assert!(cleared["translate"]["api_key_hint"].is_null());
         assert_eq!(cleared["translate"]["target"], "japanese");
         assert_eq!(GuiConfig::load(dir.path())?.translate.api_key, None);
+        Ok(())
+    }
+
+    #[test]
+    fn pin_changes_survive_settings_edits_and_can_be_cleared() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        let position = Some((-650, 120));
+        let hud_change = |pos| {
+            let controls = server.state.controls.lock().unwrap();
+            controls
+                .daemon
+                .lock_translate_config()
+                .translate
+                .pinned_position = pos;
+            *server.state.pin_change.lock().unwrap() = Some(pos);
+        };
+
+        hud_change(position);
+        server.state.persist_pin_change();
+        assert_eq!(
+            GuiConfig::load(dir.path())?.translate.pinned_position,
+            position
+        );
+        assert_eq!(
+            client.get("/api/state")?["config"]["translate"]["pinned_position"],
+            json!([-650, 120])
+        );
+        hud_change(None);
+        server.state.persist_pin_change();
+        assert_eq!(GuiConfig::load(dir.path())?.translate.pinned_position, None);
+
+        // An unrelated form submission can arrive before the HUD callback.
+        server
+            .state
+            .controls
+            .lock()
+            .unwrap()
+            .daemon
+            .lock_translate_config()
+            .translate
+            .pinned_position = position;
+        let saved = client.post("/api/config", json!({"translate": {"debounce_ms": 350}}))?;
+        assert_eq!(saved["translate"]["pinned_position"], json!([-650, 120]));
+        let saved = client.post(
+            "/api/config",
+            json!({"translate": {"clear_pinned_position": true}}),
+        )?;
+        assert!(saved["translate"]["pinned_position"].is_null());
+        *server.state.pin_change.lock().unwrap() = Some(position);
+        server.state.persist_pin_change();
+        assert_eq!(GuiConfig::load(dir.path())?.translate.pinned_position, None);
         Ok(())
     }
 
