@@ -127,12 +127,25 @@
     [role=tabpanel] { max-width: 1440px; margin-inline: auto; }
     .columns { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); align-items: start; gap: 16px; }
     .memory-columns { grid-template-columns: minmax(0,1.25fr) minmax(0,1fr); }
-    #page-translate { max-width: 880px; }
+    #page-model, #page-translate { max-width: 880px; }
     .panel { min-width: 0; border: 1px solid var(--border-subtle); background: var(--bg-surface); border-radius: 14px; box-shadow: var(--shadow); padding: 18px; }
 
     .segmented { display: flex; gap: 3px; padding: 3px; background: var(--bg-elevated); border-radius: 9px; }
     .segmented button { flex: 1; min-width: 0; padding-inline: 6px; background: transparent; border-color: transparent; color: var(--text-secondary); }
     .segmented button[aria-pressed=true] { background: var(--bg-surface); color: var(--accent-text); box-shadow: var(--shadow); }
+    .memory-header, .memory-lock-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+    .memory-header { margin-bottom: 16px; }
+    .memory-lock-bar { margin-inline-start: auto; }
+    #memory-tabs button, .lock-status { display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+    #memory-tabs button { padding-inline: 10px; }
+    #memory-tabs [aria-selected=true] { background: var(--bg-surface); color: var(--accent-text); box-shadow: var(--shadow); font-weight: 650; }
+    .lock-status, .entity-token, .entity-kind { border-radius: 999px; padding: 2px 8px; background: var(--bg-elevated); color: var(--text-secondary); }
+    .entity-token { background: var(--accent-soft); color: var(--accent-text); }
+    #memory-lock-gate, #privacy-lock-dialog { width: min(100%, 420px); margin-inline: auto; }
+    #memory-lock-gate { margin-top: 36px; }
+    #privacy-lock-dialog { color: var(--text-primary); max-height: 90dvh; overflow: auto; }
+    #privacy-lock-dialog::backdrop { background: rgb(10 15 26 / 65%); }
+    :is(#privacy-lock-dialog, #memory-lock-gate) input { border-color: var(--text-muted); }
     .status-strip { background: var(--bg-elevated); border-radius: 9px; padding: 10px 12px; display: grid; gap: 4px; }
     .good, .check-status.ok { color: var(--success-text); }
     .message:empty { display: none; }
@@ -254,6 +267,8 @@
       nav button { flex: 1 0 auto; flex-direction: column; gap: 3px; padding: 5px 1px; font-size: .86rem; white-space: nowrap; }
     }
     @media (max-width: 460px) {
+      #memory-tabs { width: 100%; }
+      #memory-tabs button { padding-inline: 3px; }
       .canvas, .topbar, .sidebar { padding-inline: 12px; }
       .panel { padding: 14px; }
       .filters { grid-template-columns: minmax(0,1fr); }
@@ -272,11 +287,11 @@
         <div><strong>Typeriary</strong><p>本地记忆控制台</p></div>
       </div>
       <nav role="tablist" aria-label="控制台" aria-orientation="vertical">
-        <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2M6.5 6.5h3v3h-3z"/></svg><span>模型与复盘</span></button>
+        <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2M6.5 6.5h3v3h-3z"/></svg><span>模型配置</span></button>
         <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M2 3h3v10H2zM5 3h3v10H5zM9 3.7l2.7-.7 2.5 9.7-2.7.7z"/></svg><span>记忆库</span></button>
         <button type="button" role="tab" id="tab-translate" aria-controls="page-translate" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M1.5 4.5h8M5.5 2v2.5m2.7 0c-.6 3.4-3 6-6.2 7.3m1.4-5.2c.8 1.7 2 3 3.6 4M8.5 14l3-7 3 7m-4.8-2.5h3.6"/></svg><span>实时翻译</span></button>
         <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="1" y="3" width="14" height="10" rx="2"/><path d="M4 6h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M4 8.5h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M5.5 11h5"/></svg><span>输入法与采集</span></button>
-        <button type="button" role="tab" id="tab-privacy" aria-controls="page-privacy" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5l5.5 2v4c0 3.6-2.5 5.8-5.5 7-3-1.2-5.5-3.4-5.5-7v-4z"/><path d="m5.5 7.8 1.7 1.7 3.4-3.6"/></svg><span>隐私与系统</span></button>
+        <button type="button" role="tab" id="tab-privacy" aria-controls="page-privacy" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5l5.5 2v4c0 3.6-2.5 5.8-5.5 7-3-1.2-5.5-3.4-5.5-7v-4z"/><path d="m5.5 7.8 1.7 1.7 3.4-3.6"/></svg><span>系统与安全</span></button>
       </nav>
       <div class="sidebar-footer">
         <div class="daemon-card">
@@ -290,12 +305,12 @@
 
     <main class="workspace">
       <header class="topbar">
-        <h1 id="page-title">模型与复盘</h1>
+        <h1 id="page-title">模型配置</h1>
         <span id="active-model">正在读取模型…</span>
         <p id="global-message" class="message small" role="status"></p>
       </header>
       <div class="canvas">
-        <section id="page-model" role="tabpanel" aria-labelledby="tab-model" class="columns">
+        <section id="page-model" role="tabpanel" aria-labelledby="tab-model">
           <section class="panel stack" aria-labelledby="model-heading">
             <h2 id="model-heading">模型配置</h2>
             <div class="segmented" role="group" aria-label="推理后端">
@@ -355,91 +370,146 @@
             </form>
           </section>
 
-          <section class="panel stack" aria-labelledby="analysis-heading">
-            <h2 id="analysis-heading">隐私分析</h2>
-            <div class="filters">
-              <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
-              <div class="field"><label for="compile-range">记忆时间范围</label><select id="compile-range"><option value="today">今日（UTC）</option><option value="last_7_days">近 7 天</option><option value="all">全部</option></select></div>
-            </div>
-            <button type="button" id="compile" class="primary" disabled>开始分析</button>
-            <details id="prompt-details">
-              <summary>分析 Prompt 设置 <span id="prompt-badge" class="prompt-badge small" hidden></span></summary>
-              <fieldset id="prompt-controls" class="stack" disabled>
-                <p id="prompt-help" class="muted small">底层会自动锁定「保留 [P1]/[SECRET] 隐私占位符」与 JSON 输出结构，你可以放心修改分析重点与风格。</p>
-                <div class="field">
-                  <label id="prompt-label" for="prompt-text">分析指令</label>
-                  <textarea id="prompt-text" rows="4" aria-describedby="prompt-help"></textarea>
-                </div>
-                <div class="row">
-                  <button type="button" id="save-prompt">保存 Prompt</button>
-                  <button type="button" id="reset-prompt" class="secondary">恢复默认</button>
-                </div>
-              </fieldset>
-              <p id="prompt-message" class="message small" role="status"></p>
-            </details>
-            <label class="switch-row"><span>自动登记联系人实体</span><input class="toggle-switch" id="register-peers" type="checkbox" disabled></label>
-            <p id="compile-status" class="message small" role="status"></p>
-            <details><summary>近期编译历史</summary>
-              <ul id="history-list" class="items"></ul>
-              <p id="history-message" class="message small" role="status"></p>
-            </details>
-            <div class="row spread"><div><h3>分析报告</h3><p id="report-meta" class="muted small"></p></div><button type="button" id="copy" class="secondary" disabled>复制 Markdown</button></div>
-            <div id="report" class="report" tabindex="-1"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
-            <details id="audit-details">
-              <summary id="audit-summary">本地隐私审计 Diff</summary>
-              <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
-              <div id="audit-scroll" class="table-scroll" tabindex="0" hidden>
-                <table><thead><tr><th scope="col">会话</th><th scope="col">字节</th><th scope="col">原文</th><th scope="col">掩码</th><th scope="col">规则</th></tr></thead><tbody id="audit"></tbody></table>
-              </div>
-            </details>
-          </section>
         </section>
 
-        <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory" class="columns memory-columns" hidden>
-          <section class="panel stack" aria-labelledby="recall-heading">
-            <h2 id="recall-heading">记忆检索</h2>
-            <form id="recall-form" class="stack">
-              <div class="controls">
-                <div class="field"><label for="query">关键词</label><input id="query" type="search" placeholder="搜索记忆内容、联系人或窗口标题"></div>
-                <button id="search" class="primary" type="submit">查询</button>
+        <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
+          <div class="memory-header">
+            <div class="segmented" id="memory-tabs" role="tablist" aria-label="记忆库分区" hidden>
+              <button type="button" id="mem-tab-recall" role="tab" aria-controls="mem-pane-recall" aria-selected="true" tabindex="0"><svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><circle cx="6.5" cy="6.5" r="4.5"/><path d="m10 10 4 4"/></svg>记忆检索</button>
+              <button type="button" id="mem-tab-review" role="tab" aria-controls="mem-pane-review" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="M3 2h7l3 3v9H3zM6 8h4m-4 3h3"/></svg>隐私复盘</button>
+              <button type="button" id="mem-tab-vault" role="tab" aria-controls="mem-pane-vault" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="M2 3h5l1 1 1-1h5v10H9l-1 1-1-1H2zM8 4v10"/></svg>隐私词表</button>
+            </div>
+            <div class="memory-lock-bar">
+              <span class="lock-status" role="status" id="memory-lock-badge"><svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5 13.5 4v3.5c0 3.2-2.4 5.5-5.5 7-3.1-1.5-5.5-3.8-5.5-7V4z"/><path d="m5.5 8 1.6 1.6 3.4-3.4"/></svg><span>正在读取…</span></span>
+              <label class="switch-row">隐私锁<input class="toggle-switch" type="checkbox" id="memory-privacy-switch" disabled></label>
+              <button type="button" id="memory-lock-now" hidden>立即锁定</button>
+              <button type="button" id="memory-lock-change" hidden>修改密码</button>
+            </div>
+          </div>
+          <section class="panel stack" id="memory-lock-gate" aria-labelledby="gate-heading" hidden>
+            <h2 id="gate-heading">记忆库已锁定</h2>
+            <p class="muted">解锁后可查看记忆、复盘报告与隐私词表，并使用桌面检索浮窗。</p>
+            <form id="memory-unlock-form" class="stack">
+              <div class="field">
+                <label for="memory-unlock-password">记忆库密码</label>
+                <div class="controls"><input type="password" id="memory-unlock-password" name="memory-unlock-password" autocomplete="current-password" spellcheck="false" required aria-describedby="memory-unlock-message"><button type="button" data-password-for="memory-unlock-password" aria-controls="memory-unlock-password" aria-label="显示记忆库密码" aria-pressed="false">显示</button></div>
               </div>
-              <div class="filters">
-                <div class="field"><label for="peer">联系人</label><select id="peer"><option value="">全部联系人</option></select></div>
-                <div class="field"><label for="app">应用</label><select id="app"><option value="">全部应用</option></select></div>
-              </div>
+              <p class="message error small" id="memory-unlock-message" role="alert"></p>
+              <button class="primary" type="submit" id="memory-unlock-submit">解锁记忆库</button>
             </form>
-            <p id="recall-message" class="message small" role="status"></p>
-            <ol id="memories" class="items"></ol>
           </section>
-          <section class="panel stack" aria-labelledby="stats-heading">
-            <h2 id="stats-heading">记忆统计</h2>
-            <div id="stats" class="stats"></div>
-            <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
-            <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
-            <details>
-              <summary id="retention-heading">记忆保留与清理</summary>
-              <form id="retention-form" class="controls">
-                <div class="field"><label for="memory-retention">自动保留天数（留空关闭）</label><input type="number" id="memory-retention" min="1" max="3650"></div>
-                <button id="save-retention" disabled>保存</button>
-              </form>
-              <p class="muted small">采集启动时自动清理超期记忆。采集期间缩短或首次设置保留天数会重启采集并清理。</p>
-              <form id="purge-form" class="controls">
-                <div class="field"><label for="purge-days">立即删除多少天前的记忆</label><input id="purge-days" type="number" min="1" max="3650" value="30" required></div>
-                <button id="purge">立即清理</button>
-              </form>
-              <p id="retention-message" class="message small" role="status"></p>
-            </details>
-            <details>
-              <summary>导入历史 NDJSON 日志</summary>
-              <form id="import-form" class="stack">
-                <div class="controls">
-                  <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
-                  <button id="import-custom" type="submit" class="primary">导入</button>
+          <div id="memory-content" hidden>
+            <section class="columns memory-columns" id="mem-pane-recall" role="tabpanel" aria-labelledby="mem-tab-recall">
+              <section class="panel stack" aria-labelledby="recall-heading">
+                <h2 id="recall-heading">记忆检索</h2>
+                <form id="recall-form" class="stack">
+                  <div class="controls">
+                    <div class="field"><label for="query">关键词</label><input id="query" type="search" placeholder="搜索记忆内容、联系人或窗口标题"></div>
+                    <button id="search" class="primary" type="submit">查询</button>
+                  </div>
+                  <div class="filters">
+                    <div class="field"><label for="peer">联系人</label><select id="peer"><option value="">全部联系人</option></select></div>
+                    <div class="field"><label for="app">应用</label><select id="app"><option value="">全部应用</option></select></div>
+                  </div>
+                </form>
+                <p id="recall-message" class="message small" role="status"></p>
+                <ol id="memories" class="items"></ol>
+              </section>
+              <section class="panel stack" aria-labelledby="stats-heading">
+                <h2 id="stats-heading">记忆统计</h2>
+                <div id="stats" class="stats"></div>
+                <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
+                <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
+                <details>
+                  <summary id="retention-heading">记忆保留与清理</summary>
+                  <form id="retention-form" class="controls">
+                    <div class="field"><label for="memory-retention">自动保留天数（留空关闭）</label><input type="number" id="memory-retention" aria-describedby="retention-help" min="1" max="3650"></div>
+                    <button id="save-retention" disabled>保存</button>
+                  </form>
+                  <p class="muted small" id="retention-help">采集启动时自动清理超期记忆。采集期间缩短或首次设置保留天数会重启采集并清理。</p>
+                  <form id="purge-form" class="controls">
+                    <div class="field"><label for="purge-days">立即删除多少天前的记忆</label><input id="purge-days" type="number" min="1" max="3650" value="30" required></div>
+                    <button id="purge">立即清理</button>
+                  </form>
+                  <p id="retention-message" class="message small" role="status"></p>
+                </details>
+                <details>
+                  <summary>导入历史 NDJSON 日志</summary>
+                  <form id="import-form" class="stack">
+                    <div class="controls">
+                      <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
+                      <button id="import-custom" type="submit" class="primary">导入</button>
+                    </div>
+                    <p id="import-message" class="message small" role="status"></p>
+                  </form>
+                </details>
+              </section>
+            </section>
+            <section class="columns" id="mem-pane-review" role="tabpanel" aria-labelledby="mem-tab-review" hidden>
+              <section class="panel stack" aria-labelledby="analysis-heading">
+                <h2 id="analysis-heading">复盘设置</h2>
+                <div class="filters">
+                  <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
+                  <div class="field"><label for="compile-range">记忆时间范围</label><select id="compile-range"><option value="today">今日（UTC）</option><option value="last_7_days">近 7 天</option><option value="all">全部</option></select></div>
                 </div>
-                <p id="import-message" class="message small" role="status"></p>
-              </form>
-            </details>
-          </section>
+                <button type="button" id="compile" class="primary" disabled>开始分析</button>
+                <details id="prompt-details">
+                  <summary>分析 Prompt 设置 <span id="prompt-badge" class="prompt-badge small" hidden></span></summary>
+                  <fieldset id="prompt-controls" class="stack" disabled>
+                    <p id="prompt-help" class="muted small">底层会自动锁定「保留 [P1]/[SECRET] 隐私占位符」与 JSON 输出结构，你可以放心修改分析重点与风格。</p>
+                    <div class="field">
+                      <label id="prompt-label" for="prompt-text">分析指令</label>
+                      <textarea id="prompt-text" rows="4" aria-describedby="prompt-help"></textarea>
+                    </div>
+                    <div class="row">
+                      <button type="button" id="save-prompt">保存 Prompt</button>
+                      <button type="button" id="reset-prompt" class="secondary">恢复默认</button>
+                    </div>
+                  </fieldset>
+                  <p id="prompt-message" class="message small" role="status"></p>
+                </details>
+                <label class="switch-row"><span>自动登记联系人实体</span><input class="toggle-switch" id="register-peers" type="checkbox" disabled></label>
+                <p id="compile-status" class="message small" role="status"></p>
+                <details><summary>近期编译历史</summary>
+                  <ul id="history-list" class="items"></ul>
+                  <p id="history-message" class="message small" role="status"></p>
+                </details>
+              </section>
+              <section class="panel stack" aria-labelledby="report-heading">
+                <div class="row spread"><div><h2 id="report-heading">分析报告</h2><p id="report-meta" class="muted small"></p></div><button type="button" id="copy" class="secondary" disabled>复制 Markdown</button></div>
+                <div id="report" class="report" tabindex="-1"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
+                <details id="audit-details">
+                  <summary id="audit-summary">本地隐私审计 Diff</summary>
+                  <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
+                  <div id="audit-scroll" class="table-scroll" tabindex="0" hidden>
+                    <table><thead><tr><th scope="col">会话</th><th scope="col">字节</th><th scope="col">原文</th><th scope="col">掩码</th><th scope="col">规则</th></tr></thead><tbody id="audit"></tbody></table>
+                  </div>
+                </details>
+              </section>
+            </section>
+            <section class="columns" id="mem-pane-vault" role="tabpanel" aria-labelledby="mem-tab-vault" hidden>
+              <section class="panel stack" aria-labelledby="vault-heading">
+                <h2 id="vault-heading">登记受保护实体</h2>
+                <form id="vault-form" class="stack">
+                  <div class="filters">
+                    <div class="field"><label for="vault-kind">类型</label><select id="vault-kind"><option value="person">人物</option><option value="project">项目</option></select></div>
+                    <div class="field"><label for="vault-canonical">规范名</label><input id="vault-canonical" required></div>
+                  </div>
+                  <div class="field"><label for="vault-aliases">别名（用逗号分隔，可留空）</label><input id="vault-aliases"></div>
+                  <button id="vault-register">登记实体</button>
+                </form>
+                <p id="vault-message" class="message small" role="status"></p>
+                <aside class="status-strip">
+                  <h3>本地假名如何工作</h3>
+                  <p class="small muted">编译前，隐私网关将已登记的人名和别名替换为 <code>[P1]</code>，项目替换为 <code>[PROJ_1]</code>。报告返回本机后还原规范名，凭据始终显示为 <code>[SECRET]</code>。</p>
+                </aside>
+              </section>
+              <section class="panel stack" aria-labelledby="entities-heading">
+                <h2 id="entities-heading">已登记词表</h2>
+                <ul id="vault-list" class="items" aria-label="已登记实体"></ul>
+              </section>
+            </section>
+          </div>
         </section>
 
         <section id="page-translate" role="tabpanel" aria-labelledby="tab-translate" hidden>
@@ -586,19 +656,10 @@
 
         <section id="page-privacy" role="tabpanel" aria-labelledby="tab-privacy" class="columns" hidden>
           <div class="stack">
-            <section class="panel stack" aria-labelledby="vault-heading">
-              <h2 id="vault-heading">隐私词表 · Vault</h2>
-              <p class="small muted">分析前，词表会将人名、项目名和别名替换为对应的占位符。</p>
-              <form id="vault-form" class="stack">
-                <div class="filters">
-                  <div class="field"><label for="vault-kind">类型</label><select id="vault-kind"><option value="person">人物</option><option value="project">项目</option></select></div>
-                  <div class="field"><label for="vault-canonical">规范名</label><input id="vault-canonical" required></div>
-                </div>
-                <div class="field"><label for="vault-aliases">别名（用逗号分隔，可留空）</label><input id="vault-aliases"></div>
-                <button id="vault-register">登记实体</button>
-              </form>
-              <p id="vault-message" class="message small" role="status"></p>
-              <ul id="vault-list" class="items" aria-label="已登记实体"></ul>
+            <section class="panel stack" aria-labelledby="system-lock-heading">
+              <h2 id="system-lock-heading">记忆库隐私锁</h2>
+              <p id="system-lock-status" class="muted">正在读取状态…</p>
+              <button type="button" id="jump-memory-lock">前往记忆库管理</button>
             </section>
             <section class="panel stack" aria-labelledby="doctor-heading">
               <div class="row spread"><h2 id="doctor-heading">系统健康自检</h2><button type="button" id="doctor">运行诊断</button></div>
@@ -616,9 +677,7 @@
                 <div class="field"><label for="recall-hud-hotkey">浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
                 <label class="switch-row"><span>关闭窗口时保留在系统托盘</span><input class="toggle-switch" type="checkbox" id="minimize-to-tray"></label>
                 <label class="switch-row"><span>登录 Windows 时启动 Typeriary</span><input class="toggle-switch" type="checkbox" id="autostart"></label>
-                <div class="field"><label for="retention-days">自动保留天数（1–3650，留空关闭）</label><input id="retention-days" type="number" min="1" max="3650" aria-describedby="retention-help">
-                  <p id="retention-help" class="small muted">首次设置或缩短保留期限时，正在运行的采集会重启并删除超期记忆。</p>
-                </div>
+                <div class="field" id="advanced-retention" hidden><label for="retention-days">自动保留天数（1–3650，留空关闭）</label><input id="retention-days" type="number" min="1" max="3650"></div>
                 <button id="save-advanced" class="primary">保存设置</button>
               </fieldset>
             </form>
@@ -628,6 +687,27 @@
       </div>
     </main>
   </div>
+
+  <dialog id="privacy-lock-dialog" class="panel" aria-labelledby="lock-dialog-heading" aria-describedby="lock-dialog-help">
+    <form id="privacy-lock-form" class="stack">
+      <h2 id="lock-dialog-heading">设置记忆库密码</h2>
+      <p id="lock-dialog-help" class="small muted">密码仅以 PBKDF2-SHA256 哈希保存在本机 <code>config.json</code>。忘记密码时，可退出应用，删除配置中的整个 <code>privacy_lock</code> 字段后重启，已有记忆会保留。</p>
+      <div class="field">
+        <label for="lock-current">当前密码</label>
+        <div class="controls"><input type="password" id="lock-current" name="lock-current" autocomplete="current-password" spellcheck="false" required aria-describedby="lock-dialog-message"><button type="button" data-password-for="lock-current" aria-controls="lock-current" aria-label="显示当前密码" aria-pressed="false">显示</button></div>
+      </div>
+      <div class="field">
+        <label for="lock-new">新密码（4 至 128 个字符）</label>
+        <div class="controls"><input type="password" id="lock-new" name="lock-new" autocomplete="new-password" spellcheck="false" required aria-describedby="lock-dialog-message"><button type="button" data-password-for="lock-new" aria-controls="lock-new" aria-label="显示新密码（4 至 128 个字符）" aria-pressed="false">显示</button></div>
+      </div>
+      <div class="field">
+        <label for="lock-confirm">确认新密码</label>
+        <div class="controls"><input type="password" id="lock-confirm" name="lock-confirm" autocomplete="new-password" spellcheck="false" required aria-describedby="lock-dialog-message"><button type="button" data-password-for="lock-confirm" aria-controls="lock-confirm" aria-label="显示确认新密码" aria-pressed="false">显示</button></div>
+      </div>
+      <p class="message error small" id="lock-dialog-message" role="alert"></p>
+      <div class="row"><button class="primary" type="submit" id="lock-dialog-submit">开启隐私锁</button><button type="button" id="lock-dialog-cancel">取消</button></div>
+    </form>
+  </dialog>
 
   <script nonce="__TYPERIARY_TOKEN__">
     'use strict';
@@ -647,6 +727,9 @@
     let config;
     let defaultPrompts, savedPrompts;
     let currentTab = 'model';
+    let memoryTab = 'recall';
+    let privacyLock = { enabled: false, unlocked: false, locked: false };
+    let privacyVersion = 0;
     let daemonRunning = false;
     let clearKey = false;
     let latestReport;
@@ -684,6 +767,7 @@
     let translateClearKey = false;
 
     async function api(path, data) {
+      const version = privacyVersion;
       const headers = { 'X-Typeriary-Token': sessionToken };
       const options = { headers, cache: 'no-store' };
       if (data !== undefined) {
@@ -693,6 +777,19 @@
       }
       const response = await fetch(path, options);
       const result = await response.json();
+      if (version !== privacyVersion && response.ok && path.startsWith('/api/privacy-lock/')) {
+        return api('/api/privacy-lock');
+      }
+      if (version !== privacyVersion && /^\/api\/(state|config|recall|compile|compilations|commits|import-ndjson|vault|privacy-lock)\b/.test(path)) {
+        throw new Error('记忆库状态已更新。');
+      }
+      if (response.status === 423 || result.locked === true) {
+        applyPrivacy({ enabled: true, unlocked: false, locked: true });
+        if (response.status === 423) {
+          selectTab('memory');
+          el('memory-unlock-password').focus();
+        }
+      }
       if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
       return result;
     }
@@ -756,10 +853,11 @@
       }
       el('page-title').textContent = el(`tab-${name}`).textContent.trim();
       document.querySelector('.canvas').scrollTop = 0;
-      if (name === 'memory' && config) loadRecall();
+      if (name === 'memory' && config) {
+        if (privacyLock.locked) el('memory-unlock-password').focus();
+        else loadMemoryPane();
+      }
       if (name === 'capture') refreshRime();
-      if (name === 'privacy') refreshVault();
-      if (name === 'model' && config) refreshHistory();
     }
     for (const [index, tab] of tabs.entries()) {
       listen(`tab-${tab}`, 'click', () => selectTab(tab));
@@ -772,6 +870,149 @@
         el(`tab-${next}`).focus();
       });
     }
+
+    const memoryTabs = ['recall', 'review', 'vault'];
+    function loadMemoryPane() {
+      if (!config || privacyLock.locked) return;
+      if (memoryTab === 'review') refreshHistory();
+      else if (memoryTab === 'vault') refreshVault();
+      else loadRecall();
+    }
+    function selectMemoryTab(name) {
+      memoryTab = name;
+      for (const tab of memoryTabs) {
+        const active = tab === name;
+        el('mem-pane-' + tab).hidden = !active;
+        el('mem-tab-' + tab).tabIndex = active ? 0 : -1;
+        el('mem-tab-' + tab).setAttribute('aria-selected', String(active));
+      }
+      loadMemoryPane();
+    }
+    for (const [index, tab] of memoryTabs.entries()) {
+      listen('mem-tab-' + tab, 'click', () => selectMemoryTab(tab));
+      listen('mem-tab-' + tab, 'keydown', event => {
+        const next = { ArrowRight: (index + 1) % 3, ArrowLeft: (index + 2) % 3, Home: 0, End: 2 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        selectMemoryTab(memoryTabs[next]);
+        el('mem-tab-' + memoryTabs[next]).focus();
+      });
+    }
+
+    const lockDialog = el('privacy-lock-dialog');
+    function clearMemory() {
+      ++recallRequest;
+      ++historyVersion;
+      ++vaultVersion;
+      latestReport = reportId = auditReportId = compileSignature = statsSignature = savedPrompts = undefined;
+      markdown = '';
+      viewingHistory = compileRunning = false;
+      promptDrafts.clear();
+      if (config) config.prompts = {};
+      for (const id of ['memories', 'stats', 'app-stats', 'peer-stats', 'report', 'report-meta', 'audit',
+        'history-list', 'vault-list', 'peer', 'app', 'prompt-badge']) el(id).replaceChildren();
+      for (const id of ['prompt-text', 'query', 'import-path', 'vault-canonical', 'vault-aliases']) el(id).value = '';
+      for (const field of el('memory-content').querySelectorAll('.message')) field.textContent = '';
+      el('audit-summary').textContent = '本地隐私审计 Diff';
+      el('copy').disabled = el('prompt-controls').disabled = true;
+    }
+    function applyPrivacy(status) {
+      const changed = privacyLock.locked !== status.locked || privacyLock.enabled !== status.enabled;
+      if (changed) ++privacyVersion;
+      privacyLock = status;
+      const label = status.locked ? '已锁定' : status.enabled ? '已解锁' : '未开启';
+      el('memory-lock-badge').lastElementChild.textContent = label;
+      el('system-lock-status').textContent = '当前状态 · ' + label;
+      el('memory-privacy-switch').disabled = false;
+      el('memory-privacy-switch').checked = status.enabled;
+      el('memory-lock-now').hidden = el('memory-lock-change').hidden = !status.unlocked;
+      el('memory-tabs').hidden = el('memory-content').hidden = status.locked;
+      el('memory-lock-gate').hidden = !status.locked;
+      el('advanced-retention').hidden = el('retention-days').disabled = status.locked;
+      if (changed && status.locked) {
+        clearMemory();
+        if (lockDialog.open) lockDialog.close();
+        if (currentTab === 'memory') el('memory-unlock-password').focus();
+      }
+    }
+    function setPasswordVisibility(button, visible) {
+      const input = el(button.dataset.passwordFor);
+      if (visible) input.readOnly = true;
+      input.type = visible ? 'text' : 'password';
+      input.readOnly = visible;
+      button.textContent = visible ? '隐藏' : '显示';
+      button.setAttribute('aria-pressed', String(visible));
+      button.setAttribute('aria-label', button.textContent + input.labels[0].textContent);
+    }
+    for (const button of document.querySelectorAll('[data-password-for]')) {
+      button.addEventListener('click', () => setPasswordVisibility(button, !el(button.dataset.passwordFor).readOnly));
+    }
+    function resetPasswords(form) {
+      form.reset();
+      for (const button of form.querySelectorAll('[data-password-for]')) setPasswordVisibility(button, false);
+    }
+    const dialogLabels = { enable: '开启隐私锁', change: '修改密码', disable: '关闭隐私锁' };
+    function openLockDialog(mode) {
+      resetPasswords(el('privacy-lock-form'));
+      message('lock-dialog-message');
+      lockDialog.dataset.mode = mode;
+      el('lock-dialog-heading').textContent = el('lock-dialog-submit').textContent = dialogLabels[mode];
+      for (const id of ['lock-current', 'lock-new', 'lock-confirm']) {
+        const hidden = id === 'lock-current' ? mode === 'enable' : mode === 'disable';
+        el(id).disabled = el(id).closest('.field').hidden = hidden;
+      }
+      lockDialog.showModal();
+      el(mode === 'enable' ? 'lock-new' : 'lock-current').focus();
+    }
+    listen('memory-privacy-switch', 'change', () => openLockDialog(privacyLock.enabled ? 'disable' : 'enable'));
+    listen('memory-lock-change', 'click', () => openLockDialog('change'));
+    listen('lock-dialog-cancel', 'click', () => lockDialog.close());
+    lockDialog.addEventListener('close', () => {
+      resetPasswords(el('privacy-lock-form'));
+      el('memory-privacy-switch').checked = privacyLock.enabled;
+    });
+    listen('privacy-lock-form', 'submit', event => {
+      event.preventDefault();
+      withButton(el('lock-dialog-submit'), 'lock-dialog-message', async () => {
+        const mode = lockDialog.dataset.mode;
+        const current = el('lock-current').value;
+        const next = el('lock-new').value;
+        if (mode !== 'disable' && next !== el('lock-confirm').value) {
+          el('lock-confirm').focus();
+          throw new Error('两次输入的新密码不同。');
+        }
+        const payload = mode === 'change' ? { current_password: current, new_password: next }
+          : { password: mode === 'enable' ? next : current };
+        const status = await api('/api/privacy-lock/' + mode, payload);
+        applyPrivacy(status);
+        lockDialog.close();
+        await refreshState();
+      });
+    });
+    listen('memory-unlock-form', 'submit', event => {
+      event.preventDefault();
+      withButton(el('memory-unlock-submit'), 'memory-unlock-message', async () => {
+        const status = await api('/api/privacy-lock/unlock', { password: el('memory-unlock-password').value });
+        resetPasswords(el('memory-unlock-form'));
+        applyPrivacy(status);
+        el('mem-tab-' + memoryTab).focus();
+        await refreshState();
+      });
+    });
+    listen('memory-lock-now', 'click', () => withButton(el('memory-lock-now'), 'global-message', async () => {
+      applyPrivacy(await api('/api/privacy-lock/lock', {}));
+    }));
+    listen('jump-memory-lock', 'click', () => {
+      selectTab('memory');
+      el(privacyLock.locked ? 'memory-unlock-password' : 'memory-privacy-switch').focus();
+    });
+    window.addEventListener('typeriary-tray-hidden', () => {
+      ++privacyVersion;
+      if (privacyLock.enabled) applyPrivacy({ enabled: true, locked: true, unlocked: false });
+      if (lockDialog.open) lockDialog.close();
+      resetPasswords(el('memory-unlock-form'));
+      refreshState();
+    });
 
     function showMode(mode) {
       const local = mode === 'local_ollama';
@@ -816,7 +1057,6 @@
       el('recall-hud-enabled').checked = saved.recall_hud_enabled;
       el('minimize-to-tray').checked = saved.minimize_to_tray;
       el('autostart').checked = saved.autostart;
-      el('retention-days').value = el('memory-retention').value = saved.retention_days ?? '';
       el('advanced-fields').disabled = el('save-retention').disabled = false;
     }
 
@@ -867,6 +1107,9 @@
       const value = el(id).value;
       return value === '' ? { clear_retention_days: true } : { retention_days: Number(value) };
     }
+    function loadRetention(days) {
+      el('memory-retention').value = el('retention-days').value = el('retention-days').defaultValue = days ?? '';
+    }
     listen('advanced-form', 'submit', event => {
       event.preventDefault();
       withButton(el('save-advanced'), 'advanced-message', async () => {
@@ -876,10 +1119,11 @@
           recall_hud_enabled: el('recall-hud-enabled').checked,
           recall_hud_hotkey: el('recall-hud-hotkey').value.trim(),
           minimize_to_tray: el('minimize-to-tray').checked, autostart: el('autostart').checked,
-          ...retentionUpdate('retention-days'),
+          ...(!privacyLock.locked && el('retention-days').value !== el('retention-days').defaultValue
+            ? retentionUpdate('retention-days') : {}),
         });
         renderConfig(saved);
-        el('memory-retention').value = saved.retention_days ?? '';
+        if (!privacyLock.locked) loadRetention(saved.retention_days);
         message('advanced-message', '设置已保存。');
         await refreshState();
       });
@@ -889,7 +1133,7 @@
       withButton(el('save-retention'), 'retention-message', async () => {
         const saved = await api('/api/config', retentionUpdate('memory-retention'));
         renderConfig(saved);
-        el('retention-days').value = saved.retention_days ?? '';
+        loadRetention(saved.retention_days);
         message('retention-message', saved.retention_days ? `已设置保留 ${saved.retention_days} 天。` : '已关闭自动清理。');
         await refreshState();
         await loadRecall();
@@ -925,13 +1169,16 @@
         });
         row.append(node('strong', entity.canonical), forget);
         const kind = entity.kind === 'person' ? '人物' : '项目';
-        li.append(row, node('p', `${entity.token} · ${kind} (${entity.kind})`, 'mono small muted'));
+        const tags = node('div', null, 'row small');
+        tags.append(node('code', entity.token, 'entity-token'), node('span', kind, 'entity-kind'));
+        li.append(row, tags);
         if (entity.aliases.length) li.append(node('p', `别名 · ${entity.aliases.join('、')}`, 'small'));
         return li;
       });
       el('vault-list').replaceChildren(...(items.length ? items : [node('li', '尚未登记实体。', 'small muted')]));
     }
     async function refreshVault() {
+      if (privacyLock.locked) return;
       const version = ++vaultVersion;
       try {
         const entities = await api('/api/vault');
@@ -1499,6 +1746,7 @@
     }
 
     async function refreshHistory() {
+      if (privacyLock.locked) return;
       const version = ++historyVersion;
       try {
         const reports = await api('/api/compilations');
@@ -1530,7 +1778,10 @@
       else if (job.phase === 'error') message('compile-status', job.error, true);
       else if (job.phase === 'ready') message('compile-status', '分析完成');
       auditReportId = job.report?.id;
-      if (job.report) { latestReport = job.report; refreshHistory(); }
+      if (job.report) {
+        latestReport = job.report;
+        if (currentTab === 'memory' && memoryTab === 'review') refreshHistory();
+      }
       if (!viewingHistory) renderReport(latestReport);
       el('audit-details').hidden = viewingHistory && reportId !== auditReportId;
       el('audit-summary').textContent = job.audit.length ? `本地隐私审计 Diff · ${job.audit.length} 条` : '本地隐私审计 Diff';
@@ -1598,6 +1849,7 @@
       replaceOptions('app', stats.by_app.map(item => item.app), '全部应用');
     }
     async function loadRecall() {
+      if (privacyLock.locked) return;
       const request = ++recallRequest;
       message('recall-message', '正在查询…');
       const query = new URLSearchParams({ q: el('query').value.trim(), peer: el('peer').value, app: el('app').value, limit: '30' });
@@ -1654,13 +1906,10 @@
       try {
         const data = await api('/api/state');
         if (request !== stateRequest) return;
+        applyPrivacy(data.privacy_lock);
         const first = !config;
         if (first) {
           loadConfig(data.config);
-          defaultPrompts = data.default_prompts;
-          savedPrompts = data.config.prompts;
-          renderPrompt();
-          el('prompt-controls').disabled = false;
         } else if (!rimeStarting) {
           renderFuzzyConfig(data.config.rime_fuzzy);
         }
@@ -1676,16 +1925,27 @@
         el('data-dir').textContent = el('data-dir').title = data.data_dir;
         if (version === headerVersion) renderHeader(data.daemon_running, data.daemon_error);
         renderOllama(data.ollama);
-        renderStats(data.stats);
-        const newReport = data.latest_compilation && (!latestReport || data.latest_compilation.id > latestReport.id);
-        if (newReport) latestReport = data.latest_compilation;
-        if (first || newReport) refreshHistory();
-        if (!viewingHistory) renderReport(latestReport);
-        if (first) {
-          renderSetup(data.setup_job);
+        if (!privacyLock.locked) {
+          const entering = !savedPrompts;
+          if (entering) {
+            savedPrompts = data.config.prompts;
+            defaultPrompts = data.default_prompts;
+            el('register-peers').checked = data.config.register_peers;
+            loadRetention(data.config.retention_days);
+            renderPrompt();
+            if (!data.latest_compilation) {
+              el('report').replaceChildren(node('p', '选择视角并开始分析后，报告会显示在这里。', 'muted'));
+            }
+            el('prompt-controls').disabled = false;
+          }
+          renderStats(data.stats);
+          const report = data.latest_compilation;
+          if (report && (!latestReport || report.id > latestReport.id)) latestReport = report;
+          if (!viewingHistory) renderReport(latestReport);
           renderCompile(data.compile_job);
-          if (currentTab === 'memory') loadRecall();
-        } else if (!data.setup_job.running && data.setup_job.phase === setupPhase) {
+          if (entering && currentTab === 'memory') loadMemoryPane();
+        }
+        if (first || (!data.setup_job.running && data.setup_job.phase === setupPhase)) {
           renderSetup(data.setup_job);
         }
       } catch (error) { if (request === stateRequest) message('global-message', error.message, true); }

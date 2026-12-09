@@ -41,6 +41,9 @@ pub struct DaemonController {
     #[cfg(windows)]
     data_dir: PathBuf,
     hud_enabled: Arc<AtomicBool>,
+    privacy_locked: Arc<AtomicBool>,
+    #[cfg(windows)]
+    recall_session_stop: Arc<AtomicBool>,
     translate_config: Arc<Mutex<GuiConfig>>,
     #[cfg(windows)]
     pub(crate) translate_pause: Arc<Mutex<TranslatePauseState>>,
@@ -59,6 +62,9 @@ impl DaemonController {
             #[cfg(windows)]
             data_dir: data_dir.to_owned(),
             hud_enabled: Arc::new(AtomicBool::new(false)),
+            privacy_locked: Arc::default(),
+            #[cfg(windows)]
+            recall_session_stop: Arc::default(),
             translate_config: Arc::new(Mutex::new(GuiConfig::default())),
             #[cfg(windows)]
             translate_pause: Arc::default(),
@@ -82,23 +88,21 @@ impl DaemonController {
         let worker_stop = Arc::clone(&stop);
         let hud = Arc::clone(&self.hud_enabled);
         let error = Arc::clone(&self.last_error);
-        let telemetry = self.rime_telemetry();
         let data_dir = self.data_dir.clone();
-        let translate_config = self.translate_config.clone();
-        let translate_pause = self.translate_pause.clone();
+        let health = CaptureHealth {
+            privacy_locked: Arc::clone(&self.privacy_locked),
+            recall_session_stop: Arc::clone(&self.recall_session_stop),
+            telemetry: self.rime_telemetry(),
+            error: Some(Arc::clone(&error)),
+            translate_config: self.translate_config.clone(),
+            translate_pause: self.translate_pause.clone(),
+        };
         let worker = std::thread::Builder::new()
             .name("GUI capture".into())
             .spawn(move || {
-                if let Err(failure) = windows::run_capture(
-                    &data_dir,
-                    options,
-                    worker_stop,
-                    hud,
-                    telemetry,
-                    Arc::clone(&error),
-                    translate_config,
-                    translate_pause,
-                ) {
+                if let Err(failure) =
+                    windows::run_capture(&data_dir, options, worker_stop, hud, health)
+                {
                     *error.lock().unwrap() = Some(format!("{failure:#}"));
                 }
             })?;
@@ -125,6 +129,15 @@ impl DaemonController {
 
     pub fn set_wechat_hud(&self, enabled: bool) {
         self.hud_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_privacy_locked(&self, locked: bool) {
+        self.privacy_locked.store(locked, Ordering::Release);
+        // End the native session too: its panel and contextual toast cache the last loaded store.
+        #[cfg(windows)]
+        if locked {
+            self.recall_session_stop.store(true, Ordering::Release);
+        }
     }
 
     pub fn set_translate_config(&self, config: GuiConfig) {
@@ -198,6 +211,16 @@ pub(crate) use windows::load_adapters;
 pub use windows::run;
 
 #[cfg(windows)]
+struct CaptureHealth {
+    privacy_locked: Arc<AtomicBool>,
+    recall_session_stop: Arc<AtomicBool>,
+    telemetry: Arc<RimeTelemetry>,
+    error: Option<Arc<Mutex<Option<String>>>>,
+    translate_config: Arc<Mutex<GuiConfig>>,
+    translate_pause: Arc<Mutex<TranslatePauseState>>,
+}
+
+#[cfg(windows)]
 mod windows {
     use std::{
         collections::VecDeque,
@@ -242,13 +265,6 @@ mod windows {
     const POLL_INTERVAL: Duration = Duration::from_millis(100);
     const WECHAT_PROCESS: &str = "weixin.exe";
 
-    struct CaptureHealth {
-        telemetry: Arc<RimeTelemetry>,
-        error: Option<Arc<Mutex<Option<String>>>>,
-        translate_config: Arc<Mutex<GuiConfig>>,
-        translate_pause: Arc<Mutex<TranslatePauseState>>,
-    }
-
     #[derive(Clone)]
     enum WorkerFailure {
         StopDaemon,
@@ -259,7 +275,9 @@ mod windows {
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         let _console = ConsoleStop::install()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let translate_config = Arc::new(Mutex::new(GuiConfig::load(data_dir)?));
+        let config = GuiConfig::load(data_dir)?;
+        let privacy_locked = Arc::new(AtomicBool::new(config.privacy_lock.enabled));
+        let translate_config = Arc::new(Mutex::new(config));
         if options.on_enter_mode_change.is_none() {
             let data_dir = data_dir.to_owned();
             options.on_enter_mode_change = Some(Arc::new(move |mode| {
@@ -316,6 +334,8 @@ mod windows {
             None,
             Some(&CONSOLE_STOP),
             CaptureHealth {
+                privacy_locked,
+                recall_session_stop: Arc::default(),
                 telemetry: Arc::default(),
                 error: None,
                 translate_config,
@@ -329,10 +349,7 @@ mod windows {
         options: DaemonOptions,
         stop: Arc<AtomicBool>,
         hud: Arc<AtomicBool>,
-        telemetry: Arc<RimeTelemetry>,
-        error: Arc<Mutex<Option<String>>>,
-        translate_config: Arc<Mutex<GuiConfig>>,
-        translate_pause: Arc<Mutex<TranslatePauseState>>,
+        health: CaptureHealth,
     ) -> Result<()> {
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         capture(
@@ -342,13 +359,45 @@ mod windows {
             stop,
             Some(hud),
             None,
-            CaptureHealth {
-                telemetry,
-                error: Some(error),
-                translate_config,
-                translate_pause,
-            },
+            health,
         )
+    }
+
+    fn load_hud_memories(data_dir: &Path, privacy_locked: &AtomicBool) -> RecallStore {
+        if privacy_locked.load(Ordering::Acquire) {
+            return RecallStore::from_memories(Vec::new());
+        }
+        MemoryStore::open(data_dir)
+            .and_then(|store| store.to_hud_recall_store(200))
+            .unwrap_or_else(|_| RecallStore::from_memories(Vec::new()))
+    }
+
+    fn run_recall_hud(
+        data_dir: PathBuf,
+        hotkey: &str,
+        daemon_stop: &AtomicBool,
+        privacy_locked: Arc<AtomicBool>,
+        session_stop: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let gate = Arc::clone(&privacy_locked);
+        let load: Arc<dyn Fn() -> RecallStore + Send + Sync> =
+            Arc::new(move || load_hud_memories(&data_dir, &gate));
+        loop {
+            session_stop.store(false, Ordering::Release);
+            if daemon_stop.load(Ordering::Acquire) {
+                break;
+            }
+            if privacy_locked.load(Ordering::Acquire) {
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            run_daemon_with_provider(hotkey, Arc::clone(&session_stop), Arc::clone(&load))
+                .map_err(|error| anyhow!("{error}"))?;
+            if !session_stop.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn open_capture_store(data_dir: &Path, retention_days: Option<u32>) -> Result<MemoryStore> {
@@ -376,6 +425,7 @@ mod windows {
                 .check(WECHAT_PROCESS, false)
                 != Access::Normal;
         thread::scope(|scope| {
+            let _stop_recall_on_exit = StopOnDrop(&health.recall_session_stop);
             let _stop_on_exit = StopOnDrop(&stop);
             let (send, receive) = mpsc::channel();
             let (dwell_tx, dwell_rx) = mpsc::channel();
@@ -390,23 +440,22 @@ mod windows {
                 }
                 .to_owned();
                 let hud_data_dir = data_dir.to_owned();
+                let session_stop = Arc::clone(&health.recall_session_stop);
                 let result = spawn_capture(
                     scope,
                     "Recall HUD",
                     &stop,
                     send.clone(),
                     WorkerFailure::Report(health.error.clone()),
-                    move |stop, _| {
-                        run_daemon_with_provider(
+                    move |stop, sender| {
+                        drop(sender); // The writer can drain before the native HUD session exits.
+                        run_recall_hud(
+                            hud_data_dir,
                             &hotkey,
-                            stop,
-                            Arc::new(move || {
-                                MemoryStore::open(&hud_data_dir)
-                                    .and_then(|s| s.to_hud_recall_store(200))
-                                    .unwrap_or_else(|_| RecallStore::from_memories(Vec::new()))
-                            }),
+                            &stop,
+                            health.privacy_locked,
+                            session_stop,
                         )
-                        .map_err(|error| anyhow!("{error}"))
                     },
                 );
                 if let Err(error) = result {
@@ -1357,6 +1406,34 @@ mod windows {
                     .commit_count,
                 0
             );
+            Ok(())
+        }
+
+        #[test]
+        fn recall_lock_closes_the_hud_session_and_skips_opening_the_store() -> Result<()> {
+            let dir = ScratchDir::new()?;
+            let controller = DaemonController::new(dir.path());
+            let load = || load_hud_memories(dir.path(), &controller.privacy_locked);
+            controller.set_privacy_locked(true);
+            assert!(controller.recall_session_stop.load(Ordering::Acquire));
+            assert!(load().is_empty());
+            assert!(!dir.path().join("memory.sqlite3").exists());
+            MemoryStore::open(dir.path())?.insert_commit(&NewCommit {
+                dwell_ms: None,
+                timestamp_ms: unix_time_ms(),
+                session_id: 1,
+                app: "editor.exe".into(),
+                window_title: "Notes".into(),
+                peer_name: None,
+                origin: "Typing".into(),
+                reason: "SendClear".into(),
+                text: "Synthetic recall entry".into(),
+            })?;
+            assert!(load().is_empty());
+            controller.set_privacy_locked(false);
+            assert_eq!(load().len(), 1);
+            controller.set_privacy_locked(true);
+            assert!(load().is_empty());
             Ok(())
         }
 

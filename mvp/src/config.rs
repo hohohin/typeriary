@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use typeriary_poc_privacy_gateway::{
     gateway::{InferenceBackend, OllamaBackend, PromptOverrides},
+    password::{DEFAULT_PBKDF2_ITERATIONS, hash_password, verify_password},
     vault::Vault,
 };
 use zeroize::Zeroizing;
@@ -287,9 +288,58 @@ fn api_key_hint(key: Option<&str>) -> Option<String> {
     })
 }
 
+fn default_pbkdf2_iterations() -> u32 {
+    DEFAULT_PBKDF2_ITERATIONS
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct PrivacyLockConfig {
+    pub enabled: bool,
+    pub salt_hex: Option<String>,
+    pub hash_hex: Option<String>,
+    #[serde(default = "default_pbkdf2_iterations")]
+    pub iterations: u32,
+}
+
+impl PrivacyLockConfig {
+    pub fn enable(password: &str) -> Result<Self> {
+        ensure!(
+            (4..=128).contains(&password.chars().count())
+                && password.chars().any(|c| !c.is_control()),
+            "密码须为 4 至 128 个字符，且至少包含一个非控制字符"
+        );
+        let (salt, hash) = hash_password(password, DEFAULT_PBKDF2_ITERATIONS)?;
+        Ok(Self {
+            enabled: true,
+            salt_hex: Some(salt),
+            hash_hex: Some(hash),
+            iterations: DEFAULT_PBKDF2_ITERATIONS,
+        })
+    }
+
+    pub fn verify(&self, password: &str) -> bool {
+        self.enabled
+            && self
+                .salt_hex
+                .as_ref()
+                .zip(self.hash_hex.as_ref())
+                .is_some_and(|(salt, hash)| verify_password(password, salt, hash, self.iterations))
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            iterations: DEFAULT_PBKDF2_ITERATIONS,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GuiConfig {
+    #[serde(default)]
+    pub privacy_lock: PrivacyLockConfig,
     #[serde(default)]
     pub analysis_think: bool,
     #[serde(default)]
@@ -329,6 +379,7 @@ pub struct GuiConfig {
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
+            privacy_lock: PrivacyLockConfig::disabled(),
             analysis_think: false,
             blocked_processes: Vec::new(),
             retention_days: None,
@@ -357,6 +408,7 @@ impl Default for GuiConfig {
 
 #[derive(Serialize)]
 pub struct PublicConfig {
+    pub privacy_lock_enabled: bool,
     #[serde(default)]
     pub analysis_think: bool,
     #[serde(default)]
@@ -496,6 +548,7 @@ impl GuiConfig {
             update_prompt(&mut prompts.handoff, update.handoff);
         }
         let config = Self {
+            privacy_lock: self.privacy_lock.clone(),
             analysis_think: update.analysis_think.unwrap_or(self.analysis_think),
             blocked_processes: update.blocked_processes.map_or_else(
                 || self.blocked_processes.clone(),
@@ -555,6 +608,23 @@ impl GuiConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        let lock = &self.privacy_lock;
+        if lock.enabled {
+            ensure!(
+                lock.iterations >= 10_000
+                    && lock
+                        .salt_hex
+                        .as_ref()
+                        .and_then(|s| hex::decode(s).ok())
+                        .is_some_and(|s| (16..=64).contains(&s.len()))
+                    && lock
+                        .hash_hex
+                        .as_ref()
+                        .and_then(|h| hex::decode(h).ok())
+                        .is_some_and(|h| h.len() == 32),
+                "invalid memory privacy lock configuration"
+            );
+        }
         ensure!(
             self.retention_days
                 .is_none_or(|days| (1..=3650).contains(&days)),
@@ -593,6 +663,7 @@ impl GuiConfig {
 
     pub fn public(&self) -> PublicConfig {
         PublicConfig {
+            privacy_lock_enabled: self.privacy_lock.enabled,
             analysis_think: self.analysis_think,
             blocked_processes: self.blocked_processes.clone(),
             retention_days: self.retention_days,
@@ -1242,6 +1313,30 @@ mod tests {
                 && cleared.adapters_path.is_none()
                 && cleared.retention_days.is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn enabled_privacy_lock_requires_valid_derivation_parameters() -> Result<()> {
+        let mut config = GuiConfig::default();
+        config.privacy_lock = serde_json::from_value(serde_json::json!({
+            "enabled": true, "salt_hex": "01".repeat(16), "hash_hex": "02".repeat(32)
+        }))?;
+        assert_eq!(config.privacy_lock.iterations, DEFAULT_PBKDF2_ITERATIONS);
+        config.validate()?;
+        for salt in ["01".repeat(15), "01".repeat(65), "xx".repeat(16)] {
+            config.privacy_lock.salt_hex = Some(salt);
+            assert!(config.validate().is_err());
+        }
+        config.privacy_lock.salt_hex = Some("01".repeat(64));
+        config.validate()?;
+        config.privacy_lock.iterations = 9999;
+        assert!(config.validate().is_err());
+        config.privacy_lock.iterations = 10000;
+        for hash in [None, Some("02".repeat(31)), Some("xx".repeat(32))] {
+            config.privacy_lock.hash_hex = hash;
+            assert!(config.validate().is_err());
+        }
         Ok(())
     }
 

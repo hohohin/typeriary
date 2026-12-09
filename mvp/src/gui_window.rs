@@ -124,7 +124,7 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
         .context("create desktop window")?;
     let mut context = WebContext::new(Some(std::path::absolute(data_dir)?.join("webview2")));
     let allowed = url.to_owned();
-    let _view = WebViewBuilder::new_with_web_context(&mut context)
+    let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
         .with_background_color((18, 20, 26, 255))
         .with_devtools(false)
@@ -143,6 +143,10 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
                 ..
             } if window_id == window.id() => {
                 if server.minimize_to_tray() && tray.registered.get() {
+                    server.lock_privacy();
+                    let _ = view.evaluate_script(
+                        "window.dispatchEvent(new Event('typeriary-tray-hidden'))",
+                    );
                     window.set_visible(false);
                     // A second process can SW_RESTORE this HWND while tao still considers it hidden.
                     unsafe {

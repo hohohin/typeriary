@@ -31,6 +31,27 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 状态中的 `translate_pause.session_paused` 表示是否已暂停至下次重开，`translate_pause.muted_dialog_count` 是单独静音的对话框数。两者均只保存在内存中。翻译条的「永久停用实时翻译」会将 `config.translate.enabled` 保存为 `false`，可在 GUI 中重新勾选并保存。
 
+## 记忆库隐私锁
+
+隐私锁默认关闭。开启后，桌面控制台启动或隐藏到托盘都会上锁。记忆检索、复盘和隐私词表共用当前服务会话的解锁状态。锁定期间，桌面检索浮窗暂停，采集继续运行。
+
+以下接口都要求会话令牌，成功时返回 `{"enabled":bool,"unlocked":bool,"locked":bool}`。其中 `unlocked` 表示已通过口令校验，`locked` 等于 `enabled && !unlocked`。关闭隐私锁时三个字段均为 `false`。公开配置中的 `config.privacy_lock_enabled` 仅表示开关是否开启。
+
+| 方法和路径 | 请求与效果 |
+| --- | --- |
+| `GET /api/privacy-lock` | 查询当前会话状态。 |
+| `POST /api/privacy-lock/enable` | 传入字符串字段 `password`，长度为 4 至 128 个 Unicode 字符，至少含一个非控制字符。保存后立即解锁，重复开启返回 400。 |
+| `POST /api/privacy-lock/unlock` | 传入 `password`。校验成功后解锁并清除失败计数。隐私锁关闭时返回当前状态。 |
+| `POST /api/privacy-lock/lock` | 发送空请求体或 `{}`，立即锁定已开启的隐私锁。 |
+| `POST /api/privacy-lock/change` | 传入 `current_password` 和 `new_password`。验证当前密码后，用新盐保存新密码的哈希并解锁。隐私锁关闭时返回 400。 |
+| `POST /api/privacy-lock/disable` | 传入 `password`。验证通过后持久化关闭，清除已保存的口令校验材料。隐私锁关闭时返回 400。 |
+
+密码错误返回 **403**。解锁、改密和关闭共用失败计数。第 5 次连续失败后冷却 5 秒，冷却期间的校验请求返回 **429**。冷却结束后继续输错，等待时间依次为 10、20、30 秒，此后上限为 30 秒。
+
+锁定期间，`GET /api/recall`、`GET /api/compilations`、`GET /api/vault`、`GET|POST /api/compile`，以及对 `/api/commits/delete`、`/api/commits/purge`、`/api/import-ndjson`、`/api/vault/register`、`/api/vault/forget` 的 POST 请求，均返回 **423** 和 `{"error":"记忆库已锁定，请先输入密码解锁","locked":true}`。向 `POST /api/config` 提交 `prompts`、`register_peers`、`retention_days` 或 `clear_retention_days` 任一字段（包括值为 `null`）也会整笔返回 423。其他设置仍可保存。
+
+`GET /api/state` 始终提供 `privacy_lock` 状态。锁定时，`stats` 与 `latest_compilation` 为 `null`，`compile_job` 仅保留真实的 `running` 以及对应的 `running` 或 `idle` 阶段。其 `perspective`、`error`、`report` 均为 `null`，`audit` 为空数组。公开配置同时隐藏自定义 Prompt。口令只通过专用路由的 JSON 请求体提交，校验材料保存在本机配置中。
+
 ## 输入法部署（Windows）
 
 | 方法和路径 | 请求与返回 |

@@ -35,7 +35,7 @@ use crate::{
     translate::{
         StreamControl, StreamError, StreamResult, TranslationCache, TranslationEvent,
         local_translation_model, provider_tag, resolve_target_language, should_translate_draft,
-        translate_with_agent, translation_agent, warmup_translation_model,
+        translate_with_agent_draft, translation_agent, warmup_translation_model,
     },
     unix_time_ms,
 };
@@ -841,7 +841,11 @@ fn translation_loop(shared: &Arc<Shared>) {
         let generation = draft.generation;
         let original = draft.original.clone();
         let language = draft.settings.language;
-        let refining = matches!(draft.status, Translation::Refining { .. });
+        let refine_draft = match &draft.status {
+            Translation::Refining { base, .. } => Some(base.clone()),
+            _ => None,
+        };
+        let refining = refine_draft.is_some();
         let can_refine = draft.settings.think && local_translation_model(&config).is_some();
         let refined = if can_refine && (refining || draft.edited_at.is_some()) {
             cache
@@ -881,13 +885,18 @@ fn translation_loop(shared: &Arc<Shared>) {
             let worker = thread::Builder::new()
                 .name("RIME translation stream".into())
                 .spawn(move || {
-                    let result =
-                        translate_with_agent(&request.agent, &request_config, &source, |partial| {
+                    let result = translate_with_agent_draft(
+                        &request.agent,
+                        &request_config,
+                        &source,
+                        refine_draft.as_deref(),
+                        |partial| {
                             let Some(shared) = worker_shared.upgrade() else {
                                 return StreamControl::Cancel;
                             };
                             shared.show_partial(generation, &request, partial)
-                        });
+                        },
+                    );
                     let _ = request.finished.send(result);
                 });
             let result = match worker {
@@ -5190,34 +5199,17 @@ mod tests {
             })
         }
 
-        fn chat(&self, original: &str, think: bool) -> Result<Request> {
-            let receive = || {
-                self.backend
-                    .recv_timeout(Duration::from_secs(3))?
-                    .context("missing Ollama request")
-            };
-            let ps = receive()?;
-            assert_eq!(ps.url(), "/api/ps");
-            ps.respond(Response::from_string("{}"))?;
-            let mut chat = receive()?;
-            assert_eq!(chat.url(), "/api/chat");
-            let body: serde_json::Value = serde_json::from_reader(chat.as_reader())?;
-            assert_eq!(body["think"], think);
-            assert_eq!(body["messages"][1]["content"], original);
-            Ok(chat)
-        }
-
         fn fast_reply(&self) -> Result<()> {
-            self.chat("你好", false)?.respond(Response::from_string(
+            receive_chat(&self.backend, "你好", None)?.respond(Response::from_string(
                 r#"{"message":{"content":"Hello"},"done":true}"#,
             ))?;
             Ok(())
         }
 
         fn thinking_stream(&self) -> Result<Box<dyn Write + Send>> {
-            let mut writer = self.chat("你好", true)?.into_writer();
+            let mut writer = receive_chat(&self.backend, "你好", Some("Hello"))?.into_writer();
             write!(writer, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
-            writeln!(writer, "{}", r#"{"message":{"thinking":"first"}}"#)?;
+            writeln!(writer, "{}", r#"{"message":{"content":"<notes>tone"}}"#)?;
             writer.flush()?;
             Ok(writer)
         }
@@ -5235,6 +5227,32 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    fn receive_chat(backend: &Server, original: &str, draft: Option<&str>) -> Result<Request> {
+        let receive = || {
+            backend
+                .recv_timeout(Duration::from_secs(5))?
+                .context("missing Ollama request")
+        };
+        let ps = receive()?;
+        assert_eq!(ps.url(), "/api/ps");
+        ps.respond(Response::from_string("{}"))?;
+        let mut chat = receive()?;
+        assert_eq!(chat.url(), "/api/chat");
+        let body: serde_json::Value = serde_json::from_reader(chat.as_reader())?;
+        assert_eq!(body["think"], false);
+        assert_eq!(
+            body["options"]["num_predict"],
+            if draft.is_some() { 512 } else { 256 }
+        );
+        let user =
+            draft.map(|draft| format!("Source text:\n{original}\n\nDraft translation:\n{draft}"));
+        assert_eq!(
+            body["messages"][1]["content"],
+            user.as_deref().unwrap_or(original)
+        );
+        Ok(chat)
     }
 
     #[test]
@@ -5263,7 +5281,11 @@ mod tests {
         let thinking = f.view("思考精翻中…", "Hello")?;
         assert_eq!(thinking.status_kind, StatusKind::Thinking);
         assert!(thinking.send_enabled);
-        writeln!(stream, "{}", r#"{"message":{"content":"Good"}}"#)?;
+        writeln!(
+            stream,
+            "{}",
+            r#"{"message":{"content":"</notes>\n<translation>Good"}}"#
+        )?;
         stream.flush()?;
         assert_eq!(
             f.view("精翻中…", "Good")?.status_kind,
@@ -5272,7 +5294,7 @@ mod tests {
         writeln!(
             stream,
             "{}",
-            r#"{"message":{"content":" morning!"},"done":true}"#
+            r#"{"message":{"content":" morning!</translation>extra"},"done":true}"#
         )?;
         stream.flush()?;
         f.view("就绪", "Good morning!")?;
@@ -5293,10 +5315,10 @@ mod tests {
         f.view("思考精翻中…", "Hello")?;
         f.bar.on_draft_changed(f.window, &f.context, "再见", None);
         // The new draft must start while the old response still has no final frame.
-        let new_chat = f.chat("再见", false)?;
+        let new_chat = receive_chat(&f.backend, "再见", None)?;
         let until = Instant::now() + Duration::from_secs(2);
         while old_stream
-            .write_all(b"{\"message\":{\"thinking\":\"more\"}}\n")
+            .write_all(b"{\"message\":{\"content\":\"more\"}}\n")
             .and_then(|_| old_stream.flush())
             .is_ok()
         {
@@ -5317,7 +5339,7 @@ mod tests {
     fn truncated_refinement_falls_back_to_the_complete_fast_translation() -> Result<()> {
         let f = RefinementFixture::new(200)?;
         f.fast_reply()?;
-        f.chat("你好", true)?.respond(Response::from_string(
+        receive_chat(&f.backend, "你好", Some("Hello"))?.respond(Response::from_string(
             r#"{"message":{"content":"Good mor"},"done":true,"done_reason":"length"}"#,
         ))?;
         let view = f.view("就绪", "Hello")?;
@@ -5335,7 +5357,11 @@ mod tests {
             let f = RefinementFixture::new(200)?;
             f.fast_reply()?;
             let mut stream = f.thinking_stream()?;
-            writeln!(stream, "{}", r#"{"message":{"content":"Good mor"}}"#)?;
+            writeln!(
+                stream,
+                "{}",
+                r#"{"message":{"content":"</notes><translation>Good mor"}}"#
+            )?;
             stream.flush()?;
             let view = f.view("精翻中…", "Good mor")?;
             f.bar.shared.config.lock().unwrap().translate.enter_mode = mode;
@@ -5362,7 +5388,7 @@ mod tests {
     #[test]
     fn pending_enter_sends_the_fast_result_without_starting_refinement() -> Result<()> {
         let f = RefinementFixture::new(200)?;
-        let fast = f.chat("你好", false)?;
+        let fast = receive_chat(&f.backend, "你好", None)?;
         f.bar.shared.config.lock().unwrap().translate.enter_mode = TranslateEnterMode::Translation;
         f.bar
             .request_send_translation(f.window, f.context.clone(), "你好".into(), None);
@@ -5436,18 +5462,7 @@ mod tests {
                 assert_eq!(changes.recv_timeout(timeout)?, enabled);
                 assert!(changes.try_recv().is_err());
             }
-            let ps = backend
-                .recv_timeout(timeout)?
-                .context("expected model lookup")?;
-            assert_eq!(ps.url(), "/api/ps");
-            ps.respond(Response::from_string(r#"{"models":[]}"#))?;
-            let mut chat = backend
-                .recv_timeout(timeout)?
-                .context("expected retranslation")?;
-            assert_eq!(chat.url(), "/api/chat");
-            let body: serde_json::Value = serde_json::from_reader(chat.as_reader())?;
-            assert_eq!(body["think"], enabled);
-            assert_eq!(body["messages"][1]["content"], "你好");
+            let chat = receive_chat(&backend, "你好", enabled.then_some("Hello 0"))?;
             let reply = format!("Hello {index}");
             chat.respond(Response::from_string(
                 serde_json::json!({"message":{"content":reply}, "done":true}).to_string(),
@@ -5951,9 +5966,13 @@ mod tests {
         thread::scope(|scope| -> Result<()> {
             let request_config = &config;
             scope.spawn(move || {
-                let result = translate_with_agent(&request.agent, request_config, "你好", |_| {
-                    panic!("server has not sent any translation")
-                });
+                let result = translate_with_agent_draft(
+                    &request.agent,
+                    request_config,
+                    "你好",
+                    None,
+                    |_| panic!("server has not sent any translation"),
+                );
                 let _ = request.finished.send(result);
             });
             let (mut waiting, _) = backend.accept()?;

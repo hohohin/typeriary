@@ -27,7 +27,10 @@ use zeroize::Zeroizing;
 use crate::rime_setup::{RimeInstallManager, RimeSetupAction};
 use crate::{
     compile::{CompileRange, CompileWindow, compile_memories_in_range},
-    config::{BackendMode, CaptureMode, ConfigUpdate, GuiConfig, load_or_create_vault_key},
+    config::{
+        BackendMode, CaptureMode, ConfigUpdate, GuiConfig, PrivacyLockConfig, PublicConfig,
+        load_or_create_vault_key,
+    },
     daemon::{DaemonController, DaemonOptions},
     ollama::{SetupManager, detect_ollama_status},
     store::{MemoryStore, StoredCompilation},
@@ -61,12 +64,16 @@ impl GuiServer {
         controls.daemon.set_wechat_hud(false);
         controls
             .daemon
+            .set_privacy_locked(controls.config.privacy_lock.enabled);
+        controls
+            .daemon
             .set_translate_config(controls.config.clone());
         let state = Arc::new(AppState {
             data_dir,
             token: hex::encode(Vault::generate_key().as_ref()),
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
+            privacy_lock: Mutex::default(),
             enter_mode_change: Mutex::new(None),
             think_change: Mutex::new(None),
             enabled_change: Mutex::new(None),
@@ -97,6 +104,10 @@ impl GuiServer {
     pub fn minimize_to_tray(&self) -> bool {
         self.state.controls.lock().unwrap().config.minimize_to_tray
     }
+
+    pub fn lock_privacy(&self) {
+        self.state.lock_privacy();
+    }
 }
 
 impl Drop for GuiServer {
@@ -119,6 +130,8 @@ struct AppState {
     token: String,
     closing: AtomicBool,
     controls: Mutex<Controls>,
+    // Acquire privacy_lock before controls whenever both are needed.
+    privacy_lock: Mutex<PrivacyLockRuntime>,
     enter_mode_change: Mutex<Option<crate::config::TranslateEnterMode>>,
     think_change: Mutex<Option<bool>>,
     enabled_change: Mutex<Option<bool>>,
@@ -127,6 +140,60 @@ struct AppState {
     #[cfg(windows)]
     rime_setup: RimeInstallManager,
     compile: Mutex<CompileJob>,
+}
+
+#[derive(Default)]
+struct PrivacyLockRuntime {
+    unlocked: bool,
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
+}
+
+impl PrivacyLockRuntime {
+    fn status(&self, enabled: bool) -> Value {
+        json!({"enabled": enabled, "unlocked": self.unlocked, "locked": enabled && !self.unlocked})
+    }
+
+    fn public_config(&self, config: &GuiConfig) -> PublicConfig {
+        let mut public = config.public();
+        if config.privacy_lock.enabled && !self.unlocked {
+            public.prompts = Default::default();
+        }
+        public
+    }
+
+    fn authenticate(&mut self, config: &PrivacyLockConfig, password: &str) -> ApiResult<()> {
+        if self
+            .locked_until
+            .is_some_and(|until| until > Instant::now())
+        {
+            return Err(ApiError::with_status(
+                429,
+                anyhow!("尝试过于频繁，请稍后重试"),
+            ));
+        }
+        if !config.verify(password) {
+            self.failed_attempts = self.failed_attempts.saturating_add(1);
+            if self.failed_attempts >= 5 {
+                let seconds = (5u64 << (self.failed_attempts - 5).min(3)).min(30);
+                self.locked_until = Some(Instant::now() + Duration::from_secs(seconds));
+            }
+            return Err(ApiError::with_status(403, anyhow!("密码错误")));
+        }
+        self.failed_attempts = 0;
+        self.locked_until = None;
+        Ok(())
+    }
+}
+
+enum PrivacyAction {
+    Enable(Zeroizing<String>),
+    Unlock(Zeroizing<String>),
+    Disable(Zeroizing<String>),
+    Change {
+        current: Zeroizing<String>,
+        new: Zeroizing<String>,
+    },
 }
 
 struct Controls {
@@ -175,6 +242,68 @@ impl Controls {
 }
 
 impl AppState {
+    fn is_privacy_locked(&self, runtime: &PrivacyLockRuntime) -> bool {
+        !runtime.unlocked && self.controls.lock().unwrap().config.privacy_lock.enabled
+    }
+
+    fn lock_privacy(&self) -> Value {
+        let mut runtime = self.privacy_lock.lock().unwrap();
+        let controls = self.controls.lock().unwrap();
+        let enabled = controls.config.privacy_lock.enabled;
+        if enabled {
+            runtime.unlocked = false;
+            controls.daemon.set_privacy_locked(true);
+        }
+        runtime.status(enabled)
+    }
+
+    fn privacy_action(&self, action: PrivacyAction) -> ApiResult<Value> {
+        self.check_open()?;
+        let mut runtime = self.privacy_lock.lock().unwrap();
+        let mut controls = self.controls.lock().unwrap();
+        let current = &controls.config.privacy_lock;
+        let updated = match action {
+            PrivacyAction::Enable(password) => {
+                if current.enabled {
+                    return Err(ApiError::bad_request(anyhow!("隐私锁已开启")));
+                }
+                Some(PrivacyLockConfig::enable(&password).map_err(ApiError::bad_request)?)
+            }
+            PrivacyAction::Unlock(password) => {
+                if !current.enabled {
+                    return Ok(runtime.status(false));
+                }
+                runtime.authenticate(current, &password)?;
+                None
+            }
+            PrivacyAction::Disable(_) | PrivacyAction::Change { .. } if !current.enabled => {
+                return Err(ApiError::bad_request(anyhow!("隐私锁未开启")));
+            }
+            PrivacyAction::Disable(password) => {
+                runtime.authenticate(current, &password)?;
+                Some(PrivacyLockConfig::disabled())
+            }
+            PrivacyAction::Change {
+                current: password,
+                new,
+            } => {
+                runtime.authenticate(current, &password)?;
+                Some(PrivacyLockConfig::enable(&new).map_err(ApiError::bad_request)?)
+            }
+        };
+        if let Some(lock) = updated {
+            let mut config = controls.config.clone();
+            config.privacy_lock = lock;
+            config.save(&self.data_dir)?;
+            controls.daemon.lock_translate_config().privacy_lock = config.privacy_lock.clone();
+            controls.config = config;
+        }
+        let enabled = controls.config.privacy_lock.enabled;
+        runtime.unlocked = enabled;
+        controls.daemon.set_privacy_locked(false);
+        Ok(runtime.status(enabled))
+    }
+
     fn check_open(&self) -> Result<()> {
         ensure!(!self.closing.load(Ordering::Relaxed), "GUI is closing");
         Ok(())
@@ -364,33 +493,53 @@ impl AppState {
     }
 
     fn snapshot(&self) -> Result<Value> {
-        let (config, daemon_running, daemon_error, daemon_pause) = {
+        let (ollama_url, daemon_running, daemon_error, daemon_pause) = {
             let controls = self.controls.lock().unwrap();
             (
-                controls.daemon.lock_translate_config().clone(),
+                controls.config.ollama_base_url.clone(),
                 controls.daemon.is_running(),
                 controls.daemon.last_error(),
                 controls.daemon.translate_pause_snapshot(),
             )
         };
-        let store = MemoryStore::open(&self.data_dir)?;
+        let ollama = detect_ollama_status(&ollama_url);
+        let privacy = self.privacy_lock.lock().unwrap();
+        let config = self.config();
+        let (stats, latest, job) = if config.privacy_lock.enabled && !privacy.unlocked {
+            let running = self.compile.lock().unwrap().running;
+            let summary = CompileJob {
+                running,
+                phase: if running { "running" } else { "idle" },
+                ..Default::default()
+            };
+            (Value::Null, Value::Null, json!(summary))
+        } else {
+            let store = MemoryStore::open(&self.data_dir)?;
+            (
+                json!(store.stats()?),
+                json!(store.latest_compilation(None)?),
+                json!(&*self.compile.lock().unwrap()),
+            )
+        };
         let state = json!({
             "data_dir": self.data_dir,
             "daemon_running": daemon_running,
             "daemon_error": daemon_error,
             "translate_pause": daemon_pause,
-            "config": config.public(),
+            "config": privacy.public_config(&config),
+            "privacy_lock": privacy.status(config.privacy_lock.enabled),
             "default_prompts": {
                 "daily": default_prompt_instructions(Perspective::Daily),
                 "weekly": default_prompt_instructions(Perspective::Weekly),
                 "handoff": default_prompt_instructions(Perspective::Handoff),
             },
-            "stats": store.stats()?,
-            "ollama": detect_ollama_status(&config.ollama_base_url),
+            "stats": stats,
+            "ollama": ollama,
             "setup_job": self.setup.state(),
-            "compile_job": &*self.compile.lock().unwrap(),
-            "latest_compilation": store.latest_compilation(None)?,
+            "compile_job": job,
+            "latest_compilation": latest,
         });
+        drop(privacy);
         #[cfg(windows)]
         {
             let mut state = state;
@@ -613,10 +762,13 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
     };
     let (status, mut body) = match result {
         Ok(value) => (200, value),
-        Err(error) => (
-            error.status,
-            json!({"error": format!("{:#}", error.source)}),
-        ),
+        Err(error) => {
+            let mut body = json!({"error": format!("{:#}", error.source)});
+            if error.status == 423 {
+                body["locked"] = json!(true);
+            }
+            (error.status, body)
+        }
     };
     let keys = {
         let controls = state.controls.lock().unwrap();
@@ -681,6 +833,14 @@ impl From<anyhow::Error> for ApiError {
 }
 
 impl ApiError {
+    fn with_status(status: u16, source: anyhow::Error) -> Self {
+        Self { status, source }
+    }
+
+    fn locked() -> Self {
+        Self::with_status(423, anyhow!("记忆库已锁定，请先输入密码解锁"))
+    }
+
     fn bad_request(source: anyhow::Error) -> Self {
         Self {
             status: 400,
@@ -871,7 +1031,63 @@ fn route(
     path: &str,
     query: &str,
 ) -> ApiResult<Value> {
+    // Keep authorization and the protected operation on the same side of a tray lock.
+    let _access = match (request.method(), path) {
+        (&Method::Get, "/api/recall" | "/api/compilations" | "/api/compile" | "/api/vault")
+        | (
+            &Method::Post,
+            "/api/commits/delete"
+            | "/api/commits/purge"
+            | "/api/import-ndjson"
+            | "/api/compile"
+            | "/api/vault/register"
+            | "/api/vault/forget",
+        ) => {
+            let runtime = state.privacy_lock.lock().unwrap();
+            if state.is_privacy_locked(&runtime) {
+                return Err(ApiError::locked());
+            }
+            Some(runtime)
+        }
+        _ => None,
+    };
     match (request.method(), path) {
+        (&Method::Get, "/api/privacy-lock") => {
+            let runtime = state.privacy_lock.lock().unwrap();
+            let controls = state.controls.lock().unwrap();
+            Ok(runtime.status(controls.config.privacy_lock.enabled))
+        }
+        (&Method::Post, "/api/privacy-lock/lock") => Ok(state.lock_privacy()),
+        (
+            &Method::Post,
+            "/api/privacy-lock/enable" | "/api/privacy-lock/unlock" | "/api/privacy-lock/disable",
+        ) => {
+            #[derive(Deserialize)]
+            struct PasswordRequest {
+                #[serde(deserialize_with = "read_password")]
+                password: Zeroizing<String>,
+            }
+            let PasswordRequest { password } = read_json(request)?;
+            state.privacy_action(match path {
+                "/api/privacy-lock/enable" => PrivacyAction::Enable(password),
+                "/api/privacy-lock/unlock" => PrivacyAction::Unlock(password),
+                _ => PrivacyAction::Disable(password),
+            })
+        }
+        (&Method::Post, "/api/privacy-lock/change") => {
+            #[derive(Deserialize)]
+            struct ChangeRequest {
+                #[serde(deserialize_with = "read_password")]
+                current_password: Zeroizing<String>,
+                #[serde(deserialize_with = "read_password")]
+                new_password: Zeroizing<String>,
+            }
+            let input: ChangeRequest = read_json(request)?;
+            state.privacy_action(PrivacyAction::Change {
+                current: input.current_password,
+                new: input.new_password,
+            })
+        }
         (&Method::Get, "/api/state") => Ok(state.snapshot()?),
         #[cfg(windows)]
         (&Method::Get, "/api/rime/setup") => {
@@ -917,14 +1133,32 @@ fn route(
             controls.daemon.resume_translate_pause();
             Ok(json!({ "translate_pause": controls.daemon.translate_pause_snapshot() }))
         }
-        (&Method::Get, "/api/config") => Ok(json!(state.config().public())),
+        (&Method::Get, "/api/config") => {
+            let privacy = state.privacy_lock.lock().unwrap();
+            Ok(json!(privacy.public_config(&state.config())))
+        }
         (&Method::Post, "/api/config") => {
-            let update: ConfigUpdate = read_json(request)?;
+            let fields: Value = read_json(request)?;
+            let privacy = state.privacy_lock.lock().unwrap();
+            if [
+                "prompts",
+                "register_peers",
+                "retention_days",
+                "clear_retention_days",
+            ]
+            .iter()
+            .any(|key| fields.get(key).is_some())
+                && state.is_privacy_locked(&privacy)
+            {
+                return Err(ApiError::locked());
+            }
+            let update = serde_json::from_value(fields)
+                .map_err(|_| ApiError::bad_request(anyhow!("invalid JSON request")))?;
             let mut controls = state.controls.lock().unwrap();
             state
                 .update_config(&mut controls, update)
                 .map_err(ApiError::bad_request)?;
-            Ok(json!(controls.config.public()))
+            Ok(json!(privacy.public_config(&controls.config)))
         }
         (&Method::Post, "/api/daemon") => {
             #[derive(Deserialize)]
@@ -1120,6 +1354,12 @@ fn route(
     }
 }
 
+fn read_password<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(input).map(Zeroizing::new)
+}
+
 fn read_json<T: DeserializeOwned>(request: &mut Request) -> ApiResult<T> {
     const MAX_BODY: u64 = 64 * 1024;
     let mut bytes = Zeroizing::new(Vec::new());
@@ -1236,6 +1476,33 @@ mod tests {
             self.compile(json!({"perspective": "daily", "range": "all"}))
         }
 
+        fn expect_error(&self, path: &str, input: Option<Value>, status: u16) -> Result<()> {
+            let url = format!("{}{path}", self.server.base_url);
+            let mut response = if let Some(input) = input {
+                self.agent
+                    .post(url)
+                    .header(TOKEN_HEADER, &self.server.state.token)
+                    .send_json(input)?
+            } else {
+                self.agent
+                    .get(url)
+                    .header(TOKEN_HEADER, &self.server.state.token)
+                    .call()?
+            };
+            assert_eq!(response.status(), status, "{path}");
+            let error: Value = response.body_mut().read_json()?;
+            if status == 423 {
+                assert_eq!(
+                    error,
+                    json!({"locked": true, "error": "记忆库已锁定，请先输入密码解锁"})
+                );
+            } else {
+                assert_eq!(error.as_object().unwrap().len(), 1);
+                assert!(error["error"].is_string());
+            }
+            Ok(())
+        }
+
         fn compile(&self, input: Value) -> Result<Value> {
             self.post("/api/compile", input)?;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1316,6 +1583,13 @@ mod tests {
             "tab-capture",
             "tab-translate",
             "tab-privacy",
+            "mem-tab-recall",
+            "mem-tab-review",
+            "mem-tab-vault",
+            "memory-privacy-switch",
+            "memory-lock-gate",
+            "memory-unlock-form",
+            "privacy-lock-dialog",
             "theme-toggle",
             "analysis-think",
             "translate-think",
@@ -1517,6 +1791,235 @@ mod tests {
                 reason: "SendClear".into(),
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn memory_lock_protects_routes_and_survives_restart_and_password_changes() -> Result<()> {
+        use typeriary_poc_privacy_gateway::compiler::Compilation;
+
+        let dir = ScratchDir::new()?;
+        seed_memories(dir.path())?;
+        let report = MemoryStore::open(dir.path())?.save_compilation(
+            1700000000000,
+            1,
+            &Compilation::Daily {
+                main_work: vec!["fixture-report".into()],
+                problems: vec![],
+                side_tracks: vec![],
+            },
+        )?;
+        let pass = json!({"password":"fixture-pass"});
+        let wrong = json!({"password":"fixture-wrong"});
+        let replacement = json!({"password":"fixture-next"});
+        let off = json!({"enabled":false,"locked":false,"unlocked":false});
+        let open = json!({"enabled":true,"locked":false,"unlocked":true});
+        let locked = json!({"enabled":true,"locked":true,"unlocked":false});
+        {
+            let server = GuiServer::start(dir.path(), false)?;
+            let client = Client::new(&server);
+            assert_eq!(client.get("/api/privacy-lock")?, off);
+            assert_eq!(client.post("/api/privacy-lock/unlock", wrong.clone())?, off);
+            client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 400)?;
+            client.expect_error(
+                "/api/privacy-lock/change",
+                Some(json!({"current_password":"x","new_password":"four"})),
+                400,
+            )?;
+            for invalid in ["短", "\u{1}\u{2}\u{3}\u{4}", &"字".repeat(129)] {
+                client.expect_error(
+                    "/api/privacy-lock/enable",
+                    Some(json!({"password":invalid})),
+                    400,
+                )?;
+            }
+            assert_eq!(client.post("/api/privacy-lock/enable", pass.clone())?, open);
+            client.expect_error("/api/privacy-lock/enable", Some(pass.clone()), 400)?;
+            client.post("/api/config", json!({"prompts":{"daily":"fixture-prompt"}}))?;
+        }
+        let persisted = GuiConfig::load(dir.path())?.privacy_lock;
+        assert!(persisted.enabled);
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        assert_eq!(client.get("/api/privacy-lock")?, locked);
+        {
+            let mut job = server.state.compile.lock().unwrap();
+            job.phase = "error";
+            job.error = Some("fixture-error".into());
+            job.report = Some(report);
+            job.perspective = Some(Perspective::Daily);
+            job.audit.push(AuditRow {
+                session_index: 0,
+                start_byte: 0,
+                end_byte: 4,
+                original_span: "fixture-span".into(),
+                masked_token: "[P1]".into(),
+                rule_source: RuleSource::EntityPerson,
+            });
+        }
+        for running in [true, false] {
+            server.state.compile.lock().unwrap().running = running;
+            let state = client.get("/api/state")?;
+            assert_eq!(state["privacy_lock"], locked);
+            assert_eq!(state["config"]["privacy_lock_enabled"], true);
+            assert_eq!(state.get("stats"), Some(&Value::Null));
+            assert_eq!(state.get("latest_compilation"), Some(&Value::Null));
+            assert_eq!(
+                state["compile_job"],
+                json!({"running":running,"phase":if running {"running"} else {"idle"},
+                "report":null,"error":null,"perspective":null,"audit":[]})
+            );
+            let wire = state.to_string();
+            for private in [
+                "salt_hex",
+                "hash_hex",
+                "iterations",
+                "fixture-",
+                "active_commits",
+                persisted.salt_hex.as_ref().unwrap(),
+                persisted.hash_hex.as_ref().unwrap(),
+            ] {
+                assert!(!wire.contains(private));
+            }
+        }
+        for path in [
+            "/api/recall",
+            "/api/compilations",
+            "/api/compile",
+            "/api/vault",
+        ] {
+            client.expect_error(path, None, 423)?;
+        }
+        for path in [
+            "/api/commits/delete",
+            "/api/commits/purge",
+            "/api/import-ndjson",
+            "/api/compile",
+            "/api/vault/register",
+            "/api/vault/forget",
+        ] {
+            client.expect_error(path, Some(json!({})), 423)?;
+        }
+        for key in [
+            "prompts",
+            "register_peers",
+            "retention_days",
+            "clear_retention_days",
+        ] {
+            client.expect_error(
+                "/api/config",
+                Some(json!({key:null, "timeout_secs":10})),
+                423,
+            )?;
+        }
+        let public = client.post(
+            "/api/config",
+            json!({"timeout_secs":14,"privacy_lock":{"enabled":false}}),
+        )?;
+        assert_eq!(public["timeout_secs"], 14);
+        assert_eq!(public["privacy_lock_enabled"], true);
+        assert!(!public.to_string().contains("fixture-prompt"));
+        assert_eq!(client.get("/api/config")?, public);
+        for _ in 0..5 {
+            client.expect_error("/api/privacy-lock/unlock", Some(wrong.clone()), 403)?;
+        }
+        client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
+        client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 429)?;
+        server.state.privacy_lock.lock().unwrap().locked_until = Some(Instant::now());
+        assert_eq!(client.post("/api/privacy-lock/unlock", pass.clone())?, open);
+        assert_eq!(server.state.privacy_lock.lock().unwrap().failed_attempts, 0);
+        let state = client.get("/api/state")?;
+        assert_eq!(state["stats"]["active_commits"], 3);
+        assert!(
+            state["latest_compilation"]["report_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("fixture-report")
+        );
+        assert_eq!(state["config"]["prompts"]["daily"], "fixture-prompt");
+        assert_eq!(
+            client.get("/api/compile")?["audit"][0]["original_span"],
+            "fixture-span"
+        );
+        assert_eq!(
+            client.get("/api/compilations")?.as_array().unwrap().len(),
+            1
+        );
+        let id = client.get("/api/recall")?[0]["id"].clone();
+        assert_eq!(
+            client.post("/api/commits/delete", json!({"id":id}))?["deleted"],
+            true
+        );
+        client.post("/api/commits/purge", json!({"older_than_days":10}))?;
+        let log = dir.path().join("empty.ndjson");
+        fs::write(&log, "")?;
+        client.post("/api/import-ndjson", json!({"path":log}))?;
+        let model = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        client.post("/api/config", json!({
+            "prompts": {}, "register_peers": false, "retention_days": 20, "clear_retention_days": true,
+            "ollama_base_url": format!("http://{}", model.server_addr())
+        }))?;
+        thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                for (url, body) in [
+                    ("/api/tags", json!({"models": []})),
+                    (
+                        "/api/chat",
+                        json!({"message": {"content": json!({
+                        "perspective": "daily", "main_work": ["fixture-generated"]
+                    }).to_string()}}),
+                    ),
+                ] {
+                    let req = model
+                        .recv_timeout(Duration::from_secs(5))?
+                        .context("missing model request")?;
+                    assert_eq!(req.url(), url);
+                    send_json(req, 200, body);
+                }
+                Ok(())
+            });
+            assert_eq!(client.compile_daily()?["phase"], "ready");
+            worker.join().unwrap()
+        })?;
+        let entity = client.post(
+            "/api/vault/register",
+            json!({"kind":"person","canonical":"fixture-entity"}),
+        )?;
+        assert_eq!(client.get("/api/vault")?.as_array().unwrap().len(), 1);
+        client.post("/api/vault/forget", json!({"selector":entity["token"]}))?;
+
+        assert_eq!(client.post("/api/privacy-lock/lock", json!({}))?, locked);
+        client.expect_error("/api/recall", None, 423)?;
+        assert_eq!(client.post("/api/privacy-lock/unlock", pass.clone())?, open);
+        server.lock_privacy();
+        client.expect_error("/api/compile", None, 423)?;
+        client.expect_error(
+            "/api/privacy-lock/change",
+            Some(json!({"current_password":"wrong","new_password":"fixture-next"})),
+            403,
+        )?;
+        assert_eq!(
+            client.post(
+                "/api/privacy-lock/change",
+                json!({"current_password":"fixture-pass","new_password":"fixture-next"})
+            )?,
+            open
+        );
+        assert!(GuiConfig::load(dir.path())?.privacy_lock.salt_hex != persisted.salt_hex);
+        server.lock_privacy();
+        client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 403)?;
+        assert_eq!(
+            client.post("/api/privacy-lock/unlock", replacement.clone())?,
+            open
+        );
+        client.expect_error("/api/privacy-lock/disable", Some(pass), 403)?;
+        assert_eq!(client.post("/api/privacy-lock/disable", replacement)?, off);
+        assert!(GuiConfig::load(dir.path())?.privacy_lock == PrivacyLockConfig::disabled());
+        drop(server);
+        let restarted = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&restarted);
+        assert_eq!(client.get("/api/privacy-lock")?, off);
+        assert_eq!(client.get("/api/recall")?.as_array().unwrap().len(), 1);
         Ok(())
     }
 
