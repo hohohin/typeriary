@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (post-v0.9.0 / v0.96+)
+## v0.9.7 — 2026-12-10
 
 - **复盘工作台、开箱体验与安装引导**：记忆库调整为「复盘 / 隐私词表 / 记忆检索」，复盘思考开关迁入复盘板块并按后端自动显隐；新增本地时区今日/昨日编译窗口、分析报告预览/编辑与纯文本/Markdown 就地复制；修复控制台 `hardware_hint` 硬件内存建议显示与侧栏「假就绪」采集状态，新增 3 步开箱引导条、统一滑块/面板动效、`packaging/install.ps1` 开始菜单快捷方式与桌面优先 README/FAQ。
 - **小狼毫输入体验精装化**：部署时通过 `weasel.custom.yaml` 默认启用横排候选条（不覆盖用户配置）；`typeriary_corrector.lua` 补齐重复/误触多打删键与未切分成功时的排序提权；新增 `POST /api/rime/install-grammar` 与 `typeriary rime install-grammar` 一键流式安装万象中文语法模型（`wanxiang-lts-zh-hans.gram`）并条件挂载 `librime-octagram` 上下文语法补丁。

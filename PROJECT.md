@@ -25,7 +25,7 @@ Typeriary 当前为面向 Windows 10/11 的本地优先工作记忆桌面应用�
 
 ## 活跃缺口
 
-- `Cargo.toml` 工作区版本仍为 `0.9.0`，后续正式发版前需与当前 v0.96+ 功能集统一版本号及 Release Notes；README 已留真实界面截图/动图补位点。
+- `README.md` 后续可按需补充真实运行态控制台与双浮窗截图/动图。
 - Win32 原生浮窗（`translate_hud.rs` / `win_hud.rs`）当前以即时重定位为主，后续若引入细粒度动画需同步检测系统动态效果开关。
 - 记忆库隐私锁目前作用于桌面回环 HTTP 会话与嵌入式 Recall HUD，独立 CLI 与 stdio MCP 路径仍直接读取本机数据目录，后续按需评估是否纳入统一锁边界。
 - 非 Windows 平台（如 macOS Squirrel 输入法适配）仍为远期规划，当前未排期。

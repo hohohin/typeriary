@@ -72,7 +72,7 @@ fn dispatch(data_dir: &Path, request: &Value) -> Option<Value> {
     }
     let result = match method? {
         "initialize" => json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},
-            "serverInfo":{"name":"typeriary","version":"0.9.0"}}),
+            "serverInfo":{"name":"typeriary","version":env!("CARGO_PKG_VERSION")}}),
         "ping" => json!({}),
         "tools/list" => json!({"tools":tool_definitions()}),
         "tools/call" => {
@@ -316,7 +316,7 @@ mod tests {
         let init = &reply(dir, "initialize", json!({}))["result"];
         assert_eq!(
             init,
-            &json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"typeriary","version":"0.9.0"}})
+            &json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"typeriary","version":env!("CARGO_PKG_VERSION")}})
         );
         for method in ["notifications/initialized", "ping", "unknown"] {
             assert!(

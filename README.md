@@ -68,7 +68,7 @@ UIA 还为语音上屏、粘贴等批量输入提供补采。观察到批量输�
 
 ```powershell
 .\packaging\install.ps1                  # 默认拉取最新正式发布，校验 SHA-256 并创建开始菜单快捷方式
-.\packaging\install.ps1 -Version v0.9.0  # 指定已发布的版本 tag
+.\packaging\install.ps1 -Version v0.9.7  # 指定已发布的版本 tag
 .\packaging\install.ps1 -NoShortcut      # 安装时跳过创建开始菜单快捷方式
 .\packaging\install.ps1 -FromLocal       # 使用当前工作区构建并安装
 .\packaging\install.ps1 -Uninstall       # 卸载程序、PATH 项与开始菜单快捷方式
