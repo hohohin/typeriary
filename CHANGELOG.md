@@ -1,8 +1,15 @@
 # Changelog
 
+## Unreleased (post-v0.9.0 / v0.96+)
+
+- **复盘工作台、开箱体验与安装引导**：记忆库调整为「复盘 / 隐私词表 / 记忆检索」，复盘思考开关迁入复盘板块并按后端自动显隐；新增本地时区今日/昨日编译窗口、分析报告预览/编辑与纯文本/Markdown 就地复制；修复控制台 `hardware_hint` 硬件内存建议显示与侧栏「假就绪」采集状态，新增 3 步开箱引导条、统一滑块/面板动效、`packaging/install.ps1` 开始菜单快捷方式与桌面优先 README/FAQ。
+- **小狼毫输入体验精装化**：部署时通过 `weasel.custom.yaml` 默认启用横排候选条（不覆盖用户配置）；`typeriary_corrector.lua` 补齐重复/误触多打删键与未切分成功时的排序提权；新增 `POST /api/rime/install-grammar` 与 `typeriary rime install-grammar` 一键流式安装万象中文语法模型（`wanxiang-lts-zh-hans.gram`）并条件挂载 `librime-octagram` 上下文语法补丁。
+- **记忆库隐私锁与限幅快精翻**：新增基于 `PBKDF2-SHA256` 的记忆库隐私锁（开启/解锁/立即锁定/改密/关闭、启动与隐藏托盘自动上锁、5 次连续输错触发指数冷却 429、锁定态 HTTP 423 门控、Recall HUD 联动暂停）及控制台统一锁态交互；收紧实时翻译两阶段快翻与思考精翻的边界控制。
+- **翻译条精修、停留追踪与 Fluent 控制台**：新增可编辑焦点停留追踪（`focus_dwells` / `dwell_ms`）与复盘汇总；支持跨应用切换草稿内存暂存、粘贴翻译、独立思考开关与停顿后自动精翻（`think_delay_ms`）；强化高 DPI 翻译悬浮条的 Weasel 候选框避让、拖动钉住与暂停菜单；重构深浅色 Fluent 控制台并落地统一品牌图标（窗口、托盘、任务栏、PE 资源与 `/favicon.ico`）。
+
 ## v0.9.0 — Release Candidate
 
-本候选版由四条轨道组成。Track A 可单独构建；以下 B、C1、C2 条目描述并行轨道的集成交付范围。
+本版合并工作区基础设施、安装硬件诊断、存储与 Agent 底座以及桌面隐私治理四部分能力。
 
 ### Workspace & Open-Source Infrastructure (Track A)
 

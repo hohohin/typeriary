@@ -56,13 +56,14 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/rime/setup` | 返回部署任务状态和 `rime` 检测结果。 |
+| `GET /api/rime/setup` | 返回部署任务状态和 `rime` 检测结果（含 `grammar_installed`、`grammar_size_bytes`）。 |
 | `POST /api/rime/install` | 启动 Weasel 安装流程。 |
-| `POST /api/rime/install-ice` | 安装/更新雾凇拼音；B 集成版支持 ZIP 与离线源。 |
-| `POST /api/rime/deploy` | 部署 Typeriary 插件。允许空请求体、`{}` 或 `{"extra_schemas":["rime_ice"]}`。 |
-| `POST /api/rime/uninstall` | 从 Rime 用户配置中移除 Typeriary 插件及其补丁。 |
+| `POST /api/rime/install-ice` | 安装/更新雾凇拼音；支持 Git 失败回退 ZIP 与 `TYPERIARY_RIME_ICE_URL` 离线源。 |
+| `POST /api/rime/install-grammar` | 下载并挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram`）后重新部署；支持 `TYPERIARY_RIME_GRAMMAR_URL` 指向本地或自定义 HTTP(S) 文件。 |
+| `POST /api/rime/deploy` | 部署 Typeriary 插件、横排样式与条件语法补丁。允许空请求体、`{}` 或 `{"extra_schemas":["rime_ice"]}`。 |
+| `POST /api/rime/uninstall` | 从 Rime 用户配置中移除 Typeriary 插件及其补丁（保留用户自有词库与 `.gram` 文件）。 |
 
-Rime 的四个 POST 均返回安装管理器的任务状态。安装、更新、卸载路由无需指定本地文件字段，轮询 `GET /api/rime/setup` 获取结果。
+Rime 的 POST 路由均返回安装管理器的任务状态。安装、更新、卸载路由无需指定本地文件字段，轮询 `GET /api/rime/setup` 获取结果。
 
 ## 编译、检索与导入
 

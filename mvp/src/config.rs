@@ -44,6 +44,8 @@ pub struct RimeFuzzyConfig {
     pub typo_correction: bool,
     pub smart_corrector: bool,
     pub direct_punct: bool,
+    pub horizontal_candidates: bool,
+    pub grammar_model: bool,
 }
 
 impl Default for RimeFuzzyConfig {
@@ -60,6 +62,8 @@ impl Default for RimeFuzzyConfig {
             typo_correction: false,
             smart_corrector: true,
             direct_punct: true,
+            horizontal_candidates: true,
+            grammar_model: true,
         }
     }
 }
@@ -77,6 +81,8 @@ pub struct RimeFuzzyUpdate {
     pub typo_correction: Option<bool>,
     pub smart_corrector: Option<bool>,
     pub direct_punct: Option<bool>,
+    pub horizontal_candidates: Option<bool>,
+    pub grammar_model: Option<bool>,
 }
 
 impl RimeFuzzyConfig {
@@ -93,6 +99,10 @@ impl RimeFuzzyConfig {
             typo_correction: update.typo_correction.unwrap_or(self.typo_correction),
             smart_corrector: update.smart_corrector.unwrap_or(self.smart_corrector),
             direct_punct: update.direct_punct.unwrap_or(self.direct_punct),
+            horizontal_candidates: update
+                .horizontal_candidates
+                .unwrap_or(self.horizontal_candidates),
+            grammar_model: update.grammar_model.unwrap_or(self.grammar_model),
         }
     }
 }
@@ -1125,7 +1135,8 @@ mod tests {
             serde_json::json!({
                 "enabled": false, "zh_ch_sh": true, "n_l": false, "r_l": false,
                 "f_h": false, "an_ang": true, "en_eng": true, "in_ing": true,
-                "typo_correction": false, "smart_corrector": true, "direct_punct": true
+                "typo_correction": false, "smart_corrector": true, "direct_punct": true,
+                "horizontal_candidates": true, "grammar_model": true
             })
         );
         let saved: RimeFuzzyConfig = serde_json::from_str(r#"{"enabled":true,"n_l":true}"#)?;
@@ -1162,12 +1173,14 @@ mod tests {
             }
         );
         let punct = updated.updated(serde_json::from_str(
-            r#"{"rime_fuzzy":{"direct_punct":false}}"#,
+            r#"{"rime_fuzzy":{"direct_punct":false,"horizontal_candidates":false,"grammar_model":false}}"#,
         )?)?;
         assert_eq!(
             punct.rime_fuzzy,
             RimeFuzzyConfig {
                 direct_punct: false,
+                horizontal_candidates: false,
+                grammar_model: false,
                 ..updated.rime_fuzzy
             }
         );

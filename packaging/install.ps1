@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Local')]
@@ -8,6 +8,9 @@ param(
     [string]$Version = 'latest',
     [Parameter(Mandatory, ParameterSetName = 'Remove')]
     [switch]$Uninstall,
+    [Parameter(ParameterSetName = 'Release')]
+    [Parameter(ParameterSetName = 'Local')]
+    [switch]$NoShortcut,
     [ValidateNotNullOrEmpty()]
     [string]$InstallDir = "$env:LOCALAPPDATA\Typeriary\bin"
 )
@@ -37,6 +40,7 @@ function Get-UpdatedPath([string]$Value, [string]$Directory, [bool]$Remove) {
 
 function Update-UserPath([string]$Directory, [bool]$Remove) {
     # Preserve expandable entries such as %LOCALAPPDATA% and the registry value type.
+    $changed = $false
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
     if (!$key -and !$Remove) { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
     if ($key) {
@@ -46,10 +50,95 @@ function Update-UserPath([string]$Directory, [bool]$Remove) {
             if ($updated -cne [string]$value) {
                 $kind = if ($null -eq $value) { 'ExpandString' } else { $key.GetValueKind('Path') }
                 $key.SetValue('Path', $updated, $kind)
+                $changed = $true
             }
         } finally { $key.Dispose() }
     }
     $env:Path = Get-UpdatedPath $env:Path $Directory $Remove
+    return $changed
+}
+
+function Get-StartMenuShortcutPath([string]$ProgramsDir = [Environment]::GetFolderPath('Programs')) {
+    if ([string]::IsNullOrWhiteSpace($ProgramsDir)) { return $null }
+    return Join-Path $ProgramsDir 'Typeriary.lnk'
+}
+
+function Set-StartMenuShortcut(
+    [string]$Directory,
+    [string]$ShortcutPath = (Get-StartMenuShortcutPath)
+) {
+    if ([string]::IsNullOrWhiteSpace($ShortcutPath)) {
+        Write-Warning 'Start Menu Programs folder is unavailable; skipped creating Start Menu shortcut.'
+        return $false
+    }
+    $targetExe = Join-Path $Directory 'typeriary-gui.exe'
+    $shell = $null
+    $shortcut = $null
+    try {
+        $parent = Split-Path -Parent $ShortcutPath
+        if ($parent) { $null = [IO.Directory]::CreateDirectory($parent) }
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($ShortcutPath)
+        $shortcut.TargetPath = $targetExe
+        $shortcut.WorkingDirectory = $Directory
+        $shortcut.IconLocation = "$targetExe,0"
+        $shortcut.Description = 'Typeriary 本地工作记忆与实时翻译控制台'
+        $shortcut.Save()
+        return $true
+    } catch {
+        Write-Warning "Failed to create Start Menu shortcut at ${ShortcutPath}: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if ($null -ne $shortcut -and [Runtime.InteropServices.Marshal]::IsComObject($shortcut)) {
+            $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)
+        }
+        if ($null -ne $shell -and [Runtime.InteropServices.Marshal]::IsComObject($shell)) {
+            $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+    }
+}
+
+function Remove-StartMenuShortcut(
+    [string]$Directory,
+    [string]$ShortcutPath = (Get-StartMenuShortcutPath)
+) {
+    if ([string]::IsNullOrWhiteSpace($ShortcutPath) -or ![IO.File]::Exists($ShortcutPath)) {
+        return $false
+    }
+    $expectedTarget = (Join-Path $Directory 'typeriary-gui.exe').Replace('/', '\').TrimEnd('\')
+    $shouldDelete = $false
+    $shell = $null
+    $shortcut = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($ShortcutPath)
+        $rawTarget = [string]$shortcut.TargetPath
+        if ([string]::IsNullOrWhiteSpace($rawTarget)) {
+            $shouldDelete = $true
+        } else {
+            $expandedTarget = [Environment]::ExpandEnvironmentVariables($rawTarget.Trim().Trim('"')).Replace('/', '\').TrimEnd('\')
+            if ($expandedTarget -ieq $expectedTarget -or ![IO.File]::Exists($expandedTarget)) {
+                $shouldDelete = $true
+            }
+        }
+    } catch {
+        $shouldDelete = $true
+    } finally {
+        if ($null -ne $shortcut -and [Runtime.InteropServices.Marshal]::IsComObject($shortcut)) {
+            $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)
+        }
+        if ($null -ne $shell -and [Runtime.InteropServices.Marshal]::IsComObject($shell)) {
+            $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+    }
+    if (!$shouldDelete) { return $false }
+    try {
+        [IO.File]::Delete($ShortcutPath)
+        return $true
+    } catch {
+        Write-Warning "Failed to remove Start Menu shortcut at ${ShortcutPath}: $($_.Exception.Message)"
+        return $false
+    }
 }
 
 function Get-ReleaseBinaries([string]$Destination) {
@@ -97,6 +186,7 @@ function Set-Installation([string]$Source, [bool]$Remove) {
     $incoming = @{}
     $saved = @{}
     $installed = @()
+    $pathChanged = $false
     try {
         if (!$Remove) {
             foreach ($name in $binaries) {
@@ -117,7 +207,7 @@ function Set-Installation([string]$Source, [bool]$Remove) {
                 $installed += $target
             }
         }
-        Update-UserPath $InstallDir $Remove
+        $pathChanged = Update-UserPath $InstallDir $Remove
     } catch {
         foreach ($target in $installed) { [IO.File]::Delete($target) }
         foreach ($target in $saved.Keys) { [IO.File]::Move($saved[$target], $target) }
@@ -126,19 +216,73 @@ function Set-Installation([string]$Source, [bool]$Remove) {
         foreach ($file in $incoming.Values) { [IO.File]::Delete($file) }
     }
     foreach ($backup in $saved.Values) { [IO.File]::Delete($backup) }
+    return $pathChanged
+}
+
+function Write-InstallSummary(
+    [string]$Directory,
+    [bool]$PathChanged,
+    [bool]$ShortcutSkipped,
+    [bool]$ShortcutCreated,
+    [string]$ShortcutPath
+) {
+    $pathNote = if ($PathChanged) {
+        '已更新用户 PATH；其他终端请重新打开后再运行命令'
+    } else {
+        '用户 PATH 已包含安装目录'
+    }
+    Write-Host "Typeriary 已安装到: $Directory"
+    if ($ShortcutSkipped) {
+        Write-Host '- 开始菜单快捷方式: 已跳过（-NoShortcut）'
+        Write-Host "- 启动方式: 在终端运行 typeriary-gui，或直接启动 $(Join-Path $Directory 'typeriary-gui.exe')（$pathNote）"
+    } elseif ($ShortcutCreated) {
+        Write-Host "- 开始菜单快捷方式: 已创建「Typeriary」（$ShortcutPath）"
+        Write-Host "- 启动方式: 在开始菜单打开「Typeriary」，或在终端运行 typeriary-gui（$pathNote）"
+    } else {
+        Write-Host '- 开始菜单快捷方式: 未创建（请查看上方警告，不影响程序运行）'
+        Write-Host "- 启动方式: 在终端运行 typeriary-gui，或直接启动 $(Join-Path $Directory 'typeriary-gui.exe')（$pathNote）"
+    }
+    Write-Host '- 个人数据目录: %USERPROFILE%\.typeriary'
+}
+
+function Write-UninstallSummary(
+    [string]$Directory,
+    [bool]$ShortcutRemoved
+) {
+    Write-Host "Typeriary 已从 $Directory 卸载。"
+    if ($ShortcutRemoved) {
+        Write-Host '- 已移除: 程序文件（typeriary.exe、typeriary-gui.exe）、用户 PATH 项与开始菜单快捷方式'
+    } else {
+        Write-Host '- 已移除: 程序文件（typeriary.exe、typeriary-gui.exe）与用户 PATH 项（未发现指向该安装目录的开始菜单快捷方式）'
+    }
+    Write-Host '- 已保留: 个人数据目录 %USERPROFILE%\.typeriary（如需彻底清理，可手动删除该目录）'
 }
 
 $staging = Join-Path ([IO.Path]::GetTempPath()) ("typeriary-" + [guid]::NewGuid())
 $mutex = [Threading.Mutex]::new($false, 'Local\Typeriary.PackageInstall')
+$shortcutPath = Get-StartMenuShortcutPath
+$pathChanged = $false
+$shortcutCreated = $false
+$shortcutRemoved = $false
 try {
     if (!$Uninstall) {
         $null = [IO.Directory]::CreateDirectory($staging)
         if ($FromLocal) { Get-LocalBinaries $staging } else { Get-ReleaseBinaries $staging }
     }
     try { $null = $mutex.WaitOne() } catch [Threading.AbandonedMutexException] { }
-    try { Set-Installation $staging $Uninstall.IsPresent } finally { $mutex.ReleaseMutex() }
-    if ($Uninstall) { Write-Host "Removed Typeriary from $InstallDir." }
-    else { Write-Host "Installed Typeriary in $InstallDir." }
+    try {
+        $pathChanged = Set-Installation $staging $Uninstall.IsPresent
+        if ($Uninstall) {
+            $shortcutRemoved = Remove-StartMenuShortcut $InstallDir $shortcutPath
+        } elseif (!$NoShortcut) {
+            $shortcutCreated = Set-StartMenuShortcut $InstallDir $shortcutPath
+        }
+    } finally { $mutex.ReleaseMutex() }
+    if ($Uninstall) {
+        Write-UninstallSummary $InstallDir $shortcutRemoved
+    } else {
+        Write-InstallSummary $InstallDir $pathChanged $NoShortcut.IsPresent $shortcutCreated $shortcutPath
+    }
 } finally {
     $mutex.Dispose()
     if ([IO.Directory]::Exists($staging)) {

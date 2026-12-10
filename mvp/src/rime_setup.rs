@@ -12,9 +12,11 @@ use crate::rime_pipe::RimeTelemetry;
 use crate::{
     config::{RimeFuzzyConfig, atomic_write},
     rime::{
-        PROCESSOR, RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, insert_schema_patch,
-        patch_schema_corrector_yaml, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
-        patch_schema_punct_yaml, patch_value_offset, unpatch_schema_custom_yaml, yaml_entry,
+        PROCESSOR, RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, WANXIANG_GRAMMAR_FILE,
+        insert_schema_patch, patch_schema_corrector_yaml, patch_schema_custom_yaml,
+        patch_schema_fuzzy_yaml, patch_schema_grammar_yaml, patch_schema_punct_yaml,
+        patch_value_offset, patch_weasel_custom_yaml, unpatch_schema_custom_yaml,
+        unpatch_weasel_custom_yaml, yaml_entry,
     },
 };
 
@@ -31,6 +33,8 @@ const DEFAULT_SCHEMAS: &[&str] = &[
 pub struct RimeStatus {
     pub weasel_installed: bool,
     pub rime_ice_installed: bool,
+    pub grammar_installed: bool,
+    pub grammar_size_bytes: u64,
     pub deployer_path: Option<PathBuf>,
     pub user_dir: PathBuf,
     pub plugin_deployed: bool,
@@ -41,13 +45,23 @@ pub struct RimeStatus {
     pub last_event_ms: u64,
 }
 
+fn grammar_file_size(user_dir: &Path) -> u64 {
+    fs::metadata(user_dir.join(WANXIANG_GRAMMAR_FILE))
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() > 0)
+        .map_or(0, |meta| meta.len())
+}
+
 #[cfg(windows)]
 pub fn detect_rime_status(telemetry: &RimeTelemetry) -> RimeStatus {
     let (user_dir, deployer_path) = windows_setup::locations();
     let telemetry = telemetry.snapshot();
+    let grammar_size_bytes = grammar_file_size(&user_dir);
     RimeStatus {
         weasel_installed: deployer_path.is_some(),
         rime_ice_installed: user_dir.join("rime_ice.schema.yaml").is_file(),
+        grammar_installed: grammar_size_bytes > 0,
+        grammar_size_bytes,
         deployer_path,
         plugin_deployed: user_dir.join(PLUGIN).is_file(),
         patched_schemas: patched_schemas(&user_dir),
@@ -554,7 +568,12 @@ fn detected_schemas(user_dir: &Path) -> Vec<String> {
 }
 
 fn custom_schema(path: &Path) -> Option<&str> {
-    path.file_name()?.to_str()?.strip_suffix(".custom.yaml")
+    let stem = path.file_name()?.to_str()?.strip_suffix(".custom.yaml")?;
+    (!matches!(
+        stem,
+        "default" | "weasel" | "squirrel" | "installation" | "user"
+    ))
+    .then_some(stem)
 }
 
 #[cfg(any(windows, test))]
@@ -603,6 +622,7 @@ pub fn deploy_plugin_with_fuzzy_to(
     targets.sort();
     targets.dedup();
 
+    let grammar_ready = grammar_file_size(user_dir) > 0;
     // Prepare every patch before writing, so unsupported YAML cannot leave a partial setup.
     let mut patches = Vec::new();
     for schema in targets {
@@ -617,10 +637,15 @@ pub fn deploy_plugin_with_fuzzy_to(
         let (yaml, _) = patch_schema_fuzzy_yaml(&yaml, &schema, fuzzy);
         let (yaml, _) = patch_schema_corrector_yaml(&yaml, &schema, fuzzy.smart_corrector);
         let (yaml, _) = patch_schema_punct_yaml(&yaml, fuzzy.direct_punct);
+        let (yaml, _) = patch_schema_grammar_yaml(&yaml, &schema, fuzzy.grammar_model && grammar_ready);
         if previous.as_deref() != Some(yaml.as_str()) {
             patches.push((schema, path, yaml));
         }
     }
+    let weasel_path = user_dir.join("weasel.custom.yaml");
+    let previous_weasel = read_optional(&weasel_path)?;
+    let (next_weasel, weasel_changed) =
+        patch_weasel_custom_yaml(previous_weasel.as_deref(), fuzzy.horizontal_candidates);
     let mut lua_changed = false;
     for (name, script) in [
         (PLUGIN, RIME_LUA_SCRIPT),
@@ -637,6 +662,17 @@ pub fn deploy_plugin_with_fuzzy_to(
         atomic_write(&path, yaml.as_bytes(), true)
             .with_context(|| format!("patch {}", path.display()))?;
         updated_schemas.push(schema);
+    }
+    if weasel_changed {
+        match next_weasel {
+            Some(yaml) => atomic_write(&weasel_path, yaml.as_bytes(), true)
+                .with_context(|| format!("patch {}", weasel_path.display()))?,
+            None if previous_weasel.is_some() => {
+                fs::remove_file(&weasel_path)
+                    .with_context(|| format!("remove {}", weasel_path.display()))?;
+            }
+            None => {}
+        }
     }
     finish_action(user_dir, deployer, updated_schemas, lua_changed)
 }
@@ -665,6 +701,16 @@ pub fn uninstall_plugin_from(user_dir: &Path, deployer: Option<&Path>) -> Result
                 }
             }
             updated_schemas.push(schema.to_owned());
+        }
+    }
+    let weasel_path = user_dir.join("weasel.custom.yaml");
+    if let Some(old) = read_optional(&weasel_path)? {
+        let (yaml, changed) = unpatch_weasel_custom_yaml(&old);
+        if changed {
+            match yaml {
+                Some(yaml) => atomic_write(&weasel_path, yaml.as_bytes(), true)?,
+                None => fs::remove_file(&weasel_path)?,
+            }
         }
     }
     updated_schemas.sort();
@@ -849,6 +895,8 @@ mod windows_setup {
         Install,
         #[serde(rename = "install_ice")]
         InstallRimeIce,
+        #[serde(rename = "install_grammar")]
+        InstallGrammar,
         Deploy,
         Uninstall,
     }
@@ -892,6 +940,7 @@ mod windows_setup {
                     let result = match action {
                         RimeSetupAction::Install => install(&log, &fuzzy),
                         RimeSetupAction::InstallRimeIce => install_rime_ice(&log, &fuzzy),
+                        RimeSetupAction::InstallGrammar => install_grammar(&log, &fuzzy),
                         RimeSetupAction::Deploy => {
                             log("正在部署小狼毫采集插件…".into());
                             deploy_plugin(&extra_schemas, &fuzzy)
@@ -1004,6 +1053,183 @@ mod windows_setup {
         install_ice_source(source, &user_dir, log)?;
         log("正在应用拼音设置并重新部署小狼毫…".into());
         deploy_plugin(&["rime_ice".into()], fuzzy)
+    }
+
+    const DEFAULT_WANXIANG_GRAMMAR_URL: &str =
+        "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum GrammarSource {
+        LocalFile(PathBuf),
+        HttpUrl(String),
+    }
+
+    fn resolve_grammar_source(override_url: Option<&str>) -> Result<GrammarSource> {
+        let source = override_url.unwrap_or_default().trim();
+        if source.is_empty() {
+            return Ok(GrammarSource::HttpUrl(DEFAULT_WANXIANG_GRAMMAR_URL.into()));
+        }
+        if let Some((scheme, _)) = source.split_once("://")
+            && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        {
+            let uri: ureq::http::Uri = source.parse().context("语法模型源的 HTTP 地址无效")?;
+            ensure!(uri.host().is_some(), "语法模型源缺少主机名");
+            return Ok(GrammarSource::HttpUrl(source.into()));
+        }
+        let path = Path::new(source).components().as_path();
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("无法访问语法模型本地文件 {}", path.display()))?;
+        ensure!(
+            !is_link(&meta),
+            "语法模型本地源是链接：{}",
+            path.display()
+        );
+        ensure!(
+            meta.is_file() && meta.len() > 0,
+            "语法模型本地源必须是非空常规文件：{}",
+            path.display()
+        );
+        Ok(GrammarSource::LocalFile(path.into()))
+    }
+
+    struct TempFileGuard(Option<PathBuf>);
+
+    impl TempFileGuard {
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    fn copy_stream_to_grammar(
+        mut reader: impl Read,
+        dest: &Path,
+        expected_len: Option<u64>,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        let parent = dest.parent().context("语法模型路径缺少父目录")?;
+        check_destination(parent)?;
+        fs::create_dir_all(parent)?;
+        check_destination(dest)?;
+        let temp = parent.join(format!(
+            ".{WANXIANG_GRAMMAR_FILE}.{}.tmp",
+            hex::encode(Vault::generate_key().as_ref())
+        ));
+        let mut guard = TempFileGuard(Some(temp.clone()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .context("无法创建语法模型临时文件")?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut written = 0u64;
+        let mut last_log = std::time::Instant::now();
+        let mut last_pct = 0u64;
+        loop {
+            let n = reader.read(&mut buf).context("读取语法模型数据流失败")?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).context("写入语法模型失败")?;
+            written += n as u64;
+            let elapsed = last_log.elapsed() >= Duration::from_secs(2);
+            if let Some(total) = expected_len.filter(|&len| len > 0) {
+                let pct = (written.saturating_mul(100) / total).min(100);
+                if (pct >= last_pct + 5 && elapsed) || (written == total && pct > last_pct) {
+                    log(format!(
+                        "正在下载万象语法模型… {:.1} MB / {:.1} MB ({pct}%)",
+                        written as f64 / (1024.0 * 1024.0),
+                        total as f64 / (1024.0 * 1024.0)
+                    ));
+                    last_pct = pct;
+                    last_log = std::time::Instant::now();
+                }
+            } else if elapsed {
+                log(format!(
+                    "正在下载万象语法模型… {:.1} MB",
+                    written as f64 / (1024.0 * 1024.0)
+                ));
+                last_log = std::time::Instant::now();
+            }
+        }
+        ensure!(written > 0, "下载的语法模型文件为空");
+        if let Some(expected) = expected_len {
+            ensure!(
+                written == expected,
+                "语法模型下载不完整（收到 {written} / {expected} 字节）"
+            );
+        }
+        file.sync_all().context("刷新语法模型文件失败")?;
+        drop(file);
+        fs::rename(&temp, dest).context("替换语法模型文件失败")?;
+        guard.disarm();
+        Ok(())
+    }
+
+    fn install_grammar_source(
+        source: GrammarSource,
+        user_dir: &Path,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        let dest = user_dir.join(WANXIANG_GRAMMAR_FILE);
+        match source {
+            GrammarSource::LocalFile(src) => {
+                if fs::canonicalize(&src).ok() == fs::canonicalize(&dest).ok() {
+                    log("万象语法模型已位于 RIME 目录。".into());
+                    return Ok(());
+                }
+                log(format!("正在复制本地语法模型 {}…", src.display()));
+                let meta = fs::metadata(&src).context("无法读取本地语法模型")?;
+                let file = fs::File::open(&src).context("无法打开本地语法模型")?;
+                copy_stream_to_grammar(file, &dest, Some(meta.len()), log)
+            }
+            GrammarSource::HttpUrl(url) => {
+                let uri: ureq::http::Uri = url.parse().context("语法模型下载地址无效")?;
+                ensure!(
+                    matches!(uri.scheme_str(), Some("http" | "https")) && uri.host().is_some(),
+                    "语法模型下载地址必须使用 HTTP 或 HTTPS"
+                );
+                let config = ureq::Agent::config_builder()
+                    .https_only(uri.scheme_str() == Some("https"))
+                    .proxy(archive_proxy(&uri)?)
+                    .timeout_connect(Some(Duration::from_secs(15)))
+                    .timeout_recv_response(Some(Duration::from_secs(60)))
+                    .timeout_per_read(Some(Duration::from_secs(60)))
+                    .build();
+                log("正在下载万象语法模型…".into());
+                let mut response = ureq::Agent::new_with_config(config)
+                    .get(uri)
+                    .call()
+                    .context("无法下载万象语法模型")?;
+                let expected_len = response
+                    .headers()
+                    .get("Content-Length")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                copy_stream_to_grammar(response.body_mut().as_reader(), &dest, expected_len, log)
+            }
+        }
+    }
+
+    fn install_grammar(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
+        let (user_dir, deployer) = locations();
+        ensure!(deployer.is_some(), "请先安装小狼毫，再安装语法模型。");
+        let override_url = match env::var("TYPERIARY_RIME_GRAMMAR_URL") {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(err) => return Err(err).context("无法读取 TYPERIARY_RIME_GRAMMAR_URL"),
+        };
+        let source = resolve_grammar_source(override_url.as_deref())?;
+        install_grammar_source(source, &user_dir, log)?;
+        log("正在挂载语法模型并重新部署小狼毫…".into());
+        deploy_plugin(&[], fuzzy)
     }
 
     fn install_ice_source(
@@ -1328,6 +1554,81 @@ mod windows_setup {
             for cause in ["Git 克隆失败", "ZIP 回退安装失败", "503"] {
                 assert!(message.contains(cause), "{message}");
             }
+            Ok(())
+        }
+
+        #[test]
+        fn grammar_installer_supports_local_file_and_loopback_http_with_truncation_cleanup() -> Result<()> {
+            let dir = crate::test_support::ScratchDir::new()?;
+            let user_dir = dir.path().join("user");
+            fs::create_dir(&user_dir)?;
+            let src_gram = dir.path().join("local.gram");
+            fs::write(&src_gram, b"gram-payload-123")?;
+            let logs = RefCell::new(Vec::new());
+            install_grammar_source(
+                resolve_grammar_source(Some(src_gram.to_str().unwrap()))?,
+                &user_dir,
+                &|line| logs.borrow_mut().push(line),
+            )?;
+            assert_eq!(
+                fs::read(user_dir.join(WANXIANG_GRAMMAR_FILE))?,
+                b"gram-payload-123"
+            );
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let server = std::thread::spawn(move || {
+                for idx in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut req = [0u8; 1024];
+                    let _ = stream.read(&mut req);
+                    if idx == 0 {
+                        let body = b"loopback-gram-ok";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort";
+                        let _ = stream.write_all(header.as_bytes());
+                    }
+                }
+            });
+
+            let url = format!("http://{addr}/wanxiang-lts-zh-hans.gram");
+            install_grammar_source(
+                resolve_grammar_source(Some(&url))?,
+                &user_dir,
+                &|line| logs.borrow_mut().push(line),
+            )?;
+            assert_eq!(
+                fs::read(user_dir.join(WANXIANG_GRAMMAR_FILE))?,
+                b"loopback-gram-ok"
+            );
+
+            let err = install_grammar_source(
+                resolve_grammar_source(Some(&url))?,
+                &user_dir,
+                &|line| logs.borrow_mut().push(line),
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("不完整") || msg.contains("读取语法模型数据流失败"),
+                "{msg}"
+            );
+            assert_eq!(
+                fs::read(user_dir.join(WANXIANG_GRAMMAR_FILE))?,
+                b"loopback-gram-ok"
+            );
+            let leftovers: Vec<_> = fs::read_dir(&user_dir)?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty());
+            server.join().unwrap();
             Ok(())
         }
     }
@@ -1825,6 +2126,48 @@ mod tests {
         }
         fs::remove_dir_all(src)?;
         fs::remove_dir_all(dest)?;
+        Ok(())
+    }
+
+    #[test]
+    fn weasel_horizontal_and_grammar_mount_follow_config_and_file_presence() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        fs::write(
+            dir.path().join("default.yaml"),
+            "schema_list: [{schema: rime_ice}, {schema: double_pinyin}]\n",
+        )?;
+        let enabled = RimeFuzzyConfig::default();
+        deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &enabled)?;
+
+        let weasel = fs::read_to_string(dir.path().join("weasel.custom.yaml"))?;
+        assert!(weasel.contains("style/horizontal"));
+        assert_eq!(patched_schemas(dir.path()), ["double_pinyin", "rime_ice"]);
+        let ice_without_gram = fs::read_to_string(dir.path().join("rime_ice.custom.yaml"))?;
+        assert!(!ice_without_gram.contains("grammar/language"));
+
+        fs::write(dir.path().join(WANXIANG_GRAMMAR_FILE), b"fake-gram")?;
+        deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &enabled)?;
+        let ice_with_gram = fs::read_to_string(dir.path().join("rime_ice.custom.yaml"))?;
+        assert!(ice_with_gram.contains("grammar/language"));
+        assert!(!fs::read_to_string(dir.path().join("double_pinyin.custom.yaml"))?
+            .contains("grammar/language"));
+
+        let disabled = RimeFuzzyConfig {
+            horizontal_candidates: false,
+            grammar_model: false,
+            ..Default::default()
+        };
+        deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &disabled)?;
+        assert!(!dir.path().join("weasel.custom.yaml").exists());
+        assert!(!fs::read_to_string(dir.path().join("rime_ice.custom.yaml"))?
+            .contains("grammar/language"));
+
+        deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &enabled)?;
+        assert!(dir.path().join("weasel.custom.yaml").exists());
+        uninstall_plugin_from(dir.path(), None)?;
+        assert!(!dir.path().join("weasel.custom.yaml").exists());
+        assert!(dir.path().join(WANXIANG_GRAMMAR_FILE).exists());
+        fs::remove_dir(dir.path().join("lua"))?;
         Ok(())
     }
 }

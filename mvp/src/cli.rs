@@ -37,7 +37,7 @@ Usage: typeriary [--data-dir DIR] <command> [options]
   hud                    Open the Windows /recall HUD (Ctrl+C to stop)
     [--hotkey CHORD] [--limit N]
   doctor [--json]
-  rime status|deploy|uninstall|install-ice [--json]
+  rime status|deploy|uninstall|install-ice|install-grammar [--json]
   vault list [--json]
   vault register --kind person|project CANONICAL [--alias A]... [--json]
   vault forget SELECTOR [--json]
@@ -103,6 +103,7 @@ pub(crate) enum RimeAction {
     Deploy,
     Uninstall,
     InstallIce,
+    InstallGrammar,
 }
 
 #[derive(Default)]
@@ -207,6 +208,7 @@ impl Cli {
                     ("rime", Some("deploy")) => Command::Rime(RimeAction::Deploy),
                     ("rime", Some("uninstall")) => Command::Rime(RimeAction::Uninstall),
                     ("rime", Some("install-ice")) => Command::Rime(RimeAction::InstallIce),
+                    ("rime", Some("install-grammar")) => Command::Rime(RimeAction::InstallGrammar),
                     ("vault", Some("list")) => Command::VaultList,
                     ("vault", Some("register")) => Command::VaultRegister {
                         kind: None,
@@ -733,5 +735,13 @@ mod tests {
                 .expect("expected parse error");
             assert!(error.to_string().contains(expected), "{args:?}: {error:#}");
         }
+    }
+
+    #[test]
+    fn parses_rime_subcommands() {
+        assert!(matches!(
+            parse(&["rime", "install-grammar", "--json"]).command,
+            Command::Rime(RimeAction::InstallGrammar)
+        ));
     }
 }

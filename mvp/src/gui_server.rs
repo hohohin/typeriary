@@ -479,6 +479,8 @@ impl AppState {
             crate::rime_setup::RimeStatus {
                 weasel_installed: false,
                 rime_ice_installed: false,
+                grammar_installed: false,
+                grammar_size_bytes: 0,
                 deployer_path: None,
                 user_dir: self.data_dir.join("Rime"),
                 plugin_deployed: false,
@@ -1100,6 +1102,7 @@ fn route(
             &Method::Post,
             "/api/rime/install"
             | "/api/rime/install-ice"
+            | "/api/rime/install-grammar"
             | "/api/rime/deploy"
             | "/api/rime/uninstall",
         ) => {
@@ -1112,6 +1115,7 @@ fn route(
             let (action, schemas) = match path {
                 "/api/rime/install" => (RimeSetupAction::Install, Vec::new()),
                 "/api/rime/install-ice" => (RimeSetupAction::InstallRimeIce, Vec::new()),
+                "/api/rime/install-grammar" => (RimeSetupAction::InstallGrammar, Vec::new()),
                 "/api/rime/deploy" if request.body_length() == Some(0) => {
                     (RimeSetupAction::Deploy, Vec::new())
                 }
@@ -1575,33 +1579,57 @@ mod tests {
         assert!(html.contains(&server.state.token));
         assert!(html.contains(r#"<link rel="icon" type="image/x-icon" href="/favicon.ico">"#));
         assert!(html.contains("listen('translate-think', 'change'"));
+        assert!(html.contains("status.hardware_hint"));
         assert!(!html.contains("data:image/svg"));
         assert!(!html.contains("innerHTML"));
+        assert!(!html.contains(r#"style=""#));
+        assert!(!html.contains("#memory-tabs [aria-selected=true]"));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
         assert!(!html.contains("dogfood-files") && !html.contains(".typeriary-dogfood"));
         for id in [
+            "onboarding-banner",
+            "onboarding-dismiss",
+            "onboard-step-rime",
+            "onboard-step-memory",
+            "onboard-step-model",
+            "rime-capture-guide",
+            "recall-hud-tip",
             "tab-capture",
             "tab-translate",
             "tab-privacy",
-            "mem-tab-recall",
             "mem-tab-review",
             "mem-tab-vault",
+            "mem-tab-recall",
             "memory-privacy-switch",
             "memory-lock-gate",
             "memory-unlock-form",
             "privacy-lock-dialog",
             "theme-toggle",
+            "mode-segmented",
+            "analysis-think-row",
             "analysis-think",
+            "report-mode-switch",
+            "report-mode-preview",
+            "report-mode-edit",
+            "report-editor",
+            "report-reset",
+            "report-edited-badge",
+            "report-copy-status",
+            "copy-text",
             "translate-think",
             "translate-think-delay",
             "translate-pause-row",
             "translate-resume",
             "fuzzy-apply",
+            "fuzzy-horizontal",
+            "fuzzy-grammar",
             "fuzzy-smart-corrector",
             "fuzzy-direct-punct",
             "fuzzy-preset-clean",
             "fuzzy-preset-mild",
             "rime-install-ice",
+            "rime-install-grammar",
+            "rime-grammar-status",
             "capture-wechat",
             "fuzzy-detail-wrap",
             "rime-log-details",
@@ -1609,8 +1637,19 @@ mod tests {
         ] {
             assert!(html.contains(&format!("id=\"{id}\"")), "missing {id}");
         }
+        let review_tab_pos = html.find(r#"id="mem-tab-review""#).unwrap();
+        let vault_tab_pos = html.find(r#"id="mem-tab-vault""#).unwrap();
+        let recall_tab_pos = html.find(r#"id="mem-tab-recall""#).unwrap();
+        assert!(review_tab_pos < vault_tab_pos && vault_tab_pos < recall_tab_pos);
+        let review_pane_pos = html.find(r#"id="mem-pane-review""#).unwrap();
+        let vault_pane_pos = html.find(r#"id="mem-pane-vault""#).unwrap();
+        let think_pos = html.find(r#"id="analysis-think""#).unwrap();
+        assert!(think_pos > review_pane_pos && think_pos < vault_pane_pos);
+        assert!(html.contains("昨日"));
         for removed in [
             "复用分析模型（本地关闭思考模式）",
+            "隐私复盘",
+            "今日（UTC）",
             r#"id="hud""#,
             r#"id="capture-legacy""#,
             r#"id="capture-hybrid""#,
@@ -1631,6 +1670,7 @@ mod tests {
         {
             assert_eq!(initial["rime"]["pipe_listening"], false);
             assert_eq!(initial["rime"]["rime_ice_installed"], false);
+            assert_eq!(initial["rime"]["grammar_installed"], false);
             assert_eq!(initial["rime"]["events_received"], 0);
             assert_eq!(initial["rime_setup_job"]["running"], false);
             assert_eq!(client.get("/api/rime/setup")?["running"], false);
@@ -1647,11 +1687,18 @@ mod tests {
         assert_eq!(capture["disable_wechat"], true);
         assert_eq!(initial["config"]["rime_fuzzy"]["enabled"], false);
         assert_eq!(initial["config"]["rime_fuzzy"]["direct_punct"], true);
+        assert_eq!(
+            initial["config"]["rime_fuzzy"]["horizontal_candidates"],
+            true
+        );
+        assert_eq!(initial["config"]["rime_fuzzy"]["grammar_model"], true);
         assert_eq!(capture["rime_fuzzy"]["enabled"], true);
         assert_eq!(capture["rime_fuzzy"]["n_l"], true);
         assert_eq!(capture["rime_fuzzy"]["typo_correction"], false);
         assert_eq!(capture["rime_fuzzy"]["direct_punct"], false);
         assert_eq!(capture["rime_fuzzy"]["smart_corrector"], true);
+        assert_eq!(capture["rime_fuzzy"]["horizontal_candidates"], true);
+        assert_eq!(capture["rime_fuzzy"]["grammar_model"], true);
 
         const KEY: &str = "sk-test-config-private-1234";
         let saved = client.post(

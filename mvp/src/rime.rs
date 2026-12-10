@@ -22,6 +22,10 @@ pub(crate) const FUZZY_PATCH_MARKER: &str = "# typeriary-fuzzy";
 pub(crate) const CORRECTOR_TRANSLATOR: &str = "lua_translator@*typeriary_corrector";
 pub(crate) const CORRECTOR_PATCH_MARKER: &str = "# typeriary-corrector";
 pub(crate) const PUNCT_PATCH_MARKER: &str = "# typeriary-punct";
+pub(crate) const WEASEL_STYLE_PATCH_MARKER: &str = "# typeriary-style";
+pub(crate) const GRAMMAR_PATCH_MARKER: &str = "# typeriary-grammar";
+pub const WANXIANG_GRAMMAR_FILE: &str = "wanxiang-lts-zh-hans.gram";
+pub const WANXIANG_GRAMMAR_NAME: &str = "wanxiang-lts-zh-hans";
 const FUZZY_ALGEBRA_KEY: &str = "speller/algebra/+";
 const NEXT: &str = "engine/processors/@next";
 const AFTER_LAST: &str = "engine/processors/@after last";
@@ -638,6 +642,9 @@ local function repairs(input, full_ok, bad_pos)
   end
   for i = 1, #input - 1 do
     add(input:sub(1,i-1) .. input:sub(i+1,i+1) .. input:sub(i,i) .. input:sub(i+2), 1)
+    if input:sub(i,i) == input:sub(i+1,i+1) then
+      add(input:sub(1,i) .. input:sub(i+2), 1)
+    end
   end
   for i = 1, #input do
     local prefix, suffix = input:sub(1,i), input:sub(i+1)
@@ -653,6 +660,19 @@ local function repairs(input, full_ok, bad_pos)
     for i = math.max(1, bad_pos-2), math.min(#input+1, bad_pos+2) do
       for letter in ("hgniuaeo"):gmatch(".") do
         add(input:sub(1,i-1) .. letter .. input:sub(i), 2)
+      end
+    end
+    for i = math.max(1, bad_pos-2), math.min(#input, bad_pos+2) do
+      add(input:sub(1,i-1) .. input:sub(i+1), 2)
+    end
+  end
+  if #input >= 4 and #input <= 12 and (not full_ok or #result < 3) then
+    for i = 1, #input do
+      local ch = input:sub(i, i)
+      local prev = i > 1 and neighbors[input:sub(i-1, i-1)] or nil
+      local next_n = i < #input and neighbors[input:sub(i+1, i+1)] or nil
+      if (prev and prev:find(ch, 1, true)) or (next_n and next_n:find(ch, 1, true)) then
+        add(input:sub(1,i-1) .. input:sub(i+1), 2)
       end
     end
   end
@@ -730,7 +750,8 @@ local function correct(input, seg, env, output)
     if seen[cand.text] then return end
     seen[cand.text] = true
     local c = Candidate("corrector", seg.start, seg._end, cand.text, "〔" .. fixed .. "〕")
-    pcall(function() c.quality = (cand.quality or 0) - 0.5 end)
+    local penalty = full_ok and 0.5 or 0
+    pcall(function() c.quality = (cand.quality or 0) - penalty end)
     output[#output+1] = c
   end
   local fixes = repairs(input, full_ok, bad_pos)
@@ -1003,6 +1024,98 @@ pub fn patch_schema_punct_yaml(existing: &str, enabled: bool) -> (String, bool) 
     (yaml, changed)
 }
 
+fn has_nested_style_horizontal(yaml: &str) -> bool {
+    if patch_value_offset(yaml, "style/horizontal").is_some() {
+        return true;
+    }
+    let mut in_patch = false;
+    let mut patch_indent = None;
+    let mut style_indent = None;
+    for raw in yaml.split_inclusive('\n') {
+        let line = raw.trim_start_matches('\u{feff}');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_patch = matches!(
+                yaml_entry(trimmed),
+                Some(("patch", value)) if value.is_empty() || value.starts_with('#')
+            );
+            patch_indent = None;
+            style_indent = None;
+            continue;
+        }
+        if !in_patch {
+            continue;
+        }
+        let child_indent = *patch_indent.get_or_insert(indent);
+        if indent == child_indent {
+            style_indent = None;
+            if let Some(("style", value)) = yaml_entry(trimmed) {
+                if value.starts_with('{') && flow_mapping_end(value, Some("horizontal")).is_some_and(|(_, _, pos)| pos.is_some()) {
+                    return true;
+                }
+                if value.is_empty() || value.starts_with('#') {
+                    style_indent = Some(indent);
+                }
+            }
+        } else if style_indent.is_some_and(|base| indent > base)
+            && has_patch_key(trimmed, Some("horizontal"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_empty_patch_doc(yaml: &str) -> bool {
+    yaml.trim_start_matches('\u{feff}').lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line == "patch:"
+    })
+}
+
+pub fn patch_weasel_custom_yaml(existing: Option<&str>, horizontal: bool) -> (Option<String>, bool) {
+    let base = existing.unwrap_or("");
+    let mut yaml = remove_patch_lines(base, &[WEASEL_STYLE_PATCH_MARKER]);
+    if horizontal && !has_nested_style_horizontal(&yaml) {
+        let entry = format!("\"style/horizontal\": true {WEASEL_STYLE_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &entry, Some("style/horizontal")).0;
+    }
+    let result = (!is_empty_patch_doc(&yaml)).then_some(yaml);
+    let changed = result.as_deref() != existing;
+    (result, changed)
+}
+
+pub fn unpatch_weasel_custom_yaml(existing: &str) -> (Option<String>, bool) {
+    patch_weasel_custom_yaml(Some(existing), false)
+}
+
+pub fn patch_schema_grammar_yaml(existing: &str, schema: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[GRAMMAR_PATCH_MARKER]);
+    if enabled
+        && is_fuzzy_pinyin_schema(schema)
+        && patch_value_offset(&yaml, "grammar").is_none()
+        && patch_value_offset(&yaml, "grammar/language").is_none()
+    {
+        for (key, value) in [
+            ("grammar/language", WANXIANG_GRAMMAR_NAME),
+            ("grammar/collocation_max_length", "6"),
+            ("grammar/collocation_min_length", "2"),
+            ("translator/contextual_suggestions", "true"),
+            ("translator/max_homophones", "7"),
+            ("translator/max_homographs", "7"),
+        ] {
+            let entry = format!("\"{key}\": {value} {GRAMMAR_PATCH_MARKER}");
+            yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
+        }
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
 pub(crate) fn insert_schema_patch(
     existing: &str,
     entry: &str,
@@ -1186,14 +1299,11 @@ pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
             FUZZY_PATCH_MARKER,
             CORRECTOR_PATCH_MARKER,
             PUNCT_PATCH_MARKER,
+            GRAMMAR_PATCH_MARKER,
         ],
     );
     let changed = yaml.len() != existing.len();
-    let empty = yaml.trim_start_matches('\u{feff}').lines().all(|line| {
-        let line = line.trim();
-        line.is_empty() || line == "patch:"
-    });
-    ((!empty).then_some(yaml), changed)
+    ((!is_empty_patch_doc(&yaml)).then_some(yaml), changed)
 }
 
 pub(crate) fn yaml_entry(line: &str) -> Option<(&str, &str)> {
@@ -1848,5 +1958,77 @@ mod tests {
             patch_schema_punct_yaml(both_shapes, true),
             (both_shapes.into(), false)
         );
+    }
+
+    #[test]
+    fn weasel_horizontal_patch_preserves_user_style_and_unpatches_cleanly() {
+        let (created, changed) = patch_weasel_custom_yaml(None, true);
+        assert!(changed);
+        let created = created.unwrap();
+        assert!(created.contains(&format!("\"style/horizontal\": true {WEASEL_STYLE_PATCH_MARKER}")));
+        assert_eq!(
+            patch_weasel_custom_yaml(Some(&created), true),
+            (Some(created.clone()), false)
+        );
+        assert_eq!(unpatch_weasel_custom_yaml(&created), (None, true));
+
+        let with_font = "patch:\n  style/font_face: Microsoft YaHei\n";
+        let (merged, changed) = patch_weasel_custom_yaml(Some(with_font), true);
+        assert!(changed);
+        let merged = merged.unwrap();
+        assert!(merged.contains("style/font_face: Microsoft YaHei"));
+        assert!(merged.contains("style/horizontal"));
+        assert_eq!(
+            unpatch_weasel_custom_yaml(&merged),
+            (Some(with_font.into()), true)
+        );
+
+        for manual in [
+            "patch:\n  style/horizontal: false\n",
+            "patch:\n  style:\n    horizontal: false\n",
+            "patch:\n  style: {horizontal: false}\n",
+        ] {
+            assert_eq!(
+                patch_weasel_custom_yaml(Some(manual), true),
+                (Some(manual.into()), false)
+            );
+        }
+    }
+
+    #[test]
+    fn grammar_patch_targets_pinyin_preserves_manual_and_unpatches_cleanly() {
+        let original = "patch:\n  menu/page_size: 5\n";
+        let (yaml, changed) = patch_schema_grammar_yaml(original, "rime_ice", true);
+        assert!(changed);
+        assert!(yaml.contains(&format!(
+            "\"grammar/language\": {WANXIANG_GRAMMAR_NAME} {GRAMMAR_PATCH_MARKER}"
+        )));
+        assert!(yaml.contains("translator/contextual_suggestions"));
+        assert_eq!(patch_schema_grammar_yaml(&yaml, "rime_ice", true), (yaml.clone(), false));
+        assert_eq!(
+            patch_schema_grammar_yaml(&yaml, "rime_ice", false),
+            (original.into(), true)
+        );
+        assert_eq!(
+            unpatch_schema_custom_yaml(&yaml),
+            (Some(original.into()), true)
+        );
+
+        assert_eq!(
+            patch_schema_grammar_yaml(original, "double_pinyin", true),
+            (original.into(), false)
+        );
+
+        let manual = "patch:\n  grammar/language: custom_gram\n";
+        assert_eq!(
+            patch_schema_grammar_yaml(manual, "rime_ice", true),
+            (manual.into(), false)
+        );
+    }
+
+    #[test]
+    fn corrector_script_includes_extra_key_deletion_and_full_ok_ranking() {
+        assert!(RIME_CORRECTOR_LUA_SCRIPT.contains("input:sub(i,i) == input:sub(i+1,i+1)"));
+        assert!(RIME_CORRECTOR_LUA_SCRIPT.contains("local penalty = full_ok and 0.5 or 0"));
     }
 }

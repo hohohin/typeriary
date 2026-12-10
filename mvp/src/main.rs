@@ -189,8 +189,28 @@ fn write_json(output: &mut impl Write, value: &impl Serialize, compact: bool) ->
 }
 
 #[cfg(windows)]
+fn run_rime_setup_job(
+    dir: &Path,
+    action: typeriary::rime_setup::RimeSetupAction,
+) -> Result<serde_json::Value> {
+    use typeriary::rime_setup::RimeInstallManager;
+    let manager = RimeInstallManager::default();
+    manager.start(action, vec![], GuiConfig::load(dir)?.rime_fuzzy)?;
+    loop {
+        let state = manager.state();
+        if !state.running {
+            if let Some(error) = state.error {
+                anyhow::bail!("{error}");
+            }
+            return Ok(serde_json::to_value(state)?);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(windows)]
 fn run_rime(dir: &Path, action: RimeAction) -> Result<serde_json::Value> {
-    use typeriary::rime_setup::{self, RimeInstallManager, RimeSetupAction};
+    use typeriary::rime_setup::{self, RimeSetupAction};
     Ok(match action {
         RimeAction::Status => {
             serde_json::to_value(rime_setup::detect_rime_status(&Default::default()))?
@@ -200,24 +220,8 @@ fn run_rime(dir: &Path, action: RimeAction) -> Result<serde_json::Value> {
             &GuiConfig::load(dir)?.rime_fuzzy,
         )?)?,
         RimeAction::Uninstall => serde_json::to_value(rime_setup::uninstall_plugin()?)?,
-        RimeAction::InstallIce => {
-            let manager = RimeInstallManager::default();
-            manager.start(
-                RimeSetupAction::InstallRimeIce,
-                vec![],
-                GuiConfig::load(dir)?.rime_fuzzy,
-            )?;
-            loop {
-                let state = manager.state();
-                if !state.running {
-                    if let Some(error) = state.error {
-                        anyhow::bail!("{error}");
-                    }
-                    break serde_json::to_value(state)?;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
+        RimeAction::InstallIce => run_rime_setup_job(dir, RimeSetupAction::InstallRimeIce)?,
+        RimeAction::InstallGrammar => run_rime_setup_job(dir, RimeSetupAction::InstallGrammar)?,
     })
 }
 
