@@ -275,6 +275,8 @@ mod tests {
                 observed_at: self.start + Duration::from_millis(ms),
                 context: self.context.clone(),
                 input,
+                text_scope: None,
+                scope_control_id: None,
             })
         }
     }

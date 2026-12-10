@@ -30,13 +30,15 @@ use crate::{
     rime::{RecentRimeDeduper, RimeContext, next_session_id},
     rime_pipe::{
         AnchorRect, Apartment, ForegroundInspector, RimeContextSources, RimeTranslateBridge,
-        WindowKey, foreground_window, gui_thread_info,
+        TranslatePayload, TranslateScopeKind, WindowKey, foreground_window, gui_thread_info,
+        is_translatable_uia_buffer,
     },
     store::NewCommit,
     translate::{
         StreamControl, StreamError, StreamResult, TranslationCache, TranslationEvent,
-        local_translation_model, provider_tag, resolve_target_language, should_translate_draft,
-        translate_with_agent_draft, translation_agent, warmup_translation_model,
+        local_translation_model, provider_tag, resolve_cached_full_translation,
+        resolve_target_language, should_translate_draft, translate_with_agent_draft,
+        translation_agent, warmup_translation_model,
     },
     unix_time_ms,
 };
@@ -217,6 +219,10 @@ struct Draft {
     target: FocusTarget,
     context: RimeContext,
     original: String,
+    scope: TranslateScopeKind,
+    full_original: Option<String>,
+    multiline: bool,
+    copied_feedback_until: Option<Instant>,
     settings: Settings,
     // None requests an immediate translation after a language, model or thinking-mode change.
     edited_at: Option<Instant>,
@@ -225,6 +231,95 @@ struct Draft {
     sending: Option<SendKind>,
     send_error: Option<String>,
     closed: bool,
+}
+
+impl Draft {
+    fn full_original(&self) -> Option<&str> {
+        self.full_original
+            .as_deref()
+            .filter(|text| is_translatable_uia_buffer(text))
+    }
+
+    fn can_send_full(&self) -> bool {
+        self.scope != TranslateScopeKind::ReadOnlySelection && self.full_original().is_some()
+    }
+
+    fn can_intercept_enter(&self) -> bool {
+        self.scope == TranslateScopeKind::EditableCurrentLine && self.can_send_full()
+    }
+
+    fn main_button(&self) -> Button {
+        if !self.can_send_full() {
+            Button::Copy
+        } else if self.scope == TranslateScopeKind::EditableSelection {
+            if self
+                .full_original()
+                .is_some_and(|full| full.trim() != self.original.trim())
+            {
+                Button::SendSelection
+            } else {
+                Button::Send
+            }
+        } else {
+            Button::Send
+        }
+    }
+
+    fn scope_label(&self) -> &'static str {
+        match self.scope {
+            TranslateScopeKind::ReadOnlySelection => "划词",
+            TranslateScopeKind::EditableSelection => "选区",
+            TranslateScopeKind::EditableCurrentLine if self.multiline => "当前行",
+            TranslateScopeKind::EditableCurrentLine => "",
+        }
+    }
+
+    fn cached_full(&self, cache: &TranslationCache, config: &GuiConfig) -> Option<String> {
+        let (tags, start) = translation_provider_tags(config);
+        let tags = &tags[start..];
+        resolve_cached_full_translation(cache, self.settings.language, tags, self.full_original()?)
+    }
+
+    fn cached_preview(&self, cache: &TranslationCache, config: &GuiConfig) -> bool {
+        let (tags, start) = translation_provider_tags(config);
+        let tags = &tags[start..];
+        cache.contains(self.settings.language, tags, &self.original)
+    }
+
+    fn send_kind(&self, button: Button, mode: TranslateEnterMode) -> Option<SendKind> {
+        if self.sending.is_some() {
+            return None;
+        }
+        let ready = self.status.sendable_text().is_some();
+        match button {
+            Button::Copy if self.main_button() == Button::Copy && ready => Some(SendKind::Copy),
+            Button::SendAll if self.main_button() == Button::SendSelection => Some(SendKind::All),
+            Button::SendSelection | Button::Send
+                if button == self.main_button()
+                    && self.scope == TranslateScopeKind::EditableSelection
+                    && self.can_send_full()
+                    && ready =>
+            {
+                Some(SendKind::Selection)
+            }
+            Button::Send if self.can_intercept_enter() && self.multiline && ready => {
+                Some(SendKind::All)
+            }
+            Button::Send if self.can_intercept_enter() && !self.multiline => match mode {
+                TranslateEnterMode::Translation => Some(SendKind::Original),
+                TranslateEnterMode::Original if ready => Some(SendKind::Translation),
+                TranslateEnterMode::Original => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn translation_provider_tags(config: &GuiConfig) -> ([u64; 2], usize) {
+    (
+        [provider_tag(config, true), provider_tag(config, false)],
+        usize::from(!config.translate.think),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,6 +378,25 @@ enum SendKind {
     Original,
     Translation,
     Automatic,
+    Selection,
+    All,
+    Copy,
+}
+
+impl SendKind {
+    fn records_commit(self) -> bool {
+        !matches!(self, Self::Selection | Self::Copy)
+    }
+
+    fn paste_keys(self) -> &'static [(VIRTUAL_KEY, bool, u64)] {
+        match self {
+            Self::Selection => &[(VK_V, true, 90)],
+            Self::All | Self::Automatic | Self::Translation => {
+                &[(VK_A, true, 35), (VK_V, true, 90), (VK_RETURN, false, 60)]
+            }
+            Self::Original | Self::Copy => &[],
+        }
+    }
 }
 
 enum Action {
@@ -479,15 +593,18 @@ impl State {
         &mut self,
         target: FocusTarget,
         context: RimeContext,
-        original: &str,
+        payload: &TranslatePayload,
         config: &GuiConfig,
     ) {
         self.cancel_request();
         self.generation += 1;
+        let mut restore_cached = false;
         let (session, closed) = match &self.draft {
             Some(previous)
                 if previous.target.same_focus(target) && previous.context.same_scope(&context) =>
             {
+                restore_cached = previous.scope == TranslateScopeKind::EditableSelection
+                    && payload.kind == TranslateScopeKind::EditableCurrentLine;
                 (previous.session, previous.closed)
             }
             _ => {
@@ -495,15 +612,31 @@ impl State {
                 (self.generation, false)
             }
         };
+        let status = if restore_cached {
+            let (tags, start) = translation_provider_tags(config);
+            resolve_cached_full_translation(
+                &self.cache,
+                config.translate.target,
+                &tags[start..],
+                &payload.text,
+            )
+            .map_or(Translation::Debouncing, Translation::Ready)
+        } else {
+            Translation::Debouncing
+        };
         self.draft = Some(Draft {
             session,
             generation: self.generation,
             target,
             context,
-            original: original.to_owned(),
+            original: payload.text.clone(),
+            scope: payload.kind,
+            full_original: payload.full_text.clone(),
+            multiline: payload.multiline,
+            copied_feedback_until: None,
             settings: Settings::read(config),
             edited_at: Some(Instant::now()),
-            status: Translation::Debouncing,
+            status,
             pending_auto_send: None,
             sending: None,
             send_error: None,
@@ -646,16 +779,27 @@ impl Shared {
         }
         draft.pending_auto_send = None;
         draft.send_error = None;
-        if draft.sending.is_some()
-            && let Translation::Refining { base, .. } = &mut draft.status
-        {
-            draft.status = Translation::Ready(std::mem::take(base));
+        if draft.sending.is_some() {
+            match &mut draft.status {
+                Translation::Refining { base, .. } => {
+                    draft.status = Translation::Ready(std::mem::take(base))
+                }
+                Translation::Thinking | Translation::Translating(_) => {
+                    draft.status = Translation::Debouncing
+                }
+                _ => {}
+            }
             state.cancel_request();
             self.wake.notify_one();
         }
     }
 
+    #[cfg(test)]
     fn alternate(&self, generation: u64, shown_mode: TranslateEnterMode) {
+        self.press_send(generation, Button::Send, shown_mode);
+    }
+
+    fn press_send(&self, generation: u64, button: Button, shown_mode: TranslateEnterMode) {
         let config = self.config.lock().unwrap();
         if config.translate.enter_mode != shown_mode {
             return;
@@ -669,12 +813,8 @@ impl Shared {
         else {
             return;
         };
-        match config.translate.enter_mode {
-            TranslateEnterMode::Translation => self.queue_send(&mut state, SendKind::Original),
-            TranslateEnterMode::Original if draft.status.sendable_text().is_some() => {
-                self.queue_send(&mut state, SendKind::Translation);
-            }
-            TranslateEnterMode::Original => {}
+        if let Some(kind) = draft.send_kind(button, shown_mode) {
+            self.queue_send(&mut state, kind);
         }
     }
 
@@ -682,11 +822,9 @@ impl Shared {
         let mut config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         self.refresh_settings(&mut state, &config);
-        let Some(draft) = state
-            .draft
-            .as_mut()
-            .filter(|d| d.generation == generation && !d.closed && d.sending.is_none())
-        else {
+        let Some(draft) = state.draft.as_mut().filter(|d| {
+            d.generation == generation && !d.closed && d.sending.is_none() && d.can_send_full()
+        }) else {
             return;
         };
         config.translate.enter_mode = match config.translate.enter_mode {
@@ -837,7 +975,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
         &self,
         window: WindowKey,
         context: &RimeContext,
-        draft: &str,
+        payload: &TranslatePayload,
         anchor: Option<AnchorRect>,
     ) {
         let config = self.shared.config.lock().unwrap();
@@ -848,15 +986,30 @@ impl RimeTranslateBridge for TranslateCoordinator {
         );
         let target = FocusTarget::capture(window, anchor);
         if config.translate.enabled
-            && should_translate_draft(draft)
+            && should_translate_draft(&payload.text)
             && !self.shared.is_paused(target, context)
         {
-            state.set_draft(target, context.clone(), draft, &config);
+            state.set_draft(target, context.clone(), payload, &config);
         } else {
             state.clear_draft();
         }
         self.shared.wake.notify_one();
         self.refresh_hud();
+    }
+
+    fn update_anchor(&self, window: WindowKey, context: &RimeContext, anchor: Option<AnchorRect>) {
+        let target = FocusTarget::capture(window, anchor);
+        if let Some(draft) = self
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .draft
+            .as_mut()
+            .filter(|draft| draft.target.same_focus(target) && draft.context.same_scope(context))
+        {
+            draft.target.anchor = anchor;
+        }
     }
 
     fn should_intercept_enter(
@@ -876,8 +1029,23 @@ impl RimeTranslateBridge for TranslateCoordinator {
         }
         config.translate.enabled
             && config.translate.enter_mode == TranslateEnterMode::Translation
-            && should_translate_draft(draft)
             && foreground_window() == window
+            && self
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .draft
+                .as_ref()
+                .is_some_and(|current| {
+                    current.can_intercept_enter()
+                        && current.full_original().is_some_and(|full| {
+                            full == draft.replace("\r\n", "\n").replace('\r', "\n")
+                        })
+                        && current.target.has_focus()
+                        && current.target.window == window
+                        && current.context.same_scope(context)
+                })
     }
 
     fn request_send_translation(
@@ -890,7 +1058,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
         let target = FocusTarget::capture(window, anchor);
-        if !should_translate_draft(&original) || self.shared.is_paused(target, &context) {
+        if !is_translatable_uia_buffer(&original) || self.shared.is_paused(target, &context) {
             state.clear_draft();
             self.shared.wake.notify_one();
             self.refresh_hud();
@@ -902,17 +1070,19 @@ impl RimeTranslateBridge for TranslateCoordinator {
             return;
         }
         self.shared.refresh_settings(&mut state, &config);
-        if !state.draft.as_ref().is_some_and(|draft| {
-            draft.target.window == window
+        let Some(draft) = state.draft.as_mut().filter(|draft| {
+            draft.can_intercept_enter()
+                && draft
+                    .full_original()
+                    .is_some_and(|full| full == original.replace("\r\n", "\n").replace('\r', "\n"))
+                && draft.target.window == window
                 && draft.context.same_scope(&context)
-                && draft.original == original
-        }) {
-            state.set_draft(target, context, &original, &config);
-        }
-        let draft = state.draft.as_mut().unwrap();
-        if draft.sending.is_some() || !draft.target.has_focus() {
+                && draft.target.same_focus(target)
+                && draft.target.has_focus()
+                && draft.sending.is_none()
+        }) else {
             return;
-        }
+        };
         draft.closed = false;
         draft.send_error = None;
         if draft.status.sendable_text().is_some() {
@@ -939,7 +1109,7 @@ fn translation_loop(shared: &Arc<Shared>) {
         let composing = state.composing;
         let work = state
             .draft
-            .as_mut()
+            .as_ref()
             .filter(|draft| {
                 !draft.closed
                     && draft.sending.is_none()
@@ -961,7 +1131,11 @@ fn translation_loop(shared: &Arc<Shared>) {
             drop(shared.wake.wait(state).unwrap());
             continue;
         };
+        let fast_cached = matches!(draft.status, Translation::Debouncing)
+            && draft.edited_at.is_some()
+            && draft.cached_preview(&state.cache, &config);
         if let Some(edited_at) = draft.edited_at
+            && !fast_cached
             && let wait = Duration::from_millis(delay).saturating_sub(edited_at.elapsed())
             && !wait.is_zero()
         {
@@ -971,7 +1145,12 @@ fn translation_loop(shared: &Arc<Shared>) {
         }
         if draft.pending_auto_send.is_none() && (composing || weasel_candidate_visible()) {
             drop(config);
-            drop(shared.wake.wait_timeout(state, Duration::from_millis(80)).unwrap());
+            drop(
+                shared
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(80))
+                    .unwrap(),
+            );
             continue;
         }
         if !draft.target.has_focus() {
@@ -1059,7 +1238,9 @@ fn translation_loop(shared: &Arc<Shared>) {
             match result {
                 Ok(res) => {
                     if config.translate.enabled {
-                        state.cache.insert(language, tag, original, res.translated.clone());
+                        state
+                            .cache
+                            .insert(language, tag, original, res.translated.clone());
                     }
                     Ok(res.translated)
                 }
@@ -1122,8 +1303,11 @@ fn action_loop(
 ) {
     let apartment = Apartment::enter().ok();
     let inspector = apartment.as_ref().and_then(|_| {
-        ForegroundInspector::with_adapters(shared.adapters_path.as_deref(), &shared.blocked_processes)
-            .ok()
+        ForegroundInspector::with_adapters(
+            shared.adapters_path.as_deref(),
+            &shared.blocked_processes,
+        )
+        .ok()
     });
     while let Ok(action) = actions.recv() {
         match action {
@@ -1174,39 +1358,44 @@ fn send_draft(
     };
     let mode = config.translate.enter_mode;
     let settings = Settings::read(&config);
-    if !config.translate.enabled
+    let permitted = match kind {
+        SendKind::Copy => draft.main_button() == Button::Copy,
+        SendKind::Selection => {
+            draft.scope == TranslateScopeKind::EditableSelection && draft.can_send_full()
+        }
+        SendKind::All => draft.can_send_full(),
+        SendKind::Original => {
+            draft.can_intercept_enter() && mode == TranslateEnterMode::Translation
+        }
+        SendKind::Translation => {
+            draft.can_intercept_enter() && mode == TranslateEnterMode::Original
+        }
+        SendKind::Automatic => {
+            draft.can_intercept_enter() && mode == TranslateEnterMode::Translation
+        }
+    };
+    if !permitted
+        || !config.translate.enabled
         || !draft.settings.same_base(settings)
         || draft.settings.think != settings.think
-        || (kind == SendKind::Translation) != (mode == TranslateEnterMode::Original)
         || !draft.target.has_focus()
     {
         draft.sending = None;
         shared.wake.notify_one();
         return;
     }
-    if kind != SendKind::Original && draft.status.sendable_text().is_none() {
-        draft.sending = None;
-        return;
-    }
     let draft = draft.clone();
-    let translated = match kind {
-        SendKind::Translation | SendKind::Automatic => draft.status.sendable_text(),
-        SendKind::Original => None,
-    };
-    shared.injecting.store(true, Ordering::Release);
-    shared.sources.set_injecting(true);
+    let preview = draft.status.sendable_text();
+    let translate_full = kind == SendKind::All
+        || matches!(kind, SendKind::Translation | SendKind::Automatic)
+            && draft.full_original() != Some(draft.original.as_str());
+    let cached = translate_full
+        .then(|| draft.cached_full(&state.cache, &config))
+        .flatten();
+    let config_for_send = config.clone();
     drop(state);
     drop(config);
 
-    let now = Instant::now();
-    {
-        let mut deduper = shared.deduper.lock().unwrap();
-        deduper.record(&draft.context.app, &draft.original, now);
-        if let Some(translated) = translated {
-            deduper.record_clear(&draft.context.app, now);
-            deduper.record(&draft.context.app, translated, now);
-        }
-    }
     let still_current = || {
         let config = shared.config.lock().unwrap();
         let state = shared.state.lock().unwrap();
@@ -1214,11 +1403,16 @@ fn send_draft(
             !shared.stopped.load(Ordering::Acquire)
                 && config.translate.enabled
                 && config.translate.enter_mode == mode
+                && Settings::read(&config) == settings
                 && state
                     .draft
                     .as_ref()
-                    .is_some_and(|d| d.generation == generation)
+                    .is_some_and(|d| d.generation == generation && d.sending == Some(kind))
                 && draft.target.has_focus()
+                && !shared
+                    .sources
+                    .privacy_denied(draft.target.window, Instant::now())
+                && !shared.is_paused(draft.target, &draft.context)
                 && shared
                     .sources
                     .peer_name(draft.target.window, Instant::now())
@@ -1228,35 +1422,99 @@ fn send_draft(
         Ok(())
     };
     let mut pasted = false;
+    let mut injecting = false;
+    let whole_send = kind.records_commit();
+    let original = draft.full_original().unwrap_or(&draft.original);
+    let mut translated = None;
     let result = (|| {
         still_current()?;
-        wait_for_keys()?;
+        let inspector = inspector.context("无法确认当前输入焦点")?;
         ensure!(
             inspector
-                .and_then(|check| check.inspect(draft.target.window).ok().flatten())
+                .inspect(draft.target.window)
+                .ok()
+                .flatten()
                 .is_some(),
-            "无法确认当前输入框可发送"
+            "无法确认当前输入焦点"
         );
-        if let Some(text) = translated {
-            paste_and_enter(owner, text, &still_current, &mut pasted)
-        } else {
+        if kind == SendKind::Copy {
+            let mut data = ClipboardData::unicode(preview.context("译文尚未就绪")?)?;
+            let _open = OpenClipboardGuard::open(owner, Duration::from_millis(100))?;
             still_current()?;
+            unsafe { EmptyClipboard()? };
+            return data.transfer();
+        }
+
+        if translate_full && cached.is_none() {
+            inspector.validate_send(draft.target.window, None, Some(original))?;
+            still_current()?;
+        }
+        if kind != SendKind::Original {
+            translated = Some(if translate_full {
+                resolve_send_translation(cached, &config_for_send, original, |output| {
+                    still_current()?;
+                    shared.state.lock().unwrap().cache.insert(
+                        settings.language,
+                        provider_tag(&config_for_send, settings.think),
+                        original.to_owned(),
+                        output.to_owned(),
+                    );
+                    Ok(())
+                })?
+            } else {
+                preview.context("译文尚未就绪")?.to_owned()
+            });
+        }
+        wait_for_keys()?;
+        still_current()?;
+        let validate_input = || {
+            inspector.validate_send(
+                draft.target.window,
+                (kind == SendKind::Selection).then_some(draft.original.as_str()),
+                whole_send.then_some(original),
+            )?;
+            still_current()
+        };
+        validate_input()?;
+        shared.injecting.store(true, Ordering::Release);
+        shared.sources.set_injecting(true);
+        injecting = true;
+        let now = Instant::now();
+        if whole_send {
+            let mut deduper = shared.deduper.lock().unwrap();
+            deduper.record(&draft.context.app, original, now);
+            if let Some(translated) = &translated {
+                deduper.record_clear(&draft.context.app, now);
+                deduper.record(&draft.context.app, translated, now);
+            }
+        }
+        if let Some(text) = &translated {
+            paste_translation(
+                owner,
+                text,
+                kind,
+                &validate_input,
+                &still_current,
+                &mut pasted,
+            )
+        } else {
             keystroke(VK_RETURN, false)
         }
     })();
 
     let mut state = shared.state.lock().unwrap();
-    if result.is_ok() || pasted {
+    if whole_send && (result.is_ok() || pasted) {
         *shared.reset_composer.lock().unwrap() = Some((
             draft.context.clone(),
             Some(draft.target.control).filter(|&control| control != 0),
         ));
     }
-    if result.is_ok() {
+    if whole_send && result.is_ok() {
+        let text = translated.map_or_else(
+            || original.to_owned(),
+            |text| format!("{original}\n[译文] {text}"),
+        );
         let context = draft.context;
-        let text = translated.map_or(draft.original.clone(), |text| {
-            format!("{}\n[译文] {text}", draft.original)
-        });
         let _ = shared.commit_tx.send(NewCommit {
             timestamp_ms: unix_time_ms(),
             dwell_ms: shared.sources.record_commit_dwell(
@@ -1273,25 +1531,27 @@ fn send_draft(
             text,
         });
     }
-    if result.is_ok() || pasted {
-        if state
-            .draft
-            .as_ref()
-            .is_some_and(|d| d.generation == generation)
-        {
-            state.clear_draft();
+    if let Some(current) = state.draft.as_mut().filter(|d| d.generation == generation) {
+        match result {
+            Ok(()) if kind == SendKind::Copy => {
+                current.sending = None;
+                current.copied_feedback_until = Some(Instant::now() + Duration::from_secs(1));
+            }
+            Ok(()) => state.clear_draft(),
+            Err(_) if pasted => state.clear_draft(),
+            Err(error) => {
+                current.sending = None;
+                current.send_error = Some(error.to_string());
+            }
         }
-    } else if let Err(error) = result
-        && let Some(draft) = state.draft.as_mut().filter(|d| d.generation == generation)
-    {
-        draft.sending = None;
-        draft.send_error = Some(error.to_string());
     }
     drop(state);
     shared.wake.notify_one();
-    thread::sleep(Duration::from_millis(120));
-    shared.sources.set_injecting(false);
-    shared.injecting.store(false, Ordering::Release);
+    if injecting {
+        thread::sleep(Duration::from_millis(120));
+        shared.sources.set_injecting(false);
+        shared.injecting.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1371,27 +1631,41 @@ fn keystroke(key: VIRTUAL_KEY, ctrl: bool) -> Result<()> {
     Ok(())
 }
 
-fn paste_and_enter(
+fn resolve_send_translation(
+    cached: Option<String>,
+    config: &GuiConfig,
+    original: &str,
+    store: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let translated = crate::translate::translate_text(config, original)?;
+    store(&translated)?;
+    Ok(translated)
+}
+
+fn paste_translation(
     owner: HWND,
     text: &str,
+    kind: SendKind,
+    validate_input: &impl Fn() -> Result<()>,
     check_focus: &impl Fn() -> Result<()>,
     pasted: &mut bool,
 ) -> Result<()> {
     let mut clipboard = ClipboardSwap::new(owner);
     let result = (|| {
         clipboard.stage(text)?;
-        check_focus()?;
-        keystroke(VK_A, true)?;
-        thread::sleep(Duration::from_millis(35));
-        check_focus()?;
-        ensure!(clipboard.owns(), "剪贴板已被其他应用更新");
-        *pasted = true;
-        keystroke(VK_V, true)?;
-        thread::sleep(Duration::from_millis(90));
-        check_focus()?;
-        ensure!(clipboard.owns(), "剪贴板已被其他应用更新");
-        keystroke(VK_RETURN, false)?;
-        thread::sleep(Duration::from_millis(60));
+        validate_input()?;
+        for &(key, ctrl, delay) in kind.paste_keys() {
+            check_focus()?;
+            ensure!(clipboard.owns(), "剪贴板已被其他应用更新");
+            if key == VK_V {
+                *pasted = true;
+            }
+            keystroke(key, ctrl)?;
+            thread::sleep(Duration::from_millis(delay));
+        }
         Ok(())
     })();
     // Once Enter was delivered the commit is valid even if a format needed a restore retry.
@@ -1644,12 +1918,25 @@ struct View {
     think_supported: bool,
     think_enabled: bool,
     send_enabled: bool,
+    main_button: Button,
+    full_cached: bool,
+    sending: bool,
+    scope_label: &'static str,
+    selection: bool,
+    multiline: bool,
     pinned_position: Option<(i32, i32)>,
     temporary_position: Option<(i32, i32)>,
 }
 
 impl View {
     fn display_text(&self) -> &str {
+        if self.status_label == "已复制" {
+            return &self.status_label;
+        }
+        self.layout_text()
+    }
+
+    fn layout_text(&self) -> &str {
         match self.status_kind {
             StatusKind::Thinking if self.body.is_empty() => "思考中…",
             StatusKind::Loading if self.body.is_empty() => "翻译中…",
@@ -1658,18 +1945,43 @@ impl View {
         }
     }
 
-    fn footer_label(&self) -> &str {
+    fn footer_label(&self) -> String {
         if self.status_kind == StatusKind::Ready && self.status_label == "就绪" {
-            &self.direction
+            if self.scope_label.is_empty() {
+                self.direction.clone()
+            } else {
+                format!("{} · {}", self.scope_label, self.direction)
+            }
+        } else if self.scope_label.is_empty() {
+            self.status_label.clone()
         } else {
-            &self.status_label
+            format!("{} · {}", self.scope_label, self.status_label)
         }
+    }
+
+    fn split_send(&self) -> bool {
+        self.main_button == Button::SendSelection
+    }
+
+    fn buttons(&self) -> impl Iterator<Item = Button> {
+        BUTTONS
+            .into_iter()
+            .map(|button| {
+                if button == Button::Send {
+                    self.main_button
+                } else {
+                    button
+                }
+            })
+            .chain(self.split_send().then_some(Button::SendAll))
     }
 
     fn button_enabled(&self, button: Button) -> bool {
         match button {
             Button::Think => self.think_supported,
-            Button::Send => self.send_enabled,
+            Button::Send | Button::SendSelection | Button::Copy => self.send_enabled,
+            Button::SendAll => !self.sending,
+            Button::Mode => self.main_button != Button::Copy && !self.sending,
             _ => true,
         }
     }
@@ -1729,7 +2041,9 @@ impl Shared {
         if draft.closed || self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        Some(View::from_draft(draft, &config, state.temporary_position))
+        let mut view = View::from_draft(draft, &config, state.temporary_position);
+        view.full_cached = view.split_send() && draft.cached_full(&state.cache, &config).is_some();
+        Some(view)
     }
 }
 
@@ -1771,6 +2085,13 @@ impl View {
                 "正在发送译文…"
             };
         }
+        if draft
+            .copied_feedback_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            status_label = "已复制";
+        }
+        let main_button = draft.main_button();
         Self {
             session: draft.session,
             pinned_position: config.translate.pinned_position,
@@ -1788,9 +2109,13 @@ impl View {
             mode,
             think_supported,
             think_enabled: think_supported && config.translate.think,
-            send_enabled: draft.sending.is_none()
-                && (mode == TranslateEnterMode::Translation
-                    || draft.status.sendable_text().is_some()),
+            send_enabled: draft.send_kind(main_button, mode).is_some(),
+            main_button,
+            full_cached: false,
+            sending: draft.sending.is_some(),
+            scope_label: draft.scope_label(),
+            selection: draft.scope == TranslateScopeKind::EditableSelection,
+            multiline: draft.multiline,
         }
     }
 }
@@ -1815,6 +2140,8 @@ struct Panel {
     hover_since: Option<Instant>,
     weasel_anchor: Option<WeaselAnchor>,
     weasel_hwnd: Option<HWND>,
+    primary_extra_dip: Option<i32>,
+    primary_resize: Option<(Instant, i32)>,
     view: Option<View>,
     rect: Option<RECT>,
     dpi: u32,
@@ -2066,7 +2393,9 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                     }
                     Button::Pause => hud.toggle_menu(window),
                     Button::Close => hud.shared.dismiss(generation),
-                    Button::Send => hud.shared.alternate(generation, mode),
+                    Button::Send | Button::SendSelection | Button::SendAll | Button::Copy => {
+                        hud.shared.press_send(generation, button, mode);
+                    }
                 }
             }
             hud.update(window);
@@ -2178,6 +2507,7 @@ impl Hud {
             panel.drag = None;
         }
         let old_work = panel.work;
+        let old_primary_width = panel.primary_extra_dip;
         let Some((bounds, dpi, weasel)) = place_window(window, &view, &mut panel) else {
             drop(panel);
             self.hide(window);
@@ -2186,7 +2516,13 @@ impl Hud {
         let moved = panel.rect != Some(bounds);
         let show = panel.rect.is_none();
         let reorder = weasel.is_some() && panel.weasel_hwnd != weasel;
-        let repaint = panel.view.as_ref() != Some(&view) || moved || panel.dpi != dpi;
+        let primary_changed = old_primary_width != panel.primary_extra_dip
+            || panel
+                .view
+                .as_ref()
+                .is_some_and(|old| old.main_button != view.main_button);
+        let repaint =
+            panel.view.as_ref() != Some(&view) || primary_changed || moved || panel.dpi != dpi;
         let close_menu = panel
             .menu
             .is_some_and(|menu| menu.generation != view.generation);
@@ -2215,7 +2551,7 @@ impl Hud {
         if repaint {
             let _ = unsafe { InvalidateRect(Some(window), None, false) };
         }
-        if moved && self.panel.borrow().hovered.is_some() {
+        if (moved || primary_changed) && self.panel.borrow().hovered.is_some() {
             let mut cursor = POINT::default();
             if unsafe { GetCursorPos(&mut cursor) }.is_ok()
                 && unsafe { ScreenToClient(window, &mut cursor) }.as_bool()
@@ -2945,7 +3281,11 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
         .filter(|r| overlap_area(*r, target) > 0);
     let caret =
         gui_thread_info(view.target.window).and_then(|info| caret_rect(info, target, window));
-    let precise = precise_input(caret, anchor, unsafe { GetDpiForWindow(window) }.max(96));
+    let precise = if view.selection || view.scope_label == "划词" {
+        anchor.or(caret)
+    } else {
+        precise_input(caret, anchor, unsafe { GetDpiForWindow(window) }.max(96))
+    };
     let input_monitor = unsafe {
         if let Some(line) = precise {
             MonitorFromPoint(
@@ -2968,6 +3308,7 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
         view.target.window,
         Instant::now(),
     );
+    let resized = panel.resize_primary(view, Instant::now());
     let weasel = panel.weasel_anchor.as_ref();
     let input = placement_anchor(weasel, precise, anchor);
     let monitor = unsafe {
@@ -2992,23 +3333,27 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         }
     }
-    let text = view.display_text();
-    if panel.work != work
+    let text = view.layout_text();
+    if resized
+        || panel.work != work
         || panel.dpi != dpi
         || panel.view.as_ref().is_none_or(|old| {
-            old.display_text() != text || old.footer_label() != view.footer_label()
+            old.layout_text() != text
+                || old.footer_label() != view.footer_label()
+                || old.main_button != view.main_button
         })
     {
         let dc = unsafe { GetDC(Some(bar)) };
         if dc.is_invalid() {
             return None;
         }
-        panel.metrics = measure_card(
+        panel.metrics = measure_card_with_toolbar(
             dc,
             view,
             work.right - work.left,
             work.bottom - work.top,
             dpi,
+            panel.toolbar_width(dpi, view.split_send()),
         );
         unsafe { ReleaseDC(Some(bar), dc) };
     }
@@ -3076,8 +3421,20 @@ enum Button {
     Mode,
     Pin,
     Send,
+    SendSelection,
+    SendAll,
+    Copy,
     Pause,
     Close,
+}
+
+impl Button {
+    fn is_primary(self) -> bool {
+        matches!(
+            self,
+            Self::Send | Self::SendSelection | Self::SendAll | Self::Copy
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3099,8 +3456,13 @@ fn tooltip_for(view: &View, target: HoverTarget) -> String {
             } else {
                 "关"
             };
+            let scope = if view.scope_label.is_empty() {
+                String::new()
+            } else {
+                format!("{} · ", view.scope_label)
+            };
             return format!(
-                "{} · {} · 思考：{think}（按住空白处拖动位置）",
+                "{scope}{} · {} · 思考：{think}（按住空白处拖动位置）",
                 view.status_label, view.direction
             );
         }
@@ -3109,6 +3471,25 @@ fn tooltip_for(view: &View, target: HoverTarget) -> String {
         }
         HoverTarget::Button(Button::Think) if view.think_enabled => "思考模式：开启（点击关闭）",
         HoverTarget::Button(Button::Think) => "思考模式：关闭（点击开启）",
+        HoverTarget::Button(Button::Copy) => "复制译文",
+        HoverTarget::Button(Button::SendAll) if view.full_cached => {
+            "发送全部译文（已就绪，不重翻）"
+        }
+        HoverTarget::Button(Button::SendAll) => "发送全部译文",
+        HoverTarget::Button(Button::SendSelection | Button::Send)
+            if view.selection && view.send_enabled =>
+        {
+            "替换选中内容为译文"
+        }
+        HoverTarget::Button(Button::SendSelection | Button::Send) if view.selection => {
+            "发送选中译文（等待译文就绪）"
+        }
+        HoverTarget::Button(Button::Send) if view.multiline && view.send_enabled => "发送全部译文",
+        HoverTarget::Button(Button::Send) if view.multiline => "发送译文（等待译文就绪）",
+        HoverTarget::Button(Button::SendSelection) => "发送选中译文（等待译文就绪）",
+        HoverTarget::Button(Button::Mode) if view.main_button == Button::Copy => {
+            "当前范围仅支持预览与复制"
+        }
         HoverTarget::Button(Button::Send) if !original => "发送原文（当前回车发送译文）",
         HoverTarget::Button(Button::Send) if view.send_enabled => "发送译文（当前回车发送原文）",
         HoverTarget::Button(Button::Send) => "发送译文（等待译文就绪）",
@@ -3145,6 +3526,7 @@ struct Layout {
     scrollbar_thumb: Option<RECT>,
     think: RECT,
     send: RECT,
+    send_all: RECT,
     mode: RECT,
     pin: RECT,
     pause: RECT,
@@ -3166,7 +3548,8 @@ impl Layout {
             HoverTarget::Status => self.status,
             HoverTarget::Scrollbar => self.scrollbar_thumb.unwrap_or_default(),
             HoverTarget::Button(Button::Think) => self.think,
-            HoverTarget::Button(Button::Send) => self.send,
+            HoverTarget::Button(Button::Send | Button::SendSelection | Button::Copy) => self.send,
+            HoverTarget::Button(Button::SendAll) => self.send_all,
             HoverTarget::Button(Button::Mode) => self.mode,
             HoverTarget::Button(Button::Pin) => self.pin,
             HoverTarget::Button(Button::Pause) => self.pause,
@@ -3194,6 +3577,50 @@ fn scaled(value: i32, dpi: u32) -> i32 {
 }
 
 impl Panel {
+    fn resize_primary(&mut self, view: &View, now: Instant) -> bool {
+        let target = if view.split_send() { ICON_SIZE } else { 0 };
+        if self.view.is_none() {
+            self.primary_extra_dip = Some(target);
+            return true;
+        }
+        let previous = self.primary_extra_dip.unwrap_or(target);
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|old| old.split_send() != view.split_send())
+        {
+            let mut enabled = BOOL::default();
+            let animated = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some((&raw mut enabled).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            }
+            .is_ok()
+                && enabled.as_bool();
+            self.primary_resize = animated.then_some((now, previous));
+        }
+        let next = if let Some((start, from)) = self.primary_resize {
+            let elapsed = now.saturating_duration_since(start).as_millis().min(140) as i32;
+            if elapsed == 140 {
+                self.primary_resize = None;
+            }
+            from + (target - from) * elapsed / 140
+        } else {
+            target
+        };
+        self.primary_extra_dip = Some(next);
+        next != previous
+    }
+
+    fn toolbar_width(&self, dpi: u32, split_send: bool) -> i32 {
+        let full = toolbar_width(dpi, split_send);
+        self.primary_extra_dip
+            .map_or(full, |extra| toolbar_width(dpi, false) + scaled(extra, dpi))
+    }
+
     fn press_at(&self, point: POINT) -> Option<(u64, Button, TranslateEnterMode)> {
         let view = self.view.as_ref()?;
         let HoverTarget::Button(button) = self.hover_at(point)? else {
@@ -3302,7 +3729,9 @@ impl Panel {
         let height = bounds.bottom - bounds.top;
         let px = |x| scaled(x, self.dpi);
         let icon = px(ICON_SIZE);
-        let toolbar_left = width - px(PAD_X) - toolbar_width(self.dpi);
+        let split = self.view.as_ref().is_some_and(View::split_send);
+        let toolbar_w = self.toolbar_width(self.dpi, split);
+        let toolbar_left = width - px(PAD_X) - toolbar_w;
         let stacked = self.metrics.stacked;
         let row_top = if stacked {
             height - px(ACTION_ROW_HEIGHT)
@@ -3321,8 +3750,20 @@ impl Panel {
             }
             let left = x;
             x += icon;
+            if button == Button::Send {
+                x += toolbar_w - toolbar_width(self.dpi, false);
+            }
             rect(left, y, x, y + icon)
         });
+        let (send, send_all) = if split {
+            let middle = (send.left + send.right) / 2;
+            (
+                rect(send.left, send.top, middle, send.bottom),
+                rect(middle, send.top, send.right, send.bottom),
+            )
+        } else {
+            (send, RECT::default())
+        };
         let status_left = px(PAD_X);
         let status_end = status_left + px(STATUS_W);
         let (status_right, divider, mut body) = if stacked {
@@ -3378,6 +3819,7 @@ impl Panel {
             scrollbar_thumb,
             think,
             send,
+            send_all,
             mode,
             pin,
             pause,
@@ -3388,7 +3830,7 @@ impl Panel {
     fn hover_at(&self, point: POINT) -> Option<HoverTarget> {
         let layout = self.layout()?;
         std::iter::once(HoverTarget::Status)
-            .chain(BUTTONS.map(HoverTarget::Button))
+            .chain(self.view.as_ref()?.buttons().map(HoverTarget::Button))
             .chain(layout.scrollbar_thumb.map(|_| HoverTarget::Scrollbar))
             .find(|target| unsafe { PtInRect(&layout.target_rect(*target), point) }.as_bool())
     }
@@ -3460,11 +3902,13 @@ impl Panel {
                 None,
             );
         }
-        for button in BUTTONS {
+        for button in view.buttons() {
             let target = HoverTarget::Button(button);
             paint_button(
                 surface,
                 layout.target_rect(target),
+                view.split_send()
+                    .then(|| union_rect(layout.send, layout.send_all)),
                 button,
                 view,
                 palette,
@@ -3496,7 +3940,7 @@ impl Panel {
             if label.right > label.left {
                 draw_text(
                     dc,
-                    view.footer_label(),
+                    &view.footer_label(),
                     &mut label,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
@@ -3718,6 +4162,17 @@ impl DibSurface {
         fill: Option<COLORREF>,
         stroke: Option<COLORREF>,
     ) {
+        self.aa_round_rect_piece(area, area, radius, fill, stroke);
+    }
+
+    fn aa_round_rect_piece(
+        &mut self,
+        area: RECT,
+        clip: RECT,
+        radius: f32,
+        fill: Option<COLORREF>,
+        stroke: Option<COLORREF>,
+    ) {
         let hw = (area.right - area.left) as f32 / 2.0;
         let hh = (area.bottom - area.top) as f32 / 2.0;
         if hw <= 0.0 || hh <= 0.0 {
@@ -3730,10 +4185,10 @@ impl DibSurface {
             dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
         };
         if let Some(fill) = fill {
-            self.raster(area, fill, |x, y| 0.5 - distance(x, y));
+            self.raster(clip, fill, |x, y| 0.5 - distance(x, y));
         }
         if let Some(stroke) = stroke {
-            self.raster(area, stroke, |x, y| 1.0 - (distance(x, y) + 0.5).abs());
+            self.raster(clip, stroke, |x, y| 1.0 - (distance(x, y) + 0.5).abs());
         }
     }
 
@@ -4092,6 +4547,7 @@ fn fill(dc: HDC, rect: RECT, color: COLORREF, frame: bool) {
 fn paint_button(
     surface: &mut DibSurface,
     area: RECT,
+    split_bounds: Option<RECT>,
     button: Button,
     view: &View,
     p: ThemePalette,
@@ -4109,7 +4565,7 @@ fn paint_button(
     };
     let (mut bg, mut fg) = if !enabled {
         (p.btn_disabled_bg, p.btn_disabled_text)
-    } else if button == Button::Send {
+    } else if button.is_primary() {
         let bg = if pressed {
             p.accent_pressed
         } else if hovered {
@@ -4147,28 +4603,47 @@ fn paint_button(
     if p.high_contrast && enabled && hot && button != Button::Close {
         std::mem::swap(&mut fg, &mut bg);
     }
-    let scale = (area.right - area.left) as f32 / ICON_SIZE as f32;
-    let radius = if button == Button::Send { 10.0 } else { 6.0 };
-    if bg != p.surface || p.high_contrast {
-        surface.aa_round_rect(
+    let scale = ((area.right - area.left).min(area.bottom - area.top)) as f32 / ICON_SIZE as f32;
+    let shape = split_bounds.filter(|_| button.is_primary()).unwrap_or(area);
+    let radius = if button.is_primary() {
+        (area.bottom - area.top) as f32 / 2.0
+    } else {
+        6.0 * scale
+    };
+    if bg != p.surface || p.high_contrast || shape != area {
+        surface.aa_round_rect_piece(
+            shape,
             area,
-            radius * scale,
+            radius,
             Some(bg),
-            p.high_contrast.then_some(fg),
+            p.high_contrast.then_some(p.text_primary),
+        );
+    }
+    if button == Button::SendAll {
+        surface.fill_rect(
+            rect(
+                area.left,
+                area.top + (4.0 * scale) as i32,
+                area.left + 1,
+                area.bottom - (4.0 * scale) as i32,
+            ),
+            p.divider,
         );
     }
     // Displace only the pressed glyph. The hit target and toolbar stay stationary.
     let dy = if pressed && enabled { scale } else { 0.0 };
-    let pt = |x: f32, y: f32| {
-        (
-            area.left as f32 + x * scale,
-            area.top as f32 + y * scale + dy,
-        )
-    };
+    let cx = (area.left + area.right) as f32 / 2.0;
+    let cy = (area.top + area.bottom) as f32 / 2.0;
+    let pt = |x: f32, y: f32| (cx + (x - 12.0) * scale, cy + (y - 12.0) * scale + dy);
     let stroke = 1.5 * scale;
     let line =
         |s: &mut DibSurface, x1, y1, x2, y2| s.aa_segment(pt(x1, y1), pt(x2, y2), stroke, fg);
-    match button {
+    let glyph = if button == Button::Send && view.selection {
+        Button::SendSelection
+    } else {
+        button
+    };
+    match glyph {
         Button::Think => {
             surface.aa_circle_ring(pt(12.0, 10.5), 3.8 * scale, stroke, fg);
             line(surface, 10.0, 14.0, 10.5, 16.0);
@@ -4207,7 +4682,26 @@ fn paint_button(
             }
             line(surface, 12.0, 13.5, 12.0, 19.0);
         }
-        Button::Send => {
+        Button::Copy => {
+            line(surface, 9.0, 5.0, 18.0, 5.0);
+            line(surface, 18.0, 5.0, 18.0, 15.0);
+            let edges = [(6.0, 9.0), (14.0, 9.0), (14.0, 19.0), (6.0, 19.0)];
+            for (&(x1, y1), &(x2, y2)) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+                line(surface, x1, y1, x2, y2);
+            }
+        }
+        Button::SendSelection => {
+            line(surface, 8.0, 5.0, 5.0, 5.0);
+            line(surface, 5.0, 5.0, 5.0, 19.0);
+            line(surface, 5.0, 19.0, 8.0, 19.0);
+            line(surface, 18.0, 5.0, 19.0, 5.0);
+            line(surface, 19.0, 5.0, 19.0, 19.0);
+            line(surface, 19.0, 19.0, 18.0, 19.0);
+            line(surface, 8.0, 12.0, 16.0, 12.0);
+            line(surface, 13.0, 9.0, 16.0, 12.0);
+            line(surface, 13.0, 15.0, 16.0, 12.0);
+        }
+        Button::Send | Button::SendAll => {
             let plane = [
                 pt(4.5, 10.5),
                 pt(19.5, 5.0),
@@ -4240,8 +4734,8 @@ fn draw_text(dc: HDC, text: &str, area: &mut RECT, flags: DRAW_TEXT_FORMAT) -> i
     unsafe { DrawTextW(dc, &mut wide, area, flags | DT_NOPREFIX) }
 }
 
-fn toolbar_width(dpi: u32) -> i32 {
-    TOOL_COUNT as i32 * scaled(ICON_SIZE, dpi)
+fn toolbar_width(dpi: u32, split_send: bool) -> i32 {
+    (TOOL_COUNT as i32 + i32::from(split_send)) * scaled(ICON_SIZE, dpi)
         + 4 * scaled(ICON_GAP, dpi)
         + scaled(PRIMARY_GAP, dpi)
 }
@@ -4252,7 +4746,26 @@ fn text_width(dc: HDC, text: &str) -> i32 {
     area.right
 }
 
+#[cfg(test)]
 fn measure_card(dc: HDC, view: &View, max_work_w: i32, max_work_h: i32, dpi: u32) -> CardMetrics {
+    measure_card_with_toolbar(
+        dc,
+        view,
+        max_work_w,
+        max_work_h,
+        dpi,
+        toolbar_width(dpi, view.split_send()),
+    )
+}
+
+fn measure_card_with_toolbar(
+    dc: HDC,
+    view: &View,
+    max_work_w: i32,
+    max_work_h: i32,
+    dpi: u32,
+    toolbar: i32,
+) -> CardMetrics {
     let px = |x| scaled(x, dpi);
     let _font = Font::select(dc, px(14));
     let mut metrics = TEXTMETRICW::default();
@@ -4260,13 +4773,9 @@ fn measure_card(dc: HDC, view: &View, max_work_w: i32, max_work_h: i32, dpi: u32
     let line_height = metrics.tmHeight.max(1);
     let max_w = px(MAX_CARD_WIDTH).min(max_work_w).max(1);
     let max_h = px(MAX_CARD_HEIGHT).min(max_work_h).max(1);
-    let chrome_w = 2 * px(PAD_X)
-        + px(STATUS_W)
-        + px(STATUS_GAP)
-        + 2 * px(DIVIDER_GAP)
-        + 1
-        + toolbar_width(dpi);
-    let text = view.display_text();
+    let chrome_w =
+        2 * px(PAD_X) + px(STATUS_W) + px(STATUS_GAP) + 2 * px(DIVIDER_GAP) + 1 + toolbar;
+    let text = view.layout_text();
     if !text.contains(['\r', '\n']) {
         let width = chrome_w.saturating_add(text_width(dc, text));
         if width <= max_w {
@@ -4303,7 +4812,7 @@ fn measure_card(dc: HDC, view: &View, max_work_w: i32, max_work_h: i32, dpi: u32
         line_height,
         scrollable,
         stacked: true,
-        label_width: text_width(dc, view.footer_label()),
+        label_width: text_width(dc, &view.footer_label()),
     }
 }
 
@@ -4442,7 +4951,7 @@ mod tests {
             window_title: String::new(),
             peer_name: None,
         };
-        bar.on_draft_changed(window, &context, "你好", None);
+        bar.on_draft_changed(window, &context, &input("你好"), None);
         assert!(bar.should_intercept_enter(window, &context, "你好"));
         bar.shared
             .state
@@ -4452,7 +4961,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .status = Translation::Ready("Hello".into());
-        bar.on_draft_changed(window, &context, "@你好", None);
+        bar.on_draft_changed(window, &context, &input("@你好"), None);
         assert!(bar.shared.state.lock().unwrap().draft.is_none());
         assert!(!bar.should_intercept_enter(window, &context, "@你好"));
         bar.request_send_translation(window, context, "/recall".into(), None);
@@ -4478,7 +4987,7 @@ mod tests {
             window_title: String::new(),
             peer_name: Some("甲".into()),
         };
-        bar.on_draft_changed(window, &context, "你好", None);
+        bar.on_draft_changed(window, &context, &input("你好"), None);
         (bar, actions, window, context)
     }
 
@@ -4498,7 +5007,7 @@ mod tests {
             peer_name: Some("乙".into()),
             ..context.clone()
         };
-        bar.on_draft_changed(window, &other, "其他对话", None);
+        bar.on_draft_changed(window, &other, &input("其他对话"), None);
         assert!(bar.should_intercept_enter(window, &other, "其他对话"));
         assert!(bar.shared.state.lock().unwrap().draft.is_some());
         let other_window = (window.0, window.1.wrapping_add(1));
@@ -4507,10 +5016,10 @@ mod tests {
             app: "other".into(),
             ..context.clone()
         };
-        bar.on_draft_changed(other_window, &other_app, "其他应用", None);
+        bar.on_draft_changed(other_window, &other_app, &input("其他应用"), None);
         assert!(bar.shared.state.lock().unwrap().draft.is_some());
 
-        bar.on_draft_changed(window, &context, "再次输入", None);
+        bar.on_draft_changed(window, &context, &input("再次输入"), None);
         assert!(bar.shared.state.lock().unwrap().draft.is_none());
         assert!(!bar.should_intercept_enter(window, &context, "再次输入"));
         bar.request_send_translation(window, context.clone(), "再次输入".into(), None);
@@ -4527,7 +5036,7 @@ mod tests {
             1
         );
         bar.shared.pause.lock().unwrap().resume_all();
-        bar.on_draft_changed(window, &context, "已恢复", None);
+        bar.on_draft_changed(window, &context, &input("已恢复"), None);
         assert!(bar.should_intercept_enter(window, &context, "已恢复"));
     }
 
@@ -4587,7 +5096,7 @@ mod tests {
             peer_name: None,
             ..context
         };
-        bar.on_draft_changed(window, &other, "另一段", None);
+        bar.on_draft_changed(window, &other, &input("另一段"), None);
         assert!(!bar.should_intercept_enter(window, &other, "另一段"));
         bar.request_send_translation(window, other.clone(), "另一段".into(), None);
         assert!(bar.shared.state.lock().unwrap().draft.is_none());
@@ -4597,7 +5106,7 @@ mod tests {
             bar.shared.pause.lock().unwrap().snapshot(),
             TranslatePauseSnapshot::default()
         );
-        bar.on_draft_changed(window, &other, "恢复", None);
+        bar.on_draft_changed(window, &other, &input("恢复"), None);
         assert!(bar.should_intercept_enter(window, &other, "恢复"));
         assert!(bar.shared.state.lock().unwrap().draft.is_some());
     }
@@ -4624,7 +5133,7 @@ mod tests {
             .pause_translation(generation, PauseOption::Permanent);
         assert!(bar.shared.config.lock().unwrap().translate.enabled);
         bar.on_clear();
-        bar.on_draft_changed(window, &context, "你好", None);
+        bar.on_draft_changed(window, &context, &input("你好"), None);
         let generation = bar.shared.state.lock().unwrap().generation;
         bar.shared
             .pause_translation(generation, PauseOption::Permanent);
@@ -4652,7 +5161,7 @@ mod tests {
             peer_name: None,
         };
         let mut state = State::default();
-        state.set_draft(target, context.clone(), "你", &config);
+        state.set_draft(target, context.clone(), &input("你"), &config);
         let first = state.generation;
         let position = Some((-100, 50));
         state.temporary_position = position;
@@ -4662,22 +5171,26 @@ mod tests {
             right: 101,
             bottom: 220,
         });
-        state.set_draft(target, context.clone(), "你好", &config);
+        state.set_draft(target, context.clone(), &input("你好"), &config);
         assert_ne!(state.generation, first);
         assert_eq!(state.draft.as_ref().unwrap().session, first);
         assert_eq!(state.temporary_position, position);
 
         target.control += 1;
-        state.set_draft(target, context.clone(), "新输入框", &config);
+        state.set_draft(target, context.clone(), &input("新输入框"), &config);
         assert_eq!(state.temporary_position, None);
         state.temporary_position = position;
         context.peer_name = Some("新会话".into());
-        state.set_draft(target, context.clone(), "新会话", &config);
+        state.set_draft(target, context.clone(), &input("新会话"), &config);
         assert_eq!(state.temporary_position, None);
         state.temporary_position = position;
         state.clear_draft();
-        state.set_draft(target, context, "重新输入", &config);
+        state.set_draft(target, context, &input("重新输入"), &config);
         assert_eq!(state.temporary_position, None);
+    }
+
+    fn input(text: &str) -> TranslatePayload {
+        TranslatePayload::current_line(text, Some(text.to_owned()), false)
     }
 
     fn view_with_body(text: &str) -> View {
@@ -4699,6 +5212,12 @@ mod tests {
             think_supported: true,
             think_enabled: false,
             send_enabled: true,
+            main_button: Button::Send,
+            full_cached: false,
+            sending: false,
+            scope_label: "",
+            selection: false,
+            multiline: false,
         }
     }
 
@@ -4772,7 +5291,10 @@ mod tests {
             assert_eq!(layout.status.top, layout.think.top);
 
             for layout in [&bar, &layout] {
-                assert_eq!(layout.close.right - layout.think.left, toolbar_width(dpi));
+                assert_eq!(
+                    layout.close.right - layout.think.left,
+                    toolbar_width(dpi, false)
+                );
                 assert_eq!(layout.close.right + px(PAD_X), layout.bounds.right);
                 let icons = [
                     layout.think,
@@ -5195,6 +5717,257 @@ mod tests {
     }
 
     #[test]
+    fn scoped_footer_uses_the_same_separator_as_the_status_tooltip() {
+        let mut view = view_with_body("Hello");
+        view.scope_label = "选区";
+        view.status_label = "就绪".into();
+        assert_eq!(view.footer_label(), "选区 · 中→英");
+        assert!(tooltip_for(&view, HoverTarget::Status).starts_with("选区 · 就绪 · 中→英"));
+
+        view.status_kind = StatusKind::Loading;
+        view.status_label = "翻译中…".into();
+        assert_eq!(view.footer_label(), "选区 · 翻译中…");
+        assert!(tooltip_for(&view, HoverTarget::Status).starts_with(&view.footer_label()));
+    }
+
+    #[test]
+    fn scoped_actions_split_at_the_middle_and_route_each_half() {
+        let (bar, actions, window, context) = pause_fixture();
+        let mode = TranslateEnterMode::Translation;
+        let dc = DibSurface::new(640, 300);
+        let mut payload = TranslatePayload {
+            kind: TranslateScopeKind::EditableSelection,
+            text: "第一行".into(),
+            full_text: Some("第一行\n第二行".into()),
+            multiline: true,
+        };
+        bar.on_draft_changed(window, &context, &payload, None);
+        let waiting = bar.shared.view().unwrap();
+        let tip = |view: &View, button| tooltip_for(view, HoverTarget::Button(button));
+        assert!(waiting.split_send());
+        assert!(!waiting.button_enabled(Button::SendSelection));
+        assert!(waiting.button_enabled(Button::SendAll));
+        assert_eq!(
+            tip(&waiting, Button::SendSelection),
+            "发送选中译文（等待译文就绪）"
+        );
+        assert_eq!(tip(&waiting, Button::SendAll), "发送全部译文");
+        {
+            let config = bar.shared.config.lock().unwrap();
+            let mut state = bar.shared.state.lock().unwrap();
+            state.cache.insert(
+                config.translate.target,
+                provider_tag(&config, false),
+                "第一行\n第二行".into(),
+                "First\nSecond".into(),
+            );
+            state.draft.as_mut().unwrap().status = Translation::Ready("First".into());
+        }
+        let view = bar.shared.view().unwrap();
+        assert_eq!(tip(&view, Button::SendSelection), "替换选中内容为译文");
+        assert_eq!(
+            tip(&view, Button::SendAll),
+            "发送全部译文（已就绪，不重翻）"
+        );
+        for dpi in [96, 120, 144, 192] {
+            let metrics = measure_card(dc.dc, &view, 1600, 900, dpi);
+            let panel = Panel {
+                metrics,
+                dpi,
+                view: Some(view.clone()),
+                rect: Some(rect(0, 0, metrics.width, metrics.height)),
+                ..Default::default()
+            };
+            let layout = panel.layout().unwrap();
+            assert_eq!(layout.send.right - layout.send.left, scaled(24, dpi));
+            assert_eq!(
+                layout.send_all.right - layout.send_all.left,
+                scaled(24, dpi)
+            );
+            assert_eq!(layout.send.right, layout.send_all.left);
+            for (x, button) in [
+                (layout.send.right - 1, Button::SendSelection),
+                (layout.send_all.left, Button::SendAll),
+            ] {
+                let point = POINT {
+                    x,
+                    y: layout.send.top,
+                };
+                assert_eq!(panel.press_at(point), Some((view.generation, button, mode)));
+            }
+        }
+        for (button, kind) in [
+            (Button::SendSelection, SendKind::Selection),
+            (Button::SendAll, SendKind::All),
+        ] {
+            bar.shared.press_send(view.generation, button, mode);
+            assert!(
+                matches!(actions.try_recv().unwrap(), Action::Send(g, k) if g == view.generation && k == kind)
+            );
+            bar.shared
+                .state
+                .lock()
+                .unwrap()
+                .draft
+                .as_mut()
+                .unwrap()
+                .sending = None;
+        }
+
+        payload.full_text = Some(payload.text.clone());
+        bar.on_draft_changed(window, &context, &payload, None);
+        let view = bar.shared.view().unwrap();
+        assert_eq!(view.main_button, Button::Send);
+        assert!(!view.split_send());
+        payload.full_text = None;
+        bar.on_draft_changed(window, &context, &payload, None);
+        bar.shared
+            .state
+            .lock()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .status = Translation::Ready("First".into());
+        let view = bar.shared.view().unwrap();
+        assert_eq!(view.main_button, Button::Copy);
+        assert!(!view.split_send());
+        assert!(!view.button_enabled(Button::Mode));
+        assert_eq!(tip(&view, Button::Mode), "当前范围仅支持预览与复制");
+        assert_eq!(tip(&view, Button::Copy), "复制译文");
+        bar.shared.press_send(view.generation, Button::Copy, mode);
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            Action::Send(_, SendKind::Copy)
+        ));
+    }
+
+    #[test]
+    fn send_scope_controls_keys_memory_and_enter_interception() {
+        assert_eq!(SendKind::Selection.paste_keys(), &[(VK_V, true, 90)]);
+        assert_eq!(
+            SendKind::All.paste_keys(),
+            &[(VK_A, true, 35), (VK_V, true, 90), (VK_RETURN, false, 60)]
+        );
+        assert!(SendKind::Copy.paste_keys().is_empty());
+        assert!(!SendKind::Copy.records_commit());
+        assert!(!SendKind::Selection.records_commit());
+        assert!(SendKind::All.records_commit());
+
+        let (bar, actions, window, context) = pause_fixture();
+        let full = "第一行\n第二行";
+        for (kind, original, intercept) in [
+            (TranslateScopeKind::ReadOnlySelection, None, false),
+            (
+                TranslateScopeKind::EditableSelection,
+                Some(full.into()),
+                false,
+            ),
+            (TranslateScopeKind::EditableCurrentLine, None, false),
+            (
+                TranslateScopeKind::EditableCurrentLine,
+                Some(full.into()),
+                true,
+            ),
+            (
+                TranslateScopeKind::EditableCurrentLine,
+                Some("中".repeat(1366)),
+                false,
+            ),
+            (
+                TranslateScopeKind::EditableCurrentLine,
+                Some("正文\n".repeat(21)),
+                false,
+            ),
+        ] {
+            let payload = TranslatePayload {
+                kind,
+                text: "第二行".into(),
+                full_text: original,
+                multiline: true,
+            };
+            bar.on_draft_changed(window, &context, &payload, None);
+            assert_eq!(
+                bar.should_intercept_enter(window, &context, full),
+                intercept
+            );
+            assert!(!bar.should_intercept_enter((u64::MAX, 123), &context, full));
+        }
+        let payload = TranslatePayload::current_line("第二行", Some(full.into()), true);
+        bar.on_draft_changed(window, &context, &payload, None);
+        bar.shared
+            .state
+            .lock()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .status = Translation::Ready("Second".into());
+        assert_eq!(bar.shared.view().unwrap().scope_label, "当前行");
+        bar.request_send_translation(window, context.clone(), full.into(), None);
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            Action::Send(_, SendKind::Automatic)
+        ));
+        bar.shared.config.lock().unwrap().translate.enter_mode = TranslateEnterMode::Original;
+        assert!(!bar.should_intercept_enter(window, &context, full));
+        bar.shared.config.lock().unwrap().translate.enabled = false;
+        assert!(!bar.should_intercept_enter(window, &context, full));
+    }
+
+    #[test]
+    fn full_send_cache_hits_skip_http_and_selection_cancel_restores_cached_line() -> Result<()> {
+        let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", backend.server_addr()),
+            ..GuiConfig::default()
+        };
+        config.translate.think = true;
+        let (_, _, window, context) = pause_fixture();
+        let full = "第一行\n第二行";
+        let payload = TranslatePayload {
+            kind: TranslateScopeKind::EditableSelection,
+            text: "第一行".into(),
+            full_text: Some(full.into()),
+            multiline: true,
+        };
+        let target = FocusTarget::capture(window, None);
+        let mut state = State::default();
+        state.set_draft(target, context.clone(), &payload, &config);
+        let lang = config.translate.target;
+        let tag = provider_tag(&config, false);
+        state
+            .cache
+            .insert(lang, tag, "第一行".into(), "First".into());
+        state
+            .cache
+            .insert(lang, tag, "第二行".into(), "Second".into());
+        for (expected, whole) in [("First\nSecond", false), ("Whole", true)] {
+            if whole {
+                state.cache.insert(lang, tag, full.into(), "Whole".into());
+            }
+            let cached = state
+                .draft
+                .as_ref()
+                .unwrap()
+                .cached_full(&state.cache, &config);
+            assert_eq!(
+                resolve_send_translation(cached, &config, full, |_| {
+                    panic!("a full cache hit must not call the model or cache a new result")
+                })?,
+                expected
+            );
+        }
+        let restored = TranslatePayload::current_line("第二行", Some(full.into()), true);
+        state.set_draft(target, context, &restored, &config);
+        assert!(
+            matches!(&state.draft.as_ref().unwrap().status, Translation::Ready(text) if text == "Second")
+        );
+        assert!(backend.recv_timeout(Duration::from_millis(80))?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn send_hit_testing_follows_the_draft_state() {
         let dc = DibSurface::new(400, 240);
         let mut panel = measured_panel(dc.dc, "Hello", 96);
@@ -5210,7 +5983,7 @@ mod tests {
                 window_title: String::new(),
                 peer_name: None,
             },
-            "你好",
+            &input("你好"),
             &config,
         );
         let draft = state.draft.as_mut().unwrap();
@@ -5308,7 +6081,7 @@ mod tests {
                 window_title: String::new(),
                 peer_name: None,
             },
-            "你好",
+            &input("你好"),
             &config,
         );
         for (main, provider, enabled, supported, status, tip) in [
@@ -5392,7 +6165,7 @@ mod tests {
                 window_title: String::new(),
                 peer_name: None,
             };
-            bar.on_draft_changed(window, &context, "你好", None);
+            bar.on_draft_changed(window, &context, &input("你好"), None);
             let shared = bar.shared.clone();
             bar.workers
                 .push(thread::spawn(move || translation_loop(&shared)));
@@ -5504,7 +6277,8 @@ mod tests {
         )?;
         stream.flush()?;
         f.view("就绪", "Good morning!")?;
-        f.bar.on_draft_changed(f.window, &f.context, "你好", None);
+        f.bar
+            .on_draft_changed(f.window, &f.context, &input("你好"), None);
         assert_ne!(
             f.view("就绪", "Good morning!")?.generation,
             waiting.generation
@@ -5519,7 +6293,8 @@ mod tests {
         f.fast_reply()?;
         let mut old_stream = f.thinking_stream()?;
         f.view("思考精翻中…", "Hello")?;
-        f.bar.on_draft_changed(f.window, &f.context, "再见", None);
+        f.bar
+            .on_draft_changed(f.window, &f.context, &input("再见"), None);
         // The new draft must start while the old response still has no final frame.
         let new_chat = receive_chat(&f.backend, "再见", None)?;
         let until = Instant::now() + Duration::from_secs(2);
@@ -5567,7 +6342,7 @@ mod tests {
             window_title: String::new(),
             peer_name: None,
         };
-        bar.on_draft_changed(window, &context, "你好", None);
+        bar.on_draft_changed(window, &context, &input("你好"), None);
         {
             let mut state = bar.shared.state.lock().unwrap();
             state.draft.as_mut().unwrap().status = Translation::Translating("Hel".into());
@@ -5627,7 +6402,7 @@ mod tests {
             peer_name: None,
         };
         bar.set_composing(true);
-        bar.on_draft_changed(window, &context, "你好", None);
+        bar.on_draft_changed(window, &context, &input("你好"), None);
         let shared = bar.shared.clone();
         bar.workers
             .push(thread::spawn(move || translation_loop(&shared)));
@@ -5746,7 +6521,7 @@ mod tests {
             window_title: String::new(),
             peer_name: None,
         };
-        bar.on_draft_changed(window, &context, "你好", None);
+        bar.on_draft_changed(window, &context, &input("你好"), None);
         let generation = || bar.shared.state.lock().unwrap().generation;
         bar.shared.toggle_think(generation());
         assert!(!bar.shared.config.lock().unwrap().translate.think);
@@ -5756,7 +6531,7 @@ mod tests {
             config.translate.provider_mode = TranslateProviderMode::LocalOllama;
             config.translate.local_model = "fixture".into();
         }
-        bar.on_draft_changed(window, &context, "你好", None);
+        bar.on_draft_changed(window, &context, &input("你好"), None);
         let shared = Arc::clone(&bar.shared);
         bar.workers
             .push(thread::spawn(move || translation_loop(&shared)));
@@ -6143,7 +6918,7 @@ mod tests {
         let visible = || unsafe { IsWindowVisible(popup.0) }.as_bool();
         for (index, (option, _)) in MENU_ITEMS.into_iter().enumerate() {
             model.shared.pause.lock().unwrap().resume_all();
-            model.on_draft_changed(window, &context, "你好", None);
+            model.on_draft_changed(window, &context, &input("你好"), None);
             view.generation = model.shared.state.lock().unwrap().generation;
             let y = if index == 0 { work.top } else { work.bottom };
             view.pinned_position = Some((work.left, y));
@@ -6224,7 +6999,7 @@ mod tests {
             peer_name: None,
         };
         let mut state = State::default();
-        state.set_draft(target, context, "你好", &config);
+        state.set_draft(target, context, &input("你好"), &config);
         let mut draft = state.draft.unwrap();
         let view = |d: &Draft| View::from_draft(d, &config, None);
         assert_eq!(view(&draft).display_text(), "翻译中…");
@@ -6276,7 +7051,7 @@ mod tests {
             peer_name: None,
         };
         let mut state = State::default();
-        state.set_draft(target, context.clone(), "你好", &config);
+        state.set_draft(target, context.clone(), &input("你好"), &config);
         let first = state.generation;
         let draft = state.draft.as_mut().unwrap();
         draft.pending_auto_send = Some(first);
@@ -6299,7 +7074,7 @@ mod tests {
             let (mut waiting, _) = backend.accept()?;
             waiting.set_read_timeout(Some(Duration::from_secs(2)))?;
             assert_eq!(waiting.peek(&mut [0])?, 1);
-            state.set_draft(target, context, "你好！", &config);
+            state.set_draft(target, context, &input("你好！"), &config);
             // Both the coordinator and the peer see cancellation before any response headers.
             assert!(matches!(
                 receive.recv_timeout(Duration::from_secs(2))?,
@@ -6351,9 +7126,12 @@ mod tests {
 
         {
             let mut state = bar.shared.state.lock().unwrap();
-            state
-                .cache
-                .insert(TranslateTarget::English, tag, "早安".into(), "Morning".into());
+            state.cache.insert(
+                TranslateTarget::English,
+                tag,
+                "早安".into(),
+                "Morning".into(),
+            );
             assert!(!state.cache.is_empty());
             let mut disabled = config;
             disabled.translate.enabled = false;

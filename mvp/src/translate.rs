@@ -792,6 +792,11 @@ impl TranslationCache {
             .push_front(((target, provider_tag, text), translated));
     }
 
+    pub(crate) fn contains(&self, target: TranslateTarget, tags: &[u64], text: &str) -> bool {
+        tags.iter()
+            .any(|&tag| self.position(target, tag, text).is_some())
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -808,11 +813,76 @@ impl TranslationCache {
     }
 }
 
+/// Resolve a complete translation from the best cached provider for each source.
+pub(crate) fn resolve_cached_full_translation(
+    cache: &TranslationCache,
+    language: TranslateTarget,
+    provider_tags: &[u64],
+    full_text: &str,
+) -> Option<String> {
+    let lookup = |text: &str| {
+        provider_tags.iter().find_map(|&tag| {
+            let index = cache.position(language, tag, text)?;
+            Some(cache.entries[index].1.as_str())
+        })
+    };
+    if let Some(full) = lookup(full_text) {
+        return Some(full.to_owned());
+    }
+    if !full_text.contains('\n') {
+        return None;
+    }
+    full_text
+        .split('\n')
+        .map(|line| {
+            if should_translate_draft(line) {
+                lookup(line)
+            } else {
+                Some(line)
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|lines| lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
     use tiny_http::{Response, Server};
+
+    #[test]
+    fn cached_full_text_prefers_whole_text_then_joins_every_required_line() {
+        let mut cache = TranslationCache::default();
+        let language = GuiConfig::default().translate.target;
+        let tags = [2, 1];
+        let full = "你好\n\n@user\n再见\n";
+        cache.insert(language, 1, "你好".into(), "Hello".into());
+        cache.insert(language, 2, "你好".into(), "Hi".into());
+        assert_eq!(
+            resolve_cached_full_translation(&cache, language, &tags, full),
+            None
+        );
+        cache.insert(language, 1, "再见".into(), "Bye".into());
+        assert_eq!(
+            resolve_cached_full_translation(&cache, language, &tags, full).as_deref(),
+            Some("Hi\n\n@user\nBye\n")
+        );
+        cache.insert(language, 1, full.into(), "Complete fast".into());
+        assert_eq!(
+            resolve_cached_full_translation(&cache, language, &tags, full).as_deref(),
+            Some("Complete fast")
+        );
+        cache.insert(language, 2, full.into(), "Complete refined".into());
+        assert_eq!(
+            resolve_cached_full_translation(&cache, language, &tags, full).as_deref(),
+            Some("Complete refined")
+        );
+        assert_eq!(
+            resolve_cached_full_translation(&cache, language, &[1], full).as_deref(),
+            Some("Complete fast")
+        );
+    }
 
     #[test]
     fn draft_must_start_with_an_effective_letter_or_number() {

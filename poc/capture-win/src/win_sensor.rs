@@ -1,7 +1,8 @@
 use crate::{
     adapter::{Adapters, CONTEXT_QUERY_BUDGET, ContextResolver, TitleRequest, TitleRole},
     core::{
-        Access, ContextSnapshot, InputSample, InputSensor, PrivacyGuard, SensorError, SensorEvent,
+        Access, ContextSnapshot, FocusTextScope, InputSample, InputSensor, PrivacyGuard,
+        SensorError, SensorEvent,
     },
     diff::is_meaningful,
     privacy::{LocalPrivacyGuard, process_basename, window_access},
@@ -29,25 +30,36 @@ use windows::{
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize,
+                CoUninitialize, SAFEARRAY,
+            },
+            Ole::{
+                SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound,
+                SafeArrayGetUBound, SafeArrayGetVartype,
             },
             Threading::{
                 GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
             },
-            Variant::{VARIANT, VT_BOOL},
+            Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_R8},
         },
         UI::{
             Accessibility::*,
-            WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId},
+            WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+            },
         },
     },
-    core::{BSTR, Error, Interface, PWSTR, Result as WinResult},
+    core::{BOOL, BSTR, Error, Interface, PWSTR, Result as WinResult},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const HIGH_INTEGRITY: u32 = 0x3000;
 const MAX_ANCESTORS: usize = 48;
+const FOCUS_BECAME_PASSWORD: windows::core::HRESULT = windows::core::HRESULT(0x8004_F001u32 as i32);
+const MAX_SCOPE_BYTES: usize = 4096;
 const MAX_TEXT_UNITS: usize = 32_768;
+const PLACEHOLDER_MAX_DEPTH: usize = 2;
+const PLACEHOLDER_MAX_NODES: usize = 8;
 const DINGTALK_PEER_TTL: Duration = Duration::from_millis(500);
 const DINGTALK_HEADER_MAX_DEPTH: usize = 6;
 const DINGTALK_HEADER_MAX_NODES: usize = 48;
@@ -188,6 +200,8 @@ impl Window {
             observed_at: Instant::now(),
             context: ContextSnapshot::restricted(self.id(), self.pid, access),
             input: InputSample::Unavailable,
+            text_scope: None,
+            scope_control_id: None,
         }
     }
 }
@@ -248,7 +262,9 @@ fn process_identity(pid: u32) -> WinResult<(String, u32)> {
 }
 
 fn error_access(error: &Error) -> Access {
-    if error.code() == E_ACCESSDENIED {
+    if error.code() == FOCUS_BECAME_PASSWORD {
+        Access::BlockedPassword
+    } else if error.code() == E_ACCESSDENIED {
         window_access(0, 0, true)
     } else {
         Access::Unavailable
@@ -279,6 +295,8 @@ struct TrackedFocus {
     element: IUIAutomationElement,
     id: u64,
     text_nonempty: bool,
+    initial_name: String,
+    name_mirrors_value: bool,
 }
 
 struct FocusPath {
@@ -344,7 +362,7 @@ impl Worker {
             self.clear_focus();
             return window.restricted(privacy);
         }
-        let access = window_access(self.integrity, integrity, false);
+        let access = window_access(self.integrity, integrity, integrity >= HIGH_INTEGRITY);
         if access != Access::Normal {
             self.clear_focus();
             return window.restricted(access);
@@ -396,64 +414,351 @@ impl Worker {
             ..ContextSnapshot::default()
         };
 
-        if let Some(source) = source {
-            let Some(text) = source.read()? else {
-                self.clear_focus();
-                return Ok(window.restricted(Access::Unavailable));
-            };
-            if let Err(access) = still_focused(window, &element)? {
-                self.clear_focus();
-                return Ok(window.restricted(access));
-            }
-            let previous = self.focus.as_ref().filter(|focus| {
-                focus.window.hwnd == window.hwnd
-                    && focus.window.pid == window.pid
-                    && unsafe { self.client.CompareElements(&focus.element, &element) }
-                        .is_ok_and(|equal| equal.as_bool())
-            });
-            let text_nonempty = text.chars().any(is_meaningful);
-            let refresh_peer =
-                should_refresh_peer(previous.map(|focus| focus.text_nonempty), text_nonempty);
-            let id = previous.map(|focus| focus.id).unwrap_or_else(|| {
-                let id = self.next_id;
-                self.next_id += 1;
-                id
-            });
-            self.resolve_context(&mut context, window, &element, &path, refresh_peer);
-            if let Err(access) = still_focused(window, &element)? {
-                self.clear_focus();
-                return Ok(window.restricted(access));
-            }
-            self.focus = Some(TrackedFocus {
-                window,
-                element,
-                id,
-                text_nonempty,
-            });
-            return Ok(SensorEvent {
-                observed_at: Instant::now(),
-                context,
-                input: InputSample::Editable {
-                    control_id: id,
-                    text,
-                },
-            });
+        let editable = source.is_some();
+        let from_value = matches!(&source, Some(TextSource::Value(_)));
+        let mut text = source.map(TextSource::read).transpose()?.flatten();
+        self.check_focus(window, &element)?;
+        let empty_value = from_value && text.as_ref().is_some_and(|text| text.trim().is_empty());
+        let pattern = self.scope_pattern(window, &element, &path, editable)?;
+        let mut text_scope = if let Some(pattern) = pattern {
+            let mut scope = self.read_text_scope(window, &element, &pattern, editable)?;
+            scope.multiline = editable
+                && text.as_ref().is_none_or(|full| {
+                    full.contains(['\n', '\r'])
+                        || scope
+                            .current_line
+                            .as_ref()
+                            .is_some_and(|line| line.len() < full.len())
+                });
+            Some(scope)
+        } else if let Some(text) = &text {
+            Some(FocusTextScope {
+                editable: true,
+                multiline: text.contains(['\n', '\r']),
+                current_line: extract_logical_fallback_line(text),
+                ..FocusTextScope::default()
+            })
+        } else {
+            None
+        };
+
+        let previous = if let Some(focus) = self
+            .focus
+            .as_ref()
+            .filter(|focus| focus.window.hwnd == window.hwnd && focus.window.pid == window.pid)
+        {
+            optional_pattern_call(unsafe { self.client.CompareElements(&focus.element, &element) })?
+                .filter(|equal| equal.as_bool())
+                .map(|_| focus)
+        } else {
+            None
+        };
+        let current_name = if editable
+            && (path.control_type == UIA_EditControlTypeId
+                || path.control_type == UIA_DocumentControlTypeId)
+        {
+            self.read_placeholder_data(window, &element, || unsafe { element.CurrentName() })?
+                .map(|name| name.to_string())
+        } else {
+            None
+        };
+        let (initial_name, name_mirrors_value, name_candidate) = track_focus_name(
+            previous.map(|focus| (focus.initial_name.as_str(), focus.name_mirrors_value)),
+            current_name,
+        );
+        if editable {
+            let mut candidates = self.placeholder_candidates(window, &element)?;
+            candidates.extend(name_candidate);
+            clear_placeholder_text(&mut text, text_scope.as_mut(), empty_value, &candidates);
+        }
+        if editable
+            && text.is_none()
+            && !text_scope
+                .as_ref()
+                .is_some_and(|scope| scope.selection.is_some() || scope.current_line.is_some())
+        {
+            self.clear_focus();
+            return Ok(window.restricted(Access::Unavailable));
         }
 
-        let focus_changed = self.focus.take().is_some();
-        if focus_changed {
-            self.dingtalk_peer = None;
-        }
-        self.resolve_context(&mut context, window, &element, &path, focus_changed);
-        if let Err(access) = still_focused(window, &element)? {
-            self.clear_focus();
-            return Ok(window.restricted(access));
-        }
+        let text_nonempty = text
+            .as_ref()
+            .is_some_and(|text| text.chars().any(is_meaningful));
+        let refresh_peer =
+            should_refresh_peer(previous.map(|focus| focus.text_nonempty), text_nonempty);
+        let id = previous.map(|focus| focus.id).unwrap_or_else(|| {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        });
+        self.resolve_context(&mut context, window, &element, &path, refresh_peer);
+        self.check_focus(window, &element)?;
+        self.focus = Some(TrackedFocus {
+            window,
+            element,
+            id,
+            text_nonempty,
+            initial_name,
+            name_mirrors_value,
+        });
         Ok(SensorEvent {
             observed_at: Instant::now(),
             context,
-            input: InputSample::OtherFocus,
+            input: text.map_or(InputSample::OtherFocus, |text| InputSample::Editable {
+                control_id: id,
+                text,
+            }),
+            scope_control_id: text_scope.as_ref().map(|_| id),
+            text_scope,
         })
+    }
+
+    fn check_focus(&self, window: Window, element: &IUIAutomationElement) -> WinResult<()> {
+        match still_focused(window, element)? {
+            Ok(()) => Ok(()),
+            Err(Access::BlockedPassword) => Err(Error::from(FOCUS_BECAME_PASSWORD)),
+            Err(_) => Err(Error::from(E_FAIL)),
+        }
+    }
+
+    fn read_placeholder_data<T>(
+        &self,
+        window: Window,
+        focused: &IUIAutomationElement,
+        read: impl FnOnce() -> WinResult<T>,
+    ) -> WinResult<Option<T>> {
+        self.check_focus(window, focused)?;
+        let value = optional_pattern_call(read())?;
+        self.check_focus(window, focused)?;
+        Ok(value)
+    }
+
+    fn placeholder_candidates(
+        &self,
+        window: Window,
+        element: &IUIAutomationElement,
+    ) -> WinResult<Vec<String>> {
+        let property = |id| {
+            self.read_placeholder_data(window, element, || unsafe {
+                element.GetCurrentPropertyValue(id)
+            })
+        };
+        let mut candidates = property(UIA_AriaPropertiesPropertyId)?
+            .as_ref()
+            .and_then(variant_string)
+            .map_or_else(Vec::new, |aria| parse_aria_placeholders(&aria));
+        let help = self
+            .read_placeholder_data(window, element, || unsafe { element.CurrentHelpText() })?
+            .map(|help| help.to_string());
+        candidates.extend(help.filter(|help| !help.trim().is_empty()));
+        let description = property(UIA_FullDescriptionPropertyId)?
+            .as_ref()
+            .and_then(variant_string);
+        candidates.extend(description.filter(|description| !description.trim().is_empty()));
+
+        let mut parents = VecDeque::from([(element.clone(), 0)]);
+        let mut visited = 0;
+        while let Some((parent, depth)) = parents.pop_front() {
+            let mut next = self.read_placeholder_data(window, element, || unsafe {
+                self.walker.GetFirstChildElement(&parent)
+            })?;
+            while let Some(node) = next {
+                visited += 1;
+                if self.read_placeholder_child(window, element, &node, &mut candidates)?
+                    && depth + 1 < PLACEHOLDER_MAX_DEPTH
+                {
+                    parents.push_back((node.clone(), depth + 1));
+                }
+                if visited == PLACEHOLDER_MAX_NODES {
+                    return Ok(candidates);
+                }
+                next = self.read_placeholder_data(window, element, || unsafe {
+                    self.walker.GetNextSiblingElement(&node)
+                })?;
+            }
+        }
+        Ok(candidates)
+    }
+
+    // Only approved nodes can contribute text or be traversed for grandchildren.
+    fn read_placeholder_child(
+        &self,
+        window: Window,
+        focused: &IUIAutomationElement,
+        node: &IUIAutomationElement,
+        candidates: &mut Vec<String>,
+    ) -> WinResult<bool> {
+        let pid =
+            self.read_placeholder_data(window, focused, || unsafe { node.CurrentProcessId() })?;
+        if pid != Some(window.pid as i32)
+            || self.read_placeholder_data(window, focused, || is_password(node))? != Some(false)
+        {
+            return Ok(false);
+        }
+        let id = self
+            .read_placeholder_data(window, focused, || unsafe { node.CurrentAutomationId() })?
+            .map_or_else(String::new, |id| id.to_string());
+        let class = self
+            .read_placeholder_data(window, focused, || unsafe { node.CurrentClassName() })?
+            .map_or_else(String::new, |class| class.to_string());
+        if is_placeholder_identifier(&id, &class) {
+            let name =
+                self.read_placeholder_data(window, focused, || unsafe { node.CurrentName() })?;
+            let pattern = self.read_placeholder_data(window, focused, || unsafe {
+                node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            })?;
+            let value = if let Some(pattern) = pattern {
+                self.read_placeholder_data(window, focused, || unsafe { pattern.CurrentValue() })?
+            } else {
+                None
+            };
+            candidates.extend(
+                name.into_iter()
+                    .chain(value)
+                    .map(|text| text.to_string())
+                    .filter(|text| !text.trim().is_empty()),
+            );
+        }
+        Ok(true)
+    }
+
+    fn scope_pattern(
+        &self,
+        window: Window,
+        element: &IUIAutomationElement,
+        path: &FocusPath,
+        editable: bool,
+    ) -> WinResult<Option<IUIAutomationTextPattern>> {
+        if let Some(pattern) = text_pattern(element)? {
+            return Ok(Some(pattern));
+        }
+        if !editable {
+            // The window root is the final node in an approved path.
+            for (ancestor, role) in path
+                .ancestors
+                .iter()
+                .take(path.ancestors.len().saturating_sub(1))
+                .take(8)
+            {
+                self.check_focus(window, element)?;
+                if unsafe { ancestor.CurrentProcessId()? } as u32 != window.pid
+                    || is_password(ancestor)?
+                {
+                    break;
+                }
+                if let Some(pattern) = text_pattern(ancestor)? {
+                    return Ok(Some(pattern));
+                }
+                if *role == UIA_DocumentControlTypeId
+                    || unsafe { ancestor.CurrentAutomationId()? }.to_string() == "RootWebArea"
+                {
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_text_scope(
+        &self,
+        window: Window,
+        element: &IUIAutomationElement,
+        pattern: &IUIAutomationTextPattern,
+        editable: bool,
+    ) -> WinResult<FocusTextScope> {
+        let mut scope = FocusTextScope {
+            editable,
+            ..FocusTextScope::default()
+        };
+        unsafe {
+            self.check_focus(window, element)?;
+            let ranges = optional_pattern_call(pattern.GetSelection())?;
+            self.check_focus(window, element)?;
+            let mut endpoint = None;
+            if let Some(ranges) = ranges {
+                for index in 0..ranges.Length()? {
+                    let range = ranges.GetElement(index)?;
+                    self.check_focus(window, element)?;
+                    let data = optional_pattern_call(range.GetText((MAX_SCOPE_BYTES + 1) as i32))?;
+                    self.check_focus(window, element)?;
+                    let Some(data) = data else { continue };
+                    if endpoint.is_none() || !data.is_empty() {
+                        endpoint = Some(range.clone());
+                    }
+                    let normalized = normalize_logical_text(&data.to_string());
+                    if !normalized.trim().is_empty() {
+                        if data.len() <= MAX_SCOPE_BYTES && normalized.len() <= MAX_SCOPE_BYTES {
+                            scope.selection = Some(normalized);
+                            scope.anchor = selection_bounds(&range, window)?;
+                            self.check_focus(window, element)?;
+                        }
+                        break;
+                    }
+                }
+            }
+            if editable {
+                // TextPattern2 reports the actual caret, including backward selections.
+                let mut active = BOOL::default();
+                let caret = optional_pattern_call(
+                    element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id),
+                )?
+                .map(|pattern| optional_pattern_call(pattern.GetCaretRange(&mut active)))
+                .transpose()?
+                .flatten();
+                self.check_focus(window, element)?;
+                if let Some(range) = caret.filter(|_| active.as_bool()).or(endpoint) {
+                    scope.current_line = self.read_logical_line(window, element, &range)?;
+                }
+            }
+        }
+        Ok(scope)
+    }
+
+    fn read_logical_line(
+        &self,
+        window: Window,
+        element: &IUIAutomationElement,
+        range: &IUIAutomationTextRange,
+    ) -> WinResult<Option<String>> {
+        unsafe {
+            let paragraph = optional_pattern_call((|| {
+                let paragraph = range.Clone()?;
+                paragraph.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_Start,
+                    range,
+                    TextPatternRangeEndpoint_End,
+                )?;
+                paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph)?;
+                Ok(paragraph)
+            })())?;
+            self.check_focus(window, element)?;
+            let Some(paragraph) = paragraph else {
+                return Ok(None);
+            };
+            let data = optional_pattern_call(paragraph.GetText((MAX_SCOPE_BYTES + 1) as i32))?;
+            self.check_focus(window, element)?;
+            let Some(data) = data else { return Ok(None) };
+            let Some(text) = bounded_logical_line(&data.to_string(), data.len()) else {
+                return Ok(None);
+            };
+            if !text.contains('\n') {
+                return Ok(Some(text));
+            }
+            // A provider may expose a paragraph that spans several hard lines.
+            paragraph.MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                range,
+                TextPatternRangeEndpoint_End,
+            )?;
+            self.check_focus(window, element)?;
+            let prefix = optional_pattern_call(paragraph.GetText((MAX_SCOPE_BYTES + 1) as i32))?;
+            self.check_focus(window, element)?;
+            Ok(prefix
+                .filter(|data| data.len() <= MAX_SCOPE_BYTES)
+                .and_then(|data| {
+                    logical_line_at(&text, &normalize_logical_text(&data.to_string()))
+                }))
+        }
     }
 
     fn resolve_context(
@@ -969,6 +1274,199 @@ fn writable_source(
     }
 }
 
+fn optional_pattern_call<T>(result: WinResult<T>) -> WinResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == E_ACCESSDENIED => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn text_pattern(element: &IUIAutomationElement) -> WinResult<Option<IUIAutomationTextPattern>> {
+    optional_pattern_call(unsafe { element.GetCurrentPatternAs(UIA_TextPatternId) })
+}
+
+fn normalize_logical_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn variant_string(value: &VARIANT) -> Option<String> {
+    let value = unsafe { &value.Anonymous.Anonymous };
+    (value.vt == VT_BSTR).then(|| unsafe { value.Anonymous.bstrVal.to_string() })
+}
+
+fn parse_aria_placeholders(aria_properties: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut collect = |property: &str| {
+        if let Some((key, value)) = property.split_once('=')
+            && matches!(key.trim(), "placeholder" | "aria-placeholder")
+            && !value.trim().is_empty()
+        {
+            candidates.push(value.to_owned());
+        }
+    };
+    let mut property = String::new();
+    let mut chars = aria_properties.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ';' => {
+                collect(&property);
+                property.clear();
+            }
+            '\\' => property.push(
+                chars
+                    .next_if(|next| matches!(next, ';' | '\\'))
+                    .unwrap_or(ch),
+            ),
+            _ => property.push(ch),
+        }
+    }
+    collect(&property);
+    candidates
+}
+
+fn is_placeholder_text(text: &str, candidates: &[String]) -> bool {
+    if candidates.is_empty() || text.trim().is_empty() {
+        return false;
+    }
+    let normalized = normalize_logical_text(text);
+    candidates
+        .iter()
+        .any(|candidate| normalize_logical_text(candidate).trim() == normalized.trim())
+}
+
+fn is_placeholder_identifier(automation_id: &str, class_name: &str) -> bool {
+    [automation_id, class_name].into_iter().any(|identifier| {
+        let identifier = identifier.to_ascii_lowercase();
+        ["placeholder", "watermark", "cue"]
+            .iter()
+            .any(|marker| identifier.contains(marker))
+    })
+}
+
+fn track_focus_name(
+    previous: Option<(&str, bool)>,
+    current_name: Option<String>,
+) -> (String, bool, Option<String>) {
+    let (initial_name, name_mirrors_value) = match previous {
+        Some((initial, mirrors)) => (
+            initial.to_owned(),
+            mirrors || current_name.as_deref().is_some_and(|name| name != initial),
+        ),
+        None => (current_name.clone().unwrap_or_default(), false),
+    };
+    let candidate = current_name.filter(|name| !name_mirrors_value && !name.trim().is_empty());
+    (initial_name, name_mirrors_value, candidate)
+}
+
+fn clear_placeholder_text(
+    text: &mut Option<String>,
+    scope: Option<&mut FocusTextScope>,
+    empty_value: bool,
+    candidates: &[String],
+) {
+    let matches = |text: &str| is_placeholder_text(text, candidates);
+    let full_placeholder = text.as_deref().is_some_and(matches);
+    if full_placeholder {
+        *text = Some(String::new());
+    }
+    let Some(scope) = scope else { return };
+    // TextPattern can expose overlays even when the writable ValuePattern is empty.
+    if empty_value || full_placeholder {
+        *scope = FocusTextScope {
+            editable: scope.editable,
+            ..FocusTextScope::default()
+        };
+    } else {
+        if scope.current_line.as_deref().is_some_and(matches) {
+            scope.current_line = None;
+        }
+        if scope.selection.as_deref().is_some_and(matches) {
+            scope.selection = None;
+            scope.anchor = None;
+        }
+    }
+}
+
+fn bounded_logical_line(text: &str, units: usize) -> Option<String> {
+    if units > MAX_SCOPE_BYTES && !text.ends_with(['\n', '\r']) {
+        return None;
+    }
+    let normalized = normalize_logical_text(text);
+    let line = normalized.trim_end_matches('\n');
+    (line.len() <= MAX_SCOPE_BYTES).then(|| line.to_owned())
+}
+
+fn logical_line_at(text: &str, prefix: &str) -> Option<String> {
+    let line_index = prefix.bytes().filter(|&byte| byte == b'\n').count();
+    text.split('\n').nth(line_index).map(str::to_owned)
+}
+
+fn extract_logical_fallback_line(text: &str) -> Option<String> {
+    let normalized = normalize_logical_text(text);
+    let line = if normalized.contains('\n') {
+        normalized
+            .rsplit('\n')
+            .find(|line| !line.trim().is_empty())?
+    } else {
+        &normalized
+    };
+    (line.len() <= MAX_SCOPE_BYTES).then(|| line.to_owned())
+}
+
+struct SelectionBounds(*mut SAFEARRAY);
+
+impl Drop for SelectionBounds {
+    fn drop(&mut self) {
+        let _ = unsafe { SafeArrayDestroy(self.0) };
+    }
+}
+
+fn selection_bounds(range: &IUIAutomationTextRange, window: Window) -> WinResult<Option<[i32; 4]>> {
+    unsafe {
+        let mut bounds = RECT::default();
+        if GetWindowRect(window.hwnd, &mut bounds).is_err() {
+            return Ok(None);
+        }
+        let Some(raw) = optional_pattern_call(range.GetBoundingRectangles())? else {
+            return Ok(None);
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let array = SelectionBounds(raw);
+        if SafeArrayGetDim(array.0) != 1 || SafeArrayGetVartype(array.0)? != VT_R8 {
+            return Ok(None);
+        }
+        let low = SafeArrayGetLBound(array.0, 1)?;
+        let Some(high) = SafeArrayGetUBound(array.0, 1)?.checked_sub(3) else {
+            return Ok(None);
+        };
+        for index in (low..=high).step_by(4) {
+            let mut values = [0.0_f64; 4];
+            for (index, value) in (index..=index + 3).zip(&mut values) {
+                SafeArrayGetElement(array.0, &index, (value as *mut f64).cast())?;
+            }
+            let [x, y, w, h] = values;
+            let corners = [x.floor(), y.floor(), (x + w).ceil(), (y + h).ceil()];
+            if w > 0.0
+                && h > 0.0
+                && corners
+                    .iter()
+                    .all(|v| (i32::MIN as f64..=i32::MAX as f64).contains(v))
+            {
+                let [l, t, r, b] = corners.map(|v| v as i32);
+                if l.max(bounds.left) < r.min(bounds.right)
+                    && t.max(bounds.top) < b.min(bounds.bottom)
+                {
+                    return Ok(Some([l, t, r, b]));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 fn find_window_title(client: &IUIAutomation, request: &TitleRequest) -> Option<String> {
     let window = Window {
         hwnd: HWND(request.window_id as usize as *mut _),
@@ -1038,6 +1536,205 @@ fn within<T>(deadline: Instant, operation: impl FnOnce() -> WinResult<T>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aria_placeholders_support_escaped_separators_and_ignore_unrelated_values() {
+        assert_eq!(
+            parse_aria_placeholders(
+                r"placeholder=Type a message;multiline=true;aria-placeholder=Insert\; or edit=here;placeholder= ;aria-placeholder=;label=Ignore;invalid"
+            ),
+            ["Type a message", "Insert; or edit=here"]
+        );
+        assert_eq!(
+            parse_aria_placeholders(r"placeholder=Path C:\\;aria-placeholder=Use \; here"),
+            [r"Path C:\", "Use ; here"]
+        );
+    }
+
+    #[test]
+    fn placeholder_text_requires_a_complete_case_sensitive_match() {
+        let candidates = vec![
+            " \tType a message\r\n or insert a block\r with a shortcut ".into(),
+            " ".into(),
+        ];
+        assert!(is_placeholder_text(
+            "\nType a message\n or insert a block\n with a shortcut \t",
+            &candidates
+        ));
+        assert!(!is_placeholder_text(
+            "I saw: Type a message\n or insert a block\n with a shortcut today",
+            &candidates
+        ));
+        assert!(!is_placeholder_text(
+            "type a message\n or insert a block\n with a shortcut",
+            &candidates
+        ));
+        assert!(!is_placeholder_text("\r\n\t", &candidates));
+    }
+
+    #[test]
+    fn placeholder_identifiers_match_automation_ids_and_classes() {
+        assert!(is_placeholder_identifier(
+            "",
+            "PlaceholderTextContentPresenter"
+        ));
+        assert!(is_placeholder_identifier("editor-placeholder", ""));
+        assert!(is_placeholder_identifier("", "WatermarkText"));
+        assert!(is_placeholder_identifier("input-CUE-banner", ""));
+        assert!(!is_placeholder_identifier("chat-editor", "TextBox"));
+    }
+
+    #[test]
+    fn stable_name_is_a_candidate_until_it_changes_for_the_focused_control() {
+        let (initial, mirrors, candidate) = track_focus_name(None, Some("Type here".into()));
+        assert_eq!(candidate.as_deref(), Some("Type here"));
+        let (_, mirrors, candidate) =
+            track_focus_name(Some((&initial, mirrors)), Some("Type here".into()));
+        assert_eq!(candidate.as_deref(), Some("Type here"));
+        let (_, mirrors, candidate) =
+            track_focus_name(Some((&initial, mirrors)), Some("Real input".into()));
+        assert!(mirrors);
+        assert_eq!(candidate, None);
+        let (_, mirrors, candidate) =
+            track_focus_name(Some((&initial, mirrors)), Some("Type here".into()));
+        assert!(mirrors);
+        assert_eq!(candidate, None);
+        let (_, mirrors, candidate) = track_focus_name(Some(("", false)), Some("Input".into()));
+        assert!(mirrors);
+        assert_eq!(candidate, None);
+    }
+
+    #[test]
+    fn clearing_a_full_placeholder_preserves_an_empty_editable_sample() {
+        let mut text = Some("\r\nType here".into());
+        let mut scope = FocusTextScope {
+            editable: true,
+            multiline: true,
+            selection: Some("Type".into()),
+            current_line: Some("Type here".into()),
+            anchor: Some([1, 2, 3, 4]),
+        };
+        clear_placeholder_text(&mut text, Some(&mut scope), false, &["Type here".into()]);
+        assert_eq!(text.as_deref(), Some(""));
+        assert_eq!(
+            scope,
+            FocusTextScope {
+                editable: true,
+                ..FocusTextScope::default()
+            }
+        );
+    }
+
+    #[test]
+    fn empty_value_discards_text_pattern_overlays_without_a_candidate() {
+        let mut text = Some(" \r\n".into());
+        let mut scope = FocusTextScope {
+            editable: true,
+            multiline: true,
+            selection: Some("Overlay".into()),
+            current_line: Some("Overlay".into()),
+            anchor: Some([1, 2, 3, 4]),
+        };
+        clear_placeholder_text(&mut text, Some(&mut scope), true, &[]);
+        assert_eq!(text.as_deref(), Some(" \r\n"));
+        assert_eq!(
+            scope,
+            FocusTextScope {
+                editable: true,
+                ..FocusTextScope::default()
+            }
+        );
+    }
+
+    #[test]
+    fn clearing_a_block_placeholder_keeps_the_document_and_real_selection() {
+        let mut text = Some("First paragraph\nSecond paragraph".into());
+        let mut scope = FocusTextScope {
+            editable: true,
+            multiline: true,
+            selection: Some("First paragraph".into()),
+            current_line: Some("Insert a block".into()),
+            anchor: Some([1, 2, 3, 4]),
+        };
+        let candidates = ["Insert a block".into()];
+        clear_placeholder_text(&mut text, Some(&mut scope), false, &candidates);
+        assert_eq!(text.as_deref(), Some("First paragraph\nSecond paragraph"));
+        assert!(scope.multiline);
+        assert_eq!(scope.current_line, None);
+        assert_eq!(scope.selection.as_deref(), Some("First paragraph"));
+        assert_eq!(scope.anchor, Some([1, 2, 3, 4]));
+
+        scope.current_line = Some("Second paragraph".into());
+        scope.selection = Some("Insert a block".into());
+        clear_placeholder_text(&mut text, Some(&mut scope), false, &candidates);
+        assert_eq!(scope.current_line.as_deref(), Some("Second paragraph"));
+        assert_eq!(scope.selection, None);
+        assert_eq!(scope.anchor, None);
+    }
+
+    #[test]
+    fn logical_paragraph_normalizes_hard_breaks_and_uses_the_caret_line() {
+        let original = "first\r\nsecond\rthird\n";
+        assert_eq!(normalize_logical_text(original), "first\nsecond\nthird\n");
+        let paragraph = bounded_logical_line(original, original.len()).unwrap();
+        assert_eq!(
+            logical_line_at(&paragraph, "first\nsec").as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            logical_line_at(&paragraph, "first\nsecond\n").as_deref(),
+            Some("third")
+        );
+        assert_eq!(
+            bounded_logical_line("  spaced  \r\n", 12).as_deref(),
+            Some("  spaced  ")
+        );
+    }
+
+    #[test]
+    fn value_pattern_fallback_uses_the_last_nonblank_hard_line() {
+        assert_eq!(
+            extract_logical_fallback_line("single").as_deref(),
+            Some("single")
+        );
+        assert_eq!(
+            extract_logical_fallback_line("first\r\nsecond\rthird\n \r\n").as_deref(),
+            Some("third")
+        );
+        assert_eq!(extract_logical_fallback_line("\r\n \n"), None);
+        assert_eq!(
+            extract_logical_fallback_line("first\n  kept  \n").as_deref(),
+            Some("  kept  ")
+        );
+    }
+
+    #[test]
+    fn scope_byte_limit_rejects_truncated_or_oversized_lines() {
+        let at_limit = format!("{}a", "界".repeat(1365));
+        let too_large = format!("{at_limit}a");
+        assert_eq!(at_limit.len(), 4096);
+        assert_eq!(
+            extract_logical_fallback_line(&at_limit).as_deref(),
+            Some(at_limit.as_str())
+        );
+        assert_eq!(
+            extract_logical_fallback_line(&format!("first\n{too_large}\r\n")),
+            None
+        );
+        assert_eq!(
+            bounded_logical_line(&at_limit, at_limit.encode_utf16().count()),
+            Some(at_limit)
+        );
+        assert_eq!(
+            bounded_logical_line(&too_large, too_large.encode_utf16().count()),
+            None
+        );
+        assert_eq!(bounded_logical_line(&"a".repeat(4097), 4097), None);
+        assert_eq!(
+            bounded_logical_line(&format!("{}\n", "a".repeat(4096)), 4097),
+            Some("a".repeat(4096))
+        );
+    }
 
     fn header_candidate(
         control_type: UIA_CONTROLTYPE_ID,

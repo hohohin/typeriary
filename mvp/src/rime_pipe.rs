@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs::OpenOptions,
+    hash::{DefaultHasher, Hash, Hasher},
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
@@ -16,17 +17,17 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use typeriary_poc_capture_win::{
-    core::{Access, ContextSnapshot, PrivacyGuard},
+    core::{Access, ContextSnapshot, FocusTextScope, PrivacyGuard},
     privacy::{LocalPrivacyGuard, window_access},
 };
 use windows::{
     Win32::{
         Foundation::{
-            E_FAIL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HGLOBAL, HWND, RECT,
-            WAIT_OBJECT_0,
+            E_ACCESSDENIED, E_FAIL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HGLOBAL, HWND,
+            RECT, WAIT_OBJECT_0,
         },
         Security::{
-            ACE_REVISION, ACL, ACCESS_ALLOWED_ACE, AddAccessAllowedAce, GetLengthSid,
+            ACCESS_ALLOWED_ACE, ACE_REVISION, ACL, AddAccessAllowedAce, GetLengthSid,
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl,
             InitializeSecurityDescriptor, IsValidSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
             SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
@@ -62,8 +63,11 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-                IUIAutomationTextPattern, UIA_IsPasswordPropertyId, UIA_TextPatternId,
+                IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_CONTROLTYPE_ID,
+                UIA_DocumentControlTypeId, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
+                UIA_TextPatternId, UIA_ValuePatternId,
             },
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
                 GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
                 GetWindowTextW, GetWindowThreadProcessId,
@@ -149,6 +153,32 @@ pub(crate) struct InspectedWindow {
     pub anchor: Option<AnchorRect>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TranslateScopeKind {
+    EditableSelection,
+    ReadOnlySelection,
+    EditableCurrentLine,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TranslatePayload {
+    pub kind: TranslateScopeKind,
+    pub text: String,
+    pub full_text: Option<String>,
+    pub multiline: bool,
+}
+
+impl TranslatePayload {
+    pub(crate) fn current_line(text: &str, full_text: Option<String>, multiline: bool) -> Self {
+        Self {
+            kind: TranslateScopeKind::EditableCurrentLine,
+            text: text.into(),
+            full_text,
+            multiline,
+        }
+    }
+}
+
 pub(crate) trait RimeTranslateBridge: Send + Sync {
     fn is_injecting(&self) -> bool;
     fn set_composing(&self, _composing: bool) {}
@@ -156,10 +186,17 @@ pub(crate) trait RimeTranslateBridge: Send + Sync {
         &self,
         window: WindowKey,
         context: &RimeContext,
-        draft: &str,
+        payload: &TranslatePayload,
         anchor: Option<AnchorRect>,
     );
     fn on_clear(&self);
+    fn update_anchor(
+        &self,
+        _window: WindowKey,
+        _context: &RimeContext,
+        _anchor: Option<AnchorRect>,
+    ) {
+    }
     fn should_intercept_enter(&self, window: WindowKey, context: &RimeContext, draft: &str)
     -> bool;
     fn request_send_translation(
@@ -214,6 +251,7 @@ struct EditableTracker {
     // Only the current foreground control can supply a live buffer. A focus change starts
     // a baseline, even when another window used the same control ID or contained the same text.
     current: Option<EditableBuffer>,
+    scope: Option<ObservedScope>,
     edit_seq: u64,
     seen: u64,
     injecting: bool,
@@ -230,6 +268,32 @@ struct EditableBuffer {
     observed_at: Instant,
     text: Option<String>,
     seedable: bool,
+    fingerprint: Option<u64>,
+}
+
+#[derive(Clone)]
+struct ObservedScope {
+    window: WindowKey,
+    focus: Option<usize>,
+    control: Option<u64>,
+    peer: Option<String>,
+    observed_at: Instant,
+    scope: FocusTextScope,
+    full_text: Option<String>,
+}
+
+impl ObservedScope {
+    fn matches(&self, target: InputFocus, now: Instant) -> bool {
+        (self.window, self.focus) == (target.window, target.hwnd)
+            && now.saturating_duration_since(self.observed_at) < UIA_CONTEXT_TTL
+    }
+
+    fn selection(&self) -> Option<&str> {
+        self.scope
+            .selection
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
 }
 
 struct LiveText {
@@ -239,7 +303,13 @@ struct LiveText {
 }
 
 pub(crate) fn is_translatable_uia_buffer(text: &str) -> bool {
-    text.len() <= 4096 && text.bytes().filter(|&b| b == b'\n').count() <= 20
+    text.len() <= 4096
+        && text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .lines()
+            .count()
+            <= 20
 }
 
 impl EditableBuffer {
@@ -277,11 +347,23 @@ impl RimeContextSources {
         Some(clock.elapsed_ms(now)).filter(|&ms| ms >= MIN_FOCUS_DWELL_MS)
     }
 
-    pub(crate) fn publish_uia_editable(
+    #[cfg(test)]
+    fn publish_uia_editable(
         &self,
         context: &ContextSnapshot,
         control_id: u64,
         text: &str,
+        observed_at: Instant,
+    ) {
+        self.publish_uia_scope(context, Some((control_id, text)), None, None, observed_at);
+    }
+
+    pub(crate) fn publish_uia_scope(
+        &self,
+        context: &ContextSnapshot,
+        editable: Option<(u64, &str)>,
+        scope_control_id: Option<u64>,
+        scope: Option<FocusTextScope>,
         observed_at: Instant,
     ) {
         let window = (context.window_id, context.process_id);
@@ -301,14 +383,43 @@ impl RimeContextSources {
             || edits
                 .uia_suppress_until
                 .is_some_and(|until| observed_at <= until);
-        let text = is_translatable_uia_buffer(text).then_some(text);
+        let full_text = editable
+            .map(|(_, text)| text)
+            .filter(|text| is_translatable_uia_buffer(text))
+            .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
+        edits.scope = scope.map(|scope| ObservedScope {
+            window,
+            focus,
+            control: scope_control_id,
+            peer: peer.clone(),
+            observed_at,
+            scope,
+            full_text: full_text.clone(),
+        });
+        let Some(control_id) =
+            editable
+                .map(|(id, _)| id)
+                .or(scope_control_id
+                    .filter(|_| edits.scope.as_ref().is_some_and(|s| s.scope.editable)))
+        else {
+            edits.current = None;
+            edits.seen = edits.edit_seq;
+            return;
+        };
+        // Detect edits in readable oversized buffers without retaining them as drafts.
+        let fingerprint = editable.map(|(_, text)| {
+            let mut hash = DefaultHasher::new();
+            text.hash(&mut hash);
+            hash.finish()
+        });
         if let Some(buffer) = &mut edits.current
             && (buffer.window, buffer.control_id, buffer.focus) == (window, control_id, focus)
             && buffer.peer == peer
         {
             buffer.observed_at = observed_at;
-            if !suppressed && buffer.text.as_deref() != text {
-                buffer.text = text.map(str::to_owned);
+            if !suppressed && buffer.fingerprint != fingerprint {
+                buffer.fingerprint = fingerprint;
+                buffer.text = full_text;
                 buffer.seedable = true;
                 edits.edit_seq += 1;
             } else if suppressed {
@@ -323,15 +434,27 @@ impl RimeContextSources {
             control_id,
             peer,
             observed_at,
-            text: (!suppressed).then(|| text.map(str::to_owned)).flatten(),
+            text: if suppressed { None } else { full_text },
             seedable: !suppressed,
+            fingerprint: if suppressed { None } else { fingerprint },
         });
     }
 
     pub(crate) fn publish_uia_non_editable(&self, _window: WindowKey) {
-        // Samples are ordered observations of a single foreground. Privacy-redacted
-        // password/process samples use (0, 0) and must invalidate the last baseline too.
-        self.editable.lock().unwrap().current = None;
+        let mut edits = self.editable.lock().unwrap();
+        edits.current = None;
+        edits.scope = None;
+        edits.seen = edits.edit_seq;
+    }
+
+    fn uia_scope(&self, target: InputFocus, now: Instant) -> Option<ObservedScope> {
+        self.editable
+            .lock()
+            .unwrap()
+            .scope
+            .as_ref()
+            .filter(|scope| scope.matches(target, now))
+            .cloned()
     }
 
     fn uia_editable(
@@ -405,6 +528,12 @@ impl RimeContextSources {
         edits.seen = edits.edit_seq;
     }
 
+    fn uia_suppressed(&self, window: WindowKey, now: Instant) -> bool {
+        let edits = self.editable.lock().unwrap();
+        edits.composing_window == Some(window)
+            || edits.uia_suppress_until.is_some_and(|until| now <= until)
+    }
+
     fn has_uia_edit(&self, window: WindowKey, now: Instant) -> bool {
         let edits = self.editable.lock().unwrap();
         if edits.composing_window == Some(window)
@@ -448,6 +577,7 @@ impl RimeContextSources {
         let mut edits = self.editable.lock().unwrap();
         edits.injecting = injecting;
         edits.current = None;
+        edits.scope = None;
         edits.ignore_through = Some(Instant::now());
     }
 
@@ -456,13 +586,13 @@ impl RimeContextSources {
         edits.injecting || edits.ignore_through.is_some_and(|end| received_at <= end)
     }
 
-    fn privacy_denied(&self, window: WindowKey, now: Instant) -> bool {
+    pub(crate) fn privacy_denied(&self, window: WindowKey, now: Instant) -> bool {
         self.uia
             .lock()
             .unwrap()
             .as_ref()
             .is_some_and(|(key, context, at)| {
-                (context.access.blocked() || context.access == Access::Elevated)
+                context.access != Access::Normal
                     && *key == window
                     && now.saturating_duration_since(*at) < UIA_CONTEXT_TTL
             })
@@ -504,6 +634,13 @@ impl RimeContextSources {
             .is_some_and(|b| (b.window, b.focus) != (window, focus))
         {
             edits.current = None;
+        }
+        if edits
+            .scope
+            .as_ref()
+            .is_some_and(|s| (s.window, s.focus) != (window, focus))
+        {
+            edits.scope = None;
         }
         drop(edits);
         // The header watcher reports context transitions. Its last peer stays current
@@ -568,7 +705,7 @@ fn update_peer(cache: &SharedPeerCache, key: WindowKey, peer: Option<&str>, now:
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct InputFocus {
     window: WindowKey,
     hwnd: Option<usize>,
@@ -604,6 +741,91 @@ struct PipeDraft {
     lua_composing: Option<WindowKey>,
     fallback_composing: bool,
     reported_composing: bool,
+    translation: ScopeTranslation,
+}
+
+#[derive(Default)]
+struct ScopeTranslation {
+    target: Option<(InputFocus, Option<u64>, Option<String>)>,
+    active: Option<TranslatePayload>,
+    selection_anchor: Option<[i32; 4]>,
+    edited: bool,
+    pending_edit: Option<(Instant, InputFocus, Option<u64>)>,
+}
+
+impl ScopeTranslation {
+    fn update(
+        &mut self,
+        target: InputFocus,
+        scope: Option<&ObservedScope>,
+        draft: Option<&str>,
+        edited: bool,
+        dragging: bool,
+    ) -> Option<Option<TranslatePayload>> {
+        let key = (
+            target,
+            scope.and_then(|s| s.control),
+            scope.and_then(|s| s.peer.clone()),
+        );
+        let previous = self.active.clone();
+        if self.target.as_ref() != Some(&key) {
+            self.target = Some(key);
+            self.active = None;
+            self.selection_anchor = None;
+            self.edited = false;
+        }
+        let is_editable = scope.is_none_or(|s| s.scope.editable);
+        self.edited |= edited && is_editable;
+        let selected = scope.and_then(ObservedScope::selection);
+        let was_selected = self
+            .active
+            .as_ref()
+            .is_some_and(|p| p.kind != TranslateScopeKind::EditableCurrentLine);
+        if dragging && (selected.is_some() || was_selected) {
+            return (previous != self.active).then(|| self.active.clone());
+        }
+        let full_text = if let Some(scope) = scope {
+            // A missing complete UIA buffer identifies an oversized document.
+            scope.full_text.clone()
+        } else {
+            draft
+                .filter(|text| is_translatable_uia_buffer(text))
+                .map(str::to_owned)
+        };
+        let multiline = scope.is_some_and(|s| s.scope.multiline)
+            || full_text.as_ref().is_some_and(|full| full.contains('\n'));
+        self.selection_anchor = scope
+            .filter(|_| selected.is_some())
+            .and_then(|s| s.scope.anchor);
+        if let Some(text) = selected {
+            self.active = Some(TranslatePayload {
+                kind: if is_editable {
+                    TranslateScopeKind::EditableSelection
+                } else {
+                    TranslateScopeKind::ReadOnlySelection
+                },
+                text: text.into(),
+                full_text: is_editable.then_some(full_text).flatten(),
+                multiline: is_editable && multiline,
+            });
+        } else if is_editable && self.edited && (edited || was_selected) {
+            let line = match scope.and_then(|s| s.scope.current_line.as_deref()) {
+                Some(line) => (!line.trim().is_empty() && line.len() <= 4096).then_some(line),
+                None => draft
+                    .and_then(|text| text.rsplit('\n').next())
+                    .filter(|line| !line.trim().is_empty() && line.len() <= 4096),
+            };
+            self.active =
+                line.map(|line| TranslatePayload::current_line(line, full_text, multiline));
+        } else if was_selected || !is_editable {
+            self.active = None;
+        }
+        (previous != self.active).then(|| self.active.clone())
+    }
+}
+
+fn left_button_down() -> bool {
+    unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 }
 }
 
 enum Edit {
@@ -662,6 +884,7 @@ impl PipeDraft {
 
     fn hide(&mut self, bridge: Option<&dyn RimeTranslateBridge>) {
         self.approved_anchor = None;
+        self.translation = ScopeTranslation::default();
         self.deferred = false;
         self.uia_changed_at = None;
         if let Some(bridge) = bridge {
@@ -794,7 +1017,12 @@ impl PipeDraft {
         if bridge.is_some_and(RimeTranslateBridge::is_injecting) {
             return;
         }
+        let scope = sources.uia_scope(target, now);
+        if scope.as_ref().is_some_and(|s| !s.scope.editable) {
+            return;
+        }
         let context = self.context(target, &inspected, sources, now, bridge);
+        let from_rime = matches!(edit, Edit::Rime(_));
         match edit {
             Edit::Uia => {
                 let Some(text) = sources.take_uia_edit(&context, target.hwnd, now) else {
@@ -802,10 +1030,7 @@ impl PipeDraft {
                 };
                 if text.trim().is_empty() {
                     self.composer.clear_scope(Some(&context), target.hwnd);
-                    self.hide(bridge);
-                    return;
-                }
-                if !self
+                } else if !self
                     .composer
                     .sync_from_uia_edit(context.clone(), &text, target.hwnd)
                 {
@@ -890,15 +1115,157 @@ impl PipeDraft {
                 }
             }
         }
-        let draft = self.composer.draft_text().unwrap_or("");
-        if draft.trim().is_empty() {
-            self.hide(bridge);
+        self.approved_anchor = inspected.anchor;
+        if from_rime && scope.is_some() {
+            // The key hint may arrive before the host updates its UIA range.
+            self.translation.pending_edit =
+                Some((now, target, scope.as_ref().and_then(|s| s.control)));
         } else {
-            self.approved_anchor = inspected.anchor;
-            if let Some(bridge) = bridge {
-                bridge.on_draft_changed(target.window, &context, draft, inspected.anchor);
-            }
+            self.translation.pending_edit = None;
+            self.update_translation(
+                target,
+                scope.as_ref(),
+                &context,
+                inspected.anchor,
+                true,
+                left_button_down(),
+                bridge,
+            );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_translation(
+        &mut self,
+        target: InputFocus,
+        scope: Option<&ObservedScope>,
+        context: &RimeContext,
+        anchor: Option<AnchorRect>,
+        edited: bool,
+        dragging: bool,
+        bridge: Option<&dyn RimeTranslateBridge>,
+    ) {
+        let Some(bridge) = bridge else { return };
+        let draft = self
+            .composer
+            .context()
+            .filter(|active| active.same_scope(context))
+            .and_then(|_| self.composer.draft_text());
+        let previous_anchor = self.translation.selection_anchor;
+        let change = self
+            .translation
+            .update(target, scope, draft, edited, dragging);
+        let selection_anchor =
+            self.translation
+                .selection_anchor
+                .map(|[left, top, right, bottom]| AnchorRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+        let anchor = match self.translation.active.as_ref().map(|p| p.kind) {
+            Some(TranslateScopeKind::ReadOnlySelection) => selection_anchor,
+            Some(TranslateScopeKind::EditableSelection) => selection_anchor.or(anchor),
+            _ => anchor,
+        };
+        match change {
+            Some(Some(payload)) => {
+                bridge.on_draft_changed(target.window, context, &payload, anchor)
+            }
+            Some(None) => bridge.on_clear(),
+            None if self.translation.selection_anchor != previous_anchor => {
+                bridge.update_anchor(target.window, context, anchor);
+            }
+            None => {}
+        }
+    }
+
+    fn poll_translation(
+        &mut self,
+        target: InputFocus,
+        sources: &RimeContextSources,
+        now: Instant,
+        bridge: Option<&dyn RimeTranslateBridge>,
+        inspect: impl FnOnce() -> Option<InspectedWindow>,
+    ) {
+        let Some(bridge) = bridge.filter(|_| !self.deferred) else {
+            return;
+        };
+        if sources.privacy_denied(target.window, now) {
+            if self.translation.active.is_some() {
+                bridge.on_clear();
+            }
+            self.translation = ScopeTranslation::default();
+            return;
+        }
+        let scope = sources.uia_scope(target, now);
+        let control = scope.as_ref().and_then(|scope| scope.control);
+        let peer = scope.as_ref().and_then(|scope| scope.peer.as_ref());
+        if self.translation.target.as_ref().is_some_and(
+            |(previous, previous_control, previous_peer)| {
+                *previous != target
+                    || *previous_control != control
+                    || previous_peer.as_ref() != peer
+            },
+        ) {
+            self.translation = ScopeTranslation::default();
+            bridge.on_clear();
+        }
+        if self.is_composing(target.window)
+            || sources.uia_suppressed(
+                target.window,
+                scope.as_ref().map_or(now, |scope| scope.observed_at),
+            )
+        {
+            return;
+        }
+        let edited = self
+            .translation
+            .pending_edit
+            .is_some_and(|(at, focus, control)| {
+                focus == target
+                    && control == scope.as_ref().and_then(|s| s.control)
+                    && (scope.as_ref().is_some_and(|s| s.observed_at >= at)
+                        || now.saturating_duration_since(at) >= UIA_CONTEXT_TTL)
+            });
+        let selection = scope.as_ref().and_then(ObservedScope::selection);
+        let prior_selection = self
+            .translation
+            .active
+            .as_ref()
+            .filter(|p| p.kind != TranslateScopeKind::EditableCurrentLine)
+            .map(|p| p.text.as_str());
+        let dragging = left_button_down();
+        let anchor = scope
+            .as_ref()
+            .filter(|_| selection.is_some())
+            .and_then(|s| s.scope.anchor);
+        if !edited
+            && (dragging
+                || selection == prior_selection && anchor == self.translation.selection_anchor)
+        {
+            return;
+        }
+        let Some(inspected) = inspect().filter(|_| !sources.privacy_denied(target.window, now))
+        else {
+            self.translation = ScopeTranslation::default();
+            bridge.on_clear();
+            return;
+        };
+        if edited && !dragging {
+            self.translation.pending_edit = None;
+        }
+        let context = sources.resolve(target.window, inspected.app, inspected.title, now);
+        self.update_translation(
+            target,
+            scope.as_ref(),
+            &context,
+            inspected.anchor,
+            edited,
+            dragging,
+            Some(bridge),
+        );
     }
 }
 
@@ -991,6 +1358,15 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                         if target.window != window {
                             continue;
                         }
+                        if sources
+                            .uia_scope(target, now)
+                            .is_some_and(|scope| !scope.scope.editable)
+                        {
+                            if let Some(reply) = reply {
+                                let _ = reply.send(false);
+                            }
+                            continue;
+                        }
                         let inspect = || {
                             inspector
                                 .inspect(window)
@@ -1026,6 +1402,8 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 );
                             }
                             RimeOp::Clear | RimeOp::Cancel | RimeOp::Enter => {
+                                let composing = state.is_composing(window)
+                                    || crate::translate_hud::weasel_candidate_visible();
                                 state.clear_composing(window, &sources, now, bridge);
                                 // A waiting IME can hold the host UI thread. Only reuse the
                                 // approval for this active draft and the same focused control
@@ -1046,7 +1424,7 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 if wire.event.op == RimeOp::Enter
                                     && reply.is_some()
                                     && !state.deferred
-                                    && !state.is_composing(window)
+                                    && !composing
                                     && sources.has_uia_edit(window, now)
                                 {
                                     state.edit(
@@ -1082,7 +1460,14 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 let draft = state.composer.draft_text().unwrap_or("");
                                 if wire.event.op == RimeOp::Enter {
                                     let intercept = bridge.is_some_and(|b| {
-                                        b.should_intercept_enter(window, &context, draft)
+                                        !composing
+                                            && !sources.uia_scope(target, now).is_some_and(
+                                                |scope| {
+                                                    scope.selection().is_some()
+                                                        || scope.full_text.is_none()
+                                                },
+                                            )
+                                            && b.should_intercept_enter(window, &context, draft)
                                     });
                                     let intercepted = reply.is_some_and(|reply| {
                                         reply.send(intercept).is_ok() && intercept
@@ -1168,6 +1553,13 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                     }
                     state.sync_composing(target.window, bridge);
                 }
+                let inspect = || {
+                    inspector
+                        .inspect(target.window)
+                        .ok()
+                        .flatten()
+                        .filter(|_| target.still_current())
+                };
                 if state.is_composing(target.window) {
                     sources.suppress_uia_edit(target.window, None);
                 } else if !state.deferred && sources.has_uia_edit(target.window, now) {
@@ -1178,16 +1570,11 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                         &deduper,
                         bridge,
                         now,
-                        || {
-                            inspector
-                                .inspect(target.window)
-                                .ok()
-                                .flatten()
-                                .filter(|_| target.still_current())
-                        },
+                        inspect,
                         || None,
                     );
                 }
+                state.poll_translation(target, &sources, now, bridge, inspect);
             }
         }
         Ok(())
@@ -1289,7 +1676,8 @@ impl CurrentUserPipeSecurity {
         anyhow::ensure!(unsafe { IsValidSid(sid) }.as_bool(), "invalid user SID");
 
         let sid_len = unsafe { GetLengthSid(sid) } as usize;
-        let acl_bytes = size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + sid_len;
+        let acl_bytes =
+            size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + sid_len;
         let mut acl_words = vec![0u32; acl_bytes.div_ceil(size_of::<u32>())];
         let acl_ptr = acl_words.as_mut_ptr().cast::<ACL>();
         let acl_cap = u32::try_from(acl_words.len() * size_of::<u32>())?;
@@ -1657,7 +2045,7 @@ impl ForegroundInspector {
         }
     }
 
-    pub(crate) fn inspect(&self, window: WindowKey) -> WinResult<Option<InspectedWindow>> {
+    fn allowed_process(&self, window: WindowKey) -> WinResult<Option<String>> {
         if window.1 == 0 || window.1 == std::process::id() {
             return Ok(None);
         }
@@ -1668,6 +2056,13 @@ impl ForegroundInspector {
         {
             return Ok(None);
         }
+        Ok(Some(process))
+    }
+
+    pub(crate) fn inspect(&self, window: WindowKey) -> WinResult<Option<InspectedWindow>> {
+        let Some(process) = self.allowed_process(window)? else {
+            return Ok(None);
+        };
         let focused = self.approved_element(window)?;
         let anchor = focused_anchor(&focused, window);
         let title = window_title(window);
@@ -1680,6 +2075,122 @@ impl ForegroundInspector {
             title,
             anchor,
         }))
+    }
+
+    pub(crate) fn validate_send(
+        &self,
+        window: WindowKey,
+        required_selection: Option<&str>,
+        expected_full: Option<&str>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.allowed_process(window)?.is_some(),
+            "无法确认当前输入焦点"
+        );
+        let focused = self.approved_element(window)?;
+        let check_focus = || -> Result<()> {
+            let current = self.approved_element(window)?;
+            anyhow::ensure!(
+                unsafe { self.automation.CompareElements(&current, &focused)? }.as_bool(),
+                "输入焦点已改变"
+            );
+            Ok(())
+        };
+        let normalize = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+        unsafe {
+            let text_pattern =
+                focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId);
+            if let Some(selection) = required_selection {
+                let ranges = text_pattern?.GetSelection()?;
+                let mut matched = false;
+                for index in 0..ranges.Length()? {
+                    let range = ranges.GetElement(index)?;
+                    let data = range.GetText(4097)?;
+                    check_focus()?;
+                    let text = data.to_string();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        data.len() <= 4096 && normalize(&text) == selection,
+                        "选区已改变"
+                    );
+                    let value = range.GetAttributeValue(UIA_IsReadOnlyAttributeId)?;
+                    let value = &value.Anonymous.Anonymous;
+                    let range_read_only =
+                        (value.vt == VT_BOOL).then(|| value.Anonymous.boolVal.as_bool());
+                    let value_read_only = if range_read_only.is_none() {
+                        match focused
+                            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        {
+                            Ok(pattern) => Some(pattern.CurrentIsReadOnly()?.as_bool()),
+                            Err(error) if error.code() == E_ACCESSDENIED => {
+                                return Err(error.into());
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let role = focused.CurrentControlType()?;
+                    anyhow::ensure!(
+                        selection_is_writable(role, range_read_only, value_read_only),
+                        "无法确认选区可替换"
+                    );
+                    matched = true;
+                    break;
+                }
+                anyhow::ensure!(matched, "选区已改变");
+            } else if let Some(full) = expected_full {
+                let value_pattern =
+                    focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId);
+                let mut value_read_only = false;
+                let value = match value_pattern {
+                    Ok(value) => {
+                        value_read_only = value.CurrentIsReadOnly()?.as_bool();
+                        if value_read_only {
+                            None
+                        } else {
+                            Some(value.CurrentValue()?)
+                        }
+                    }
+                    Err(error) if error.code() == E_ACCESSDENIED => return Err(error.into()),
+                    Err(_) => None,
+                };
+                let text = if let Some(value) = value {
+                    Some(value)
+                } else {
+                    match text_pattern {
+                        Ok(pattern) => {
+                            let range = pattern.DocumentRange()?;
+                            let value = range.GetAttributeValue(UIA_IsReadOnlyAttributeId)?;
+                            let value = &value.Anonymous.Anonymous;
+                            let writable = if value.vt == VT_BOOL {
+                                !value.Anonymous.boolVal.as_bool()
+                            } else {
+                                !value_read_only
+                            };
+                            anyhow::ensure!(writable, "当前输入框为只读");
+                            Some(range.GetText(4097)?)
+                        }
+                        Err(error) if error.code() == E_ACCESSDENIED => return Err(error.into()),
+                        Err(_) => {
+                            anyhow::ensure!(!value_read_only, "当前输入框为只读");
+                            // Some RIME chat editors expose neither text pattern.
+                            None
+                        }
+                    }
+                };
+                anyhow::ensure!(
+                    is_translatable_uia_buffer(full)
+                        && text.is_none_or(|data| {
+                            data.len() <= 4096 && normalize(&data.to_string()) == normalize(full)
+                        }),
+                    "输入内容已改变或超出发送范围"
+                );
+            }
+        }
+        check_focus()
     }
 
     fn approved_element(&self, window: WindowKey) -> WinResult<IUIAutomationElement> {
@@ -1707,6 +2218,17 @@ impl ForegroundInspector {
             }
             Err(Error::from(E_FAIL))
         }
+    }
+}
+
+fn selection_is_writable(
+    role: UIA_CONTROLTYPE_ID,
+    range_read_only: Option<bool>,
+    value_read_only: Option<bool>,
+) -> bool {
+    match range_read_only.or(value_read_only) {
+        Some(read_only) => !read_only,
+        None => role != UIA_DocumentControlTypeId,
     }
 }
 
@@ -1858,6 +2380,7 @@ mod tests {
     struct TestBridge {
         injecting: AtomicBool,
         drafts: Mutex<Vec<String>>,
+        payloads: Mutex<Vec<TranslatePayload>>,
         clears: AtomicU64,
         reset: Mutex<Option<(RimeContext, Option<usize>)>>,
         composing_events: Mutex<Vec<bool>>,
@@ -1880,10 +2403,11 @@ mod tests {
             &self,
             _: WindowKey,
             _: &RimeContext,
-            draft: &str,
+            payload: &TranslatePayload,
             _: Option<AnchorRect>,
         ) {
-            self.drafts.lock().unwrap().push(draft.to_owned());
+            self.drafts.lock().unwrap().push(payload.text.clone());
+            self.payloads.lock().unwrap().push(payload.clone());
         }
         fn should_intercept_enter(&self, _: WindowKey, _: &RimeContext, _: &str) -> bool {
             false
@@ -1930,6 +2454,332 @@ mod tests {
             op,
             text: text.into(),
         })
+    }
+
+    #[test]
+    fn an_explicitly_empty_uia_line_clears_translation_without_using_the_draft() {
+        let target = target();
+        let mut translation = ScopeTranslation::default();
+        let mut observed = ObservedScope {
+            window: target.window,
+            focus: target.hwnd,
+            control: target.control,
+            peer: None,
+            observed_at: Instant::now(),
+            scope: FocusTextScope {
+                editable: true,
+                multiline: true,
+                current_line: Some("当前行".into()),
+                ..Default::default()
+            },
+            full_text: None,
+        };
+        let draft = Some("旧草稿");
+        assert_eq!(
+            translation.update(target, Some(&observed), draft, true, false),
+            Some(Some(TranslatePayload::current_line("当前行", None, true)))
+        );
+
+        observed.scope.current_line = Some(String::new());
+        assert_eq!(
+            translation.update(target, Some(&observed), draft, true, false),
+            Some(None)
+        );
+        assert!(translation.active.is_none());
+
+        observed.scope.current_line = None;
+        assert_eq!(
+            translation.update(target, Some(&observed), draft, true, false),
+            Some(Some(TranslatePayload::current_line("旧草稿", None, true)))
+        );
+    }
+
+    #[test]
+    fn uia_placeholder_reported_as_empty_clears_the_draft_and_translation() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut state = PipeDraft::default();
+        let target = target();
+        let now = Instant::now();
+        let publish = |text, line, observed_at| {
+            sources.publish_uia_scope(
+                &sample(),
+                Some((7, text)),
+                target.control,
+                Some(FocusTextScope {
+                    editable: true,
+                    current_line: line,
+                    ..FocusTextScope::default()
+                }),
+                observed_at,
+            );
+        };
+        let edit = |state: &mut PipeDraft, now| {
+            state.edit(
+                Edit::Uia,
+                target,
+                &sources,
+                &deduper,
+                Some(&bridge),
+                now,
+                inspected,
+                || unreachable!(),
+            );
+        };
+
+        publish("", None, now);
+        state.poll_translation(target, &sources, now, Some(&bridge), inspected);
+        assert!(!sources.has_uia_edit(target.window, now));
+        assert!(state.composer.draft_text().is_none());
+        assert!(bridge.payloads.lock().unwrap().is_empty());
+
+        let text = "消息正文";
+        let typed_at = now + Duration::from_millis(1);
+        publish(text, Some(text.into()), typed_at);
+        edit(&mut state, typed_at);
+        assert_eq!(state.composer.draft_text(), Some(text));
+        assert!(state.translation.active.is_some());
+
+        let cleared_at = now + Duration::from_millis(2);
+        publish("", None, cleared_at);
+        let observed = sources.uia_scope(target, cleared_at).unwrap();
+        assert_eq!(observed.full_text.as_deref(), Some(""));
+        assert_eq!(observed.scope.current_line, None);
+        assert!(sources.has_uia_edit(target.window, cleared_at));
+        edit(&mut state, cleared_at);
+        state.poll_translation(target, &sources, cleared_at, Some(&bridge), inspected);
+        assert!(!sources.has_uia_edit(target.window, cleared_at));
+        assert!(state.composer.draft_text().is_none());
+        assert!(state.translation.active.is_none());
+        assert_eq!(bridge.drafts.lock().unwrap().as_slice(), [text]);
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn selection_writability_prefers_the_range_and_falls_back_to_value_then_role() {
+        use windows::Win32::UI::Accessibility::UIA_EditControlTypeId;
+
+        for role in [UIA_EditControlTypeId, UIA_DocumentControlTypeId] {
+            assert!(!selection_is_writable(role, Some(true), Some(false)));
+            assert!(selection_is_writable(role, Some(false), Some(true)));
+            assert!(!selection_is_writable(role, None, Some(true)));
+            assert!(selection_is_writable(role, None, Some(false)));
+        }
+        assert!(selection_is_writable(UIA_EditControlTypeId, None, None));
+        assert!(!selection_is_writable(
+            UIA_DocumentControlTypeId,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn scope_prefers_selection_and_ignores_caret_only_movement() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut state = PipeDraft::default();
+        let start = Instant::now();
+        let full = "第一行\n第二行";
+        let publish = |scope, text, ms| {
+            sources.publish_uia_scope(
+                &sample(),
+                Some((7, text)),
+                Some(7),
+                Some(scope),
+                start + Duration::from_millis(ms),
+            );
+        };
+        let mut scope = FocusTextScope {
+            editable: true,
+            multiline: true,
+            current_line: Some("第一行".into()),
+            ..Default::default()
+        };
+        publish(scope.clone(), full, 0);
+        scope.current_line = Some("第二行".into());
+        publish(scope.clone(), full, 1);
+        state.poll_translation(
+            target(),
+            &sources,
+            start + Duration::from_millis(1),
+            Some(&bridge),
+            inspected,
+        );
+        assert!(!sources.has_uia_edit(target().window, start + Duration::from_millis(1)));
+        assert!(bridge.payloads.lock().unwrap().is_empty());
+        assert!(state.composer.draft_text().is_none());
+
+        scope.current_line = Some("第二行已编辑".into());
+        let edited = "第一行\n第二行已编辑";
+        publish(scope.clone(), edited, 2);
+        state.edit(
+            Edit::Uia,
+            target(),
+            &sources,
+            &deduper,
+            Some(&bridge),
+            start + Duration::from_millis(2),
+            inspected,
+            || None,
+        );
+        assert_eq!(state.composer.draft_text(), Some(edited));
+        assert_eq!(
+            bridge.payloads.lock().unwrap()[0],
+            TranslatePayload::current_line("第二行已编辑", Some(edited.into()), true)
+        );
+
+        scope.selection = Some("第一行".into());
+        publish(scope.clone(), edited, 3);
+        let now = start + Duration::from_millis(3);
+        let observed = sources.uia_scope(target(), now).unwrap();
+        assert_eq!(
+            state
+                .translation
+                .update(target(), Some(&observed), Some(edited), false, true),
+            None
+        );
+        state.poll_translation(target(), &sources, now, Some(&bridge), inspected);
+        assert_eq!(
+            bridge.payloads.lock().unwrap()[1].kind,
+            TranslateScopeKind::EditableSelection
+        );
+        assert_eq!(bridge.payloads.lock().unwrap()[1].text, "第一行");
+        assert_eq!(state.composer.draft_text(), Some(edited));
+        assert!(
+            !deduper
+                .lock()
+                .unwrap()
+                .is_duplicate("editor.exe", "第一行", now)
+        );
+
+        scope.selection = None;
+        publish(scope, edited, 4);
+        state.poll_translation(
+            target(),
+            &sources,
+            start + Duration::from_millis(4),
+            Some(&bridge),
+            inspected,
+        );
+        assert_eq!(
+            bridge.payloads.lock().unwrap()[2].kind,
+            TranslateScopeKind::EditableCurrentLine
+        );
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn readonly_and_unedited_selections_clear_without_seeding_memory() {
+        for editable in [false, true] {
+            let sources = RimeContextSources::default();
+            let bridge = TestBridge::default();
+            let deduper = Mutex::default();
+            let mut state = PipeDraft::default();
+            let now = Instant::now();
+            let publish = |selection, observed| {
+                sources.publish_uia_scope(
+                    &sample(),
+                    editable.then_some((7, "已有草稿")),
+                    Some(7),
+                    Some(FocusTextScope {
+                        editable,
+                        selection,
+                        ..Default::default()
+                    }),
+                    observed,
+                )
+            };
+            publish(Some("已有文字".into()), now);
+            state.poll_translation(target(), &sources, now, Some(&bridge), inspected);
+            assert_eq!(
+                bridge.payloads.lock().unwrap()[0],
+                TranslatePayload {
+                    kind: if editable {
+                        TranslateScopeKind::EditableSelection
+                    } else {
+                        TranslateScopeKind::ReadOnlySelection
+                    },
+                    text: "已有文字".into(),
+                    full_text: editable.then_some("已有草稿".into()),
+                    multiline: false,
+                }
+            );
+            if !editable {
+                state.edit(
+                    hint(RimeOp::Commit, "已有文字"),
+                    target(),
+                    &sources,
+                    &deduper,
+                    Some(&bridge),
+                    now,
+                    inspected,
+                    || None,
+                );
+                assert!(!sources.has_uia_edit(target().window, now));
+            }
+            assert!(state.composer.context().is_none());
+            assert!(
+                !deduper
+                    .lock()
+                    .unwrap()
+                    .is_duplicate("editor.exe", "已有文字", now)
+            );
+            publish(None, now + Duration::from_millis(1));
+            state.poll_translation(
+                target(),
+                &sources,
+                now + Duration::from_millis(1),
+                Some(&bridge),
+                inspected,
+            );
+            assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
+            assert_eq!(bridge.payloads.lock().unwrap().len(), 1);
+            assert!(state.composer.draft_text().is_none());
+        }
+    }
+
+    #[test]
+    fn long_document_scope_can_translate_without_a_memory_buffer() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut state = PipeDraft::default();
+        let now = Instant::now();
+        let mut scope = FocusTextScope {
+            editable: true,
+            multiline: true,
+            selection: Some("正文".into()),
+            current_line: Some("当前行".into()),
+            ..Default::default()
+        };
+        sources.publish_uia_scope(&sample(), None, Some(7), Some(scope.clone()), now);
+        state.poll_translation(target(), &sources, now, Some(&bridge), inspected);
+        assert_eq!(bridge.payloads.lock().unwrap()[0].full_text, None);
+        state.edit(
+            hint(RimeOp::Ascii, "a"),
+            target(),
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        let after = now + Duration::from_millis(1);
+        scope.selection = None;
+        scope.current_line = Some("当前行a".into());
+        sources.publish_uia_scope(&sample(), None, Some(7), Some(scope), after);
+        state.poll_translation(target(), &sources, after, Some(&bridge), inspected);
+        assert_eq!(
+            bridge.payloads.lock().unwrap()[1],
+            TranslatePayload::current_line("当前行a", None, true)
+        );
+        assert_eq!(state.composer.draft_text(), Some("a"));
+        sources.publish_uia_non_editable(target().window);
+        state.poll_translation(target(), &sources, after, Some(&bridge), inspected);
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
     }
 
     #[test]

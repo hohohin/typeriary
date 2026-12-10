@@ -872,25 +872,29 @@ mod windows {
             if let Some(session) = tracker.observe(now, now_ms, system_idle_duration(), &event) {
                 pending.push_back(PendingCapture::Dwell(session));
             }
-            if voice.sources.ignores_event(event.observed_at) {
-                // Reset the bulk-input baseline as well as the translation baseline.
+            if event.context.access == Access::Normal
+                && !voice.sources.ignores_event(event.observed_at)
+            {
+                let editable = match &event.input {
+                    InputSample::Editable { control_id, text } => {
+                        Some((*control_id, text.as_str()))
+                    }
+                    _ => None,
+                };
+                voice.sources.publish_uia_scope(
+                    &event.context,
+                    editable,
+                    event.scope_control_id,
+                    event.text_scope.take(),
+                    event.observed_at,
+                );
+            } else {
+                voice
+                    .sources
+                    .publish_uia_non_editable((event.context.window_id, event.context.process_id));
+                // Reset the bulk-input baseline while keys are being injected.
                 event.input = InputSample::Unavailable;
-            }
-            match &event.input {
-                InputSample::Editable { control_id, text }
-                    if event.context.access == Access::Normal =>
-                {
-                    voice.sources.publish_uia_editable(
-                        &event.context,
-                        *control_id,
-                        text,
-                        event.observed_at,
-                    );
-                }
-                _ => voice.sources.publish_uia_non_editable((
-                    event.context.window_id,
-                    event.context.process_id,
-                )),
+                event.text_scope = None;
             }
             let Some(commit) = engine.ingest(event) else {
                 continue;
@@ -1169,6 +1173,8 @@ mod windows {
         fn editable(now: Instant) -> SensorEvent {
             SensorEvent {
                 observed_at: now,
+                text_scope: None,
+                scope_control_id: None,
                 context: typeriary_poc_capture_win::core::ContextSnapshot {
                     window_id: 5,
                     process_id: 6,

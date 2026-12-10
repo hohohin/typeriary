@@ -129,7 +129,19 @@ pub enum InputSample {
     Unavailable,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FocusTextScope {
+    pub selection: Option<String>,
+    pub current_line: Option<String>,
+    pub anchor: Option<[i32; 4]>,
+    pub editable: bool,
+    pub multiline: bool,
+}
+
 pub struct SensorEvent {
+    pub text_scope: Option<FocusTextScope>,
+    /// UIA identity for a scope whose input may be OtherFocus.
+    pub scope_control_id: Option<u64>,
     pub observed_at: Instant,
     pub context: ContextSnapshot,
     pub input: InputSample,
