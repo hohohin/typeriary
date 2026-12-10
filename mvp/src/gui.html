@@ -6,14 +6,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>Typeriary · 本地记忆控制台</title>
-  <script nonce="__TYPERIARY_TOKEN__">
+  <script nonce="__TYPERIARY_NONCE__">
     const themeKey = 'typeriary.theme';
     try {
       const savedTheme = localStorage.getItem(themeKey);
       if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.theme = savedTheme;
     } catch { /* System colors also work when storage is unavailable. */ }
   </script>
-  <style nonce="__TYPERIARY_TOKEN__">
+  <style nonce="__TYPERIARY_NONCE__">
     :root {
       color-scheme: dark;
       --bg-app: light-dark(#f8fafc, #12141a);
@@ -303,7 +303,6 @@
     .report-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px 12px; }
     .report-title-group { display: grid; gap: 2px; min-width: 0; }
     .report-editor { min-height: 280px; line-height: 1.65; padding: 14px; border-radius: 9px; background: var(--bg-field); }
-    .sr-copy-buffer { position: fixed; top: -9999px; left: -9999px; width: 1px; height: 1px; opacity: 0; }
     #history-list button[aria-current="true"] { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
     #report { min-height: 132px; border-radius: 9px; padding: 14px; background: var(--bg-app); line-height: 1.65; overflow-wrap: anywhere; }
     .report > * { margin: 0; }
@@ -854,9 +853,10 @@
     </form>
   </dialog>
 
-  <script nonce="__TYPERIARY_TOKEN__">
+  <script nonce="__TYPERIARY_NONCE__">
     'use strict';
     const sessionToken = '__TYPERIARY_TOKEN__';
+    if (location.search.includes('token=')) history.replaceState(null, '', '/');
     const el = id => document.getElementById(id);
     const listen = (id, event, fn) => el(id).addEventListener(event, fn);
     const providers = {
@@ -1670,10 +1670,7 @@
       el('ollama-status').textContent = label;
       el('ollama-status').classList.toggle('good', status.running);
       el('installed-models').textContent = status.installed_models.length ? `已下载 · ${status.installed_models.join('、')}` : '尚未检测到已下载模型';
-      const hint = status.hardware_hint ?? status.hardware;
-      const hardwareText = typeof hint === 'string' ? hint : hint?.advice ?? hint?.summary ??
-        Object.entries(hint ?? {}).filter(([, value]) => ['string', 'number'].includes(typeof value))
-          .map(([name, value]) => `${name} ${value}`).join(' · ');
+      const hardwareText = status.hardware_hint?.advice ?? '';
       el('model-hardware').hidden = !hardwareText;
       el('model-hardware').textContent = hardwareText ? `本机建议 · ${hardwareText}` : '';
       if (!el('model-options').children.length) {
@@ -2266,22 +2263,8 @@
     }
 
     async function copyToClipboard(text) {
-      if (navigator.clipboard) {
-        try {
-          await navigator.clipboard.writeText(text);
-          return;
-        } catch { /* Fall back to execCommand when clipboard API is blocked. */ }
-      }
-      const area = node('textarea', null, 'sr-copy-buffer');
-      area.value = text;
-      area.readOnly = true;
-      document.body.append(area);
-      try {
-        area.select();
-        if (!document.execCommand('copy')) throw new Error('剪贴板不可用。');
-      } finally {
-        area.remove();
-      }
+      if (!navigator.clipboard?.writeText) throw new Error('剪贴板不可用。');
+      await navigator.clipboard.writeText(text);
     }
 
     async function handleReportCopy(button, getText) {

@@ -4,8 +4,9 @@ Typeriary 在用户的 Windows 会话中采集、检索和处理工作记忆。�
 
 | 边界 | 实际处理 |
 | --- | --- |
-| 密码框、黑名单 | UIA `UIA_IsPasswordPropertyId`、内置 `SENSITIVE_PROCESSES` 和额外 `blocked_processes` 在读取输入前阻断。UIA 只产生 `[BLOCKED:PASSWORD]` 占位语境，丢弃输入，不入库、不发送。C2 将用户黑名单贯通 Rime、UIA 等采集入口。 |
-| 权限与自排除 | 高完整性或访问拒绝的窗口降级为 `[Elevated-App]`；Rime 无法安全确认前台时丢弃事件。排除 `typeriary.exe`、`typeriary-gui.exe`、`msedgewebview2.exe`，避免回采控制面板。 |
+| 密码框、黑名单 | UIA `UIA_IsPasswordPropertyId`、内置 `SENSITIVE_PROCESSES` 和额外 `blocked_processes` 在读取输入前阻断。UIA 只产生 `[BLOCKED:PASSWORD]` 占位语境，丢弃输入，不入库、不发送。用户黑名单同时贯通 Rime、UIA 与微信标题 OCR 等采集入口；独立 `typeriary daemon` 启动时也会合并 `config.json` 的 `blocked_processes`、`adapters_path`、`disable_wechat` 与 `retention_days`。 |
+| 权限与自排除 | 高完整性或访问拒绝的窗口降级为 `[Elevated-App]`；Rime 无法安全确认前台时丢弃事件；微信标题 OCR 在采集前校验目标进程令牌完整性（`TokenIntegrityLevel <= 当前进程`），高完整性或无法访问进程直接跳过。排除 `typeriary.exe`、`typeriary-gui.exe`、`msedgewebview2.exe`，避免回采控制面板。 |
+| 本机通道与剪贴板 | Rime 命名管道 `\\.\pipe\typeriary-rime-v1` 使用当前进程 `TokenUser` SID 构造显式 DACL（仅允许当前用户 `FILE_ALL_ACCESS`），首实例带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，设置 `PIPE_REJECT_REMOTE_CLIENTS` 且 `nMaxInstances = 4`。Recall HUD 与 Translate HUD 在暂存待粘贴文本时写入 `ExcludeClipboardContentFromMonitorProcessing = 0` 与 `CanIncludeInClipboardHistory = 0`，避免临时文本进入 Windows `Win+V` 剪贴板历史，并在粘贴后恢复原剪贴板快照。 |
 | 本机明文 | `memory.sqlite3` 保存采集原文、窗口语境与已编译报告。可选 NDJSON 采集日志也可能含原文。请按私人工作资料保护这些文件、WAL 和备份。 |
 | 本机密文 | `vault.sqlite3` 中实体规范名与别名使用 SHA-256 派生密钥和 AES-256-GCM 认证加密，开启 `PRAGMA secure_delete = ON`。假名和计数可见。遗忘映射后，已有原文和报告仍在记忆库中。 |
 | 配置与密钥 | Windows 对 `config.json` 内分析、翻译的 API Key 分别使用 DPAPI（`CryptProtectData` / `CryptUnprotectData`）。`PublicConfig` 及控制面 HTTP 响应隐藏完整凭据。与 SQLite 分开存储的主密钥为 32 字节，环境变量 `TYPERIARY_VAULT_KEY` 的编码为 64 个十六进制字符。文件方式使用 `vault.key`。请结合 Windows DPAPI、当前用户文件权限与独立备份保护密钥。 |

@@ -5,31 +5,25 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use windows::{
     Win32::{
-        Foundation::{
-            COLORREF, CloseHandle, E_FAIL, ERROR_ACCESS_DENIED, HINSTANCE, HWND, LPARAM, LRESULT,
-            WPARAM,
-        },
+        Foundation::{ERROR_ACCESS_DENIED, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{self, HFONT, HGDIOBJ},
         System::{
-            Console::*,
-            LibraryLoader::GetModuleHandleW,
-            SystemServices::{SS_LEFT, SS_LEFTNOWORDWRAP, SS_NOPREFIX},
-            Threading::*,
+            Console::*, LibraryLoader::GetModuleHandleW, SystemServices::SS_LEFTNOWORDWRAP,
+            Threading::GetCurrentThreadId,
         },
         UI::{
-            Accessibility::*,
             Controls::EM_SETLIMITTEXT,
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, Error, PCWSTR, PWSTR, w},
+    core::{BOOL, Error, PCWSTR, w},
 };
 
 use crate::{
@@ -38,38 +32,24 @@ use crate::{
         win::{Clipboard, PasteTarget},
     },
     layout::{self, Rect},
-    recall_store::{ALICE, Memory, RecallStore},
-    whisper::{Card, Whisper},
-    win_anchor::{AnchorProbe, FocusTarget, mouse_position, window_rect, work_area},
+    recall_store::{Memory, RecallStore},
+    win_anchor::{AnchorProbe, FocusTarget, work_area},
 };
 
 type RunResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 const HOTKEY_ID: i32 = 1;
+const STOP_TIMER_ID: usize = 1;
+const RECOVERY_TIMER_ID: usize = 2;
+const STOP_CHECK_MS: u32 = 100;
 const EDIT_ID: u16 = 100;
 const LIST_ID: u16 = 101;
-const FOREGROUND_EVENT: u32 = WM_APP + 1;
 const FILTER_EVENT: u32 = WM_APP + 2;
 const ACCEPT_EVENT: u32 = WM_APP + 3;
 const CANCEL_EVENT: u32 = WM_APP + 4;
 const RELAYOUT_EVENT: u32 = WM_APP + 5;
-const TOAST_DURATION: Duration = Duration::from_secs(4);
-const TOAST_FADE: Duration = Duration::from_millis(300);
-const TICK_MS: u32 = 40;
-const TOAST_CLASS: PCWSTR = w!("TyperiaryWhisperToast");
+const LOST_FOCUS_EVENT: u32 = WM_APP + 6;
 const PANEL_CLASS: PCWSTR = w!("TyperiaryRecallPanel");
-
-pub fn run(args: impl Iterator<Item = String>) -> RunResult {
-    let Some((mode, hotkey)) = parse_args(args)? else {
-        return Ok(());
-    };
-    set_process_dpi_awareness()?;
-    match mode {
-        Mode::CheckCaret => self_check_caret(),
-        Mode::DemoWhisper => demo_whisper(),
-        Mode::Daemon => daemon(hotkey, RecallStore::default(), None),
-    }
-}
 
 /// Runs the Windows HUD message loop with the caller's memories until the daemon exits.
 pub fn run_daemon_with_store(hotkey_chord: &str, store: RecallStore) -> RunResult {
@@ -117,54 +97,10 @@ fn set_process_dpi_awareness() -> windows::core::Result<()> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Mode {
-    Daemon,
-    DemoWhisper,
-    CheckCaret,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Hotkey {
     modifiers: HOT_KEY_MODIFIERS,
     key: u32,
-}
-
-const DEFAULT_HOTKEY: &str = "Alt+Shift+Space";
-
-fn parse_args(mut args: impl Iterator<Item = String>) -> RunResult<Option<(Mode, Hotkey)>> {
-    let mut mode = Mode::Daemon;
-    let mut hotkey = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                println!(
-                    "Typeriary Windows HUD\n\n  --demo-whisper     Show a toast and verify foreground/control focus\n  --self-check-caret Print the caret, fallbacks and popup layout\n  --hotkey CHORD     Run the daemon with a custom hotkey (default {DEFAULT_HOTKEY})\n\nUse Alt/Ctrl/Shift/Win and Space, A–Z, 0–9, or F1–F24. The daemon exits with Ctrl+C."
-                );
-                return Ok(None);
-            }
-            "--demo-whisper" | "--self-check-caret" if mode == Mode::Daemon => {
-                mode = if arg == "--demo-whisper" {
-                    Mode::DemoWhisper
-                } else {
-                    Mode::CheckCaret
-                };
-            }
-            "--hotkey" if hotkey.is_none() => {
-                hotkey = Some(parse_hotkey(
-                    &args.next().ok_or("--hotkey requires a chord")?,
-                )?);
-            }
-            _ => return Err(format!("Unexpected argument {arg:?}. Use --help for usage.").into()),
-        }
-    }
-    if hotkey.is_some() && mode != Mode::Daemon {
-        return Err("--hotkey applies to daemon mode".into());
-    }
-    Ok(Some((
-        mode,
-        hotkey.unwrap_or(parse_hotkey(DEFAULT_HOTKEY)?),
-    )))
 }
 
 fn parse_hotkey(chord: &str) -> RunResult<Hotkey> {
@@ -208,97 +144,18 @@ fn parse_hotkey(chord: &str) -> RunResult<Hotkey> {
     Ok(Hotkey { modifiers, key })
 }
 
-fn self_check_caret() -> RunResult {
-    let target = FocusTarget::capture().ok_or("No foreground window on this desktop")?;
-    let anchors = AnchorProbe::new()?.read(target);
-    if !target.has_focus() {
-        return Err("Foreground focus changed during the caret check".into());
-    }
-    let (source, anchor) = anchors
-        .preferred()
-        .ok_or("No usable caret, focus rectangle or pointer")?;
-    let work = work_area(anchor)?;
-    let placement = layout::place_recall(anchor, work).ok_or("Monitor work area is empty")?;
-    let rect = placement.rect;
-    println!(
-        "Foreground HWND={:?}  focused HWND={:?}",
-        target.window.0,
-        target.control.map(|window| window.0)
-    );
-    println!(
-        "Caret={:?}\nFocused control={:?}\nMouse={:?}",
-        anchors.caret, anchors.focused_control, anchors.mouse
-    );
-    println!(
-        "Anchor={source:?} {anchor:?}\nMonitor work area={:?}  dpi={}",
-        work.rect, work.dpi
-    );
-    println!(
-        "Recall layout (x, y, width, height)=({}, {}, {}, {})  above={}",
-        rect.left,
-        rect.top,
-        rect.width(),
-        rect.height(),
-        placement.above
-    );
-    Ok(())
-}
-
-fn demo_whisper() -> RunResult {
-    let target = FocusTarget::capture().ok_or("No foreground window on this desktop")?;
-    let instance = instance()?;
-    register_class(instance, TOAST_CLASS, toast_proc, false)?;
-    let mut toast = Toast::new(instance)?;
-    let _hook = ForegroundHook::new()?;
-    let _timer = Timer::new(toast.window.0)?;
-    let card = Card::for_peer(&RecallStore::default(), ALICE).ok_or("Demo card is missing")?;
-    println!(
-        "Before toast: foreground HWND={:?}  focused HWND={:?}",
-        target.window.0,
-        target.control.map(|window| window.0)
-    );
-    toast.show(target.window, card, Instant::now())?;
-    let mut msg = MSG::default();
-    while toast.deadline.is_some() {
-        if !next_message(&mut msg)? {
-            return Err("Message loop exited before focus verification finished".into());
-        }
-        if !target.has_focus()
-            || (msg.message == FOREGROUND_EVENT && msg.lParam.0 != target.window.0 as isize)
-        {
-            return Err(
-                "Foreground window or focused control changed while the toast was visible".into(),
-            );
-        }
-        if msg.message == WM_TIMER {
-            toast.tick(Instant::now());
-        }
-        dispatch(&msg);
-    }
-    println!(
-        "After toast: foreground HWND={:?}  focused HWND={:?}",
-        target.window.0,
-        target.control.map(|window| window.0)
-    );
-    println!("PASS: Whisper closed on schedule and foreground/control focus was retained.");
-    Ok(())
-}
-
 fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) -> RunResult {
     let instance = instance()?;
-    register_class(instance, TOAST_CLASS, toast_proc, provider.is_some())?;
     register_class(instance, PANEL_CLASS, panel_proc, provider.is_some())?;
-    let mut toast = Toast::new(instance)?;
     let mut panel = Panel::new(instance, store)?;
     let _hotkey = RegisteredHotkey::new(panel.window.0, hotkey)?;
-    let _hook = ForegroundHook::new()?;
-    let _timer = Timer::new(panel.window.0)?;
+    let _stop_timer = provider
+        .is_some()
+        .then(|| Timer::new(panel.window.0, STOP_TIMER_ID, STOP_CHECK_MS))
+        .transpose()?;
     let _console = provider.is_none().then(ConsoleExit::new).transpose()?;
     let probe = AnchorProbe::new()?;
-    let mut whisper = Whisper::default();
-    let mut foreground = Foreground::default();
     let mut injector = ClipboardInjector::new(Clipboard::new(panel.window.0));
-    let start = Instant::now();
     let mut msg = MSG::default();
     if provider.is_none() {
         println!(
@@ -320,49 +177,39 @@ fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) ->
         match msg.message {
             WM_HOTKEY if msg.hwnd == panel.window.0 && msg.wParam.0 == HOTKEY_ID as usize => {
                 if panel.session.is_none() {
+                    let target = FocusTarget::capture();
                     if let Some(provider) = &provider {
                         panel.store = (provider.load)();
                         if provider.stop.load(Ordering::Relaxed) {
                             break Ok(());
                         }
                     }
-                    if let Err(err) = panel.show(&probe) {
+                    if let Err(err) = panel.show(&probe, target) {
                         eprintln!("/recall: {err}");
-                    }
-                    if panel.session.is_some() {
-                        toast.hide();
                     }
                 }
             }
-            FOREGROUND_EVENT | WM_TIMER => {
-                let now = Instant::now();
-                toast.tick(now);
-                let reported_switch =
-                    msg.message == FOREGROUND_EVENT && msg.lParam.0 != foreground.window.0 as isize;
+            WM_TIMER if msg.hwnd == panel.window.0 => {
                 if panel.session.is_some() && unsafe { GetForegroundWindow() } != panel.window.0 {
                     panel.hide();
                 }
-                if msg.message == WM_TIMER {
-                    let _ = injector.recover();
+                if injector.recover().is_ok() && msg.wParam.0 == RECOVERY_TIMER_ID {
+                    let _ = unsafe { KillTimer(Some(panel.window.0), RECOVERY_TIMER_ID) };
                 }
-                let in_panel = panel.session.is_some();
-                let (window, process, title, changed_window) = foreground.read(in_panel);
-                if changed_window || reported_switch {
-                    whisper.observe(start.elapsed(), "", "");
-                    toast.hide();
-                }
-                if whisper.observe(start.elapsed(), process, &title) {
-                    toast.hide();
-                }
-                if let Some(card) = whisper.tick(start.elapsed(), &panel.store)
-                    && let Err(err) = toast.show(window, card, now)
-                {
-                    eprintln!("Whisper: {err}");
+            }
+            LOST_FOCUS_EVENT if msg.hwnd == panel.window.0 => {
+                if panel.session.is_some() && unsafe { GetForegroundWindow() } != panel.window.0 {
+                    panel.hide();
                 }
             }
             FILTER_EVENT if msg.hwnd == panel.window.0 => panel.refresh(),
             ACCEPT_EVENT | CANCEL_EVENT if msg.hwnd == panel.window.0 => {
-                finish_panel(&mut panel, &mut injector, msg.message == ACCEPT_EVENT);
+                finish_panel(
+                    &mut panel,
+                    &mut injector,
+                    msg.message == ACCEPT_EVENT,
+                    provider.is_none(),
+                );
             }
             RELAYOUT_EVENT if msg.hwnd == panel.window.0 => {
                 if let Some(anchor) = panel.session.as_ref().map(|session| session.anchor)
@@ -384,14 +231,26 @@ fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) ->
     }
     panel.hide();
     // Finish a pending restore before destroying the HWND that owns temporary data.
-    while let Err(error) = injector.recover() {
-        eprintln!("Clipboard recovery: {error}");
-        thread::sleep(Duration::from_millis(250));
+    for attempt in 0..8 {
+        match injector.recover() {
+            Ok(()) => break,
+            Err(error) => {
+                eprintln!("Clipboard recovery: {error}");
+                if attempt < 7 {
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
     }
     message_loop_result.map_err(Into::into)
 }
 
-fn finish_panel(panel: &mut Panel, injector: &mut ClipboardInjector<Clipboard>, accept: bool) {
+fn finish_panel(
+    panel: &mut Panel,
+    injector: &mut ClipboardInjector<Clipboard>,
+    accept: bool,
+    start_recovery_timer: bool,
+) {
     if unsafe { GetForegroundWindow() } != panel.window.0 {
         panel.hide();
         return;
@@ -411,6 +270,9 @@ fn finish_panel(panel: &mut Panel, injector: &mut ClipboardInjector<Clipboard>, 
         };
         if let Err(err) = injector.inject(target, &memory.text) {
             eprintln!("/recall paste: {err}");
+            if start_recovery_timer {
+                let _ = unsafe { SetTimer(Some(panel.window.0), RECOVERY_TIMER_ID, 250, None) };
+            }
         }
     }
     if !original.restore_from(panel.window.0) && unsafe { GetForegroundWindow() } == panel.window.0
@@ -418,60 +280,6 @@ fn finish_panel(panel: &mut Panel, injector: &mut ClipboardInjector<Clipboard>, 
         eprintln!("/recall: could not return focus to the original window");
     }
     panel.hide();
-}
-
-#[derive(Default)]
-struct Foreground {
-    window: HWND,
-    pid: u32,
-    process: String,
-}
-
-impl Foreground {
-    fn read(&mut self, in_panel: bool) -> (HWND, &str, String, bool) {
-        let mut pid = 0;
-        let window = if in_panel {
-            HWND::default()
-        } else {
-            unsafe { GetForegroundWindow() }
-        };
-        if !window.is_invalid() {
-            unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-        }
-        let changed_window = self.window != window;
-        if changed_window || self.pid != pid {
-            self.window = window;
-            self.pid = pid;
-            self.process = process_name(pid).unwrap_or_default();
-        }
-        let title = if self.process.is_empty() {
-            String::new()
-        } else {
-            get_text(window, 1024)
-        };
-        (window, &self.process, title, changed_window)
-    }
-}
-
-fn process_name(pid: u32) -> Option<String> {
-    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
-        return None;
-    }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut name = [0u16; 1024];
-    let mut len = name.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(name.as_mut_ptr()),
-            &mut len,
-        )
-    };
-    let _ = unsafe { CloseHandle(process) };
-    result.ok()?;
-    let image = String::from_utf16_lossy(&name[..len as usize]);
-    image.rsplit(['\\', '/']).next().map(str::to_owned)
 }
 
 struct Session {
@@ -547,8 +355,8 @@ impl Panel {
         })
     }
 
-    fn show(&mut self, probe: &AnchorProbe) -> RunResult {
-        let target = FocusTarget::capture().ok_or("No active window to return to")?;
+    fn show(&mut self, probe: &AnchorProbe, target: Option<FocusTarget>) -> RunResult {
+        let target = target.ok_or("No active window to return to")?;
         let (source, anchor) = probe
             .read(target)
             .preferred()
@@ -747,168 +555,6 @@ fn ime_composing(edit: HWND) -> bool {
     composing
 }
 
-struct Toast {
-    window: Window,
-    heading: HWND,
-    body: HWND,
-    commitment: HWND,
-    fonts: Option<Fonts>,
-    deadline: Option<Instant>,
-    animate: bool,
-}
-
-impl Toast {
-    fn new(instance: HINSTANCE) -> RunResult<Self> {
-        let window = Window::new(
-            instance,
-            TOAST_CLASS,
-            w!("Typeriary Whisper"),
-            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
-        )?;
-        let heading = child(
-            &window,
-            w!("STATIC"),
-            w!(""),
-            WINDOW_STYLE(SS_LEFTNOWORDWRAP.0),
-            0,
-        )?;
-        let body = child(
-            &window,
-            w!("STATIC"),
-            w!(""),
-            WINDOW_STYLE(SS_LEFT.0 | SS_NOPREFIX.0),
-            0,
-        )?;
-        let commitment = child(
-            &window,
-            w!("STATIC"),
-            w!(""),
-            WINDOW_STYLE(SS_LEFTNOWORDWRAP.0),
-            0,
-        )?;
-        let mut animation = BOOL(0);
-        let _ = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&mut animation as *mut BOOL).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
-        Ok(Self {
-            window,
-            heading,
-            body,
-            commitment,
-            fonts: None,
-            deadline: None,
-            animate: animation.as_bool(),
-        })
-    }
-
-    fn show(&mut self, target: HWND, card: Card, now: Instant) -> RunResult {
-        let anchor = window_rect(target)
-            .or_else(mouse_position)
-            .ok_or("No monitor for Whisper")?;
-        let work = work_area(anchor)?;
-        position(
-            self.window.0,
-            layout::place_whisper(work).ok_or("Monitor work area is empty")?,
-        )?;
-        if unsafe { GetForegroundWindow() } != target {
-            return Err("Foreground changed before Whisper opened".into());
-        }
-        let dpi = work.dpi;
-        apply_fonts(
-            &mut self.fonts,
-            dpi,
-            self.heading,
-            &[self.body, self.commitment],
-        );
-        let (width, height) = client_size(self.window.0)?;
-        let pad = layout::scale(14, dpi);
-        let content = (width - 2 * pad).max(0);
-        let body_y = pad + layout::scale(29, dpi);
-        let commitment_y = height - pad - layout::scale(20, dpi);
-        child_pos(
-            self.heading,
-            width,
-            height,
-            pad,
-            pad,
-            content,
-            layout::scale(25, dpi),
-        )?;
-        child_pos(
-            self.body,
-            width,
-            height,
-            pad,
-            body_y,
-            content,
-            (commitment_y - body_y).max(0),
-        )?;
-        child_pos(
-            self.commitment,
-            width,
-            height,
-            pad,
-            commitment_y.max(body_y),
-            content,
-            layout::scale(20, dpi),
-        )?;
-        set_text(self.heading, &card.heading)?;
-        set_text(self.body, &card.last_discussion)?;
-        let commitment = card
-            .commitment
-            .map(|(status, title)| format!("{status}  ·  {title}"))
-            .unwrap_or_default();
-        set_text(self.commitment, &commitment)?;
-        unsafe { SetLayeredWindowAttributes(self.window.0, COLORREF(0), 255, LWA_ALPHA) }?;
-        let _ = unsafe { ShowWindow(self.window.0, SW_SHOWNOACTIVATE) };
-        if !unsafe { IsWindowVisible(self.window.0) }.as_bool() {
-            // STARTUPINFO may override a process's first ShowWindow command.
-            show_without_activation(self.window.0)?;
-        }
-        self.deadline = Some(now + TOAST_DURATION);
-        Ok(())
-    }
-
-    fn tick(&mut self, now: Instant) {
-        let Some(deadline) = self.deadline else {
-            return;
-        };
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            self.hide();
-        } else if self.animate && remaining < TOAST_FADE {
-            let alpha = (255 * remaining.as_millis() / TOAST_FADE.as_millis()) as u8;
-            let _ =
-                unsafe { SetLayeredWindowAttributes(self.window.0, COLORREF(0), alpha, LWA_ALPHA) };
-        }
-    }
-
-    fn hide(&mut self) {
-        if self.deadline.take().is_some() {
-            let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
-        }
-    }
-}
-
-unsafe extern "system" fn toast_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATEANDEAT as isize),
-        WM_POINTERACTIVATE => LRESULT(PA_NOACTIVATE as isize),
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    }
-}
-
 unsafe extern "system" fn panel_proc(
     hwnd: HWND,
     message: u32,
@@ -921,6 +567,7 @@ unsafe extern "system" fn panel_proc(
             (LIST_ID, LBN_DBLCLK) => ACCEPT_EVENT,
             _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         },
+        WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => LOST_FOCUS_EVENT,
         WM_CLOSE => CANCEL_EVENT,
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => RELAYOUT_EVENT,
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
@@ -1099,7 +746,7 @@ fn set_text(hwnd: HWND, text: &str) -> windows::core::Result<()> {
 fn get_text(hwnd: HWND, capacity: usize) -> String {
     let mut buffer = vec![0; capacity];
     let len = unsafe { GetWindowTextW(hwnd, &mut buffer) };
-    String::from_utf16_lossy(&buffer[..len as usize])
+    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
 }
 
 struct Fonts {
@@ -1171,7 +818,7 @@ struct RegisteredHotkey(HWND);
 impl RegisteredHotkey {
     fn new(hwnd: HWND, hotkey: Hotkey) -> RunResult<Self> {
         unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID, hotkey.modifiers, hotkey.key) }
-            .map_err(|err| format!("Could not register the global hotkey. Choose another chord with --hotkey ({err})"))?;
+            .map_err(|err| format!("Could not register the global hotkey. Choose another chord ({err})"))?;
         Ok(Self(hwnd))
     }
 }
@@ -1185,12 +832,12 @@ impl Drop for RegisteredHotkey {
 struct Timer(HWND, usize);
 
 impl Timer {
-    fn new(hwnd: HWND) -> windows::core::Result<Self> {
-        let id = unsafe { SetTimer(Some(hwnd), 1, TICK_MS, None) };
-        if id == 0 {
+    fn new(hwnd: HWND, id: usize, interval_ms: u32) -> windows::core::Result<Self> {
+        let timer = unsafe { SetTimer(Some(hwnd), id, interval_ms, None) };
+        if timer == 0 {
             Err(Error::from_thread())
         } else {
-            Ok(Self(hwnd, id))
+            Ok(Self(hwnd, timer))
         }
     }
 }
@@ -1199,55 +846,6 @@ impl Drop for Timer {
     fn drop(&mut self) {
         let _ = unsafe { KillTimer(Some(self.0), self.1) };
     }
-}
-
-struct ForegroundHook(HWINEVENTHOOK);
-
-impl ForegroundHook {
-    fn new() -> windows::core::Result<Self> {
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(foreground_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        if hook.0.is_null() {
-            Err(Error::from_hresult(E_FAIL))
-        } else {
-            Ok(Self(hook))
-        }
-    }
-}
-
-impl Drop for ForegroundHook {
-    fn drop(&mut self) {
-        let _ = unsafe { UnhookWinEvent(self.0) };
-    }
-}
-
-unsafe extern "system" fn foreground_event(
-    _: HWINEVENTHOOK,
-    _: u32,
-    window: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    // An out-of-context WinEvent hook runs on its registering thread.
-    let _ = unsafe {
-        PostThreadMessageW(
-            GetCurrentThreadId(),
-            FOREGROUND_EVENT,
-            WPARAM(0),
-            LPARAM(window.0 as isize),
-        )
-    };
 }
 
 static EXIT_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -1282,6 +880,7 @@ unsafe extern "system" fn exit_console(event: u32) -> BOOL {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn accepts_preconfigured_process_dpi_awareness() {

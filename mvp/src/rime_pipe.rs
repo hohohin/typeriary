@@ -26,12 +26,15 @@ use windows::{
             WAIT_OBJECT_0,
         },
         Security::{
-            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+            ACE_REVISION, ACL, ACCESS_ALLOWED_ACE, AddAccessAllowedAce, GetLengthSid,
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl,
+            InitializeSecurityDescriptor, IsValidSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+            TOKEN_USER, TokenIntegrityLevel, TokenUser,
         },
         Storage::FileSystem::{
-            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
-            PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+            FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+            FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
         },
         System::{
             Com::{
@@ -137,6 +140,9 @@ impl From<AnchorRect> for RECT {
     }
 }
 
+const COMPOSING_UIA_SETTLE: Duration = Duration::from_millis(220);
+
+#[derive(Clone)]
 pub(crate) struct InspectedWindow {
     pub app: String,
     pub title: String,
@@ -145,6 +151,7 @@ pub(crate) struct InspectedWindow {
 
 pub(crate) trait RimeTranslateBridge: Send + Sync {
     fn is_injecting(&self) -> bool;
+    fn set_composing(&self, _composing: bool) {}
     fn on_draft_changed(
         &self,
         window: WindowKey,
@@ -211,6 +218,8 @@ struct EditableTracker {
     seen: u64,
     injecting: bool,
     ignore_through: Option<Instant>,
+    composing_window: Option<WindowKey>,
+    uia_suppress_until: Option<Instant>,
 }
 
 struct EditableBuffer {
@@ -288,16 +297,22 @@ impl RimeContextSources {
         if edits.injecting || edits.ignore_through.is_some_and(|end| observed_at <= end) {
             return;
         }
+        let suppressed = edits.composing_window == Some(window)
+            || edits
+                .uia_suppress_until
+                .is_some_and(|until| observed_at <= until);
         let text = is_translatable_uia_buffer(text).then_some(text);
         if let Some(buffer) = &mut edits.current
             && (buffer.window, buffer.control_id, buffer.focus) == (window, control_id, focus)
             && buffer.peer == peer
         {
             buffer.observed_at = observed_at;
-            if buffer.text.as_deref() != text {
+            if !suppressed && buffer.text.as_deref() != text {
                 buffer.text = text.map(str::to_owned);
                 buffer.seedable = true;
                 edits.edit_seq += 1;
+            } else if suppressed {
+                edits.seen = edits.edit_seq;
             }
             return;
         }
@@ -308,8 +323,8 @@ impl RimeContextSources {
             control_id,
             peer,
             observed_at,
-            text: text.map(str::to_owned),
-            seedable: true,
+            text: (!suppressed).then(|| text.map(str::to_owned)).flatten(),
+            seedable: !suppressed,
         });
     }
 
@@ -369,8 +384,34 @@ impl RimeContextSources {
             .map(|b| b.control_id)
     }
 
+    pub(crate) fn suppress_uia_edit(&self, window: WindowKey, until: Option<Instant>) {
+        let mut edits = self.editable.lock().unwrap();
+        match until {
+            None => {
+                edits.composing_window = Some(window);
+                edits.uia_suppress_until = None;
+            }
+            Some(deadline) => {
+                if edits.composing_window == Some(window) {
+                    edits.composing_window = None;
+                }
+                edits.uia_suppress_until = Some(
+                    edits
+                        .uia_suppress_until
+                        .map_or(deadline, |prev| prev.max(deadline)),
+                );
+            }
+        }
+        edits.seen = edits.edit_seq;
+    }
+
     fn has_uia_edit(&self, window: WindowKey, now: Instant) -> bool {
         let edits = self.editable.lock().unwrap();
+        if edits.composing_window == Some(window)
+            || edits.uia_suppress_until.is_some_and(|until| now <= until)
+        {
+            return false;
+        }
         edits.seen != edits.edit_seq
             && edits.current.as_ref().is_some_and(|b| {
                 b.window == window && now.saturating_duration_since(b.observed_at) < UIA_CONTEXT_TTL
@@ -384,6 +425,12 @@ impl RimeContextSources {
         now: Instant,
     ) -> Option<String> {
         let mut edits = self.editable.lock().unwrap();
+        if edits.composing_window == Some((context.window_id, context.process_id))
+            || edits.uia_suppress_until.is_some_and(|until| now <= until)
+        {
+            edits.seen = edits.edit_seq;
+            return None;
+        }
         if edits.seen == edits.edit_seq {
             return None;
         }
@@ -554,6 +601,9 @@ struct PipeDraft {
     // An intercepted Enter retains its draft until send succeeds, another edit or blur.
     deferred: bool,
     uia_changed_at: Option<Instant>,
+    lua_composing: Option<WindowKey>,
+    fallback_composing: bool,
+    reported_composing: bool,
 }
 
 enum Edit {
@@ -562,6 +612,54 @@ enum Edit {
 }
 
 impl PipeDraft {
+    fn is_composing(&self, window: WindowKey) -> bool {
+        self.lua_composing == Some(window) || self.fallback_composing
+    }
+
+    fn sync_composing(&mut self, window: WindowKey, bridge: Option<&dyn RimeTranslateBridge>) {
+        let active = self.is_composing(window);
+        if active != self.reported_composing {
+            self.reported_composing = active;
+            if let Some(bridge) = bridge {
+                bridge.set_composing(active);
+            }
+        }
+    }
+
+    fn set_lua_composing(
+        &mut self,
+        window: WindowKey,
+        active: bool,
+        sources: &RimeContextSources,
+        now: Instant,
+        bridge: Option<&dyn RimeTranslateBridge>,
+    ) {
+        if active {
+            self.lua_composing = Some(window);
+            sources.suppress_uia_edit(window, None);
+        } else {
+            self.lua_composing = None;
+            sources.suppress_uia_edit(window, Some(now + COMPOSING_UIA_SETTLE));
+        }
+        self.sync_composing(window, bridge);
+    }
+
+    fn clear_composing(
+        &mut self,
+        window: WindowKey,
+        sources: &RimeContextSources,
+        now: Instant,
+        bridge: Option<&dyn RimeTranslateBridge>,
+    ) {
+        let was_composing = self.lua_composing.is_some() || self.fallback_composing;
+        self.lua_composing = None;
+        self.fallback_composing = false;
+        if was_composing {
+            sources.suppress_uia_edit(window, Some(now + COMPOSING_UIA_SETTLE));
+        }
+        self.sync_composing(window, bridge);
+    }
+
     fn hide(&mut self, bridge: Option<&dyn RimeTranslateBridge>) {
         self.approved_anchor = None;
         self.deferred = false;
@@ -584,6 +682,13 @@ impl PipeDraft {
         bridge: Option<&dyn RimeTranslateBridge>,
     ) {
         self.composer.expire(now);
+        if let Some(window) = self.lua_composing
+            && window != target.window
+        {
+            self.lua_composing = None;
+            sources.suppress_uia_edit(window, Some(now + COMPOSING_UIA_SETTLE));
+            self.sync_composing(target.window, bridge);
+        }
         if let Some((context, focus)) = bridge.and_then(RimeTranslateBridge::take_draft_reset) {
             if self.approved_focus == focus
                 && self
@@ -634,6 +739,7 @@ impl PipeDraft {
     ) {
         self.composer.reject_focus(target.window, target.hwnd);
         sources.invalidate_seed(target.window);
+        self.clear_composing(target.window, sources, Instant::now(), bridge);
         self.hide(bridge);
     }
 
@@ -842,27 +948,6 @@ fn read_clipboard_text(still_allowed: impl Fn() -> bool) -> Option<String> {
     text.filter(|_| still_allowed())
 }
 
-pub fn run_rime_pipe_loop(
-    pipe_name: &str,
-    stop: Arc<AtomicBool>,
-    telemetry: Arc<RimeTelemetry>,
-    sources: RimeContextSources,
-    deduper: Arc<Mutex<RecentRimeDeduper>>,
-    on_commit: impl FnMut(NewCommit) -> Result<()>,
-) -> Result<()> {
-    run_rime_pipe_loop_with_translate(
-        pipe_name,
-        stop,
-        telemetry,
-        sources,
-        deduper,
-        None,
-        Vec::new(),
-        None,
-        on_commit,
-    )
-}
-
 pub(crate) fn run_rime_pipe_loop_with_translate(
     pipe_name: &str,
     stop: Arc<AtomicBool>,
@@ -914,6 +999,15 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 .filter(|_| target.still_current())
                         };
                         match wire.event.op {
+                            RimeOp::Composing => {
+                                state.set_lua_composing(
+                                    window,
+                                    wire.event.text == "1",
+                                    &sources,
+                                    now,
+                                    bridge,
+                                );
+                            }
                             RimeOp::Commit | RimeOp::Ascii | RimeOp::Backspace | RimeOp::Paste => {
                                 state.edit(
                                     Edit::Rime(wire.event),
@@ -932,11 +1026,27 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 );
                             }
                             RimeOp::Clear | RimeOp::Cancel | RimeOp::Enter => {
+                                state.clear_composing(window, &sources, now, bridge);
+                                // A waiting IME can hold the host UI thread. Only reuse the
+                                // approval for this active draft and the same focused control
+                                // without invoking blocking UIA COM inspect() before reply.send().
+                                let cached_approval =
+                                    reply.is_some() && state.composer.context().is_some();
+                                let cached_inspected = if cached_approval {
+                                    state.composer.context().map(|active| InspectedWindow {
+                                        app: active.app.clone(),
+                                        title: window_title(window),
+                                        anchor: state.approved_anchor,
+                                    })
+                                } else {
+                                    None
+                                };
                                 // A menu paste can be observed between the last poll and Enter.
-                                // Consume it under fresh inspection before deciding which text to send.
+                                // Consume it under cached/fresh inspection before deciding which text to send.
                                 if wire.event.op == RimeOp::Enter
                                     && reply.is_some()
                                     && !state.deferred
+                                    && !state.is_composing(window)
                                     && sources.has_uia_edit(window, now)
                                 {
                                     state.edit(
@@ -946,20 +1056,18 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                         &deduper,
                                         bridge,
                                         now,
-                                        inspect,
+                                        || {
+                                            if cached_approval {
+                                                cached_inspected.clone()
+                                            } else {
+                                                inspect()
+                                            }
+                                        },
                                         || None,
                                     );
                                 }
-                                // A waiting IME can hold the host UI thread. Only reuse the
-                                // approval for this active draft and the same focused control.
-                                let cached_approval =
-                                    reply.is_some() && state.composer.context().is_some();
                                 let inspected = if cached_approval {
-                                    state.composer.context().map(|active| InspectedWindow {
-                                        app: active.app.clone(),
-                                        title: window_title(window),
-                                        anchor: state.approved_anchor,
-                                    })
+                                    cached_inspected
                                 } else {
                                     inspect()
                                 };
@@ -1050,7 +1158,19 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                 }
                 let target = InputFocus::foreground(&sources, now);
                 state.observe(target, &sources, now, bridge);
-                if !state.deferred && sources.has_uia_edit(target.window, now) {
+                let weasel_open = crate::translate_hud::weasel_candidate_visible();
+                if weasel_open != state.fallback_composing {
+                    state.fallback_composing = weasel_open;
+                    if weasel_open {
+                        sources.suppress_uia_edit(target.window, None);
+                    } else {
+                        sources.suppress_uia_edit(target.window, Some(now + COMPOSING_UIA_SETTLE));
+                    }
+                    state.sync_composing(target.window, bridge);
+                }
+                if state.is_composing(target.window) {
+                    sources.suppress_uia_edit(target.window, None);
+                } else if !state.deferred && sources.has_uia_edit(target.window, now) {
                     state.edit(
                         Edit::Uia,
                         target,
@@ -1132,7 +1252,78 @@ fn receive_ordered(
     events
 }
 
+struct CurrentUserPipeSecurity {
+    _token_buf: Vec<u8>,
+    _acl_words: Vec<u32>,
+    descriptor: SECURITY_DESCRIPTOR,
+}
+
+impl CurrentUserPipeSecurity {
+    fn new() -> Result<Self> {
+        const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+        const ACL_REVISION: u32 = 2;
+
+        let mut raw_token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }
+            .context("open current process token for pipe ACL")?;
+        let token = unsafe { OwnedHandle::from_raw_handle(raw_token.0) };
+
+        let mut needed = 0u32;
+        let _ = unsafe { GetTokenInformation(handle(&token), TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return Err(Error::from_win32()).context("size TokenUser for pipe ACL");
+        }
+        let mut token_buf = vec![0u8; needed as usize];
+        unsafe {
+            GetTokenInformation(
+                handle(&token),
+                TokenUser,
+                Some(token_buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .context("read TokenUser for pipe ACL")?;
+        let user = unsafe { &*token_buf.as_ptr().cast::<TOKEN_USER>() };
+        let sid = user.User.Sid;
+        anyhow::ensure!(unsafe { IsValidSid(sid) }.as_bool(), "invalid user SID");
+
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        let acl_bytes = size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + sid_len;
+        let mut acl_words = vec![0u32; acl_bytes.div_ceil(size_of::<u32>())];
+        let acl_ptr = acl_words.as_mut_ptr().cast::<ACL>();
+        let acl_cap = u32::try_from(acl_words.len() * size_of::<u32>())?;
+        unsafe { InitializeAcl(acl_ptr, acl_cap, ACE_REVISION(ACL_REVISION)) }
+            .context("initialize pipe ACL")?;
+        unsafe { AddAccessAllowedAce(acl_ptr, ACE_REVISION(ACL_REVISION), FILE_ALL_ACCESS.0, sid) }
+            .context("add current-user ACE to pipe ACL")?;
+
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let sd_ptr = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
+        unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) }
+            .context("initialize pipe security descriptor")?;
+        unsafe { SetSecurityDescriptorDacl(sd_ptr, true, Some(acl_ptr), false) }
+            .context("attach DACL to pipe security descriptor")?;
+
+        Ok(Self {
+            _token_buf: token_buf,
+            _acl_words: acl_words,
+            descriptor,
+        })
+    }
+
+    fn attributes(&mut self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: (&raw mut self.descriptor).cast(),
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
 fn create_pipe(name: PCWSTR, first: bool) -> Result<OwnedHandle> {
+    let mut security = CurrentUserPipeSecurity::new()?;
+    let sa = security.attributes();
     let flags = PIPE_ACCESS_DUPLEX
         | FILE_FLAG_OVERLAPPED
         | if first {
@@ -1145,11 +1336,11 @@ fn create_pipe(name: PCWSTR, first: bool) -> Result<OwnedHandle> {
             name,
             flags,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            8,
+            WORKERS as u32,
             1024,
             MAX_EVENT_BYTES as u32,
             0,
-            None,
+            Some(&sa),
         )
     };
     if pipe.is_invalid() {
@@ -1437,11 +1628,12 @@ pub(crate) struct ForegroundInspector {
 }
 
 impl ForegroundInspector {
+    #[cfg(test)]
     pub(crate) fn new() -> Result<Self> {
         Self::with_adapters(None, &[])
     }
 
-    fn with_adapters(path: Option<&Path>, extra_blocked: &[String]) -> Result<Self> {
+    pub(crate) fn with_adapters(path: Option<&Path>, extra_blocked: &[String]) -> Result<Self> {
         let mut blocked = crate::daemon::load_adapters(path, extra_blocked)?.blocked_processes;
         blocked.extend(EXCLUDED_PROCESSES.map(str::to_owned));
         unsafe {
@@ -1668,6 +1860,7 @@ mod tests {
         drafts: Mutex<Vec<String>>,
         clears: AtomicU64,
         reset: Mutex<Option<(RimeContext, Option<usize>)>>,
+        composing_events: Mutex<Vec<bool>>,
     }
 
     impl RimeTranslateBridge for TestBridge {
@@ -1676,6 +1869,9 @@ mod tests {
         }
         fn is_injecting(&self) -> bool {
             self.injecting.load(Ordering::Relaxed)
+        }
+        fn set_composing(&self, composing: bool) {
+            self.composing_events.lock().unwrap().push(composing);
         }
         fn on_clear(&self) {
             self.clears.fetch_add(1, Ordering::Relaxed);
@@ -2177,5 +2373,84 @@ mod tests {
         );
         assert_eq!(telemetry.snapshot().events_received, 3);
         Ok(())
+    }
+
+    #[test]
+    fn create_pipe_sets_current_user_dacl_and_enforces_worker_instance_cap() -> Result<()> {
+        let name = format!(
+            r"\\.\pipe\typeriary-dacl-test-{}-{}",
+            std::process::id(),
+            crate::unix_time_ms()
+        );
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let mut instances = Vec::new();
+        for index in 0..WORKERS {
+            instances.push(create_pipe(PCWSTR(wide.as_ptr()), index == 0)?);
+        }
+        assert!(create_pipe(PCWSTR(wide.as_ptr()), false).is_err());
+
+        // Verify the current user can open a client handle against the explicit DACL.
+        let client = OpenOptions::new().read(true).write(true).open(&name)?;
+        drop(client);
+        drop(instances);
+        Ok(())
+    }
+
+    #[test]
+    fn composing_suppresses_uia_preedit_and_syncs_bridge_state() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let now = Instant::now();
+        let target = target();
+        let context = sources.resolve(target.window, "editor.exe".into(), String::new(), now);
+
+        // Pre-compose clean buffer exists ("Hello "), then user enters Rime candidate box.
+        sources.publish_uia_editable(&sample(), 7, "Hello ", now);
+        draft.set_lua_composing(target.window, true, &sources, now, Some(&bridge));
+        assert_eq!(*bridge.composing_events.lock().unwrap(), [true]);
+
+        // Inline preedit typed while composing must NOT surface via Edit::Uia or corrupt baseline.
+        let during = now + Duration::from_millis(50);
+        sources.publish_uia_editable(&sample(), 7, "Hello shijie", during);
+        assert!(!sources.has_uia_edit(target.window, during));
+        assert_eq!(sources.take_uia_edit(&context, None, during), None);
+
+        // Selecting candidate commits clean Chinese without dragging in "shijie".
+        draft.edit(
+            hint(RimeOp::Commit, "世界"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            during,
+            inspected,
+            || None,
+        );
+        assert_eq!(*bridge.drafts.lock().unwrap(), ["Hello 世界"]);
+
+        // Exiting composing leaves UIA suppressed during settle window, then clears after settle.
+        draft.set_lua_composing(target.window, false, &sources, during, Some(&bridge));
+        assert_eq!(*bridge.composing_events.lock().unwrap(), [true, false]);
+        assert!(!sources.has_uia_edit(target.window, during + Duration::from_millis(50)));
+        sources.publish_uia_editable(
+            &sample(),
+            7,
+            "Hello 世界",
+            during + COMPOSING_UIA_SETTLE + Duration::from_millis(10),
+        );
+        assert!(sources.has_uia_edit(
+            target.window,
+            during + COMPOSING_UIA_SETTLE + Duration::from_millis(10)
+        ));
+
+        // Window change / reject resets active composing state to false.
+        draft.set_lua_composing(target.window, true, &sources, now, Some(&bridge));
+        draft.clear_composing(target.window, &sources, now, Some(&bridge));
+        assert_eq!(
+            *bridge.composing_events.lock().unwrap(),
+            [true, false, true, false]
+        );
     }
 }

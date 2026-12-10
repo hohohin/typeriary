@@ -8,7 +8,7 @@ use typeriary_poc_capture_win::adapter::Adapters;
 use typeriary_poc_privacy_gateway::vault::Vault;
 
 use crate::{
-    compile::configured_backend,
+    compile::custom_api_backend,
     config::{BackendMode, GuiConfig, existing_vault_key, vault_key_storage_status},
     ollama::detect_ollama_status,
     store::MemoryStore,
@@ -118,7 +118,7 @@ fn check_backend(config: &GuiConfig) -> DoctorCheck {
             }
         }
         BackendMode::CustomApi => {
-            if configured_backend(config).is_ok() && config.api_key.is_some() {
+            if custom_api_backend(config).is_ok() && config.api_key.is_some() {
                 DoctorCheck::ok(
                     "inference_backend",
                     "Custom API endpoint, model and credential are configured.",
@@ -193,6 +193,7 @@ pub fn run_doctor(data_dir: &Path) -> DoctorReport {
             }
         }
     }
+    checks.push(check_config_credentials(data_dir));
     checks.push(check_vault(data_dir));
     #[cfg(windows)]
     windows_checks(&mut checks);
@@ -201,6 +202,51 @@ pub fn run_doctor(data_dir: &Path) -> DoctorReport {
         data_dir: data_dir.into(),
         ok: checks.iter().all(|c| c.status != CheckStatus::Fail),
         checks,
+    }
+}
+
+fn check_config_credentials(dir: &Path) -> DoctorCheck {
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        DoctorCheck::ok(
+            "config_credentials",
+            "DPAPI credential protection check applies on Windows.",
+        )
+    }
+    #[cfg(windows)]
+    {
+        let Ok(bytes) = fs::read(dir.join("config.json")).map(zeroize::Zeroizing::new) else {
+            return DoctorCheck::ok(
+                "config_credentials",
+                "No plaintext API keys found in config.json.",
+            );
+        };
+        let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return DoctorCheck::ok(
+                "config_credentials",
+                "No plaintext API keys found in config.json.",
+            );
+        };
+        let is_legacy_plaintext = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|key| !key.is_empty() && !key.starts_with("dpapi:"))
+        };
+        if is_legacy_plaintext(root.get("api_key"))
+            || is_legacy_plaintext(root.get("translate").and_then(|t| t.get("api_key")))
+        {
+            DoctorCheck::warn(
+                "config_credentials",
+                "config.json stores a plaintext API key.",
+                "Re-save your configuration in the GUI or with `typeriary config set {}` to protect credentials with DPAPI.",
+            )
+        } else {
+            DoctorCheck::ok(
+                "config_credentials",
+                "No plaintext API keys found in config.json.",
+            )
+        }
     }
 }
 
@@ -357,6 +403,34 @@ mod tests {
         fs::remove_file(&path)?;
         assert_eq!(check_vault(dir.path()).status, CheckStatus::Fail);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plaintext_api_keys_in_config_json_warn_without_exposing_secrets() -> anyhow::Result<()> {
+        let dir = ScratchDir::new()?;
+        let secret = "sk-legacy-plaintext-doctor-9876";
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({ "api_key": secret }).to_string(),
+        )?;
+        let report = run_doctor(dir.path());
+        assert_eq!(status(&report, "config_credentials"), CheckStatus::Warn);
+        assert!(!serde_json::to_string(&report)?.contains(secret));
+
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({ "translate": { "api_key": secret } }).to_string(),
+        )?;
+        let report = run_doctor(dir.path());
+        assert_eq!(status(&report, "config_credentials"), CheckStatus::Warn);
+        assert!(!serde_json::to_string(&report)?.contains(secret));
+
+        // Re-saving encrypts with DPAPI and clears the warning.
+        GuiConfig::load(dir.path())?.save(dir.path())?;
+        let report = run_doctor(dir.path());
+        assert_eq!(status(&report, "config_credentials"), CheckStatus::Ok);
         Ok(())
     }
 }

@@ -498,6 +498,17 @@ fn flatten_object_to_string(map: &serde_json::Map<String, Value>) -> String {
     flatten_values(fields.into_iter().map(|(_, value)| value)).join(" — ")
 }
 
+fn outermost_json_object(slice: &str) -> Option<&str> {
+    let start = slice.find('{')?;
+    let end = slice[start..].rfind('}')?;
+    Some(&slice[start..=start + end])
+}
+
+fn parses_as_json(candidate: &str) -> bool {
+    serde_json::from_str::<Value>(candidate).is_ok()
+        || serde_json::from_str::<Value>(&escape_control_chars_in_json_strings(candidate)).is_ok()
+}
+
 fn extract_compilation_json(content: &str) -> BackendResult<&str> {
     const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &[u8] = b"</think>";
@@ -515,26 +526,70 @@ fn extract_compilation_json(content: &str) -> BackendResult<&str> {
         content = thought[end + THINK_CLOSE.len()..].trim_start();
     }
 
-    if let Some((prefix, fenced)) = content.split_once("```") {
-        let fenced = fenced.strip_prefix("json").unwrap_or(fenced);
-        // Backticks within a JSON string cannot be followed by a literal newline.
-        if !prefix.contains('{')
-            || fenced
-                .trim_start_matches([' ', '\t'])
-                .starts_with(['\r', '\n'])
-        {
-            let (body, _) = fenced
-                .rsplit_once("```")
-                .ok_or(BackendError::InvalidResponse)?;
-            content = body.trim();
+    let mut blocks: Vec<(&str, &str)> = Vec::new();
+    let mut open_fence: Option<(&str, usize)> = None;
+    let mut pos = 0;
+    for raw_line in content.split_inclusive('\n') {
+        let line_start = pos;
+        pos += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+
+        if let Some((tag, body_start)) = open_fence {
+            let trimmed = line.trim_start();
+            if let Some(after) = trimmed.strip_prefix("```")
+                && after.trim().is_empty()
+            {
+                blocks.push((tag, content[body_start..line_start].trim()));
+                open_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(idx) = line.find("```") {
+            let prefix = &line[..idx];
+            let after = &line[idx + 3..];
+            if !prefix.contains('{') && !after.contains("```") {
+                let tag = after.trim();
+                if tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    open_fence = Some((tag, pos));
+                }
+            }
         }
     }
 
-    let start = content.find('{').ok_or(BackendError::InvalidResponse)?;
-    let end = content[start..]
-        .rfind('}')
-        .ok_or(BackendError::InvalidResponse)?;
-    Ok(&content[start..=start + end])
+    if open_fence.is_some() {
+        return Err(BackendError::InvalidResponse);
+    }
+
+    if !blocks.is_empty() {
+        if let Some(json) = blocks
+            .iter()
+            .rev()
+            .filter(|(tag, _)| tag.eq_ignore_ascii_case("json"))
+            .find_map(|(_, body)| outermost_json_object(body).filter(|c| parses_as_json(c)))
+        {
+            return Ok(json);
+        }
+        if let Some(json) = blocks
+            .iter()
+            .rev()
+            .find_map(|(_, body)| outermost_json_object(body).filter(|c| parses_as_json(c)))
+        {
+            return Ok(json);
+        }
+        if let Some((_, body)) = blocks
+            .iter()
+            .rev()
+            .find(|(tag, _)| tag.eq_ignore_ascii_case("json"))
+        {
+            return outermost_json_object(body).ok_or(BackendError::InvalidResponse);
+        }
+    }
+
+    outermost_json_object(content).ok_or(BackendError::InvalidResponse)
 }
 
 fn parse_url(value: &str) -> Result<Uri> {
@@ -584,12 +639,13 @@ fn http_error_detail(body: &str, token: Option<&str>) -> Option<String> {
         .into_iter()
         .find_map(|path| {
             let message = error.pointer(path)?.as_str()?;
-            // Redact an echoed request credential before truncation can split it.
+            // Redact an echoed request credential and any embedded secrets before truncation.
             let message = match token {
                 Some(token) => Cow::Owned(message.replace(token, "[credential hidden]")),
                 None => Cow::Borrowed(message),
             };
-            let words: Vec<_> = message
+            let scrubbed = crate::scrubber::scrub(&message).text;
+            let words: Vec<_> = scrubbed
                 .split(|ch: char| ch.is_control() || ch.is_whitespace())
                 .filter(|word| !word.is_empty())
                 .collect();
@@ -960,6 +1016,19 @@ mod tests {
             })
         );
         Ok(())
+    }
+
+    #[test]
+    fn http_error_detail_scrubs_upstream_api_keys() {
+        let body = json!({
+            "error": {
+                "message": "Incorrect API key provided: sk-proj-abc12345****xyz"
+            }
+        });
+        assert_eq!(
+            http_error_detail(&body.to_string(), None).as_deref(),
+            Some("Incorrect API key provided: [SECRET]****xyz")
+        );
     }
 
     fn daily_request() -> Result<PreparedCompilation> {
@@ -1334,6 +1403,16 @@ mod tests {
                 "\n<THINK>Reasoning {{fake: 1}}</THINK>\nHere is the result {{daily}}:\n```{language}\n{DAILY_JSON}\n```\nEnd of result {{done}}."
             ));
         }
+    }
+
+    #[test]
+    fn extracts_preferred_or_last_valid_fenced_json_across_multiple_blocks() {
+        assert_daily(&format!(
+            "Example:\n```text\n{{not valid json}}\n```\nOutput:\n```json\n{DAILY_JSON}\n```\nTrailing:\n```markdown\n{{\"note\": \"ignored\"}}\n```"
+        ));
+        assert_daily(&format!(
+            "Draft:\n```\n{{broken\n```\nFinal:\n```\n{DAILY_JSON}\n```"
+        ));
     }
 
     #[test]

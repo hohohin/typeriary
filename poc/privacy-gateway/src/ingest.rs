@@ -34,14 +34,6 @@ pub struct CapturedCommit {
     pub peer_name: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoalesceReport {
-    pub raw_count: usize,
-    pub coalesced: Vec<CapturedCommit>,
-    pub dropped_noise: usize,
-    pub peers: Vec<String>,
-}
-
 pub fn read_ndjson_file(path: &Path) -> Result<Vec<CapturedCommit>> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -59,13 +51,6 @@ pub fn read_ndjson(mut reader: impl BufRead) -> Result<Vec<CapturedCommit>> {
         line.clear();
     }
     Ok(commits)
-}
-
-pub fn parse_ndjson_str(content: &str) -> Vec<CapturedCommit> {
-    content
-        .lines()
-        .filter_map(|line| parse_commit(line.as_bytes()))
-        .collect()
 }
 
 fn parse_commit(line: &[u8]) -> Option<CapturedCommit> {
@@ -105,7 +90,10 @@ pub fn should_coalesce_draft(
     next_text: &str,
     next_ts_ms: u64,
 ) -> bool {
-    if prev_reason != "IdleTimeout" || next_ts_ms.saturating_sub(prev_ts_ms) > 120_000 {
+    if prev_reason != "IdleTimeout"
+        || next_ts_ms < prev_ts_ms
+        || next_ts_ms - prev_ts_ms > 120_000
+    {
         return false;
     }
     if next_text.starts_with(prev_text) || prev_text.starts_with(next_text) {
@@ -135,58 +123,6 @@ pub fn is_noise_commit(text: &str, reason: &str) -> bool {
     }
     let mut chars = text.chars();
     chars.next() == chars.next() && TWO_DIGITS.is_match(text)
-}
-
-/// Coalesce neighboring commits in log order after filtering noise.
-pub fn coalesce_commits(commits: Vec<CapturedCommit>) -> CoalesceReport {
-    let raw_count = commits.len();
-    let mut coalesced: Vec<CapturedCommit> = Vec::new();
-    let mut dropped_noise = 0;
-    for commit in commits {
-        if is_noise_commit(&commit.text, &commit.reason) {
-            dropped_noise += 1;
-            continue;
-        }
-        let replaces_draft = coalesced.last().is_some_and(|previous| {
-            previous.process_name == commit.process_name
-                && previous.session_id == commit.session_id
-                && should_coalesce_draft(
-                    &previous.text,
-                    &previous.reason,
-                    previous.timestamp_ms,
-                    &commit.text,
-                    commit.timestamp_ms,
-                )
-        });
-        if replaces_draft {
-            coalesced.pop();
-        }
-        if let Some(previous) = coalesced.last_mut() {
-            if previous.process_name == commit.process_name
-                && previous.peer_name == commit.peer_name
-                && previous.text == commit.text
-                && commit.timestamp_ms.abs_diff(previous.timestamp_ms) <= 10_000
-            {
-                if replaces_draft {
-                    *previous = commit;
-                }
-                continue;
-            }
-        }
-        coalesced.push(commit);
-    }
-    let peers: BTreeSet<_> = coalesced
-        .iter()
-        .filter_map(|commit| commit.peer_name.as_ref())
-        .filter(|name| !name.trim().is_empty())
-        .cloned()
-        .collect();
-    CoalesceReport {
-        raw_count,
-        coalesced,
-        dropped_noise,
-        peers: peers.into_iter().collect(),
-    }
 }
 
 pub fn format_dwell_duration(ms: u64) -> String {
@@ -398,14 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn renders_optional_ndjson_dwell_only_for_whole_seconds() {
-        let commits = parse_ndjson_str(concat!(
-            r#"{"type":"commit","data":{"text":"一","dwell_ms":65000}}"#,
-            "\n",
-            r#"{"type":"commit","data":{"text":"二","dwell_ms":999}}"#,
-            "\n",
-            r#"{"type":"commit","data":{"text":"三"}}"#,
-        ));
+    fn renders_optional_ndjson_dwell_only_for_whole_seconds() -> Result<()> {
+        let commits = read_ndjson(
+            concat!(
+                r#"{"type":"commit","data":{"text":"一","dwell_ms":65000}}"#,
+                "\n",
+                r#"{"type":"commit","data":{"text":"二","dwell_ms":999}}"#,
+                "\n",
+                r#"{"type":"commit","data":{"text":"三"}}"#,
+            )
+            .as_bytes(),
+        )?;
         assert_eq!(
             commits.iter().map(|c| c.dwell_ms).collect::<Vec<_>>(),
             [Some(65000), Some(999), None]
@@ -422,6 +361,7 @@ mod tests {
         ] {
             assert_eq!(format_dwell_duration(ms), expected);
         }
+        Ok(())
     }
 
     #[test]
@@ -441,7 +381,7 @@ mod tests {
             "\n",
             r#"{"timestamp_ms":5,"type":"commit","data":{"text":"still being writ"#,
         );
-        let commits = parse_ndjson_str(log);
+        let commits = read_ndjson(log.as_bytes())?;
         assert_eq!(commits.len(), 4);
         assert_eq!(commits[0].process_name, "antigravity.exe");
         assert_eq!(commits[0].window_title, "Editor");
@@ -464,25 +404,6 @@ mod tests {
         let bytes = [b"\xff\n".as_slice(), log.as_bytes()].concat();
         assert_eq!(read_ndjson(bytes.as_slice())?, commits);
         Ok(())
-    }
-
-    #[test]
-    fn idle_drafts_coalesce_into_the_latest_send_clear() {
-        let final_commit = CapturedCommit {
-            origin: "Ocr".into(),
-            ..commit(90_000, "明天下午发出清单", "SendClear")
-        };
-        let report = coalesce_commits(vec![
-            commit(10_000, "明天下午开会", "IdleTimeout"),
-            commit(30_000, "明天下午开", "IdleTimeout"),
-            commit(50_000, "明天下午发出", "IdleTimeout"),
-            commit(70_000, "t", "IdleTimeout"),
-            final_commit.clone(),
-        ]);
-        assert_eq!(report.raw_count, 5);
-        assert_eq!(report.coalesced, [final_commit]);
-        assert_eq!(report.dropped_noise, 1);
-        assert_eq!(report.peers, ["张三"]);
     }
 
     #[test]
@@ -522,7 +443,7 @@ mod tests {
             "hello world",
             11
         ));
-        assert!(should_coalesce_draft(
+        assert!(!should_coalesce_draft(
             "hello",
             "IdleTimeout",
             10,
@@ -551,69 +472,6 @@ mod tests {
         assert!(!is_noise_commit("t", "SendClear"));
         assert!(!is_noise_commit("好", "SendClear"));
         assert!(is_noise_commit("00", "SendClear"));
-    }
-
-    #[test]
-    fn deduplicates_neighboring_submissions_by_app_peer_text_and_time() {
-        let first = commit(1_000, "收到", "SendClear");
-        let repeat = CapturedCommit {
-            session_id: 2,
-            ..commit(11_000, "收到", "SendClear")
-        };
-        let later = commit(11_001, "收到", "SendClear");
-        let out_of_order = commit(500, "收到", "SendClear");
-        let other_peer = CapturedCommit {
-            peer_name: Some("Alice".into()),
-            ..commit(11_002, "收到", "SendClear")
-        };
-        let other_app = CapturedCommit {
-            process_name: "dingtalk.exe".into(),
-            ..other_peer.clone()
-        };
-        let report = coalesce_commits(vec![
-            first.clone(),
-            repeat,
-            later.clone(),
-            out_of_order.clone(),
-            other_peer.clone(),
-            other_app.clone(),
-        ]);
-        assert_eq!(
-            report.coalesced,
-            [first, later, out_of_order, other_peer, other_app]
-        );
-        assert_eq!(report.peers, ["Alice", "张三"]);
-        assert_eq!(report.dropped_noise, 0);
-    }
-
-    #[test]
-    fn a_replaced_draft_can_expose_a_duplicate_submission() {
-        let final_commit = commit(3_000, "Send the notes", "SendClear");
-        let report = coalesce_commits(vec![
-            commit(1_000, "Send the notes", "SendClear"),
-            commit(2_000, "Send the", "IdleTimeout"),
-            final_commit.clone(),
-        ]);
-        assert_eq!(report.coalesced, [final_commit]);
-    }
-
-    #[test]
-    fn drafts_are_only_replaced_within_the_same_adjacent_app_session() {
-        let first = commit(1, "Draft", "IdleTimeout");
-        let other_session = CapturedCommit {
-            session_id: 2,
-            ..commit(2, "Draft again", "IdleTimeout")
-        };
-        let other_app = CapturedCommit {
-            process_name: "dingtalk.exe".into(),
-            ..commit(3, "Draft again updated", "SendClear")
-        };
-        let final_commit = CapturedCommit {
-            session_id: 2,
-            ..commit(4, "Draft again finished", "SendClear")
-        };
-        let commits = vec![first, other_session, other_app, final_commit];
-        assert_eq!(coalesce_commits(commits.clone()).coalesced, commits);
     }
 
     #[test]

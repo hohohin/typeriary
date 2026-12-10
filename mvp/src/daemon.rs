@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::sync::Weak;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -9,9 +11,12 @@ use std::{
 
 use anyhow::Result;
 
-use crate::config::{CaptureMode, GuiConfig, TranslateEnterMode};
+use crate::config::{GuiConfig, TranslateEnterMode};
 #[cfg(windows)]
-use crate::{rime_pipe::RimeTelemetry, translate_hud::TranslatePauseState};
+use crate::{
+    rime_pipe::RimeTelemetry,
+    translate_hud::{TranslateCoordinator, TranslatePauseState},
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct TranslatePauseSnapshot {
@@ -22,10 +27,7 @@ pub struct TranslatePauseSnapshot {
 #[derive(Default)]
 pub struct DaemonOptions {
     pub ndjson_log: Option<PathBuf>,
-    pub wechat_hud: bool,
-    pub crop_config: Option<PathBuf>,
     pub disable_wechat: bool,
-    pub capture_mode: CaptureMode,
     pub blocked_processes: Vec<String>,
     pub adapters_path: Option<PathBuf>,
     pub recall_hud_enabled: bool,
@@ -40,13 +42,14 @@ pub struct DaemonOptions {
 pub struct DaemonController {
     #[cfg(windows)]
     data_dir: PathBuf,
-    hud_enabled: Arc<AtomicBool>,
     privacy_locked: Arc<AtomicBool>,
     #[cfg(windows)]
     recall_session_stop: Arc<AtomicBool>,
     translate_config: Arc<Mutex<GuiConfig>>,
     #[cfg(windows)]
     pub(crate) translate_pause: Arc<Mutex<TranslatePauseState>>,
+    #[cfg(windows)]
+    translate_coordinator: Arc<Mutex<Option<Weak<TranslateCoordinator>>>>,
     stop: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -61,13 +64,14 @@ impl DaemonController {
         Self {
             #[cfg(windows)]
             data_dir: data_dir.to_owned(),
-            hud_enabled: Arc::new(AtomicBool::new(false)),
             privacy_locked: Arc::default(),
             #[cfg(windows)]
             recall_session_stop: Arc::default(),
             translate_config: Arc::new(Mutex::new(GuiConfig::default())),
             #[cfg(windows)]
             translate_pause: Arc::default(),
+            #[cfg(windows)]
+            translate_coordinator: Arc::default(),
             stop: None,
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
@@ -82,11 +86,9 @@ impl DaemonController {
             return Ok(());
         }
         self.stop();
-        self.set_wechat_hud(options.wechat_hud);
         *self.last_error.lock().unwrap() = None;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let hud = Arc::clone(&self.hud_enabled);
         let error = Arc::clone(&self.last_error);
         let data_dir = self.data_dir.clone();
         let health = CaptureHealth {
@@ -96,12 +98,12 @@ impl DaemonController {
             error: Some(Arc::clone(&error)),
             translate_config: self.translate_config.clone(),
             translate_pause: self.translate_pause.clone(),
+            translate_coordinator: Some(Arc::clone(&self.translate_coordinator)),
         };
         let worker = std::thread::Builder::new()
             .name("GUI capture".into())
             .spawn(move || {
-                if let Err(failure) =
-                    windows::run_capture(&data_dir, options, worker_stop, hud, health)
+                if let Err(failure) = windows::run_capture(&data_dir, options, worker_stop, health)
                 {
                     *error.lock().unwrap() = Some(format!("{failure:#}"));
                 }
@@ -125,13 +127,27 @@ impl DaemonController {
         {
             *self.last_error.lock().unwrap() = Some("capture thread panicked".into());
         }
-    }
-
-    pub fn set_wechat_hud(&self, enabled: bool) {
-        self.hud_enabled.store(enabled, Ordering::Relaxed);
+        #[cfg(windows)]
+        {
+            *self.translate_coordinator.lock().unwrap() = None;
+        }
     }
 
     pub(crate) fn set_privacy_locked(&self, locked: bool) {
+        #[cfg(windows)]
+        let coordinator = self
+            .translate_coordinator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        #[cfg(windows)]
+        if let Some(coordinator) = coordinator {
+            coordinator.set_privacy_locked(locked);
+        } else {
+            self.privacy_locked.store(locked, Ordering::Release);
+        }
+        #[cfg(not(windows))]
         self.privacy_locked.store(locked, Ordering::Release);
         // End the native session too: its panel and contextual toast cache the last loaded store.
         #[cfg(windows)]
@@ -172,10 +188,6 @@ impl DaemonController {
             .pinned_position
     }
 
-    pub fn wechat_hud_enabled(&self) -> bool {
-        self.hud_enabled.load(Ordering::Relaxed)
-    }
-
     pub fn is_running(&self) -> bool {
         self.worker
             .as_ref()
@@ -195,6 +207,37 @@ impl DaemonController {
 impl Drop for DaemonController {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+pub(crate) fn merge_config_into_options(config: &GuiConfig, options: &mut DaemonOptions) {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for name in options
+        .blocked_processes
+        .iter()
+        .chain(&config.blocked_processes)
+    {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            merged.push(trimmed.to_owned());
+        }
+    }
+    options.blocked_processes = merged;
+    if options.adapters_path.is_none() {
+        options.adapters_path = config
+            .adapters_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+    }
+    options.disable_wechat |= config.disable_wechat;
+    if options.retention_days.is_none() {
+        options.retention_days = config.retention_days;
     }
 }
 
@@ -218,6 +261,7 @@ struct CaptureHealth {
     error: Option<Arc<Mutex<Option<String>>>>,
     translate_config: Arc<Mutex<GuiConfig>>,
     translate_pause: Arc<Mutex<TranslatePauseState>>,
+    translate_coordinator: Option<Arc<Mutex<Option<Weak<TranslateCoordinator>>>>>,
 }
 
 #[cfg(windows)]
@@ -258,7 +302,6 @@ mod windows {
             run_rime_pipe_loop_with_translate,
         },
         store::{InsertOutcome, MIN_FOCUS_DWELL_MS, MemoryStore, NewCommit, NewFocusDwell},
-        translate_hud::TranslateCoordinator,
         unix_time_ms,
     };
 
@@ -276,6 +319,7 @@ mod windows {
         let _console = ConsoleStop::install()?;
         let stop = Arc::new(AtomicBool::new(false));
         let config = GuiConfig::load(data_dir)?;
+        merge_config_into_options(&config, &mut options);
         let privacy_locked = Arc::new(AtomicBool::new(config.privacy_lock.enabled));
         let translate_config = Arc::new(Mutex::new(config));
         if options.on_enter_mode_change.is_none() {
@@ -331,7 +375,7 @@ mod windows {
             log.as_mut(),
             options,
             stop,
-            None,
+            false,
             Some(&CONSOLE_STOP),
             CaptureHealth {
                 privacy_locked,
@@ -340,6 +384,7 @@ mod windows {
                 error: None,
                 translate_config,
                 translate_pause: Arc::default(),
+                translate_coordinator: None,
             },
         )
     }
@@ -348,19 +393,10 @@ mod windows {
         data_dir: &Path,
         options: DaemonOptions,
         stop: Arc<AtomicBool>,
-        hud: Arc<AtomicBool>,
         health: CaptureHealth,
     ) -> Result<()> {
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
-        capture(
-            data_dir,
-            log.as_mut(),
-            options,
-            stop,
-            Some(hud),
-            None,
-            health,
-        )
+        capture(data_dir, log.as_mut(), options, stop, true, None, health)
     }
 
     fn load_hud_memories(data_dir: &Path, privacy_locked: &AtomicBool) -> RecallStore {
@@ -408,12 +444,25 @@ mod windows {
         Ok(store)
     }
 
+    fn append_self_exclusions(blocked: &mut Vec<String>, gui: bool) {
+        blocked.extend(EXCLUDED_PROCESSES.map(str::to_owned));
+        if gui {
+            if let Some(name) = std::env::current_exe().ok().and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            }) {
+                blocked.push(name);
+            }
+            blocked.push("msedgewebview2.exe".into());
+        }
+    }
+
     fn capture(
         data_dir: &Path,
         log: Option<&mut File>,
         options: DaemonOptions,
         stop: Arc<AtomicBool>,
-        hud: Option<Arc<AtomicBool>>,
+        gui: bool,
         console_stop: Option<&AtomicBool>,
         health: CaptureHealth,
     ) -> Result<()> {
@@ -429,8 +478,6 @@ mod windows {
             let _stop_on_exit = StopOnDrop(&stop);
             let (send, receive) = mpsc::channel();
             let (dwell_tx, dwell_rx) = mpsc::channel();
-            let gui = hud.is_some();
-            let hybrid = options.capture_mode == CaptureMode::RimeHybrid;
             if options.recall_hud_enabled {
                 let hotkey = options.recall_hud_hotkey.trim();
                 let hotkey = if hotkey.is_empty() {
@@ -440,6 +487,7 @@ mod windows {
                 }
                 .to_owned();
                 let hud_data_dir = data_dir.to_owned();
+                let privacy_locked = Arc::clone(&health.privacy_locked);
                 let session_stop = Arc::clone(&health.recall_session_stop);
                 let result = spawn_capture(
                     scope,
@@ -449,13 +497,7 @@ mod windows {
                     WorkerFailure::Report(health.error.clone()),
                     move |stop, sender| {
                         drop(sender); // The writer can drain before the native HUD session exits.
-                        run_recall_hud(
-                            hud_data_dir,
-                            &hotkey,
-                            &stop,
-                            health.privacy_locked,
-                            session_stop,
-                        )
+                        run_recall_hud(hud_data_dir, &hotkey, &stop, privacy_locked, session_stop)
                     },
                 );
                 if let Err(error) = result {
@@ -466,51 +508,53 @@ mod windows {
                     }
                 }
             }
-            let auxiliary = if hybrid {
-                WorkerFailure::Report(health.error)
-            } else {
-                WorkerFailure::StopDaemon
-            };
-            let voice = hybrid.then(VoiceFallback::default);
-            let rime = if let Some(voice) = &voice {
-                let voice = voice.clone();
-                Some(spawn_capture(
-                    scope,
-                    "RIME named pipe",
-                    &stop,
-                    send.clone(),
-                    WorkerFailure::StopDaemon,
-                    move |stop, send| {
-                        let translate = TranslateCoordinator::new(
-                            health.translate_config,
-                            health.translate_pause,
-                            send.clone(),
-                            voice.deduper.clone(),
-                            voice.sources.clone(),
-                            options.on_enter_mode_change,
-                            options.on_think_change,
-                            options.on_pin_change,
-                            options.on_enabled_change,
-                        )?;
-                        run_rime_pipe_loop_with_translate(
-                            RIME_PIPE_NAME,
-                            stop,
-                            health.telemetry,
-                            voice.sources,
-                            voice.deduper,
-                            Some(Arc::new(translate)),
-                            options.blocked_processes,
-                            options.adapters_path,
-                            |commit| {
-                                send.send(commit)
-                                    .map_err(|_| anyhow!("memory writer stopped"))
-                            },
-                        )
-                    },
-                )?)
-            } else {
-                None
-            };
+            let auxiliary = WorkerFailure::Report(health.error);
+            let voice = VoiceFallback::default();
+            let mut rime_blocked = options.blocked_processes;
+            append_self_exclusions(&mut rime_blocked, gui);
+            let rime_voice = voice.clone();
+            let rime_privacy_locked = Arc::clone(&health.privacy_locked);
+            let rime_coordinator_slot = health.translate_coordinator;
+            let rime = spawn_capture(
+                scope,
+                "RIME named pipe",
+                &stop,
+                send.clone(),
+                WorkerFailure::StopDaemon,
+                move |stop, send| {
+                    let translate = Arc::new(TranslateCoordinator::start_with_adapters(
+                        health.translate_config,
+                        health.translate_pause,
+                        send.clone(),
+                        rime_voice.deduper.clone(),
+                        rime_voice.sources.clone(),
+                        rime_blocked.clone(),
+                        options.adapters_path.clone(),
+                        Some(rime_privacy_locked),
+                        options.on_enter_mode_change,
+                        options.on_think_change,
+                        options.on_pin_change,
+                        options.on_enabled_change,
+                    )?);
+                    if let Some(slot) = &rime_coordinator_slot {
+                        *slot.lock().unwrap() = Some(Arc::downgrade(&translate));
+                    }
+                    run_rime_pipe_loop_with_translate(
+                        RIME_PIPE_NAME,
+                        stop,
+                        health.telemetry,
+                        rime_voice.sources,
+                        rime_voice.deduper,
+                        Some(translate),
+                        rime_blocked,
+                        options.adapters_path,
+                        |commit| {
+                            send.send(commit)
+                                .map_err(|_| anyhow!("memory writer stopped"))
+                        },
+                    )
+                },
+            )?;
             let uia_voice = voice.clone();
             let uia = spawn_capture(
                 scope,
@@ -533,21 +577,22 @@ mod windows {
             let wechat = if disable_wechat {
                 None
             } else {
+                crate::rime_pipe::check_sensor_integrity()?;
                 let config = WeChatWatchConfig {
-                    enable_hud: options.wechat_hud,
-                    hud_enabled: hud,
-                    crop_config: options.crop_config,
-                    header_only: hybrid,
-                    ..Default::default()
+                    process: WECHAT_PROCESS.into(),
+                    interval: Duration::from_millis(500),
+                    header_config: Default::default(),
                 };
+                let sources = voice.sources;
                 Some(spawn_capture(
                     scope,
                     "WeChat OCR",
                     &stop,
                     send.clone(),
                     auxiliary,
-                    move |stop, send| {
-                        capture_wechat(config, stop, send, voice.map(|voice| voice.sources))
+                    move |stop, sender| {
+                        drop(sender);
+                        capture_wechat(config, stop, sources)
                     },
                 )?)
             };
@@ -556,11 +601,11 @@ mod windows {
             stop.store(true, Ordering::Relaxed);
             let uia_result = join_capture(uia, "Windows UIA");
             let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
-            let rime_result = rime.map(|handle| join_capture(handle, "RIME named pipe"));
+            let rime_result = join_capture(rime, "RIME named pipe");
             writes?;
             uia_result?;
             wechat_result.transpose()?;
-            rime_result.transpose()?;
+            rime_result?;
             Ok(())
         })
     }
@@ -764,27 +809,16 @@ mod windows {
         send: Sender<NewCommit>,
         dwell_tx: Sender<NewFocusDwell>,
         gui: bool,
-        voice: Option<VoiceFallback>,
+        voice: VoiceFallback,
         disable_wechat: bool,
         mut adapters: Adapters,
     ) -> Result<()> {
         // Apply the exclusion before the sensor reads editable values.
-        let exclude_weixin = voice.is_none() || disable_wechat;
+        let exclude_weixin = disable_wechat;
         if exclude_weixin {
             adapters.blocked_processes.push(WECHAT_PROCESS.into());
         }
-        adapters
-            .blocked_processes
-            .extend(EXCLUDED_PROCESSES.map(str::to_owned));
-        if gui {
-            if let Some(name) = std::env::current_exe().ok().and_then(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            }) {
-                adapters.blocked_processes.push(name);
-            }
-            adapters.blocked_processes.push("msedgewebview2.exe".into());
-        }
+        append_self_exclusions(&mut adapters.blocked_processes, gui);
         crate::rime_pipe::check_sensor_integrity()?;
         let sensor =
             WindowsSensor::start(SensorMode::Live, adapters).map_err(anyhow::Error::from_boxed)?;
@@ -793,12 +827,8 @@ mod windows {
         static NEXT_GUI_SESSION: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let mut current_session = (0, 0);
-        let sources = voice
-            .as_ref()
-            .map(|v| v.sources.clone())
-            .unwrap_or_default();
         let mut tracker = FocusDwellTracker {
-            sources,
+            sources: voice.sources.clone(),
             active: None,
         };
         let mut pending = VecDeque::new();
@@ -838,47 +868,42 @@ mod windows {
             }
             // Injection suppresses text ingestion only. The guarded sensor still
             // observes the real focus, including a switch to a restricted control.
-            if let Some(voice) = &voice {
-                voice.sources.publish_uia(&event.context, event.observed_at);
-            }
+            voice.sources.publish_uia(&event.context, event.observed_at);
             if let Some(session) = tracker.observe(now, now_ms, system_idle_duration(), &event) {
                 pending.push_back(PendingCapture::Dwell(session));
             }
-            if let Some(voice) = &voice {
-                if voice.sources.ignores_event(event.observed_at) {
-                    // Reset the bulk-input baseline as well as the translation baseline.
-                    event.input = InputSample::Unavailable;
+            if voice.sources.ignores_event(event.observed_at) {
+                // Reset the bulk-input baseline as well as the translation baseline.
+                event.input = InputSample::Unavailable;
+            }
+            match &event.input {
+                InputSample::Editable { control_id, text }
+                    if event.context.access == Access::Normal =>
+                {
+                    voice.sources.publish_uia_editable(
+                        &event.context,
+                        *control_id,
+                        text,
+                        event.observed_at,
+                    );
                 }
-                match &event.input {
-                    InputSample::Editable {
-                        control_id, text, ..
-                    } if event.context.access == Access::Normal => {
-                        voice.sources.publish_uia_editable(
-                            &event.context,
-                            *control_id,
-                            text,
-                            event.observed_at,
-                        );
-                    }
-                    _ => voice.sources.publish_uia_non_editable((
-                        event.context.window_id,
-                        event.context.process_id,
-                    )),
-                }
+                _ => voice.sources.publish_uia_non_editable((
+                    event.context.window_id,
+                    event.context.process_id,
+                )),
             }
             let Some(commit) = engine.ingest(event) else {
                 continue;
             };
-            if voice.is_some()
-                && (commit.origin != InputOrigin::VoiceOrBulkInsert
-                    || commit.reason != FlushReason::SendClear
-                    || commit
-                        .text
-                        .chars()
-                        .filter(|&ch| effective_char(ch))
-                        .take(2)
-                        .count()
-                        < 2)
+            if commit.origin != InputOrigin::VoiceOrBulkInsert
+                || commit.reason != FlushReason::SendClear
+                || commit
+                    .text
+                    .chars()
+                    .filter(|&ch| effective_char(ch))
+                    .take(2)
+                    .count()
+                    < 2
             {
                 continue;
             }
@@ -895,13 +920,11 @@ mod windows {
                 commit.session_id
             };
             let peer_name = voice
-                .as_ref()
-                .and_then(|voice| {
-                    voice.sources.peer_name(
-                        (commit.context.window_id, commit.context.process_id),
-                        Instant::now(),
-                    )
-                })
+                .sources
+                .peer_name(
+                    (commit.context.window_id, commit.context.process_id),
+                    Instant::now(),
+                )
                 .or(commit.context.peer_name);
             let window = (commit.context.window_id, commit.context.process_id);
             let clock = tracker.active.as_ref().map(|s| &s.clock).filter(|c| {
@@ -920,21 +943,13 @@ mod windows {
                 reason: format!("{:?}", commit.reason),
                 text: commit.text,
             };
-            if let Some(voice) = &voice {
-                // Give RIME time to register a matching commit or clear.
-                pending.push_back(PendingCapture::Voice {
-                    deadline: now + Duration::from_secs(1),
-                    commit,
-                    count: clock.map(|c| Arc::clone(&c.commit_count)),
-                    deduper: voice.deduper.clone(),
-                });
-            } else {
-                send.send(commit)
-                    .map_err(|_| anyhow!("memory writer stopped"))?;
-                if let Some(clock) = clock {
-                    clock.commit_count.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            // Give RIME time to register a matching commit or clear.
+            pending.push_back(PendingCapture::Voice {
+                deadline: now + Duration::from_secs(1),
+                commit,
+                count: clock.map(|c| Arc::clone(&c.commit_count)),
+                deduper: voice.deduper.clone(),
+            });
         }
         let now = Instant::now();
         let now_ms = unix_time_ms();
@@ -1015,31 +1030,11 @@ mod windows {
     fn capture_wechat(
         config: WeChatWatchConfig,
         stop: Arc<AtomicBool>,
-        send: Sender<NewCommit>,
-        sources: Option<RimeContextSources>,
+        sources: RimeContextSources,
     ) -> Result<()> {
         run_watch_loop(config, stop, |record| {
-            if let Some(sources) = &sources {
-                if let WeChatWatchEvent::Context(context) = record.event {
-                    sources
-                        .publish_wechat((context.window_id, context.process_id), context.peer_name);
-                }
-            } else if let WeChatWatchEvent::Commit(commit) = record.event {
-                send.send(NewCommit {
-                    dwell_ms: None,
-                    timestamp_ms: u64::try_from(record.timestamp_ms)?,
-                    app: commit.context.process_name,
-                    window_title: commit.context.window_title.into(),
-                    peer_name: commit.context.peer_name,
-                    session_id: commit.session_id,
-                    origin: commit.origin.into(),
-                    reason: commit.reason.into(),
-                    text: commit.text,
-                })
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "memory writer stopped")
-                })?;
-            }
+            let WeChatWatchEvent::Context(context) = record.event;
+            sources.publish_wechat((context.window_id, context.process_id), context.peer_name);
             Ok(())
         })
         .map_err(|error| anyhow!("{error}"))
@@ -1185,9 +1180,7 @@ mod windows {
                 input: InputSample::Editable {
                     control_id: 7,
                     text: String::new(),
-                    origin_hint: None,
                 },
-                inspection: None,
             }
         }
 
@@ -1242,7 +1235,6 @@ mod windows {
             event.input = InputSample::Editable {
                 control_id: 8,
                 text: String::new(),
-                origin_hint: None,
             };
             assert_eq!(observe(&mut tracker, 4499, &event).unwrap().control_id, 7);
             assert_eq!(tracker.finish(at(5499), 5499).unwrap().control_id, 8);
@@ -1314,7 +1306,6 @@ mod windows {
                 (Access::Unavailable, editable(start).input),
                 (Access::Normal, InputSample::OtherFocus),
                 (Access::Normal, InputSample::Unavailable),
-                (Access::Normal, InputSample::Inspection),
             ] {
                 let mut tracker = FocusDwellTracker::default();
                 let mut event = editable(start);
@@ -1545,6 +1536,61 @@ mod windows {
             assert_eq!(store.stats()?.total_dwell_ms, 1250);
             assert_eq!(store.import_ndjson(&path)?.duplicates, 1);
             Ok(())
+        }
+
+        #[test]
+        fn merge_config_into_options_dedups_blocks_and_preserves_explicit_flags() {
+            let config = GuiConfig {
+                blocked_processes: vec![
+                    "notes.exe".into(),
+                    "Keep.exe".into(),
+                    "  ".into(),
+                    "vault.exe".into(),
+                ],
+                adapters_path: Some("  custom/adapters.json  ".into()),
+                disable_wechat: true,
+                retention_days: Some(14),
+                ..Default::default()
+            };
+            let mut options = DaemonOptions {
+                blocked_processes: vec!["Notes.EXE".into(), "cli.exe".into()],
+                adapters_path: None,
+                disable_wechat: false,
+                retention_days: None,
+                ..Default::default()
+            };
+            merge_config_into_options(&config, &mut options);
+            assert_eq!(
+                options.blocked_processes,
+                ["Notes.EXE", "cli.exe", "Keep.exe", "vault.exe"]
+            );
+            assert_eq!(
+                options.adapters_path,
+                Some(PathBuf::from("custom/adapters.json"))
+            );
+            assert!(options.disable_wechat);
+            assert_eq!(options.retention_days, Some(14));
+
+            // Explicit CLI overrides are preserved.
+            let mut explicit = DaemonOptions {
+                adapters_path: Some(PathBuf::from("cli-adapters.json")),
+                disable_wechat: false,
+                retention_days: Some(3),
+                ..Default::default()
+            };
+            let quiet_config = GuiConfig {
+                adapters_path: Some("gui-adapters.json".into()),
+                disable_wechat: false,
+                retention_days: Some(30),
+                ..Default::default()
+            };
+            merge_config_into_options(&quiet_config, &mut explicit);
+            assert_eq!(
+                explicit.adapters_path,
+                Some(PathBuf::from("cli-adapters.json"))
+            );
+            assert!(!explicit.disable_wechat);
+            assert_eq!(explicit.retention_days, Some(3));
         }
     }
 }

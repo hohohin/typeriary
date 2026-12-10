@@ -1,4 +1,5 @@
 use std::{
+    fs,
     io::{self, BufRead, Write},
     path::Path,
 };
@@ -20,13 +21,24 @@ use crate::{
     store::MemoryStore,
 };
 
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+
 pub fn run_stdio(data_dir: &Path) -> Result<()> {
-    let mut out = io::stdout().lock();
-    for line in io::stdin().lock().split(b'\n') {
-        let bytes = line?;
-        if let Some(response) =
-            handle_json_line(data_dir, std::str::from_utf8(&bytes).unwrap_or(""))
-        {
+    serve_stdio(data_dir, io::stdin().lock(), io::stdout().lock())
+}
+
+fn serve_stdio(data_dir: &Path, mut reader: impl BufRead, mut out: impl Write) -> Result<()> {
+    loop {
+        let response = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)? {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                Some(error(&Value::Null, -32600, "Request exceeds 1 MiB size limit").to_string())
+            }
+            LineRead::Line(bytes) => {
+                handle_json_line(data_dir, std::str::from_utf8(&bytes).unwrap_or(""))
+            }
+        };
+        if let Some(response) = response {
             writeln!(out, "{response}")?;
             out.flush()?;
         }
@@ -34,7 +46,59 @@ pub fn run_stdio(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+enum LineRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if !too_long {
+                if buf.len() + pos > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&chunk[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+        if !too_long {
+            if buf.len() + chunk.len() > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
 pub fn handle_json_line(data_dir: &Path, line: &str) -> Option<String> {
+    if line.len() > MAX_MCP_LINE_BYTES {
+        return Some(error(&Value::Null, -32600, "Request exceeds 1 MiB size limit").to_string());
+    }
     let response = match serde_json::from_str::<Value>(line) {
         Err(_) => error(&Value::Null, -32700, "Parse error"),
         Ok(Value::Array(requests)) if !requests.is_empty() => {
@@ -95,13 +159,43 @@ fn dispatch(data_dir: &Path, request: &Value) -> Option<Value> {
                     json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
                 }
                 Err(error) => {
-                    json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
+                    let message = scrub_saved_keys(data_dir, &error.to_string());
+                    json!({"content":[{"type":"text","text":message}],"isError":true})
                 }
             }
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn scrub_saved_keys(data_dir: &Path, message: &str) -> String {
+    let config = GuiConfig::load(data_dir).ok().or_else(|| {
+        fs::read(data_dir.join("config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<GuiConfig>(&bytes).ok())
+    });
+    let Some(config) = config else {
+        return message.to_owned();
+    };
+    let mut secrets: Vec<&str> = [config.api_key.as_deref(), config.translate.api_key.as_deref()]
+        .into_iter()
+        .flatten()
+        .flat_map(|key| {
+            let trimmed = key.strip_prefix("Bearer ").unwrap_or(key);
+            [key, trimmed]
+        })
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    let mut scrubbed = message.to_owned();
+    for secret in secrets {
+        if scrubbed.contains(secret) {
+            scrubbed = scrubbed.replace(secret, "[credential hidden]");
+        }
+    }
+    scrubbed
 }
 
 fn tool_definitions() -> Vec<Value> {
@@ -455,6 +549,51 @@ mod tests {
         let batch = r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"ping","id":0}]"#;
         let replies: Value = serde_json::from_str(&handle_json_line(dir, batch).unwrap())?;
         assert_eq!(replies, json!([{"jsonrpc":"2.0","id":0,"result":{}}]));
+        Ok(())
+    }
+
+    #[test]
+    fn stdin_enforces_max_line_size_and_recovers_on_next_line() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let oversized = format!("{}\n", "x".repeat(MAX_MCP_LINE_BYTES + 1));
+        let ping = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{}})
+        );
+        let input = format!("{oversized}{ping}");
+        let mut output = Vec::new();
+        serve_stdio(dir.path(), io::Cursor::new(input.as_bytes()), &mut output)?;
+        let lines: Vec<Value> = String::from_utf8(output)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert_eq!(lines[1], json!({"jsonrpc":"2.0","id":7,"result":{}}));
+        Ok(())
+    }
+
+    #[test]
+    fn tool_errors_scrub_saved_api_keys() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let main_key = "sk-mcp-main-secret-1111";
+        let translate_key = "sk-mcp-translate-secret-2222";
+        GuiConfig {
+            api_key: Some(main_key.into()),
+            translate: crate::config::TranslateConfig {
+                api_key: Some(translate_key.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .save(dir.path())?;
+        let scrubbed = scrub_saved_keys(
+            dir.path(),
+            &format!("upstream failed with Bearer {main_key} and {translate_key}"),
+        );
+        assert!(!scrubbed.contains(main_key));
+        assert!(!scrubbed.contains(translate_key));
+        assert!(scrubbed.contains("[credential hidden]"));
         Ok(())
     }
 }

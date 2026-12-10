@@ -2,10 +2,15 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
@@ -135,21 +140,77 @@ pub fn is_main_wechat_title(title: &str) -> bool {
     matches!(title, "微信" | "WeChat")
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn integrity_level(process: HANDLE) -> windows::core::Result<u32> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+        let token = OwnedHandle(token);
+        let mut bytes = 0;
+        let _ = GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut bytes);
+        if (bytes as usize) < size_of::<TOKEN_MANDATORY_LABEL>() || bytes > 4096 {
+            return Err(Error::from(E_FAIL));
+        }
+        let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(buffer.as_slice()) as u32,
+            &mut bytes,
+        )?;
+        let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+        if !IsValidSid(label.Label.Sid).as_bool() {
+            return Err(Error::from(E_FAIL));
+        }
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        if count == 0 {
+            return Err(Error::from(E_FAIL));
+        }
+        Ok(*GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)))
+    }
+}
+
+fn is_accessible_integrity(pid: u32) -> bool {
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let process = OwnedHandle(process);
+    let Ok(target) = integrity_level(process.0) else {
+        return false;
+    };
+    let Ok(current) = integrity_level(unsafe { GetCurrentProcess() }) else {
+        return false;
+    };
+    target <= current
+}
+
 fn process_name(pid: u32) -> Option<String> {
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let process =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
     let mut path = vec![0u16; 32_768];
     let mut len = path.len() as u32;
-    let result = unsafe {
-        let result = QueryFullProcessImageNameW(
-            process,
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
             PROCESS_NAME_WIN32,
             PWSTR(path.as_mut_ptr()),
             &mut len,
-        );
-        let _ = CloseHandle(process);
-        result
-    };
-    result.ok()?;
+        )
+    }
+    .ok()?;
     let path = String::from_utf16_lossy(&path[..len as usize]);
     Path::new(&path)
         .file_name()
@@ -167,6 +228,9 @@ pub fn foreground_wechat(process: &str) -> Option<Window> {
         return None;
     }
     let pid = window_pid(hwnd);
+    if !is_accessible_integrity(pid) {
+        return None;
+    }
     let process_name = process_name(pid)?;
     if !process_name.eq_ignore_ascii_case(process) {
         return None;
@@ -271,5 +335,13 @@ mod tests {
         }
         let restored = unsafe { GetThreadDpiAwarenessContext() };
         assert!(unsafe { AreDpiAwarenessContextsEqual(original, restored) }.as_bool());
+    }
+
+    #[test]
+    fn integrity_check_allows_current_process_and_fails_closed_for_invalid_pid() {
+        let current = integrity_level(unsafe { GetCurrentProcess() }).unwrap();
+        assert!(current > 0);
+        assert!(is_accessible_integrity(std::process::id()));
+        assert!(!is_accessible_integrity(0));
     }
 }

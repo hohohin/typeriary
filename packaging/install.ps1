@@ -16,6 +16,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $InstallDir = [IO.Path]::GetFullPath($PSCmdlet.GetUnresolvedProviderPathFromPSPath($InstallDir))
 if ($InstallDir.Contains(';')) { throw 'InstallDir cannot contain the PATH separator (;).' }
 $binaries = 'typeriary.exe', 'typeriary-gui.exe'
@@ -38,6 +39,32 @@ function Get-UpdatedPath([string]$Value, [string]$Directory, [bool]$Remove) {
     return $entries -join ';'
 }
 
+function Send-EnvironmentChange {
+    if (-not ('Typeriary.NativeMethods' -as [type])) {
+        Add-Type -Namespace Typeriary -Name NativeMethods -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult);
+'@
+    }
+    $result = [UIntPtr]::Zero
+    $null = [Typeriary.NativeMethods]::SendMessageTimeout(
+        [IntPtr]0xffff,
+        0x001A,
+        [UIntPtr]::Zero,
+        'Environment',
+        2,
+        5000,
+        [ref]$result
+    )
+}
+
 function Update-UserPath([string]$Directory, [bool]$Remove) {
     # Preserve expandable entries such as %LOCALAPPDATA% and the registry value type.
     $changed = $false
@@ -55,6 +82,13 @@ function Update-UserPath([string]$Directory, [bool]$Remove) {
         } finally { $key.Dispose() }
     }
     $env:Path = Get-UpdatedPath $env:Path $Directory $Remove
+    if ($changed) {
+        try {
+            Send-EnvironmentChange
+        } catch {
+            Write-Warning "Failed to broadcast environment change: $($_.Exception.Message)"
+        }
+    }
     return $changed
 }
 
@@ -141,6 +175,36 @@ function Remove-StartMenuShortcut(
     }
 }
 
+function Remove-AutostartEntry([string]$Directory) {
+    $subKey = 'Software\Microsoft\Windows\CurrentVersion\Run'
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
+    if (!$key) { return $false }
+    try {
+        $raw = $key.GetValue('Typeriary', $null)
+        if ($null -eq $raw) { return $false }
+        $trimmed = ([string]$raw).TrimStart()
+        $exePath = if ($trimmed.StartsWith('"')) {
+            $end = $trimmed.IndexOf('"', 1)
+            if ($end -gt 1) { $trimmed.Substring(1, $end - 1) } else { '' }
+        } else {
+            ($trimmed -split '\s+', 2)[0]
+        }
+        if ([string]::IsNullOrWhiteSpace($exePath)) { return $false }
+        $expanded = [Environment]::ExpandEnvironmentVariables($exePath).Replace('/', '\')
+        $parent = try { [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($expanded)) } catch { $null }
+        if ($parent -and ($parent.TrimEnd('\') -ieq $Directory.TrimEnd('\'))) {
+            $key.DeleteValue('Typeriary', $false)
+            return $true
+        }
+        return $false
+    } catch {
+        Write-Warning "Failed to remove autostart registry entry: $($_.Exception.Message)"
+        return $false
+    } finally {
+        $key.Dispose()
+    }
+}
+
 function Get-ReleaseBinaries([string]$Destination) {
     $repo = 'https://github.com/hohohin/typeriary/releases'
     $tag = if ($Version -eq 'latest') {
@@ -215,7 +279,13 @@ function Set-Installation([string]$Source, [bool]$Remove) {
     } finally {
         foreach ($file in $incoming.Values) { [IO.File]::Delete($file) }
     }
-    foreach ($backup in $saved.Values) { [IO.File]::Delete($backup) }
+    foreach ($backup in $saved.Values) {
+        try {
+            [IO.File]::Delete($backup)
+        } catch {
+            Write-Warning "Failed to remove backup binary at ${backup}: $($_.Exception.Message)"
+        }
+    }
     return $pathChanged
 }
 
@@ -274,6 +344,7 @@ try {
         $pathChanged = Set-Installation $staging $Uninstall.IsPresent
         if ($Uninstall) {
             $shortcutRemoved = Remove-StartMenuShortcut $InstallDir $shortcutPath
+            $null = Remove-AutostartEntry $InstallDir
         } elseif (!$NoShortcut) {
             $shortcutCreated = Set-StartMenuShortcut $InstallDir $shortcutPath
         }

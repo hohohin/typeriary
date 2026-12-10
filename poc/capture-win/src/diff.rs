@@ -43,8 +43,12 @@ fn is_effectively_empty(chars: &[char]) -> bool {
     !chars.iter().copied().any(is_meaningful)
 }
 
-fn meaningful_len(chars: &[char]) -> usize {
-    chars.iter().filter(|&&ch| is_meaningful(ch)).count()
+fn new_meaningful_len(chars: &[char], origins: &[Option<InputOrigin>]) -> usize {
+    chars
+        .iter()
+        .zip(origins)
+        .filter(|&(&ch, origin)| origin.is_some() && is_meaningful(ch))
+        .count()
 }
 
 struct Draft {
@@ -83,7 +87,7 @@ impl Draft {
         }
     }
 
-    fn apply(&mut self, next: Vec<char>, hint: Option<InputOrigin>, now: Instant) {
+    fn apply(&mut self, next: Vec<char>, now: Instant) {
         let edit = diff(&self.buffer, &next);
         let removed = edit.removed.len();
         let inserted = edit.inserted.len();
@@ -91,11 +95,11 @@ impl Draft {
         if inserted == 0 && edit.removed.end == self.buffer.len() {
             self.backspace_like_chars += removed;
         }
-        let origin = hint.unwrap_or(if inserted > 1 {
+        let origin = if inserted > 1 {
             InputOrigin::VoiceOrBulkInsert
         } else {
             InputOrigin::Typing
-        });
+        };
         self.origins
             .splice(edit.removed, std::iter::repeat_n(Some(origin), inserted));
         self.buffer = next;
@@ -140,8 +144,7 @@ fn origin_priority(origin: InputOrigin) -> u8 {
     match origin {
         InputOrigin::Unknown => 0,
         InputOrigin::Typing => 1,
-        InputOrigin::Paste => 2,
-        InputOrigin::VoiceOrBulkInsert => 3,
+        InputOrigin::VoiceOrBulkInsert => 2,
     }
 }
 
@@ -182,14 +185,10 @@ impl CommitEngine {
         }
 
         self.sessions.observe_context(&context);
-        let (control_id, text, hint) = match input {
-            InputSample::Editable {
-                control_id,
-                text,
-                origin_hint,
-            } => (control_id, text, origin_hint),
+        let (control_id, text) = match input {
+            InputSample::Editable { control_id, text } => (control_id, text),
             InputSample::OtherFocus => return self.flush_focus(),
-            InputSample::Unavailable | InputSample::Inspection => return None,
+            InputSample::Unavailable => return None,
         };
         let next: Vec<char> = text.chars().collect();
         let switched = self.draft.as_ref().is_some_and(|draft| {
@@ -217,7 +216,7 @@ impl CommitEngine {
         }
         if is_effectively_empty(&next) {
             // One meaningful character can disappear with a single backspace.
-            let commit = if meaningful_len(&draft.buffer) > 1 {
+            let commit = if new_meaningful_len(&draft.buffer, &draft.origins) > 1 {
                 draft.flush(FlushReason::SendClear)
             } else {
                 None
@@ -225,7 +224,7 @@ impl CommitEngine {
             *draft = Draft::baseline(control_id, draft.context.clone(), next, now);
             return commit;
         }
-        draft.apply(next, hint, now);
+        draft.apply(next, now);
         draft.session_id = Some(self.sessions.record_input(&draft.context, now));
         None
     }
@@ -267,7 +266,6 @@ mod tests {
                 InputSample::Editable {
                     control_id,
                     text: text.into(),
-                    origin_hint: None,
                 },
             )
         }
@@ -277,7 +275,6 @@ mod tests {
                 observed_at: self.start + Duration::from_millis(ms),
                 context: self.context.clone(),
                 input,
-                inspection: None,
             })
         }
     }
@@ -405,6 +402,21 @@ mod tests {
         line.sample(400, 2, "字");
         assert!(line.sample(500, 2, "").is_none());
         assert!(line.sample(2600, 2, "").is_none());
+    }
+
+    #[test]
+    fn send_clear_counts_only_newly_typed_characters_not_baseline() {
+        let mut line = Timeline::new();
+        line.sample(0, 1, "existing");
+        line.sample(100, 1, "existing字");
+        // Clearing the field when only 1 new meaningful char was typed must not commit.
+        assert!(line.sample(200, 1, "").is_none());
+
+        line.sample(300, 2, "existing");
+        line.sample(400, 2, "existing你好");
+        let commit = line.sample(500, 2, "").unwrap();
+        assert_eq!(commit.reason, FlushReason::SendClear);
+        assert_eq!(commit.text, "你好");
     }
 
     #[test]

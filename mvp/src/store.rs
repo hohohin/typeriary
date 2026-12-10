@@ -48,6 +48,28 @@ fn index_commit(
 }
 
 fn initialize_fts(db: &mut Connection) -> Result<bool> {
+    let fts_exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'commits_fts')",
+        [],
+        |row| row.get(0),
+    )?;
+    if fts_exists {
+        let secure_delete_enabled: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM commits_fts_config WHERE k='secure-delete' AND v=1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        let needs_sync: bool = db.query_row(
+            "SELECT EXISTS(SELECT id FROM commits EXCEPT SELECT rowid FROM commits_fts)",
+            [],
+            |row| row.get(0),
+        )?;
+        if secure_delete_enabled && !needs_sync {
+            return Ok(true);
+        }
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match tx.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS commits_fts USING fts5(text,peer_name,window_title,app,tokenize='trigram')") {
         Ok(()) => {}
@@ -280,66 +302,87 @@ impl MemoryStore {
         let mut db = Connection::open(&path)
             .with_context(|| format!("open memory database {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
+        let journal_mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
         db.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             CREATE TABLE IF NOT EXISTS commits (
-                 id INTEGER PRIMARY KEY,
-                 timestamp_ms INTEGER NOT NULL,
-                 app TEXT NOT NULL,
-                 window_title TEXT NOT NULL,
-                 peer_name TEXT,
-                 session_id INTEGER NOT NULL,
-                 origin TEXT NOT NULL,
-                 reason TEXT NOT NULL,
-                 text TEXT NOT NULL,
-                 superseded_by INTEGER REFERENCES commits(id),
-                 dwell_ms INTEGER,
-                 UNIQUE (timestamp_ms, app, session_id, text)
-             );
-             CREATE INDEX IF NOT EXISTS idx_commits_session ON commits(app, session_id, timestamp_ms);
-             CREATE TABLE IF NOT EXISTS focus_dwells (
-                 id INTEGER PRIMARY KEY,
-                 started_at_ms INTEGER NOT NULL,
-                 ended_at_ms INTEGER NOT NULL,
-                 duration_ms INTEGER NOT NULL,
-                 app TEXT NOT NULL,
-                 window_title TEXT NOT NULL,
-                 peer_name TEXT,
-                 control_id INTEGER NOT NULL DEFAULT 0,
-                 commit_count INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE INDEX IF NOT EXISTS idx_focus_dwells_time ON focus_dwells(ended_at_ms, app);
-             CREATE INDEX IF NOT EXISTS idx_commits_repeat
-                 ON commits(app, peer_name, text, timestamp_ms) WHERE superseded_by IS NULL;
-             CREATE TABLE IF NOT EXISTS duplicate_commits (
-                 timestamp_ms INTEGER NOT NULL,
-                 session_id INTEGER NOT NULL,
-                 commit_id INTEGER NOT NULL REFERENCES commits(id),
-                 PRIMARY KEY (timestamp_ms, session_id, commit_id)
-             );
-             CREATE TABLE IF NOT EXISTS compilations (
-                 id INTEGER PRIMARY KEY,
-                 created_at_ms INTEGER NOT NULL,
-                 perspective TEXT NOT NULL,
-                 date_label TEXT NOT NULL,
-                 commit_count INTEGER NOT NULL,
-                 report_json TEXT NOT NULL,
-                 report_markdown TEXT NOT NULL
-             );",
+             PRAGMA secure_delete = ON;",
         )?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let has_dwell_ms: bool = tx.query_row(
+        let schema_ready: bool = db.query_row(
+            "SELECT COUNT(*) = 7 FROM sqlite_schema
+             WHERE (type = 'table' AND name IN ('commits', 'focus_dwells', 'duplicate_commits', 'compilations'))
+                OR (type = 'index' AND name IN ('idx_commits_session', 'idx_focus_dwells_time', 'idx_commits_repeat'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if !schema_ready {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS commits (
+                     id INTEGER PRIMARY KEY,
+                     timestamp_ms INTEGER NOT NULL,
+                     app TEXT NOT NULL,
+                     window_title TEXT NOT NULL,
+                     peer_name TEXT,
+                     session_id INTEGER NOT NULL,
+                     origin TEXT NOT NULL,
+                     reason TEXT NOT NULL,
+                     text TEXT NOT NULL,
+                     superseded_by INTEGER REFERENCES commits(id),
+                     dwell_ms INTEGER,
+                     UNIQUE (timestamp_ms, app, session_id, text)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_commits_session ON commits(app, session_id, timestamp_ms);
+                 CREATE TABLE IF NOT EXISTS focus_dwells (
+                     id INTEGER PRIMARY KEY,
+                     started_at_ms INTEGER NOT NULL,
+                     ended_at_ms INTEGER NOT NULL,
+                     duration_ms INTEGER NOT NULL,
+                     app TEXT NOT NULL,
+                     window_title TEXT NOT NULL,
+                     peer_name TEXT,
+                     control_id INTEGER NOT NULL DEFAULT 0,
+                     commit_count INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_focus_dwells_time ON focus_dwells(ended_at_ms, app);
+                 CREATE INDEX IF NOT EXISTS idx_commits_repeat
+                     ON commits(app, peer_name, text, timestamp_ms) WHERE superseded_by IS NULL;
+                 CREATE TABLE IF NOT EXISTS duplicate_commits (
+                     timestamp_ms INTEGER NOT NULL,
+                     session_id INTEGER NOT NULL,
+                     commit_id INTEGER NOT NULL REFERENCES commits(id),
+                     PRIMARY KEY (timestamp_ms, session_id, commit_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS compilations (
+                     id INTEGER PRIMARY KEY,
+                     created_at_ms INTEGER NOT NULL,
+                     perspective TEXT NOT NULL,
+                     date_label TEXT NOT NULL,
+                     commit_count INTEGER NOT NULL,
+                     report_json TEXT NOT NULL,
+                     report_markdown TEXT NOT NULL
+                 );",
+            )?;
+        }
+        let has_dwell_ms: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('commits') WHERE name = 'dwell_ms')",
             [],
             |row| row.get(0),
         )?;
         if !has_dwell_ms {
-            tx.execute("ALTER TABLE commits ADD COLUMN dwell_ms INTEGER", [])?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let has_dwell_ms: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('commits') WHERE name = 'dwell_ms')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_dwell_ms {
+                tx.execute("ALTER TABLE commits ADD COLUMN dwell_ms INTEGER", [])?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         let has_fts = initialize_fts(&mut db)?;
         Ok(Self { db, has_fts })
     }
@@ -604,7 +647,29 @@ impl MemoryStore {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = Self::delete_matching(&tx, self.has_fts, "id = ?1", id)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commits WHERE id = ?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        const TO_DELETE: &str = "WITH RECURSIVE to_delete(id) AS (
+            SELECT ?1
+            UNION
+            SELECT c.id FROM commits c JOIN to_delete d ON c.superseded_by = d.id
+        ) SELECT id FROM to_delete";
+        tx.execute(
+            &format!("DELETE FROM duplicate_commits WHERE commit_id IN ({TO_DELETE})"),
+            [id],
+        )?;
+        if self.has_fts {
+            tx.execute(
+                &format!("DELETE FROM commits_fts WHERE rowid IN ({TO_DELETE})"),
+                [id],
+            )?;
+        }
+        let deleted = tx.execute(&format!("DELETE FROM commits WHERE id IN ({TO_DELETE})"), [id])?;
         tx.commit()?;
         Ok(deleted != 0)
     }
@@ -618,7 +683,14 @@ impl MemoryStore {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM focus_dwells WHERE ended_at_ms <= ?1", [last])?;
+        tx.execute("DELETE FROM compilations WHERE created_at_ms <= ?1", [last])?;
         let deleted = Self::delete_matching(&tx, self.has_fts, "timestamp_ms <= ?1", last)?;
+        if self.has_fts {
+            tx.execute(
+                "DELETE FROM commits_fts WHERE rowid NOT IN (SELECT id FROM commits)",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(deleted)
     }
@@ -831,7 +903,7 @@ impl MemoryStore {
         let saved = self.db.query_row(
             &format!(
                 "INSERT INTO compilations (created_at_ms, perspective, date_label, commit_count, report_json, report_markdown)
-                 VALUES (?1, ?2, date(?1 / 1000, 'unixepoch'), ?3, ?4, ?5) RETURNING {COMPILATION_COLUMNS}"
+                 VALUES (?1, ?2, date(?1 / 1000, 'unixepoch', 'localtime'), ?3, ?4, ?5) RETURNING {COMPILATION_COLUMNS}"
             ),
             params![created_at_ms, report.perspective().to_string(), commit_count, report_json, report_markdown],
             StoredCompilation::from_row,

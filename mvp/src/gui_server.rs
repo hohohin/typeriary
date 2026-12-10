@@ -28,7 +28,7 @@ use crate::rime_setup::{RimeInstallManager, RimeSetupAction};
 use crate::{
     compile::{CompileRange, CompileWindow, compile_memories_in_range},
     config::{
-        BackendMode, CaptureMode, ConfigUpdate, GuiConfig, PrivacyLockConfig, PublicConfig,
+        BackendMode, ConfigUpdate, GuiConfig, PrivacyLockConfig, PublicConfig,
         load_or_create_vault_key,
     },
     daemon::{DaemonController, DaemonOptions},
@@ -41,6 +41,7 @@ use crate::{
 };
 
 const TOKEN_HEADER: &str = "X-Typeriary-Token";
+const PRIVACY_LOCK_STATE_FILE: &str = "privacy-lock-state.json";
 const HTML: &str = include_str!("gui.html");
 
 pub struct GuiServer {
@@ -56,12 +57,22 @@ impl GuiServer {
         MemoryStore::open(&data_dir)?;
         let server =
             Server::http("127.0.0.1:0").map_err(|error| anyhow!("bind GUI server: {error}"))?;
-        let base_url = format!("http://{}", server.server_addr());
+        let addr = server
+            .server_addr()
+            .to_ip()
+            .context("resolve GUI server address")?;
+        let port = addr.port();
+        let base_url = format!("http://{addr}");
+        let privacy_lock = if config.privacy_lock.enabled {
+            PrivacyLockRuntime::load(&data_dir)
+        } else {
+            PrivacyLockRuntime::clear_persisted(&data_dir);
+            PrivacyLockRuntime::default()
+        };
         let controls = Controls {
             daemon: DaemonController::new(&data_dir),
             config,
         };
-        controls.daemon.set_wechat_hud(false);
         controls
             .daemon
             .set_privacy_locked(controls.config.privacy_lock.enabled);
@@ -70,10 +81,11 @@ impl GuiServer {
             .set_translate_config(controls.config.clone());
         let state = Arc::new(AppState {
             data_dir,
+            port,
             token: hex::encode(Vault::generate_key().as_ref()),
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
-            privacy_lock: Mutex::default(),
+            privacy_lock: Mutex::new(privacy_lock),
             enter_mode_change: Mutex::new(None),
             think_change: Mutex::new(None),
             enabled_change: Mutex::new(None),
@@ -127,6 +139,7 @@ impl Drop for GuiServer {
 
 struct AppState {
     data_dir: PathBuf,
+    port: u16,
     token: String,
     closing: AtomicBool,
     controls: Mutex<Controls>,
@@ -142,6 +155,12 @@ struct AppState {
     compile: Mutex<CompileJob>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct PersistedPrivacyLockState {
+    failed_attempts: u32,
+    locked_until_unix_ms: Option<u64>,
+}
+
 #[derive(Default)]
 struct PrivacyLockRuntime {
     unlocked: bool,
@@ -150,6 +169,45 @@ struct PrivacyLockRuntime {
 }
 
 impl PrivacyLockRuntime {
+    fn state_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(PRIVACY_LOCK_STATE_FILE)
+    }
+
+    fn load(data_dir: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(Self::state_path(data_dir)) else {
+            return Self::default();
+        };
+        let Ok(persisted) = serde_json::from_slice::<PersistedPrivacyLockState>(&bytes) else {
+            return Self::default();
+        };
+        let now_ms = crate::unix_time_ms();
+        let locked_until = persisted
+            .locked_until_unix_ms
+            .filter(|&until_ms| until_ms > now_ms)
+            .map(|until_ms| {
+                let remaining_ms = (until_ms - now_ms).min(30_000);
+                Instant::now() + Duration::from_millis(remaining_ms)
+            });
+        Self {
+            unlocked: false,
+            failed_attempts: persisted.failed_attempts,
+            locked_until,
+        }
+    }
+
+    fn clear_persisted(data_dir: &Path) {
+        let _ = std::fs::remove_file(Self::state_path(data_dir));
+    }
+
+    fn persist(&self, data_dir: &Path, locked_until_unix_ms: Option<u64>) -> Result<()> {
+        let payload = serde_json::to_vec(&PersistedPrivacyLockState {
+            failed_attempts: self.failed_attempts,
+            locked_until_unix_ms,
+        })?;
+        crate::config::atomic_write(&Self::state_path(data_dir), &payload, true)?;
+        Ok(())
+    }
+
     fn status(&self, enabled: bool) -> Value {
         json!({"enabled": enabled, "unlocked": self.unlocked, "locked": enabled && !self.unlocked})
     }
@@ -162,7 +220,12 @@ impl PrivacyLockRuntime {
         public
     }
 
-    fn authenticate(&mut self, config: &PrivacyLockConfig, password: &str) -> ApiResult<()> {
+    fn authenticate(
+        &mut self,
+        config: &PrivacyLockConfig,
+        password: &str,
+        data_dir: &Path,
+    ) -> ApiResult<()> {
         if self
             .locked_until
             .is_some_and(|until| until > Instant::now())
@@ -174,14 +237,20 @@ impl PrivacyLockRuntime {
         }
         if !config.verify(password) {
             self.failed_attempts = self.failed_attempts.saturating_add(1);
-            if self.failed_attempts >= 5 {
+            let locked_until_unix_ms = if self.failed_attempts >= 5 {
                 let seconds = (5u64 << (self.failed_attempts - 5).min(3)).min(30);
                 self.locked_until = Some(Instant::now() + Duration::from_secs(seconds));
-            }
+                Some(crate::unix_time_ms().saturating_add(seconds * 1000))
+            } else {
+                self.locked_until = None;
+                None
+            };
+            self.persist(data_dir, locked_until_unix_ms)?;
             return Err(ApiError::with_status(403, anyhow!("密码错误")));
         }
         self.failed_attempts = 0;
         self.locked_until = None;
+        Self::clear_persisted(data_dir);
         Ok(())
     }
 }
@@ -208,9 +277,7 @@ impl Controls {
         let enabled_state = Arc::downgrade(state);
         let state = Arc::downgrade(state);
         self.daemon.start(DaemonOptions {
-            wechat_hud: false,
             disable_wechat: self.config.disable_wechat,
-            capture_mode: CaptureMode::RimeHybrid,
             blocked_processes: self.config.blocked_processes.clone(),
             adapters_path: self.config.adapters_path.as_ref().map(PathBuf::from),
             retention_days: self.config.retention_days,
@@ -273,21 +340,21 @@ impl AppState {
                 if !current.enabled {
                     return Ok(runtime.status(false));
                 }
-                runtime.authenticate(current, &password)?;
+                runtime.authenticate(current, &password, &self.data_dir)?;
                 None
             }
             PrivacyAction::Disable(_) | PrivacyAction::Change { .. } if !current.enabled => {
                 return Err(ApiError::bad_request(anyhow!("隐私锁未开启")));
             }
             PrivacyAction::Disable(password) => {
-                runtime.authenticate(current, &password)?;
+                runtime.authenticate(current, &password, &self.data_dir)?;
                 Some(PrivacyLockConfig::disabled())
             }
             PrivacyAction::Change {
                 current: password,
                 new,
             } => {
-                runtime.authenticate(current, &password)?;
+                runtime.authenticate(current, &password, &self.data_dir)?;
                 Some(PrivacyLockConfig::enable(&new).map_err(ApiError::bad_request)?)
             }
         };
@@ -460,7 +527,6 @@ impl AppState {
             controls.daemon.stop();
         }
         controls.config = config;
-        controls.daemon.set_wechat_hud(false);
         if restart {
             controls.start_daemon(self)?;
         }
@@ -690,6 +756,10 @@ fn serve(server: Server, state: Arc<AppState>) {
             Ok(None) => continue,
             Err(_) => break,
         };
+        if !valid_host_and_origin(&request, state.port) {
+            send_json(request, 403, json!({"error": "invalid host or origin"}));
+            continue;
+        }
         if !authenticated(&request, &state.token) {
             send_json(request, 401, json!({"error": "invalid session token"}));
             continue;
@@ -709,17 +779,59 @@ fn serve(server: Server, state: Arc<AppState>) {
     }
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let diff = a
+        .iter()
+        .zip(b.iter())
+        .fold(a.len() ^ b.len(), |acc, (x, y)| acc | usize::from(x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+fn valid_host_and_origin(request: &Request, port: u16) -> bool {
+    let mut host_seen = false;
+    let mut origin_seen = false;
+    let expected_ip_host = format!("127.0.0.1:{port}");
+    let expected_local_host = format!("localhost:{port}");
+    let expected_ip_origin = format!("http://127.0.0.1:{port}");
+    let expected_local_origin = format!("http://localhost:{port}");
+    for header in request.headers() {
+        if header.field.equiv("Host") {
+            if host_seen {
+                return false;
+            }
+            host_seen = true;
+            let value = header.value.as_str().trim();
+            if value != expected_ip_host && !value.eq_ignore_ascii_case(&expected_local_host) {
+                return false;
+            }
+        } else if header.field.equiv("Origin") {
+            if origin_seen {
+                return false;
+            }
+            origin_seen = true;
+            let value = header.value.as_str().trim();
+            if value != expected_ip_origin && !value.eq_ignore_ascii_case(&expected_local_origin) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn authenticated(request: &Request, token: &str) -> bool {
     let target = request.url();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/" && request.method() == &Method::Get {
-        return query_value(query, "token").ok().flatten().as_deref() == Some(token);
+        return query_value(query, "token")
+            .ok()
+            .flatten()
+            .is_some_and(|value| constant_time_eq(&value, token));
     }
     !path.starts_with("/api/")
-        || request
-            .headers()
-            .iter()
-            .any(|header| header.field.equiv(TOKEN_HEADER) && header.value.as_str() == token)
+        || request.headers().iter().any(|header| {
+            header.field.equiv(TOKEN_HEADER) && constant_time_eq(header.value.as_str(), token)
+        })
 }
 
 fn handle(mut request: Request, state: &Arc<AppState>) {
@@ -737,10 +849,12 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
         return;
     }
     if path == "/" && request.method() == &Method::Get {
-        let html = HTML.replace("__TYPERIARY_TOKEN__", &state.token);
+        let nonce = hex::encode(&Vault::generate_key().as_ref()[..16]);
+        let html = HTML
+            .replace("__TYPERIARY_TOKEN__", &state.token)
+            .replace("__TYPERIARY_NONCE__", &nonce);
         let policy = format!(
-            "default-src 'none'; script-src 'nonce-{}'; style-src 'nonce-{}'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
-            state.token, state.token
+            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         );
         let response = Response::from_string(html)
             .with_header(header("Content-Type", "text/html; charset=utf-8"))
@@ -752,12 +866,20 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
         return;
     }
     let result = if path == "/api/translate/test/stream" && request.method() == &Method::Post {
-        match TranslationTest::read(&mut request, state) {
-            Ok(test) => {
-                stream_translation_test(request, Arc::clone(state), test);
-                return;
+        let locked = {
+            let runtime = state.privacy_lock.lock().unwrap();
+            state.is_privacy_locked(&runtime)
+        };
+        if locked {
+            Err(ApiError::locked())
+        } else {
+            match TranslationTest::read(&mut request, state) {
+                Ok(test) => {
+                    stream_translation_test(request, Arc::clone(state), test);
+                    return;
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
         }
     } else {
         route(&mut request, state, path, query)
@@ -1043,7 +1165,10 @@ fn route(
             | "/api/import-ndjson"
             | "/api/compile"
             | "/api/vault/register"
-            | "/api/vault/forget",
+            | "/api/vault/forget"
+            | "/api/daemon"
+            | "/api/test-connection"
+            | "/api/translate/test",
         ) => {
             let runtime = state.privacy_lock.lock().unwrap();
             if state.is_privacy_locked(&runtime) {
@@ -1149,6 +1274,15 @@ fn route(
                 "register_peers",
                 "retention_days",
                 "clear_retention_days",
+                "blocked_processes",
+                "adapters_path",
+                "disable_wechat",
+                "translate",
+                "mode",
+                "api_endpoint",
+                "api_key",
+                "clear_api_key",
+                "ollama_base_url",
             ]
             .iter()
             .any(|key| fields.get(key).is_some())
@@ -1524,15 +1658,11 @@ mod tests {
     #[test]
     fn authenticates_page_and_api_and_persists_gui_settings() -> Result<()> {
         let dir = ScratchDir::new()?;
-        GuiConfig {
-            capture_mode: CaptureMode::LegacyUiaOcr,
-            wechat_hud: true,
-            ..Default::default()
-        }
-        .save(dir.path())?;
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"capture_mode":"legacy_uia_ocr","wechat_hud":true}"#,
+        )?;
         let server = GuiServer::start(dir.path(), false)?;
-        let controls = &server.state.controls;
-        assert!(!controls.lock().unwrap().daemon.wechat_hud_enabled());
         let client = Client::new(&server);
         for path in ["/", "/?token=wrong", "/api/state", "/api/compile"] {
             let response = client
@@ -1568,24 +1698,48 @@ mod tests {
 
         let mut page = client.agent.get(server.url()).call()?;
         assert_eq!(page.status(), 200);
+        let csp = page.headers()["Content-Security-Policy"].to_str()?.to_owned();
+        assert!(csp.split("; ").any(|directive| directive == "img-src 'self'"));
+        let nonce1 = csp
+            .split("; ")
+            .find_map(|d| d.strip_prefix("script-src 'nonce-")?.strip_suffix('\''))
+            .context("missing script-src nonce")?
+            .to_owned();
+        assert_eq!(nonce1.len(), 32);
+        assert_ne!(nonce1, server.state.token);
         assert!(
-            page.headers()["Content-Security-Policy"]
-                .to_str()?
-                .split("; ")
-                .any(|directive| directive == "img-src 'self'")
+            csp.split("; ")
+                .any(|d| d == format!("style-src 'nonce-{nonce1}'"))
         );
         assert_eq!(server.state.token.len(), 64);
         let html = page.body_mut().read_to_string()?;
         assert!(html.contains(&server.state.token));
+        assert!(html.contains(&format!(r#"<style nonce="{nonce1}">"#)));
+        assert!(html.contains(&format!(r#"<script nonce="{nonce1}">"#)));
+        assert!(html.contains("history.replaceState(null, '', '/')"));
         assert!(html.contains(r#"<link rel="icon" type="image/x-icon" href="/favicon.ico">"#));
         assert!(html.contains("listen('translate-think', 'change'"));
         assert!(html.contains("status.hardware_hint"));
+        assert!(!html.contains("status.hardware "));
+        assert!(!html.contains("execCommand"));
         assert!(!html.contains("data:image/svg"));
         assert!(!html.contains("innerHTML"));
         assert!(!html.contains(r#"style=""#));
         assert!(!html.contains("#memory-tabs [aria-selected=true]"));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
+        assert!(!html.contains("__TYPERIARY_NONCE__"));
         assert!(!html.contains("dogfood-files") && !html.contains(".typeriary-dogfood"));
+
+        let page2 = client.agent.get(server.url()).call()?;
+        assert_eq!(page2.status(), 200);
+        let csp2 = page2.headers()["Content-Security-Policy"].to_str()?.to_owned();
+        let nonce2 = csp2
+            .split("; ")
+            .find_map(|d| d.strip_prefix("script-src 'nonce-")?.strip_suffix('\''))
+            .context("missing second script-src nonce")?
+            .to_owned();
+        assert_ne!(nonce2, nonce1);
+        assert_ne!(nonce2, server.state.token);
         for id in [
             "onboarding-banner",
             "onboarding-dismiss",
@@ -1664,6 +1818,8 @@ mod tests {
         assert_eq!(initial["stats"]["active_commits"], 0);
         assert_eq!(initial["config"]["local_model"], "qwen3.5:9b");
         assert!(initial.get("wechat_hud").is_none());
+        assert!(initial["config"].get("wechat_hud").is_none());
+        assert!(initial["config"].get("capture_mode").is_none());
         assert!(initial.get("dogfood_files").is_none());
         assert_eq!(initial["daemon_running"], false);
         #[cfg(windows)]
@@ -1680,10 +1836,13 @@ mod tests {
             "/api/config",
             json!({
                 "disable_wechat": true,
+                "capture_mode": "legacy_uia_ocr",
+                "wechat_hud": true,
                 "rime_fuzzy": {"enabled": true, "n_l": true, "direct_punct": false}
             }),
         )?;
-        assert_eq!(capture["capture_mode"], "legacy_uia_ocr");
+        assert!(capture.get("capture_mode").is_none());
+        assert!(capture.get("wechat_hud").is_none());
         assert_eq!(capture["disable_wechat"], true);
         assert_eq!(initial["config"]["rime_fuzzy"]["enabled"], false);
         assert_eq!(initial["config"]["rime_fuzzy"]["direct_punct"], true);
@@ -1713,11 +1872,9 @@ mod tests {
         assert_eq!(persisted.api_key.as_deref(), Some(KEY));
         assert!(persisted.disable_wechat);
         assert_eq!(json!(persisted.rime_fuzzy), capture["rime_fuzzy"]);
-        assert!(persisted.wechat_hud);
-        assert_eq!(persisted.capture_mode, CaptureMode::LegacyUiaOcr);
-        assert!(!controls.lock().unwrap().daemon.wechat_hud_enabled());
         let state = client.get("/api/state")?;
-        assert_eq!(state["config"]["capture_mode"], "legacy_uia_ocr");
+        assert!(state["config"].get("capture_mode").is_none());
+        assert!(state["config"].get("wechat_hud").is_none());
         assert_eq!(state["config"]["has_api_key"], true);
         assert_eq!(state["config"]["timeout_secs"], 15);
         assert_eq!(state["config"]["rime_fuzzy"], capture["rime_fuzzy"]);
@@ -1944,6 +2101,10 @@ mod tests {
             "/api/compile",
             "/api/vault/register",
             "/api/vault/forget",
+            "/api/daemon",
+            "/api/test-connection",
+            "/api/translate/test",
+            "/api/translate/test/stream",
         ] {
             client.expect_error(path, Some(json!({})), 423)?;
         }
@@ -1952,6 +2113,15 @@ mod tests {
             "register_peers",
             "retention_days",
             "clear_retention_days",
+            "blocked_processes",
+            "adapters_path",
+            "disable_wechat",
+            "translate",
+            "mode",
+            "api_endpoint",
+            "api_key",
+            "clear_api_key",
+            "ollama_base_url",
         ] {
             client.expect_error(
                 "/api/config",
@@ -1961,20 +2131,29 @@ mod tests {
         }
         let public = client.post(
             "/api/config",
-            json!({"timeout_secs":14,"privacy_lock":{"enabled":false}}),
+            json!({
+                "timeout_secs": 14,
+                "minimize_to_tray": false,
+                "autostart": false,
+                "rime_fuzzy": {"enabled": true},
+                "privacy_lock": {"enabled": false}
+            }),
         )?;
         assert_eq!(public["timeout_secs"], 14);
+        assert_eq!(public["minimize_to_tray"], false);
         assert_eq!(public["privacy_lock_enabled"], true);
         assert!(!public.to_string().contains("fixture-prompt"));
         assert_eq!(client.get("/api/config")?, public);
         for _ in 0..5 {
             client.expect_error("/api/privacy-lock/unlock", Some(wrong.clone()), 403)?;
         }
+        assert!(PrivacyLockRuntime::state_path(dir.path()).is_file());
         client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
         client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 429)?;
         server.state.privacy_lock.lock().unwrap().locked_until = Some(Instant::now());
         assert_eq!(client.post("/api/privacy-lock/unlock", pass.clone())?, open);
         assert_eq!(server.state.privacy_lock.lock().unwrap().failed_attempts, 0);
+        assert!(!PrivacyLockRuntime::state_path(dir.path()).exists());
         let state = client.get("/api/state")?;
         assert_eq!(state["stats"]["active_commits"], 3);
         assert!(
@@ -2847,6 +3026,80 @@ mod tests {
                 .unwrap()
                 .contains(&format!("backend HTTP 400: {detail}"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_and_lengths() {
+        assert!(constant_time_eq("", ""));
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc123", "abc12"));
+        assert!(!constant_time_eq("abc12", "abc123"));
+    }
+
+    #[test]
+    fn rejects_disallowed_host_and_origin_headers() -> Result<()> {
+        use std::net::TcpStream;
+
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let port = server.state.port;
+        let token = &server.state.token;
+        let send_raw = |raw: &str| -> Result<String> {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.write_all(raw.as_bytes())?;
+            stream.shutdown(std::net::Shutdown::Write)?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response)?;
+            Ok(response)
+        };
+
+        for raw in [
+            format!("GET /api/state HTTP/1.1\r\nHost: evil.com\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:1\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.com\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
+            format!("GET /api/state HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:1\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
+        ] {
+            let response = send_raw(&raw)?;
+            assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+        }
+
+        let allowed = send_raw(&format!(
+            "GET /api/state HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"
+        ))?;
+        assert!(allowed.starts_with("HTTP/1.1 200 "), "{allowed}");
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_lock_cooldown_persists_across_server_restart() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let pass = json!({"password": "fixture-pass"});
+        let wrong = json!({"password": "wrong-pass"});
+        {
+            let server = GuiServer::start(dir.path(), false)?;
+            let client = Client::new(&server);
+            client.post("/api/privacy-lock/enable", pass.clone())?;
+        }
+        {
+            let server = GuiServer::start(dir.path(), false)?;
+            let client = Client::new(&server);
+            for _ in 0..5 {
+                client.expect_error("/api/privacy-lock/unlock", Some(wrong.clone()), 403)?;
+            }
+            client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
+            assert!(PrivacyLockRuntime::state_path(dir.path()).is_file());
+        }
+        let restarted = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&restarted);
+        client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
+        client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 429)?;
+        restarted.state.privacy_lock.lock().unwrap().locked_until = Some(Instant::now());
+        client.post("/api/privacy-lock/disable", pass)?;
+        assert!(!PrivacyLockRuntime::state_path(dir.path()).exists());
         Ok(())
     }
 }

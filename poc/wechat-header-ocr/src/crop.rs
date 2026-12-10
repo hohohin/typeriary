@@ -1,15 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub const MAX_HEADER_DIP: u32 = 96;
 const AUTO_HEADER_DIP: u32 = 72;
-pub const MAX_INPUT_HEIGHT_DIP: u32 = 180;
 const BASE_DPI: u64 = 96;
 const MIN_WINDOW_WIDTH_DIP: u32 = 480;
 const MIN_WINDOW_HEIGHT_DIP: u32 = 240;
 pub(crate) const MIN_HEADER_WIDTH_DIP: u32 = 48;
-pub(crate) const MIN_INPUT_WIDTH_DIP: u32 = 48;
-pub(crate) const MIN_HEADER_INPUT_GAP_DIP: u32 = 80;
-pub(crate) const MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP: u32 = 226;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Rect {
@@ -212,243 +208,6 @@ impl HeaderCropConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct InputCropConfig {
-    pub left: LeftAnchor,
-    pub right_inset_dip: u32,
-    pub bottom_inset_dip: u32,
-    pub height_dip: u32,
-}
-
-impl Default for InputCropConfig {
-    fn default() -> Self {
-        Self {
-            left: LeftAnchor::default(),
-            right_inset_dip: 24,
-            bottom_inset_dip: 44,
-            height_dip: 96,
-        }
-    }
-}
-
-impl InputCropConfig {
-    pub fn compute_input_rect(
-        self,
-        window_rect: WindowRect,
-        dpi: u32,
-        header_rect: Rect,
-    ) -> Option<Rect> {
-        let width = window_rect.bounds.width()?;
-        if (width as u64) < dip_to_px(MIN_WINDOW_WIDTH_DIP, dpi) {
-            return None;
-        }
-        let left = self.left.offset_px(width, dpi)?;
-        self.compute_input_rect_with_left(window_rect, dpi, header_rect, left)
-    }
-
-    pub fn compute_input_rect_with_left(
-        self,
-        window_rect: WindowRect,
-        dpi: u32,
-        header_rect: Rect,
-        left_offset_px: i32,
-    ) -> Option<Rect> {
-        self.compute_input_rect_with_bounds(window_rect, dpi, header_rect, left_offset_px, None)
-    }
-
-    pub fn compute_input_rect_with_bounds(
-        self,
-        window_rect: WindowRect,
-        dpi: u32,
-        header_rect: Rect,
-        left_offset_px: i32,
-        right_limit_px: Option<i32>,
-    ) -> Option<Rect> {
-        if window_rect.minimized || dpi == 0 || left_offset_px < 0 {
-            return None;
-        }
-
-        let bounds = window_rect.bounds;
-        let width = bounds.width()?;
-        let height = bounds.height()?;
-        if (height as u64) < dip_to_px(MIN_WINDOW_HEIGHT_DIP, dpi)
-            || header_rect.top < bounds.top
-            || header_rect.bottom > bounds.bottom
-        {
-            return None;
-        }
-        header_rect.height()?;
-
-        let right =
-            (width - dip_to_px_i32(self.right_inset_dip, dpi)).min(right_limit_px.unwrap_or(width));
-        if right <= left_offset_px
-            || ((right - left_offset_px) as u64) < dip_to_px(MIN_INPUT_WIDTH_DIP, dpi)
-        {
-            return None;
-        }
-
-        // Keep the whole band near the bottom even with a custom bottom inset.
-        let height_dip = self
-            .height_dip
-            .min(MAX_INPUT_HEIGHT_DIP)
-            .min(MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP.saturating_sub(self.bottom_inset_dip));
-        let inset = dip_to_px(self.bottom_inset_dip, dpi);
-        let band_height = dip_to_px(height_dip, dpi);
-        if band_height == 0 || inset + band_height > height as u64 {
-            return None;
-        }
-        let bottom = bounds.bottom - inset as i32;
-        let top = bottom - band_height as i32;
-        if i64::from(top) - i64::from(header_rect.bottom)
-            < dip_to_px(MIN_HEADER_INPUT_GAP_DIP, dpi) as i64
-        {
-            return None;
-        }
-
-        Some(Rect {
-            left: bounds.left + left_offset_px,
-            top,
-            right: bounds.left + right,
-            bottom,
-        })
-    }
-}
-
-pub(crate) const MIN_MANUAL_HEADER_HEIGHT_DIP: u32 = 16;
-pub(crate) const MIN_MANUAL_INPUT_HEIGHT_DIP: u32 = 20;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManualCropOverride {
-    pub header_left_dip: u32,
-    pub header_top_dip: u32,
-    pub header_width_dip: u32,
-    pub header_height_dip: u32,
-    pub input_left_dip: u32,
-    pub input_bottom_inset_dip: u32,
-    pub input_width_dip: u32,
-    pub input_height_dip: u32,
-}
-
-// Largest whole DIP coordinate that still fits after DIP-to-pixel conversion.
-pub(crate) fn max_dip_within_px(px: i32, dpi: u32) -> u32 {
-    if px < 0 || dpi == 0 {
-        return 0;
-    }
-    (((px as u64 + 1) * BASE_DPI - 1) / u64::from(dpi)).min(u64::from(u32::MAX)) as u32
-}
-
-impl ManualCropOverride {
-    pub fn clamp_for_window(mut self, window_rect: WindowRect, dpi: u32) -> Self {
-        let bounds = window_rect.bounds;
-        let width = max_dip_within_px(bounds.width().unwrap_or(0), dpi);
-        let height = max_dip_within_px(bounds.height().unwrap_or(0), dpi);
-        // Keep the minimum size even if the window is too small to compute valid rectangles.
-        let header_limit = MAX_HEADER_DIP
-            .min(height.saturating_sub(MIN_HEADER_INPUT_GAP_DIP + MIN_MANUAL_INPUT_HEIGHT_DIP));
-        self.header_height_dip = self.header_height_dip.clamp(
-            MIN_MANUAL_HEADER_HEIGHT_DIP,
-            header_limit.max(MIN_MANUAL_HEADER_HEIGHT_DIP),
-        );
-        self.header_top_dip = self
-            .header_top_dip
-            .min(header_limit.saturating_sub(self.header_height_dip));
-        let input_limit = MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP.min(height.saturating_sub(
-            self.header_top_dip + self.header_height_dip + MIN_HEADER_INPUT_GAP_DIP,
-        ));
-        self.input_height_dip = self.input_height_dip.clamp(
-            MIN_MANUAL_INPUT_HEIGHT_DIP,
-            MAX_INPUT_HEIGHT_DIP
-                .min(input_limit)
-                .max(MIN_MANUAL_INPUT_HEIGHT_DIP),
-        );
-        self.input_bottom_inset_dip = self
-            .input_bottom_inset_dip
-            .min(input_limit.saturating_sub(self.input_height_dip));
-
-        self.header_width_dip = self
-            .header_width_dip
-            .clamp(MIN_HEADER_WIDTH_DIP, width.max(MIN_HEADER_WIDTH_DIP));
-        self.header_left_dip = self
-            .header_left_dip
-            .min(width.saturating_sub(self.header_width_dip));
-        self.input_width_dip = self
-            .input_width_dip
-            .clamp(MIN_INPUT_WIDTH_DIP, width.max(MIN_INPUT_WIDTH_DIP));
-        self.input_left_dip = self
-            .input_left_dip
-            .min(width.saturating_sub(self.input_width_dip));
-        self
-    }
-
-    pub fn compute_rects(self, window_rect: WindowRect, dpi: u32) -> Option<(Rect, Rect)> {
-        if window_rect.minimized || dpi == 0 {
-            return None;
-        }
-        let bounds = window_rect.bounds;
-        if (bounds.width()? as u64) < dip_to_px(MIN_HEADER_WIDTH_DIP.max(MIN_INPUT_WIDTH_DIP), dpi)
-            || (bounds.height()? as u64)
-                < dip_to_px(
-                    MIN_MANUAL_HEADER_HEIGHT_DIP
-                        + MIN_HEADER_INPUT_GAP_DIP
-                        + MIN_MANUAL_INPUT_HEIGHT_DIP,
-                    dpi,
-                )
-        {
-            return None;
-        }
-        let cfg = self.clamp_for_window(window_rect, dpi);
-        let px = |dip| dip_to_px_i32(dip, dpi);
-        let header = Rect {
-            left: bounds.left + px(cfg.header_left_dip),
-            top: bounds.top + px(cfg.header_top_dip),
-            right: bounds.left + px(cfg.header_left_dip) + px(cfg.header_width_dip),
-            bottom: bounds.top + px(cfg.header_top_dip + cfg.header_height_dip),
-        };
-        let input = Rect {
-            left: bounds.left + px(cfg.input_left_dip),
-            top: bounds.bottom - px(cfg.input_bottom_inset_dip) - px(cfg.input_height_dip),
-            right: bounds.left + px(cfg.input_left_dip) + px(cfg.input_width_dip),
-            bottom: bounds.bottom - px(cfg.input_bottom_inset_dip),
-        };
-        if header.intersect(bounds)? != header
-            || input.intersect(bounds)? != input
-            || input.top - header.bottom < px(MIN_HEADER_INPUT_GAP_DIP)
-        {
-            return None;
-        }
-        Some((header, input))
-    }
-
-    pub fn from_rects(
-        window_rect: WindowRect,
-        dpi: u32,
-        header: Rect,
-        input: Rect,
-    ) -> Option<Self> {
-        let bounds = window_rect.bounds;
-        bounds.width()?;
-        bounds.height()?;
-        if header.intersect(bounds)? != header || input.intersect(bounds)? != input {
-            return None;
-        }
-        let dip = |px| max_dip_within_px(px, dpi);
-        let header_top_dip = dip(header.top - bounds.top);
-        let cfg = Self {
-            header_left_dip: dip(header.left - bounds.left),
-            header_top_dip,
-            header_width_dip: dip(header.width()?),
-            header_height_dip: dip(header.bottom - bounds.top) - header_top_dip,
-            input_left_dip: dip(input.left - bounds.left),
-            input_bottom_inset_dip: dip(bounds.bottom - input.bottom),
-            input_width_dip: dip(input.width()?),
-            input_height_dip: dip(input.height()?),
-        }
-        .clamp_for_window(window_rect, dpi);
-        cfg.compute_rects(window_rect, dpi)?;
-        Some(cfg)
-    }
-}
-
 pub fn bgra_len(width: i32, height: i32) -> Option<usize> {
     if width <= 0 || height <= 0 {
         return None;
@@ -504,7 +263,6 @@ pub(crate) fn max_rgb_diff(a: &[u8], b: &[u8]) -> u8 {
 struct BgraView<'a> {
     pixels: &'a [u8],
     width: usize,
-    height: usize,
 }
 
 impl<'a> BgraView<'a> {
@@ -512,7 +270,6 @@ impl<'a> BgraView<'a> {
         (bgra_len(width, height) == Some(pixels.len())).then_some(Self {
             pixels,
             width: width as usize,
-            height: height as usize,
         })
     }
 
@@ -843,147 +600,6 @@ pub fn detect_narrow_header_anchor(
     })
 }
 
-struct HorizontalBorder {
-    columns: std::ops::Range<usize>,
-    bgr: [u8; 3],
-}
-
-fn find_horizontal_border(
-    scan: &BgraView<'_>,
-    y: usize,
-    chat_bg: &[u8; 3],
-    min_length: usize,
-) -> Option<HorizontalBorder> {
-    let mut longest = 0..0;
-    let mut run = 0..0;
-    for x in scan.width * 12 / 100..scan.width * 88 / 100 {
-        if max_rgb_diff(scan.pixel(x, y), chat_bg) < 10 {
-            continue;
-        }
-        if run.is_empty() || x - run.end > 2 {
-            run.start = x;
-        }
-        run.end = x + 1;
-        if run.len() > longest.len() {
-            longest = run.clone();
-        }
-    }
-    if longest.len() < min_length {
-        return None;
-    }
-    let thin = longest
-        .clone()
-        .filter(|&x| {
-            let contrast = max_rgb_diff(scan.pixel(x, y), chat_bg);
-            contrast >= 10
-                && [y - 2, y + 2].into_iter().all(|nearby| {
-                    max_rgb_diff(scan.pixel(x, nearby), chat_bg).saturating_add(5) <= contrast
-                })
-        })
-        .count();
-    if thin * 100 < longest.len() * 75 {
-        return None;
-    }
-    let bgr = median_bgr(longest.clone().map(|x| scan.pixel(x, y)))?;
-    Some(HorizontalBorder {
-        columns: longest,
-        bgr,
-    })
-}
-
-pub fn detect_input_card_rect(scan_pixels: &[u8], scan_rect: Rect, dpi: u32) -> Option<Rect> {
-    let (width, height) = (scan_rect.width()?, scan_rect.height()?);
-    let px = |dip| dip_to_px_i32(dip, dpi) as usize;
-    let scan = BgraView::new(scan_pixels, width, height)?;
-    let (width, height) = (scan.width, scan.height);
-    if dpi == 0 || height < px(72).max(5) || width < px(140).max(4) {
-        return None;
-    }
-    let bottom_rows = (height - 2..height).flat_map(|y| (0..width).map(move |x| scan.pixel(x, y)));
-    let sides =
-        (0..height - 2).flat_map(|y| [0, 1, width - 2, width - 1].map(|x| scan.pixel(x, y)));
-    let chat_bg = median_bgr(bottom_rows.chain(sides))?;
-    let min_length = (width / 2).max(px(120)).max(1);
-    let horizontal = |y| find_horizontal_border(&scan, y, &chat_bg, min_length);
-    // A usable border row needs two neighbors on both sides.
-    let (bottom, bottom_border) = (height.saturating_sub(px(36)).max(2)..height - 2)
-        .rev()
-        .find_map(|y| horizontal(y).map(|border| (y, border)))?;
-    let top_border =
-        |y| horizontal(y).filter(|border| max_rgb_diff(&border.bgr, &bottom_border.bgr) <= 12);
-    let (mut top, mut top_line) = (2..=bottom.checked_sub(px(60))?)
-        .rev()
-        .find_map(|y| top_border(y).map(|border| (y, border)))?;
-    if top > 2
-        && let Some(outer) = top_border(top - 1)
-    {
-        top -= 1;
-        top_line = outer;
-    }
-    let rows = top + px(12)..bottom - px(12);
-    let is_vertical = |x| {
-        rows.clone()
-            .filter(|&y| {
-                let pixel = scan.pixel(x, y);
-                max_rgb_diff(pixel, &bottom_border.bgr) <= 12 && max_rgb_diff(pixel, &chat_bg) >= 10
-            })
-            .count()
-            * 100
-            >= rows.len() * 75
-    };
-    let left =
-        (0..=top_line.columns.start.min(bottom_border.columns.start)).find(|&x| is_vertical(x))?;
-    let right = (top_line.columns.end.max(bottom_border.columns.end) - 1..width)
-        .rev()
-        .find(|&x| is_vertical(x))?;
-    if right - left < px(120) || bottom - top < px(60) {
-        return None;
-    }
-    Some(Rect {
-        left: scan_rect.left + left as i32,
-        top: scan_rect.top + top as i32,
-        right: scan_rect.left + right as i32 + 1,
-        bottom: scan_rect.top + bottom as i32 + 1,
-    })
-}
-
-pub fn input_text_rect_from_card(
-    card: Rect,
-    window_rect: WindowRect,
-    dpi: u32,
-    header_rect: Rect,
-) -> Option<Rect> {
-    let bounds = window_rect.bounds;
-    if dpi == 0
-        || window_rect.minimized
-        || card.intersect(bounds)? != card
-        || header_rect.intersect(bounds)? != header_rect
-    {
-        return None;
-    }
-    let px = |dip| dip_to_px_i32(dip, dpi);
-    let top = card.top.checked_add(px(6))?;
-    let text = Rect {
-        left: card.left.checked_add(px(8))?,
-        top,
-        right: card.right.checked_sub(px(8))?,
-        bottom: card
-            .bottom
-            .checked_sub(px(42))?
-            .min(top.saturating_add(px(MAX_INPUT_HEIGHT_DIP))),
-    };
-    if text.intersect(bounds)? != text
-        || text.width()? < px(MIN_INPUT_WIDTH_DIP)
-        || text.height()? < px(20)
-        || i64::from(top) - i64::from(header_rect.bottom) < i64::from(px(MIN_HEADER_INPUT_GAP_DIP))
-        || i64::from(bounds.bottom) - i64::from(top)
-            > i64::from(px(MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP))
-    {
-        return None;
-    }
-    Some(text)
-}
-
 pub fn hash_bgra(pixels: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in pixels {
@@ -1066,19 +682,10 @@ pub(crate) mod tests {
         let header = config
             .compute_header_rect_with_bounds(window, dpi, left, Some(right))
             .unwrap();
-        let input = InputCropConfig::default()
-            .compute_input_rect_with_bounds(window, dpi, header, left, Some(right))
-            .unwrap();
         assert_eq!(header.right, window.bounds.left + right);
-        assert_eq!(input.right, header.right);
         assert!(
             config
                 .compute_header_rect_with_bounds(window, dpi, left, Some(left + 71))
-                .is_none()
-        );
-        assert!(
-            InputCropConfig::default()
-                .compute_input_rect_with_bounds(window, dpi, header, left, Some(left + 71))
                 .is_none()
         );
     }
@@ -1179,32 +786,18 @@ pub(crate) mod tests {
         let window = window(1200, 900);
         let dpi = 144;
         let header = HeaderCropConfig::default();
-        let input = InputCropConfig::default();
         for (left, offset) in [
             (LeftAnchor::Ratio(0.3), 360),
             (LeftAnchor::FixedDip(310), 465),
         ] {
             let header_config = HeaderCropConfig { left, ..header };
-            let input_config = InputCropConfig { left, ..input };
             let rect = header_config.compute_header_rect(window, dpi).unwrap();
             assert_eq!(rect.left, window.bounds.left + offset);
-            assert_eq!(
-                input_config
-                    .compute_input_rect(window, dpi, rect)
-                    .unwrap()
-                    .left,
-                rect.left
-            );
         }
-        let rect = header
-            .compute_header_rect_with_left(window, dpi, 477)
-            .unwrap();
-        assert_eq!(
-            input
-                .compute_input_rect_with_left(window, dpi, rect, 477)
-                .unwrap()
-                .left,
-            rect.left
+        assert!(
+            header
+                .compute_header_rect_with_left(window, dpi, 477)
+                .is_some()
         );
         assert!(
             header
@@ -1212,91 +805,10 @@ pub(crate) mod tests {
                 .is_none()
         );
         assert!(
-            input
-                .compute_input_rect_with_left(window, dpi, rect, -1)
-                .is_none()
-        );
-        assert!(
             header
                 .compute_header_rect_with_left(window, dpi, 919)
                 .is_none()
         );
-        assert!(
-            input
-                .compute_input_rect_with_left(window, dpi, rect, 1093)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn input_crop_leaves_bottom_and_right_insets_at_each_dpi() {
-        let config = InputCropConfig::default();
-        for dpi in [96, 120, 144, 157, 192] {
-            let window = window(2000, 1200);
-            let header = HeaderCropConfig::default()
-                .compute_header_rect(window, dpi)
-                .unwrap();
-            let input = config.compute_input_rect(window, dpi, header).unwrap();
-            assert_eq!(input.left, window.bounds.left + (305 * dpi / 96) as i32);
-            assert_eq!(window.bounds.right - input.right, (24 * dpi / 96) as i32);
-            assert_eq!(window.bounds.bottom - input.bottom, (44 * dpi / 96) as i32);
-            assert_eq!(
-                window.bounds.bottom - input.top,
-                ((44 * dpi / 96) + (96 * dpi / 96)) as i32
-            );
-            assert_eq!(input.height().unwrap(), (96 * dpi / 96) as i32);
-            assert!(input.top - header.bottom >= (80 * dpi / 96) as i32);
-        }
-    }
-
-    #[test]
-    fn input_height_and_distance_from_bottom_are_capped() {
-        let window = window(1400, 900);
-        let dpi = 120;
-        let header = HeaderCropConfig::default()
-            .compute_header_rect(window, dpi)
-            .unwrap();
-        let mut config = InputCropConfig {
-            height_dip: u32::MAX,
-            ..Default::default()
-        };
-        let input = config.compute_input_rect(window, dpi, header).unwrap();
-        assert_eq!(input.height(), Some(225));
-        config.bottom_inset_dip = 46;
-        let input = config.compute_input_rect(window, dpi, header).unwrap();
-        assert_eq!(input.height(), Some(225));
-        config.bottom_inset_dip = 126;
-        let input = config.compute_input_rect(window, dpi, header).unwrap();
-        assert_eq!(input.height(), Some(125));
-        assert!(window.bounds.bottom - input.top <= (226 * dpi / 96) as i32);
-        config.bottom_inset_dip = u32::MAX;
-        assert!(config.compute_input_rect(window, dpi, header).is_none());
-    }
-
-    #[test]
-    fn input_requires_an_eighty_dip_gap_and_a_usable_window() {
-        let config = InputCropConfig::default();
-        // 72 DIP header + 80 DIP gap + 96 DIP input + 44 DIP bottom inset.
-        for (width, height, dpi, minimized, valid) in [
-            (480, 292, 96, false, true),
-            (480, 291, 96, false, false),
-            (479, 292, 96, false, false),
-            (480, 292, 96, true, false),
-            (720, 438, 144, false, true),
-            (720, 437, 144, false, false),
-        ] {
-            let mut window = window(width, height);
-            let header = Rect {
-                bottom: window.bounds.top + (72 * dpi / 96) as i32,
-                ..window.bounds
-            };
-            window.minimized = minimized;
-            let input = config.compute_input_rect(window, dpi, header);
-            assert_eq!(input.is_some(), valid);
-            if let Some(input) = input {
-                assert_eq!(input.top - header.bottom, (80 * dpi / 96) as i32);
-            }
-        }
     }
 
     #[test]
@@ -1717,60 +1229,6 @@ pub(crate) mod tests {
         result
     }
 
-    pub(crate) fn wechat_input_pixels(rect: Rect, light: bool) -> (Vec<u8>, Rect) {
-        let (chat, border, text, bubble, send) = if light {
-            ([249; 3], [225; 3], [50; 3], [214; 3], [49, 174, 12])
-        } else {
-            ([31, 30, 30], [54, 53, 53], [221; 3], [62; 3], [45, 185, 18])
-        };
-        let card = Rect {
-            left: rect.left + 14,
-            top: rect.bottom - 179,
-            right: rect.right - 14,
-            bottom: rect.bottom - 15,
-        };
-        let mut result =
-            Vec::with_capacity(bgra_len(rect.width().unwrap(), rect.height().unwrap()).unwrap());
-        for y in rect.top..rect.bottom {
-            for x in rect.left..rect.right {
-                let horizontal = (y == card.top || y == card.bottom - 1)
-                    && (card.left + 7..card.right - 7).contains(&x);
-                let vertical = (x == card.left || x == card.right - 1)
-                    && (card.top + 7..card.bottom - 7).contains(&y);
-                let dx = (card.left + 7 - x).max(x - (card.right - 8));
-                let dy = (card.top + 7 - y).max(y - (card.bottom - 8));
-                let corner = (0..=7).contains(&dx)
-                    && (0..=7).contains(&dy)
-                    && (42..=52).contains(&(dx * dx + dy * dy));
-                let color = if horizontal || vertical || corner {
-                    border
-                } else if (card.top - 26..card.top - 10).contains(&y)
-                    && (card.left + 20..card.left + 340).contains(&x)
-                {
-                    bubble
-                } else if (card.top + 16..card.top + 35).contains(&y)
-                    && (card.left + 12..card.left + 57).contains(&x)
-                    && (x % 8 < 3 || y % 7 == 0)
-                {
-                    text
-                } else if (card.bottom - 42..card.bottom - 21).contains(&y)
-                    && (card.left + 15..card.left + 148).contains(&x)
-                    && (x - card.left) % 28 < 11
-                {
-                    text
-                } else if (card.bottom - 47..card.bottom - 20).contains(&y)
-                    && (card.right - 86..card.right - 19).contains(&x)
-                {
-                    send
-                } else {
-                    chat
-                };
-                result.extend_from_slice(&[color[0], color[1], color[2], 255]);
-            }
-        }
-        (result, card)
-    }
-
     #[test]
     fn finds_the_inner_title_band_and_wide_step_below_the_outer_bar() {
         let window = window(635, 850);
@@ -1892,182 +1350,6 @@ pub(crate) mod tests {
                 "light={light}, search_width={search_width}"
             );
         }
-    }
-
-    #[test]
-    fn finds_the_complete_rounded_card_and_crops_above_the_toolbar_in_both_themes() {
-        let window = window(950, 850);
-        let scan = Rect {
-            left: window.bounds.right - 527,
-            right: window.bounds.right,
-            top: window.bounds.bottom - 221,
-            bottom: window.bounds.bottom - 12,
-        };
-        let header = HeaderCropConfig::default()
-            .compute_header_rect(window, 144)
-            .unwrap();
-        for light in [false, true] {
-            let (pixels, card) = wechat_input_pixels(scan, light);
-            assert_eq!(detect_input_card_rect(&pixels, scan, 144), Some(card));
-            let text = input_text_rect_from_card(card, window, 144, header).unwrap();
-            assert_eq!(
-                text,
-                Rect {
-                    left: card.left + 12,
-                    right: card.right - 12,
-                    top: card.top + 9,
-                    bottom: card.bottom - 63
-                }
-            );
-            let crop = crop_bgra_rect(&pixels, scan, text).unwrap();
-            let bg = &pixels[..4];
-            let text_color = if light { 50 } else { 221 };
-            let foreground = [text_color, text_color, text_color, 255];
-            assert!(crop.chunks_exact(4).any(|p| p == foreground));
-            assert!(crop.chunks_exact(4).all(|p| p == bg || p == foreground));
-            let mut open_card = pixels;
-            let bg: [u8; 4] = open_card[..4].try_into().unwrap();
-            let stride = scan.width().unwrap() as usize * 4;
-            let right_x = (card.right - 1 - scan.left) as usize * 4;
-            for row in open_card.chunks_exact_mut(stride) {
-                row[right_x..right_x + 4].copy_from_slice(&bg);
-            }
-            assert_eq!(detect_input_card_rect(&open_card, scan, 144), None);
-        }
-    }
-
-    #[test]
-    fn card_detection_keeps_the_outer_edges_of_a_two_pixel_border_with_small_gaps() {
-        let scan = window(527, 209).bounds;
-        let (mut pixels, card) = wechat_input_pixels(scan, false);
-        let stride = scan.width().unwrap() as usize * 4;
-        let top = (card.top - scan.top) as usize;
-        let bottom = (card.bottom - 1 - scan.top) as usize;
-        for (outer, inner) in [(top, top + 1), (bottom, bottom - 1)] {
-            pixels.copy_within(outer * stride..(outer + 1) * stride, inner * stride);
-            for y in [outer, inner] {
-                for x in 205..207 {
-                    let offset = y * stride + x * 4;
-                    pixels[offset..offset + 4].copy_from_slice(&[31, 30, 30, 255]);
-                }
-            }
-        }
-        assert_eq!(detect_input_card_rect(&pixels, scan, 144), Some(card));
-    }
-
-    #[test]
-    fn card_text_stays_within_the_header_gap_and_bottom_privacy_band() {
-        let window = window(950, 950);
-        let card = Rect {
-            left: 0,
-            right: 400,
-            top: 710,
-            bottom: 1000,
-        };
-        let header = Rect {
-            left: 0,
-            right: 400,
-            top: 520,
-            bottom: 599,
-        };
-        let text = input_text_rect_from_card(card, window, 144, header).unwrap();
-        assert_eq!(text.top - header.bottom, 120);
-        assert_eq!(window.bounds.bottom - text.top, 331);
-        assert_eq!(
-            input_text_rect_from_card(
-                card,
-                window,
-                144,
-                Rect {
-                    bottom: 600,
-                    ..header
-                }
-            ),
-            None
-        );
-        assert_eq!(
-            input_text_rect_from_card(
-                Rect { top: 700, ..card },
-                window,
-                144,
-                Rect {
-                    bottom: 589,
-                    ..header
-                }
-            ),
-            None
-        );
-        assert_eq!(
-            input_text_rect_from_card(
-                Rect {
-                    bottom: 800,
-                    ..card
-                },
-                window,
-                144,
-                header
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn manual_crop_round_trips_across_dpi_scales() {
-        let window = window(2305, 1399);
-        let cfg = ManualCropOverride {
-            header_left_dip: 319,
-            header_top_dip: 12,
-            header_width_dip: 331,
-            header_height_dip: 64,
-            input_left_dip: 314,
-            input_bottom_inset_dip: 47,
-            input_width_dip: 537,
-            input_height_dip: 103,
-        };
-        for dpi in [96, 120, 144, 157, 192] {
-            let (header, input) = cfg.compute_rects(window, dpi).unwrap();
-            assert_eq!(
-                ManualCropOverride::from_rects(window, dpi, header, input),
-                Some(cfg)
-            );
-        }
-    }
-
-    #[test]
-    fn manual_crop_clamps_untrusted_values_and_keeps_the_privacy_gap() {
-        let cfg = ManualCropOverride {
-            header_left_dip: u32::MAX,
-            header_top_dip: u32::MAX,
-            header_width_dip: 0,
-            header_height_dip: u32::MAX,
-            input_left_dip: u32::MAX,
-            input_bottom_inset_dip: u32::MAX,
-            input_width_dip: 0,
-            input_height_dip: u32::MAX,
-        };
-        for dpi in [96, 120, 144, 157, 192] {
-            for height in [116, 240, 402, 1000] {
-                let position = window(dip_to_px_i32(650, dpi), dip_to_px_i32(height, dpi));
-                let clamped = cfg.clamp_for_window(position, dpi);
-                let (header, input) = cfg.compute_rects(position, dpi).unwrap();
-                assert_eq!(clamped.clamp_for_window(position, dpi), clamped);
-                assert!(clamped.header_top_dip + clamped.header_height_dip <= MAX_HEADER_DIP);
-                assert!(
-                    clamped.input_bottom_inset_dip + clamped.input_height_dip
-                        <= MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP
-                );
-                assert!((16..=96).contains(&clamped.header_height_dip));
-                assert!((20..=180).contains(&clamped.input_height_dip));
-                assert_eq!(header.right, header.right.min(position.bounds.right));
-                assert_eq!(input.right, input.right.min(position.bounds.right));
-                assert_eq!(header.width(), Some(dip_to_px_i32(48, dpi)));
-                assert_eq!(input.width(), Some(dip_to_px_i32(48, dpi)));
-                assert!(input.top - header.bottom >= dip_to_px_i32(80, dpi));
-            }
-        }
-        assert!(cfg.compute_rects(window(999, 115), 96).is_none());
-        assert!(cfg.compute_rects(window(47, 600), 96).is_none());
-        assert!(cfg.compute_rects(window(999, 600), 0).is_none());
     }
 
     #[test]

@@ -99,7 +99,6 @@ impl ContextSnapshot {
 pub enum InputOrigin {
     Typing,
     VoiceOrBulkInsert,
-    Paste,
     Unknown,
 }
 
@@ -125,36 +124,15 @@ pub enum InputSample {
     Editable {
         control_id: u64,
         text: String,
-        // Only supply a hint when the platform has independent evidence.
-        origin_hint: Option<InputOrigin>,
     },
     OtherFocus,
     Unavailable,
-    Inspection,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FocusNode {
-    pub control_type: String,
-    pub control_type_id: i32,
-    pub name: Option<String>,
-    pub automation_id: Option<String>,
-    pub class_name: Option<String>,
-    pub writable_pattern: Option<String>,
-    pub is_password: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FocusInspection {
-    pub focus: FocusNode,
-    pub ancestors: Vec<FocusNode>,
 }
 
 pub struct SensorEvent {
     pub observed_at: Instant,
     pub context: ContextSnapshot,
     pub input: InputSample,
-    pub inspection: Option<FocusInspection>,
 }
 
 pub struct Sessionizer {

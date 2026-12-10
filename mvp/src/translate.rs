@@ -792,6 +792,15 @@ impl TranslationCache {
             .push_front(((target, provider_tag, text), translated));
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn position(&self, target: TranslateTarget, provider_tag: u64, text: &str) -> Option<usize> {
         self.entries
             .iter()

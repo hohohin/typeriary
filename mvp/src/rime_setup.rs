@@ -1057,6 +1057,7 @@ mod windows_setup {
 
     const DEFAULT_WANXIANG_GRAMMAR_URL: &str =
         "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram";
+    const MAX_GRAMMAR_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
     #[derive(Debug, PartialEq, Eq)]
     enum GrammarSource {
@@ -1073,7 +1074,18 @@ mod windows_setup {
             && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         {
             let uri: ureq::http::Uri = source.parse().context("语法模型源的 HTTP 地址无效")?;
-            ensure!(uri.host().is_some(), "语法模型源缺少主机名");
+            let host = uri.host().context("语法模型源缺少主机名")?;
+            ensure!(
+                !uri.authority()
+                    .is_some_and(|authority| authority.as_str().contains('@')),
+                "语法模型源不能包含内嵌凭据"
+            );
+            ensure!(
+                uri.scheme_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+                    || is_loopback(host),
+                "非本机语法模型源必须使用 HTTPS"
+            );
             return Ok(GrammarSource::HttpUrl(source.into()));
         }
         let path = Path::new(source).components().as_path();
@@ -1109,11 +1121,33 @@ mod windows_setup {
     }
 
     fn copy_stream_to_grammar(
-        mut reader: impl Read,
+        reader: impl Read,
         dest: &Path,
         expected_len: Option<u64>,
         log: &impl Fn(String),
     ) -> Result<()> {
+        copy_stream_to_grammar_with_limit(
+            reader,
+            dest,
+            expected_len,
+            MAX_GRAMMAR_DOWNLOAD_BYTES,
+            log,
+        )
+    }
+
+    fn copy_stream_to_grammar_with_limit(
+        mut reader: impl Read,
+        dest: &Path,
+        expected_len: Option<u64>,
+        max_bytes: u64,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        if let Some(expected) = expected_len {
+            ensure!(
+                expected <= max_bytes,
+                "语法模型大小超过上限（{expected} > {max_bytes} 字节）"
+            );
+        }
         let parent = dest.parent().context("语法模型路径缺少父目录")?;
         check_destination(parent)?;
         fs::create_dir_all(parent)?;
@@ -1137,8 +1171,11 @@ mod windows_setup {
             if n == 0 {
                 break;
             }
+            written = written
+                .checked_add(n as u64)
+                .filter(|&total| total <= max_bytes)
+                .with_context(|| format!("语法模型大小超过上限（{max_bytes} 字节）"))?;
             file.write_all(&buf[..n]).context("写入语法模型失败")?;
-            written += n as u64;
             let elapsed = last_log.elapsed() >= Duration::from_secs(2);
             if let Some(total) = expected_len.filter(|&len| len > 0) {
                 let pct = (written.saturating_mul(100) / total).min(100);
@@ -1629,6 +1666,56 @@ mod windows_setup {
                 .collect();
             assert!(leftovers.is_empty());
             server.join().unwrap();
+            Ok(())
+        }
+
+        #[test]
+        fn grammar_url_validation_and_size_limit_reject_unsafe_inputs() -> Result<()> {
+            assert_eq!(MAX_GRAMMAR_DOWNLOAD_BYTES, 1024 * 1024 * 1024);
+            for invalid in [
+                "https://user:pass@example.com/a.gram",
+                "http://user@127.0.0.1:8080/a.gram",
+                "http://example.com/a.gram",
+            ] {
+                assert!(resolve_grammar_source(Some(invalid)).is_err(), "{invalid}");
+            }
+            for valid in [
+                "http://127.0.0.1:8080/a.gram",
+                "http://localhost/a.gram",
+                "https://example.com/a.gram",
+            ] {
+                assert_eq!(
+                    resolve_grammar_source(Some(valid))?,
+                    GrammarSource::HttpUrl(valid.into())
+                );
+            }
+
+            let dir = crate::test_support::ScratchDir::new()?;
+            let dest = dir.path().join(WANXIANG_GRAMMAR_FILE);
+            let err_header = copy_stream_to_grammar(
+                std::io::Cursor::new(b"small"),
+                &dest,
+                Some(MAX_GRAMMAR_DOWNLOAD_BYTES + 1),
+                &|_| {},
+            )
+            .unwrap_err();
+            assert!(err_header.to_string().contains("上限"), "{err_header:#}");
+
+            let err_stream = copy_stream_to_grammar_with_limit(
+                std::io::Cursor::new(vec![b'x'; 32]),
+                &dest,
+                None,
+                16,
+                &|_| {},
+            )
+            .unwrap_err();
+            assert!(err_stream.to_string().contains("上限"), "{err_stream:#}");
+            assert!(!dest.exists());
+            let leftovers: Vec<_> = fs::read_dir(dir.path())?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty());
             Ok(())
         }
     }

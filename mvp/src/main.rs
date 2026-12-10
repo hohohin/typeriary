@@ -309,18 +309,63 @@ fn write_audit(output: &mut impl Write, diff: &[SessionDiff]) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn run_hud(data_dir: &Path, options: HudOptions) -> Result<()> {
-    use typeriary_poc_hud_win::{recall_store::RecallStore, win_hud::run_daemon_with_store};
+fn load_hud_recall_store(
+    data_dir: &Path,
+    limit: usize,
+) -> Result<typeriary_poc_hud_win::recall_store::RecallStore> {
+    use typeriary_poc_hud_win::recall_store::RecallStore;
 
-    let mut memories = MemoryStore::open(data_dir)?.to_hud_recall_store(options.limit)?;
-    if memories.is_empty() {
-        eprintln!("No active memories yet. The /recall HUD will use sample memories.");
-        memories = RecallStore::default();
-    }
+    let memories = MemoryStore::open(data_dir)?.to_hud_recall_store(limit)?;
+    Ok(if memories.is_empty() {
+        RecallStore::from_memories(Vec::new())
+    } else {
+        memories
+    })
+}
+
+#[cfg(windows)]
+fn run_hud(data_dir: &Path, options: HudOptions) -> Result<()> {
+    use typeriary_poc_hud_win::win_hud::run_daemon_with_store;
+
+    let memories = load_hud_recall_store(data_dir, options.limit)?;
     run_daemon_with_store(&options.hotkey, memories).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 #[cfg(not(windows))]
 fn run_hud(_: &Path, _: HudOptions) -> Result<()> {
     anyhow::bail!("hud is available only on Windows");
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_with_empty_store_does_not_load_demo_personas() -> Result<()> {
+        let dir = tempfile_scratch()?;
+        let store = load_hud_recall_store(&dir.0, 200)?;
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        Ok(())
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tempfile_scratch() -> Result<TempDir> {
+        let unique = format!(
+            "typeriary-main-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path)?;
+        Ok(TempDir(path))
+    }
 }

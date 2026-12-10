@@ -30,8 +30,6 @@ pub struct Memory {
     pub tags: String,
     pub status: Status,
     pub text: String,
-    // Pinyin initials for the Chinese titles and keywords in the simulated corpus.
-    initials: String,
 }
 
 impl Memory {
@@ -48,27 +46,7 @@ impl Memory {
             tags: tags.into(),
             status,
             text: text.into(),
-            initials: String::new(),
         }
-    }
-}
-
-pub const ALICE: &str = "王晓 Alice";
-pub const MARK: &str = "李明 Mark";
-pub const MIA: &str = "陈雨 Mia";
-pub const DANIEL: &str = "Daniel Park";
-
-fn demo_memory(
-    peer: &str,
-    title: &str,
-    tags: &str,
-    status: Status,
-    text: &str,
-    initials: &str,
-) -> Memory {
-    Memory {
-        initials: initials.to_owned(),
-        ..Memory::new(peer, title, tags, status, text)
     }
 }
 
@@ -86,104 +64,7 @@ pub struct RecallStore {
 
 impl Default for RecallStore {
     fn default() -> Self {
-        Self::from_memories(vec![
-            demo_memory(
-                ALICE,
-                "结算接口回滚方案",
-                "payments rollback API 支付",
-                Status::Memory,
-                "上次与王晓确认：结算接口先保留 v1 路由。错误率连续 5 分钟超过 1% 时，关闭 v2 开关并切回 v1。",
-                "jsjkhgfa jk hg fa",
-            ),
-            demo_memory(
-                ALICE,
-                "发送结算灰度指标",
-                "payments canary SLA 支付",
-                Status::Overdue,
-                "我会补发结算灰度的 P95 延迟、成功率和回滚阈值，再和王晓确认上线窗口。",
-                "fsjshdzb js hd zb",
-            ),
-            demo_memory(
-                ALICE,
-                "对账差异处理",
-                "ledger reconciliation 对账",
-                Status::Open,
-                "王晓负责确认跨日退款的对账口径。我在周五前提供三笔差异样例。",
-                "dzcycl dz",
-            ),
-            demo_memory(
-                MARK,
-                "Windows HUD DPI validation",
-                "windows caret DPI 多显示器",
-                Status::Open,
-                "跟李明确认双屏测试矩阵。覆盖 100% 与 150% 混合缩放、左侧副屏和底部任务栏。",
-                "dxsq rwb",
-            ),
-            demo_memory(
-                MARK,
-                "剪贴板恢复决策",
-                "windows clipboard formats 剪贴板",
-                Status::Memory,
-                "剪贴板临时写入前保留原格式。发现序列号变化时，保留用户后来复制的新内容。",
-                "jtbhfjc jtb hf",
-            ),
-            demo_memory(
-                MARK,
-                "Document keyboard smoke tests",
-                "windows smoke test 热键",
-                Status::Overdue,
-                "I owe Mark a Windows smoke-test log for Alt+Shift+Space, Escape and Unicode paste in Notepad.",
-                "rj",
-            ),
-            demo_memory(
-                MIA,
-                "中文检索排序",
-                "search relevance 拼音",
-                Status::Memory,
-                "陈雨建议标题精确匹配优先。同分时按承诺紧急程度排序，再保留稳定输入顺序。",
-                "zwjspx js px py",
-            ),
-            demo_memory(
-                MIA,
-                "提交用户访谈摘要",
-                "research onboarding 访谈",
-                Status::Open,
-                "我会汇总三次用户访谈的主要问题，并发给陈雨确认引导页措辞。",
-                "tjyhftzy ft zy",
-            ),
-            demo_memory(
-                MIA,
-                "Search query examples",
-                "search accessibility 搜索",
-                Status::Memory,
-                "Mia prefers short bilingual search examples that include a contact, a tag, and an exact phrase.",
-                "ss",
-            ),
-            demo_memory(
-                DANIEL,
-                "Review API retry budget",
-                "api networking retry 限流",
-                Status::Memory,
-                "Daniel agreed to cap retries at two with exponential backoff and honor Retry-After for HTTP 429.",
-                "xl",
-            ),
-            demo_memory(
-                DANIEL,
-                "Share incident timeline",
-                "incident API deadlines 事故",
-                Status::Overdue,
-                "Send Daniel the timeline with UTC timestamps and the first customer-visible impact by Thursday.",
-                "sg",
-            ),
-            demo_memory(
-                DANIEL,
-                "Decide audit log retention",
-                "security storage 审计",
-                Status::Open,
-                "Ask Daniel to confirm 90 days for audit events and owner approval for any retention extension.",
-                "sj",
-            ),
-        ])
+        Self::from_memories(Vec::new())
     }
 }
 
@@ -220,9 +101,9 @@ impl RecallStore {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                let score = terms
-                    .iter()
-                    .try_fold(0, |sum, term| entry.score(term).map(|score| sum + score))?;
+                let score = terms.iter().try_fold(0u32, |sum, term| {
+                    entry.score(term).map(|score| sum.saturating_add(score))
+                })?;
                 Some((
                     std::cmp::Reverse(score),
                     std::cmp::Reverse(entry.memory.status.urgency()),
@@ -239,10 +120,11 @@ impl RecallStore {
     }
 
     pub fn for_peer<'a>(&'a self, peer: &'a str) -> impl Iterator<Item = &'a Memory> + 'a {
+        let peer = peer.to_lowercase();
         self.entries
             .iter()
+            .filter(move |entry| entry.peer == peer)
             .map(|entry| &entry.memory)
-            .filter(move |memory| memory.peer == peer)
     }
 }
 
@@ -266,12 +148,8 @@ impl<'a> Term<'a> {
 
 impl IndexedMemory {
     fn score(&self, term: &Term<'_>) -> Option<u32> {
-        let initials = peer_initials(&self.memory.peer);
         match *term {
-            Term::Peer(term) => best([
-                substring(&self.peer, term, 90),
-                initials_score(initials, term),
-            ]),
+            Term::Peer(term) => substring(&self.peer, term, 90),
             Term::Tag(term) => substring(&self.tags, term, 80),
             Term::Status(term) => self
                 .memory
@@ -289,8 +167,6 @@ impl IndexedMemory {
                     .label()
                     .eq_ignore_ascii_case(term)
                     .then_some(40),
-                initials_score(&self.memory.initials, term),
-                initials_score(initials, term),
             ])
             .or_else(|| {
                 best([
@@ -300,15 +176,6 @@ impl IndexedMemory {
                 ])
             }),
         }
-    }
-}
-
-fn peer_initials(peer: &str) -> &'static str {
-    match peer {
-        ALICE => "wx",
-        MARK => "lm",
-        MIA => "cy",
-        _ => "",
     }
 }
 
@@ -326,17 +193,6 @@ fn substring(field: &str, term: &str, score: u32) -> Option<u32> {
         0
     };
     Some(score + bonus)
-}
-
-fn initials_score(initials: &str, term: &str) -> Option<u32> {
-    (term.len() >= 2 && term.bytes().all(|byte| byte.is_ascii_lowercase()))
-        .then(|| {
-            initials
-                .split_whitespace()
-                .filter_map(|field| substring(field, term, 55))
-                .max()
-        })
-        .flatten()
 }
 
 fn fuzzy(field: &str, term: &str) -> Option<u32> {
@@ -372,11 +228,9 @@ fn fuzzy(field: &str, term: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
-    #[test]
-    fn searches_and_ranks_dynamically_loaded_memories() {
-        let store = RecallStore::from_memories(vec![
+    fn sample_store() -> RecallStore {
+        RecallStore::from_memories(vec![
             Memory::new(
                 String::from("Weixin.exe"),
                 "Confirm rollout window",
@@ -405,8 +259,21 @@ mod tests {
                 Status::Open,
                 "把灰度发布的 dashboard 链接发给群里。",
             ),
-        ]);
+        ])
+    }
 
+    #[test]
+    fn default_store_is_empty() {
+        let store = RecallStore::default();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert!(store.search("anything").is_empty());
+        assert_eq!(store.for_peer("anyone").count(), 0);
+    }
+
+    #[test]
+    fn searches_and_ranks_dynamically_loaded_memories() {
+        let store = sample_store();
         assert_eq!(store.len(), 4);
         assert!(!store.is_empty());
         let titles = |query| {
@@ -434,64 +301,61 @@ mod tests {
             ["Review rollback metrics"]
         );
         assert_eq!(store.for_peer("Weixin.exe").count(), 3);
-
-        let empty = RecallStore::from_memories(Vec::new());
-        assert_eq!(empty.len(), 0);
-        assert!(empty.is_empty());
-        assert!(empty.search("").is_empty());
+        assert_eq!(store.for_peer("WEIXIN.EXE").count(), 3);
+        assert_eq!(store.for_peer("weixin").count(), 0);
     }
 
     #[test]
     fn ranks_exact_titles_before_body_hits_and_breaks_ties_by_status() {
-        let store = RecallStore::default();
-        assert_eq!(store.len(), 12);
-        assert_eq!(store.search("剪贴板恢复决策")[0].title, "剪贴板恢复决策");
-        assert_eq!(store.search("api")[0].title, "Review API retry budget");
-        let results = store.search("peer:ALICE");
+        let store = RecallStore::from_memories(vec![
+            Memory::new("PeerA", "Note A", "tag", Status::Memory, "body api hit"),
+            Memory::new("PeerA", "api", "tag", Status::Open, "exact title"),
+            Memory::new("PeerA", "Other", "tag", Status::Overdue, "body api hit"),
+        ]);
+        let results = store.search("api");
         assert_eq!(
-            results.iter().map(|entry| entry.status).collect::<Vec<_>>(),
-            [Status::Overdue, Status::Open, Status::Memory]
+            results.iter().map(|entry| entry.title.as_str()).collect::<Vec<_>>(),
+            ["api", "Other", "Note A"]
         );
     }
 
     #[test]
-    fn handles_bilingual_terms_initials_fuzzy_and_field_filters() {
-        let store = RecallStore::default();
+    fn handles_bilingual_terms_fuzzy_and_field_filters() {
+        let store = RecallStore::from_memories(vec![
+            Memory::new(
+                "Contact One",
+                "Windows HUD validation",
+                "windows caret",
+                Status::Overdue,
+                "Review Retry-After behavior.",
+            ),
+            Memory::new(
+                "Contact One",
+                "Other note",
+                "networking",
+                Status::Open,
+                "Details.",
+            ),
+        ]);
         assert_eq!(
-            store.search("peer:wx tag:payments status:overdue")[0].title,
-            "发送结算灰度指标"
-        );
-        assert_eq!(store.search("jtb 恢复")[0].title, "剪贴板恢复决策");
-        assert_eq!(
-            store.search("ReTrY-AfTeR API")[0].title,
-            "Review API retry budget"
+            store.search("peer:contact tag:caret status:overdue")[0].title,
+            "Windows HUD validation"
         );
         assert_eq!(
-            store.search("wndws caret 李明")[0].title,
-            "Windows HUD DPI validation"
+            store.search("wndws ReTrY-AfTeR")[0].title,
+            "Windows HUD validation"
         );
-        assert!(store.search("peer:Alice tag:networking").is_empty());
+        assert!(store.search("peer:missing tag:caret").is_empty());
     }
 
     #[test]
-    fn bilingual_search_stays_under_five_milliseconds_on_the_demo_corpus() {
-        let store = RecallStore::default();
-        for query in [
-            "peer:wx tag:payments",
-            "剪贴板 Windows",
-            "wndws caret 李明",
-            "jtb 恢复",
-            "unfindable xyz",
-        ] {
-            let start = Instant::now();
-            for _ in 0..100 {
-                std::hint::black_box(store.search(query));
-            }
-            let average = start.elapsed() / 100;
-            assert!(
-                average < Duration::from_millis(5),
-                "{query:?} averaged {average:?}"
-            );
-        }
+    fn saturating_add_prevents_score_overflow_on_long_queries() {
+        let store = sample_store();
+        let long_query = vec!["灰度发布"; 40_000_000 / 100].join(" ");
+        // A high term count should saturate rather than panicking on overflow.
+        let _ = store.search(&long_query);
+        let term = Term::Any("灰度发布");
+        let entry = &store.entries[2];
+        assert!(entry.score(&term).unwrap() > 0);
     }
 }

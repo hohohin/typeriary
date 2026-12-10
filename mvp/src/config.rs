@@ -22,14 +22,6 @@ pub enum BackendMode {
     CustomApi,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureMode {
-    #[default]
-    RimeHybrid,
-    LegacyUiaOcr,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RimeFuzzyConfig {
@@ -368,8 +360,6 @@ pub struct GuiConfig {
     pub recall_hud_hotkey: String,
     pub mode: BackendMode,
     #[serde(default)]
-    pub capture_mode: CaptureMode,
-    #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
     pub translate: TranslateConfig,
     pub local_model: String,
@@ -379,7 +369,6 @@ pub struct GuiConfig {
     #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
     pub api_key: Option<String>,
     pub timeout_secs: u64,
-    pub wechat_hud: bool,
     pub disable_wechat: bool,
     pub register_peers: bool,
     #[serde(default)]
@@ -399,7 +388,6 @@ impl Default for GuiConfig {
             recall_hud_enabled: true,
             recall_hud_hotkey: default_recall_hotkey(),
             mode: BackendMode::LocalOllama,
-            capture_mode: CaptureMode::default(),
             rime_fuzzy: RimeFuzzyConfig::default(),
             translate: TranslateConfig::default(),
             local_model: "qwen3.5:9b".into(),
@@ -408,7 +396,6 @@ impl Default for GuiConfig {
             api_model: String::new(),
             api_key: None,
             timeout_secs: 180,
-            wechat_hud: false,
             disable_wechat: false,
             register_peers: true,
             prompts: PromptOverrides::default(),
@@ -437,8 +424,6 @@ pub struct PublicConfig {
     pub recall_hud_hotkey: String,
     pub mode: BackendMode,
     #[serde(default)]
-    pub capture_mode: CaptureMode,
-    #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
     pub translate: PublicTranslateConfig,
     pub local_model: String,
@@ -448,7 +433,6 @@ pub struct PublicConfig {
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
     pub timeout_secs: u64,
-    pub wechat_hud: bool,
     pub disable_wechat: bool,
     pub register_peers: bool,
     #[serde(default)]
@@ -479,8 +463,6 @@ pub struct ConfigUpdate {
     pub clear_adapters_path: Option<bool>,
     pub mode: Option<BackendMode>,
     #[serde(default)]
-    pub capture_mode: Option<CaptureMode>,
-    #[serde(default)]
     pub rime_fuzzy: Option<RimeFuzzyUpdate>,
     pub translate: Option<TranslateUpdate>,
     pub local_model: Option<String>,
@@ -490,7 +472,6 @@ pub struct ConfigUpdate {
     pub api_key: Option<String>,
     pub clear_api_key: Option<bool>,
     pub timeout_secs: Option<u64>,
-    pub wechat_hud: Option<bool>,
     pub disable_wechat: Option<bool>,
     pub register_peers: Option<bool>,
     pub prompts: Option<PromptOverrides>,
@@ -519,7 +500,7 @@ impl GuiConfig {
                     .with_prompts(self.prompts.clone()),
                 ))
             }
-            BackendMode::CustomApi => crate::compile::configured_backend(self),
+            BackendMode::CustomApi => crate::compile::custom_api_backend(self),
         }
     }
 
@@ -591,7 +572,6 @@ impl GuiConfig {
                 .recall_hud_hotkey
                 .unwrap_or_else(|| self.recall_hud_hotkey.clone()),
             mode: update.mode.unwrap_or(self.mode),
-            capture_mode: update.capture_mode.unwrap_or(self.capture_mode),
             rime_fuzzy: self
                 .rime_fuzzy
                 .updated(update.rime_fuzzy.unwrap_or_default()),
@@ -608,7 +588,6 @@ impl GuiConfig {
             api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
             api_key: updated_key(&self.api_key, update.api_key, update.clear_api_key),
             timeout_secs: update.timeout_secs.unwrap_or(self.timeout_secs),
-            wechat_hud: update.wechat_hud.unwrap_or(self.wechat_hud),
             disable_wechat: update.disable_wechat.unwrap_or(self.disable_wechat),
             register_peers: update.register_peers.unwrap_or(self.register_peers),
             prompts,
@@ -640,10 +619,7 @@ impl GuiConfig {
                 .is_none_or(|days| (1..=3650).contains(&days)),
             "retention_days must be between 1 and 3650"
         );
-        ensure!(
-            !self.recall_hud_hotkey.trim().is_empty(),
-            "recall_hud_hotkey must be nonempty"
-        );
+        validate_recall_hud_hotkey(&self.recall_hud_hotkey)?;
         ensure!(
             self.timeout_secs > 0
                 && Instant::now()
@@ -655,6 +631,17 @@ impl GuiConfig {
             !self.local_model.trim().is_empty(),
             "local model is required"
         );
+        ensure!(
+            !self.ollama_base_url.trim().is_empty(),
+            "ollama_base_url must be nonempty"
+        );
+        validate_http_url(&self.ollama_base_url, "ollama_base_url")?;
+        if !self.api_endpoint.trim().is_empty() {
+            validate_http_url(&self.api_endpoint, "api_endpoint")?;
+        }
+        if !self.translate.api_endpoint.trim().is_empty() {
+            validate_http_url(&self.translate.api_endpoint, "translate.api_endpoint")?;
+        }
         ensure!(valid_api_key(self.api_key.as_deref()), "invalid API key");
         ensure!(
             valid_api_key(self.translate.api_key.as_deref()),
@@ -683,7 +670,6 @@ impl GuiConfig {
             recall_hud_enabled: self.recall_hud_enabled,
             recall_hud_hotkey: self.recall_hud_hotkey.clone(),
             mode: self.mode,
-            capture_mode: self.capture_mode,
             rime_fuzzy: self.rime_fuzzy,
             translate: self.translate.public(),
             local_model: self.local_model.clone(),
@@ -693,12 +679,71 @@ impl GuiConfig {
             has_api_key: self.api_key.is_some(),
             api_key_hint: api_key_hint(self.api_key.as_deref()),
             timeout_secs: self.timeout_secs,
-            wechat_hud: self.wechat_hud,
             disable_wechat: self.disable_wechat,
             register_peers: self.register_peers,
             prompts: self.prompts.clone(),
         }
     }
+}
+
+fn validate_http_url(value: &str, label: &str) -> Result<()> {
+    let uri: ureq::http::Uri = value
+        .parse()
+        .map_err(|_| anyhow!("{label} must be a valid HTTP(S) URL"))?;
+    ensure!(
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri.query().is_none()
+            && !value.contains('#'),
+        "{label} must be an HTTP(S) URL without credentials, a query or a fragment"
+    );
+    Ok(())
+}
+
+fn validate_recall_hud_hotkey(chord: &str) -> Result<()> {
+    ensure!(
+        !chord.trim().is_empty(),
+        "recall_hud_hotkey must be nonempty"
+    );
+    let mut modifiers = 0u8;
+    let mut has_key = false;
+    for part in chord.split('+').map(|part| part.trim().to_ascii_uppercase()) {
+        let modifier = match part.as_str() {
+            "ALT" => 1,
+            "CTRL" | "CONTROL" => 2,
+            "SHIFT" => 4,
+            "WIN" => 8,
+            _ => {
+                let valid_key = match part.as_bytes() {
+                    [ch] if ch.is_ascii_alphanumeric() => true,
+                    b"SPACE" => true,
+                    [b'F', rest @ ..] if !rest.is_empty() => part[1..]
+                        .parse::<u32>()
+                        .is_ok_and(|number| (1..=24).contains(&number)),
+                    _ => false,
+                };
+                ensure!(
+                    !has_key && valid_key,
+                    "invalid recall_hud_hotkey: {chord:?}"
+                );
+                has_key = true;
+                continue;
+            }
+        };
+        ensure!(
+            modifiers & modifier == 0,
+            "duplicate modifier in recall_hud_hotkey: {chord:?}"
+        );
+        modifiers |= modifier;
+    }
+    ensure!(
+        has_key && modifiers != 0,
+        "recall_hud_hotkey requires a modifier and one key"
+    );
+    Ok(())
 }
 
 pub fn load_or_create_vault_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
@@ -1293,9 +1338,15 @@ mod tests {
     #[test]
     fn desktop_defaults_and_exact_config_updates() -> Result<()> {
         let dir = ScratchDir::new()?;
-        fs::write(dir.path().join("config.json"), "{}")?;
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"capture_mode":"legacy_uia_ocr","wechat_hud":true}"#,
+        )?;
         let config = GuiConfig::load(dir.path())?;
         let public = config.public();
+        let public_json = serde_json::to_value(&public)?;
+        assert!(public_json.get("capture_mode").is_none());
+        assert!(public_json.get("wechat_hud").is_none());
         assert!(
             public.blocked_processes.is_empty()
                 && public.adapters_path.is_none()
@@ -1374,7 +1425,93 @@ mod tests {
                 })
                 .is_err()
         );
+        for valid in ["Alt+Shift+Space", "Ctrl+F12", "Win+K", "Ctrl+F24", "Control+1"] {
+            assert!(
+                GuiConfig::default()
+                    .updated(ConfigUpdate {
+                        recall_hud_hotkey: Some(valid.into()),
+                        ..Default::default()
+                    })
+                    .is_ok(),
+                "{valid} should be valid"
+            );
+        }
+        for invalid in ["Space", "Ctrl+Ctrl+A", "Ctrl+Control+A", "Ctrl+", "Ctrl+F25", "Alt+Unknown"] {
+            assert!(
+                GuiConfig::default()
+                    .updated(ConfigUpdate {
+                        recall_hud_hotkey: Some(invalid.into()),
+                        ..Default::default()
+                    })
+                    .is_err(),
+                "{invalid} should be rejected"
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn validates_endpoint_and_ollama_urls() {
+        let base = GuiConfig::default();
+        for invalid in [
+            "",
+            "   ",
+            "ftp://127.0.0.1:11434",
+            "http://user:pass@127.0.0.1:11434",
+            "http://127.0.0.1:11434?x=1",
+            "http://127.0.0.1:11434#frag",
+            "not-a-url",
+        ] {
+            assert!(
+                base.updated(ConfigUpdate {
+                    ollama_base_url: Some(invalid.into()),
+                    ..Default::default()
+                })
+                .is_err(),
+                "ollama_base_url {invalid:?} should be rejected"
+            );
+        }
+        for invalid in [
+            "ftp://api.example.com/v1",
+            "https://user:secret@api.example.com/v1",
+            "https://api.example.com/v1?q=1",
+            "https://api.example.com/v1#frag",
+            "not-a-url",
+        ] {
+            assert!(
+                base.updated(ConfigUpdate {
+                    api_endpoint: Some(invalid.into()),
+                    ..Default::default()
+                })
+                .is_err(),
+                "api_endpoint {invalid:?} should be rejected"
+            );
+            assert!(
+                base.updated(ConfigUpdate {
+                    translate: Some(TranslateUpdate {
+                        api_endpoint: Some(invalid.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err(),
+                "translate.api_endpoint {invalid:?} should be rejected"
+            );
+        }
+        for valid in ["", "http://127.0.0.1:8080/v1", "https://api.example.com/v1"] {
+            assert!(
+                base.updated(ConfigUpdate {
+                    api_endpoint: Some(valid.into()),
+                    translate: Some(TranslateUpdate {
+                        api_endpoint: Some(valid.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_ok(),
+                "{valid:?} should be valid"
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ Typeriary 当前为面向 Windows 10/11 的本地优先工作记忆桌面应用�
 
 `dev` 分支已合入的核心能力：
 
-- **输入采集、停留追踪与小狼毫精装**：以 `rime-hybrid`（Weasel Lua + 命名管道 `\\.\pipe\typeriary-rime-v1`）为主、UIA 焦点与粘贴/语音补采及微信 4.x `header_only` OCR 为辅（保留 `legacy` 兼容模式）；支持可编辑焦点独立停留计时（`focus_dwells` / `dwell_ms`，空闲 5 分钟回溯）。部署时默认写入 `weasel.custom.yaml` 横排候选条补丁，纠错器支持多打删键与未切分成功时的排序提权，并提供一键流式安装/条件挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram` / `librime-octagram`、`POST /api/rime/install-grammar`、`typeriary rime install-grammar`）。
+- **输入采集、停留追踪与小狼毫精装**：以 `rime-hybrid`（Weasel Lua + 命名管道 `\\.\pipe\typeriary-rime-v1`）为主、UIA 焦点与粘贴/语音补采及微信 4.x 仅标题栏（header-only）OCR 为辅；支持可编辑焦点独立停留计时（`focus_dwells` / `dwell_ms`，空闲 5 分钟回溯）。部署时默认写入 `weasel.custom.yaml` 横排候选条补丁，纠错器支持多打删键与未切分成功时的排序提权，并提供一键流式安装/条件挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram` / `librime-octagram`、`POST /api/rime/install-grammar`、`typeriary rime install-grammar`）。
 - **记忆存储与检索**：`memory.sqlite3` 启用 WAL、`PRAGMA secure_delete = ON` 与 FTS5 trigram 全文索引（短词自动回退）；支持单条删除、按保留天数清理与本地/显式时间范围（`CompileRange`）编译。
 - **隐私脱敏与假名还原**：采集前门控密码框、`SENSITIVE_PROCESSES`、用户自定义 `blocked_processes`、提权窗口与自排除进程；编译前经过本机隐私网关，以正则/高熵规则替换为 `[SECRET]`，并使用 AES-256-GCM 加密的 `vault.sqlite3` 双向映射与还原已登记实体。
 - **实时翻译与双浮窗**：Translate HUD 支持不抢焦点高 DPI 定位、Weasel 候选框避让、拖动/钉住、跨应用草稿暂存、粘贴翻译、暂停菜单与本地 Ollama 两阶段快翻/思考精翻；Recall HUD（`Alt+Shift+Space`）已嵌入桌面并支持实时重载。
@@ -49,6 +49,6 @@ Typeriary 当前为面向 Windows 10/11 的本地优先工作记忆桌面应用�
 
 ## 最近里程碑
 
-1. **2026-12-10 · 控制台复盘工作台、开箱体验与小狼毫精装化（横排/多打纠错/万象语法模型）**：记忆库调整为「复盘 / 隐私词表 / 记忆检索」并默认进入复盘，将思考开关迁入复盘板块且非 Ollama 自动隐藏，支持本地时区今日/昨日、报告预览/编辑与纯文本/Markdown 双格式复制；修复 `hardware_hint` 硬件内存建议显示与侧栏假就绪状态，新增 3 步开箱引导条、开始菜单快捷方式及桌面优先 README/FAQ（清理公开文档内部轨道代号）；小狼毫默认开启横排候选条、补齐纠错器多打删键与提权排序，并新增万象中文语法模型（`wanxiang-lts-zh-hans.gram`）流式安装与条件挂载（387/387 全工作区测试通过）。
-2. **2026-12-09 · 记忆库隐私锁与限幅快精翻（`a7a9e9c`）**：新增基于 `PBKDF2-SHA256` 的记忆库隐私锁（开启/解锁/立即锁定/改密/关闭、托盘自动上锁、5 次连续失败指数冷却 429、锁定态 423 门控、Recall HUD 联动暂停），在控制台统一隐私锁交互，并收紧实时翻译快精翻的边界控制。
-3. **2026-12-09 · v0.96 翻译条精修、停留追踪、Fluent 控制台与两阶段精翻（`1452a90`）**：落地可编辑焦点停留追踪（`focus_dwells` / `dwell_ms`）与复盘汇总、跨应用切换草稿暂存与粘贴翻译、独立思考开关与停顿自动精翻、高 DPI 翻译悬浮条 Weasel 避让与暂停菜单、深浅色 Fluent 控制台重构及全链路品牌图标。
+1. **2026-12-10 · 全仓隐私与安全不变量治理、组词态翻译冻结、历史包袱清理与 README 重构**：修补编译网关脱敏与 `vault_key_check` 防覆盖、扩展凭据/高熵密码与大小写/词边界假名规则、统一 `cli daemon` 配置合并及微信标题 OCR 权限完整性校验、改为递归级联删除草稿与清理过期报告、实现每请求独立 CSP Nonce/`Host`/`Origin`/持久化隐私锁冷却/扩展 423 门控、命名管道当前用户 DACL、`Win+V` 剪贴板历史隔离与本地时区对齐；下线独立 PoC 二进制、`Whisper` 假联系人轮询及微信输入框视觉 OCR（净减 ~4,700 行）；新增 Rime `composing` 边沿事件及候选窗兜底，实现选词前抑制预编辑串并冻结翻译与精翻防抖；重构现代门面版 `README.md` 并将 `AGENTS.md`/`CLAUDE.md` 移出 Git 跟踪（374/374 全工作区测试通过）。
+2. **2026-12-10 · 控制台复盘工作台、开箱体验与小狼毫精装化（横排/多打纠错/万象语法模型，`5ebae5a`）**：记忆库调整为「复盘 / 隐私词表 / 记忆检索」并默认进入复盘，将思考开关迁入复盘板块且非 Ollama 自动隐藏，支持本地时区今日/昨日、报告预览/编辑与纯文本/Markdown 双格式复制；修复 `hardware_hint` 硬件内存建议显示与侧栏假就绪状态，新增 3 步开箱引导条、开始菜单快捷方式及桌面优先 README/FAQ（清理公开文档内部轨道代号）；小狼毫默认开启横排候选条、补齐纠错器多打删键与提权排序，并新增万象中文语法模型（`wanxiang-lts-zh-hans.gram`）流式安装与条件挂载（387/387 全工作区测试通过）。
+3. **2026-12-09 · 记忆库隐私锁与限幅快精翻（`a7a9e9c`）**：新增基于 `PBKDF2-SHA256` 的记忆库隐私锁（开启/解锁/立即锁定/改密/关闭、托盘自动上锁、5 次连续失败指数冷却 429、锁定态 423 门控、Recall HUD 联动暂停），在控制台统一隐私锁交互，并收紧实时翻译快精翻的边界控制。

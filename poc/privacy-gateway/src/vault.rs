@@ -152,6 +152,12 @@ impl Vault {
             );",
         )?;
         if !Self::authenticate(&tx, &cipher)? {
+            let has_entities: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM entities)", [], |row| row.get(0))?;
+            ensure!(
+                !has_entities,
+                "missing vault key check for existing encrypted entities"
+            );
             let (nonce, ciphertext) = encrypt(&cipher, KEY_CHECK, KEY_CHECK)?;
             tx.execute(
                 "INSERT INTO vault_key_check VALUES (1, ?1, ?2)",
@@ -169,11 +175,10 @@ impl Vault {
         canonical: &str,
         aliases: &[&str],
     ) -> Result<String> {
+        let canonical = canonical.trim();
+        let aliases: Vec<&str> = aliases.iter().map(|alias| alias.trim()).collect();
         for name in std::iter::once(canonical).chain(aliases.iter().copied()) {
-            ensure!(
-                !name.trim().is_empty(),
-                "entity names and aliases must be nonempty"
-            );
+            ensure!(!name.is_empty(), "entity names and aliases must be nonempty");
             ensure!(
                 !TOKEN.is_match(name),
                 "entity names cannot contain reserved tokens"
@@ -223,7 +228,7 @@ impl Vault {
                 },
             )
         };
-        for &alias in aliases {
+        for &alias in &aliases {
             if !names.all().any(|name| name == alias) {
                 names.aliases.push(alias.to_owned());
             }
@@ -287,6 +292,7 @@ impl Vault {
             }
         }
         let matcher = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
             .match_kind(MatchKind::LeftmostLongest)
             .build(patterns)?;
         Ok(Redactor {
@@ -321,6 +327,7 @@ pub(crate) struct Redactor {
 
 impl Redactor {
     pub(crate) fn protect(&self, input: &str) -> Scrubbed {
+        let bytes = input.as_bytes();
         let mut hits = scrubber::secret_hits(input);
         let mut offset = 0;
         let gaps = TOKEN
@@ -328,9 +335,21 @@ impl Redactor {
             .map(|token| (token.start(), token.end()));
         for (end, next_offset) in gaps.chain(std::iter::once((input.len(), input.len()))) {
             for found in self.matcher.find_iter(&input[offset..end]) {
+                let start = offset + found.start();
+                let end = offset + found.end();
+                let matched = &bytes[start..end];
+                let blocked_left = matched.first().is_some_and(u8::is_ascii_alphanumeric)
+                    && start
+                        .checked_sub(1)
+                        .is_some_and(|i| bytes[i].is_ascii_alphanumeric());
+                let blocked_right = matched.last().is_some_and(u8::is_ascii_alphanumeric)
+                    && bytes.get(end).is_some_and(u8::is_ascii_alphanumeric);
+                if blocked_left || blocked_right {
+                    continue;
+                }
                 let (token, rule) = &self.replacements[found.pattern().as_usize()];
                 hits.push(Hit {
-                    range: offset + found.start()..offset + found.end(),
+                    range: start..end,
                     token: token.clone(),
                     rule: *rule,
                 });
@@ -409,6 +428,57 @@ mod tests {
                 {"token":"[PROJ_1]","kind":"project","canonical":"Atlas","aliases":["Map","A"]}
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn register_trims_and_deduplicates_canonical_and_aliases() -> Result<()> {
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        let first = vault.register(EntityKind::Person, " Alice ", &[" Al ", "Alice", " Al "])?;
+        let second = vault.register(EntityKind::Person, "Alice", &["Al", " Ally "])?;
+        assert_eq!(first, "[P1]");
+        assert_eq!(second, "[P1]");
+        assert_eq!(
+            vault.list_entities()?,
+            vec![VaultEntity {
+                token: "[P1]".into(),
+                kind: EntityKind::Person,
+                canonical: "Alice".into(),
+                aliases: vec!["Al".into(), "Ally".into()],
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn redactor_matches_case_insensitively_with_ascii_word_boundaries_and_cjk() -> Result<()> {
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        vault.register(EntityKind::Person, "Alice Morgan", &["Al"])?;
+        vault.register(EntityKind::Person, "张三", &[])?;
+        vault.register(EntityKind::Person, "张", &[])?;
+        vault.register(EntityKind::Project, "核心项目X", &[])?;
+
+        let input = "alice morgan and AL checked Already, Alert, Algorithm; 张与张三负责核心项目X的验收。";
+        let scrubbed = vault.protect(input)?;
+        assert_eq!(
+            scrubbed.text,
+            "[P1] and [P1] checked Already, Alert, Algorithm; [P3]与[P2]负责[PROJ_1]的验收。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn initialize_refuses_to_overwrite_missing_key_check_when_entities_exist() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let key = Vault::generate_key();
+        let mut vault = Vault::initialize(db, &key)?;
+        vault.register(EntityKind::Person, "Alice", &[])?;
+        vault.db.execute("DELETE FROM vault_key_check", [])?;
+        let wrong_key = Vault::generate_key();
+        let err = Vault::initialize(vault.db, &wrong_key)
+            .err()
+            .expect("missing key check with existing entities must fail");
+        assert!(err.to_string().contains("vault key check"));
         Ok(())
     }
 }

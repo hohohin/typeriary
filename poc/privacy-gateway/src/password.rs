@@ -5,6 +5,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::vault::Vault;
 
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 120_000;
+pub const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
 
 // One SHA-256 output block is the entire 32-byte derived key.
 fn derive(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; 32]> {
@@ -25,12 +26,17 @@ fn derive(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; 32]> 
     }
     let mut outer = Sha256::new_with_prefix(pad.as_slice());
     let hmac = |message: &[u8], suffix: &[u8]| {
-        let mut digest = inner
-            .clone()
-            .chain_update(message)
-            .chain_update(suffix)
-            .finalize();
-        let result = outer.clone().chain_update(&digest).finalize();
+        let mut inner_hasher = inner.clone();
+        inner_hasher.update(message);
+        inner_hasher.update(suffix);
+        let mut digest = inner_hasher.finalize_reset();
+        Digest::reset(&mut inner_hasher);
+
+        let mut outer_hasher = outer.clone();
+        outer_hasher.update(&digest);
+        let result = outer_hasher.finalize_reset();
+        Digest::reset(&mut outer_hasher);
+
         digest.as_mut_slice().zeroize();
         result
     };
@@ -50,7 +56,10 @@ fn derive(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; 32]> 
 }
 
 pub fn hash_password(password: &str, iterations: u32) -> Result<(String, String)> {
-    ensure!(iterations >= 1, "invalid password work factor");
+    ensure!(
+        iterations != 0 && iterations <= MAX_PBKDF2_ITERATIONS,
+        "invalid password work factor"
+    );
     let random = Vault::generate_key();
     let salt = &random[..16];
     let hash = derive(password.as_bytes(), salt, iterations);
@@ -58,7 +67,11 @@ pub fn hash_password(password: &str, iterations: u32) -> Result<(String, String)
 }
 
 pub fn verify_password(password: &str, salt_hex: &str, hash_hex: &str, iterations: u32) -> bool {
-    if iterations == 0 || !(32..=128).contains(&salt_hex.len()) || hash_hex.len() != 64 {
+    if iterations == 0
+        || iterations > MAX_PBKDF2_ITERATIONS
+        || !(32..=128).contains(&salt_hex.len())
+        || hash_hex.len() != 64
+    {
         return false;
     }
     let mut salt = Zeroizing::new(vec![0; salt_hex.len() / 2]);
@@ -69,11 +82,11 @@ pub fn verify_password(password: &str, salt_hex: &str, hash_hex: &str, iteration
         return false;
     }
     let actual = derive(password.as_bytes(), &salt, iterations);
-    actual
+    let diff = actual
         .iter()
         .zip(expected.iter())
-        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-        == 0
+        .fold(0u8, |diff, (a, b)| std::hint::black_box(diff | (a ^ b)));
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -133,8 +146,10 @@ mod tests {
             DEFAULT_PBKDF2_ITERATIONS
         ));
         assert!(hash_password(&password, 0).is_err());
+        assert!(hash_password(&password, MAX_PBKDF2_ITERATIONS + 1).is_err());
         for (s, h, rounds) in [
             (salt.as_str(), hash.as_str(), 0),
+            (salt.as_str(), hash.as_str(), MAX_PBKDF2_ITERATIONS + 1),
             (&salt[2..], &hash, 1),
             (&salt, &hash[2..], 1),
             (&"xx".repeat(16), &hash, 1),

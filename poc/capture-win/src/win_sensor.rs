@@ -1,8 +1,7 @@
 use crate::{
     adapter::{Adapters, CONTEXT_QUERY_BUDGET, ContextResolver, TitleRequest, TitleRole},
     core::{
-        Access, ContextSnapshot, FocusInspection, FocusNode, InputSample, InputSensor,
-        PrivacyGuard, SensorError, SensorEvent,
+        Access, ContextSnapshot, InputSample, InputSensor, PrivacyGuard, SensorError, SensorEvent,
     },
     diff::is_meaningful,
     privacy::{LocalPrivacyGuard, process_basename, window_access},
@@ -53,10 +52,9 @@ const DINGTALK_PEER_TTL: Duration = Duration::from_millis(500);
 const DINGTALK_HEADER_MAX_DEPTH: usize = 6;
 const DINGTALK_HEADER_MAX_NODES: usize = 48;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SensorMode {
     Live,
-    Inspect,
 }
 
 pub struct WindowsSensor {
@@ -65,6 +63,7 @@ pub struct WindowsSensor {
 
 impl WindowsSensor {
     pub fn start(mode: SensorMode, adapters: Adapters) -> Result<Self, SensorError> {
+        let SensorMode::Live = mode;
         let guard = LocalPrivacyGuard::new(adapters.blocked_processes.iter().cloned());
         let (resolver, title_requests) = ContextResolver::new(adapters);
         thread::Builder::new()
@@ -88,7 +87,7 @@ impl WindowsSensor {
             .name("capture-win-focus-uia".into())
             .spawn(move || {
                 let start = Apartment::enter().and_then(|apartment| {
-                    Worker::new(mode, guard, resolver).map(|worker| (apartment, worker))
+                    Worker::new(guard, resolver).map(|worker| (apartment, worker))
                 });
                 let (_apartment, mut worker) = match start {
                     Ok(worker) if ready.send(Ok(())).is_ok() => worker,
@@ -189,7 +188,6 @@ impl Window {
             observed_at: Instant::now(),
             context: ContextSnapshot::restricted(self.id(), self.pid, access),
             input: InputSample::Unavailable,
-            inspection: None,
         }
     }
 }
@@ -258,9 +256,10 @@ fn error_access(error: &Error) -> Access {
 }
 
 struct Worker {
-    mode: SensorMode,
     client: IUIAutomation,
     walker: IUIAutomationTreeWalker,
+    dingtalk_client: IUIAutomation,
+    dingtalk_walker: IUIAutomationTreeWalker,
     guard: LocalPrivacyGuard,
     resolver: ContextResolver,
     dingtalk_peer: Option<CachedDingTalkPeer>,
@@ -290,19 +289,25 @@ struct FocusPath {
     is_password: bool,
 }
 
+fn should_refresh_peer(previous_nonempty: Option<bool>, current_nonempty: bool) -> bool {
+    match previous_nonempty {
+        None => true,
+        Some(prev) => prev != current_nonempty,
+    }
+}
+
 impl Worker {
-    fn new(
-        mode: SensorMode,
-        guard: LocalPrivacyGuard,
-        resolver: ContextResolver,
-    ) -> WinResult<Self> {
+    fn new(guard: LocalPrivacyGuard, resolver: ContextResolver) -> WinResult<Self> {
         let client = automation(150)?;
         let walker = unsafe { client.RawViewWalker()? };
+        let dingtalk_client = automation(CONTEXT_QUERY_BUDGET.as_millis() as u32)?;
+        let dingtalk_walker = unsafe { dingtalk_client.RawViewWalker()? };
         let integrity = integrity_level(unsafe { GetCurrentProcess() })?;
         Ok(Self {
-            mode,
             client,
             walker,
+            dingtalk_client,
+            dingtalk_walker,
             integrity,
             guard,
             resolver,
@@ -312,29 +317,45 @@ impl Worker {
         })
     }
 
+    fn clear_focus(&mut self) {
+        self.focus = None;
+        self.dingtalk_peer = None;
+    }
+
     fn sample(&mut self) -> SensorEvent {
         let window = Window::foreground();
         if window.pid == 0 {
+            self.clear_focus();
             return window.restricted(Access::Unavailable);
+        }
+        if window.pid == std::process::id() {
+            self.clear_focus();
+            return window.restricted(Access::BlockedProcess);
         }
         let (process, integrity) = match process_identity(window.pid) {
             Ok(identity) => identity,
-            Err(error) => return window.restricted(error_access(&error)),
+            Err(error) => {
+                self.clear_focus();
+                return window.restricted(error_access(&error));
+            }
         };
         let privacy = self.guard.check(&process, false);
         if privacy.blocked() {
-            self.focus = None;
+            self.clear_focus();
             return window.restricted(privacy);
         }
         let access = window_access(self.integrity, integrity, false);
         if access != Access::Normal {
-            self.focus = None;
+            self.clear_focus();
             return window.restricted(access);
         }
 
         match self.read_focus(window, process) {
             Ok(event) => event,
-            Err(error) => window.restricted(error_access(&error)),
+            Err(error) => {
+                self.clear_focus();
+                window.restricted(error_access(&error))
+            }
         }
     }
 
@@ -342,18 +363,20 @@ impl Worker {
         let element = unsafe { self.client.GetFocusedElement()? };
         let privacy = self.guard.check(&process, is_password(&element)?);
         if privacy.blocked() {
-            self.focus = None;
+            self.clear_focus();
             return Ok(window.restricted(privacy));
         }
         if unsafe { element.CurrentProcessId()? } as u32 != window.pid || !window.is_foreground() {
+            self.clear_focus();
             return Ok(window.restricted(Access::Unavailable));
         }
         let path = self.focus_path(window, &element)?;
         if path.is_password {
-            self.focus = None;
+            self.clear_focus();
             return Ok(window.restricted(Access::BlockedPassword));
         }
         if !path.in_window {
+            self.clear_focus();
             return Ok(window.restricted(Access::Unavailable));
         }
         let source = if path.in_collection {
@@ -362,6 +385,7 @@ impl Worker {
             writable_source(&element, path.control_type)?
         };
         if let Err(access) = still_focused(window, &element)? {
+            self.clear_focus();
             return Ok(window.restricted(access));
         }
         let mut context = ContextSnapshot {
@@ -372,73 +396,63 @@ impl Worker {
             ..ContextSnapshot::default()
         };
 
-        let mut inspection = None;
-        let input = match (self.mode, source) {
-            (SensorMode::Inspect, source) => {
-                inspection = Some(inspect(
-                    &context.window_title,
-                    &element,
-                    &path,
-                    source.as_ref(),
-                ));
-                InputSample::Inspection
+        if let Some(source) = source {
+            let Some(text) = source.read()? else {
+                self.clear_focus();
+                return Ok(window.restricted(Access::Unavailable));
+            };
+            if let Err(access) = still_focused(window, &element)? {
+                self.clear_focus();
+                return Ok(window.restricted(access));
             }
-            (SensorMode::Live, Some(source)) => {
-                let Some(text) = source.read()? else {
-                    return Ok(window.restricted(Access::Unavailable));
-                };
-                if let Err(access) = still_focused(window, &element)? {
-                    return Ok(window.restricted(access));
-                }
-                let previous = self.focus.as_ref().filter(|focus| {
-                    focus.window.hwnd == window.hwnd
-                        && focus.window.pid == window.pid
-                        && unsafe { self.client.CompareElements(&focus.element, &element) }
-                            .is_ok_and(|equal| equal.as_bool())
-                });
-                let text_nonempty = text.chars().any(is_meaningful);
-                let verify_clear =
-                    previous.is_some_and(|focus| focus.text_nonempty && !text_nonempty);
-                let id = previous.map(|focus| focus.id).unwrap_or_else(|| {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    id
-                });
-                self.resolve_context(&mut context, window, &element, &path, verify_clear);
-                if let Err(access) = still_focused(window, &element)? {
-                    return Ok(window.restricted(access));
-                }
-                self.focus = Some(TrackedFocus {
-                    window,
-                    element,
-                    id,
-                    text_nonempty,
-                });
-                return Ok(SensorEvent {
-                    observed_at: Instant::now(),
-                    context,
-                    input: InputSample::Editable {
-                        control_id: id,
-                        text,
-                        origin_hint: None,
-                    },
-                    inspection,
-                });
+            let previous = self.focus.as_ref().filter(|focus| {
+                focus.window.hwnd == window.hwnd
+                    && focus.window.pid == window.pid
+                    && unsafe { self.client.CompareElements(&focus.element, &element) }
+                        .is_ok_and(|equal| equal.as_bool())
+            });
+            let text_nonempty = text.chars().any(is_meaningful);
+            let refresh_peer =
+                should_refresh_peer(previous.map(|focus| focus.text_nonempty), text_nonempty);
+            let id = previous.map(|focus| focus.id).unwrap_or_else(|| {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            });
+            self.resolve_context(&mut context, window, &element, &path, refresh_peer);
+            if let Err(access) = still_focused(window, &element)? {
+                self.clear_focus();
+                return Ok(window.restricted(access));
             }
-            (SensorMode::Live, None) => {
-                self.focus = None;
-                InputSample::OtherFocus
-            }
-        };
-        self.resolve_context(&mut context, window, &element, &path, false);
+            self.focus = Some(TrackedFocus {
+                window,
+                element,
+                id,
+                text_nonempty,
+            });
+            return Ok(SensorEvent {
+                observed_at: Instant::now(),
+                context,
+                input: InputSample::Editable {
+                    control_id: id,
+                    text,
+                },
+            });
+        }
+
+        let focus_changed = self.focus.take().is_some();
+        if focus_changed {
+            self.dingtalk_peer = None;
+        }
+        self.resolve_context(&mut context, window, &element, &path, focus_changed);
         if let Err(access) = still_focused(window, &element)? {
+            self.clear_focus();
             return Ok(window.restricted(access));
         }
         Ok(SensorEvent {
             observed_at: Instant::now(),
             context,
-            input,
-            inspection,
+            input: InputSample::OtherFocus,
         })
     }
 
@@ -448,9 +462,9 @@ impl Worker {
         window: Window,
         focused: &IUIAutomationElement,
         path: &FocusPath,
-        verify_clear: bool,
+        refresh_peer: bool,
     ) {
-        self.resolver.resolve(context, verify_clear);
+        self.resolver.resolve(context, refresh_peer);
         if context.peer_name.is_some()
             || !matches!(
                 context.process_name.as_str(),
@@ -459,7 +473,7 @@ impl Worker {
         {
             return;
         }
-        if verify_clear {
+        if refresh_peer {
             self.dingtalk_peer = None;
         }
 
@@ -508,7 +522,7 @@ impl Worker {
     ) -> Option<String> {
         if query
             .read(root, |element| unsafe {
-                self.client.CompareElements(element, splitter)
+                self.dingtalk_client.CompareElements(element, splitter)
             })?
             .as_bool()
         {
@@ -520,7 +534,7 @@ impl Worker {
         let mut visited = 1; // Include the chat module root in the node budget.
         'walk: while let Some((parent, depth)) = parents.pop_front() {
             let mut next = query.read(&parent, |element| unsafe {
-                self.walker.GetFirstChildElement(element)
+                self.dingtalk_walker.GetFirstChildElement(element)
             });
             while let Some(node) = next {
                 visited += 1;
@@ -554,7 +568,7 @@ impl Worker {
                     break 'walk;
                 }
                 next = within(query.deadline, || unsafe {
-                    self.walker.GetNextSiblingElement(&node)
+                    self.dingtalk_walker.GetNextSiblingElement(&node)
                 });
             }
         }
@@ -573,7 +587,7 @@ impl Worker {
     ) -> Option<(UIA_CONTROLTYPE_ID, String, String, RECT)> {
         if query
             .read(node, |element| unsafe {
-                self.client.CompareElements(element, splitter)
+                self.dingtalk_client.CompareElements(element, splitter)
             })?
             .as_bool()
         {
@@ -902,13 +916,6 @@ enum TextSource {
 }
 
 impl TextSource {
-    fn pattern_name(&self) -> &'static str {
-        match self {
-            Self::Value(_) => "value",
-            Self::Range(_) => "text",
-        }
-    }
-
     fn read(self) -> WinResult<Option<String>> {
         let data = unsafe {
             match self {
@@ -959,83 +966,6 @@ fn writable_source(
         let range = pattern.DocumentRange()?;
         let read_only = range.GetAttributeValue(UIA_IsReadOnlyAttributeId)?;
         Ok(text_is_writable(role, strict_bool(&read_only)).then_some(TextSource::Range(range)))
-    }
-}
-
-fn inspect(
-    window_title: &str,
-    element: &IUIAutomationElement,
-    path: &FocusPath,
-    source: Option<&TextSource>,
-) -> FocusInspection {
-    let mut focus = describe(
-        element,
-        path.control_type,
-        source.is_some() && path.control_type == UIA_EditControlTypeId,
-        !path.in_collection,
-    );
-    focus.writable_pattern = source.map(|source| source.pattern_name().to_owned());
-    let mut ancestors: Vec<_> = path
-        .ancestors
-        .iter()
-        .map(|(element, role)| describe(element, *role, false, !path.in_collection))
-        .collect();
-    ancestors.last_mut().unwrap_or(&mut focus).name = Some(window_title.to_owned());
-    FocusInspection { focus, ancestors }
-}
-
-#[allow(non_upper_case_globals)] // Windows SDK constant names.
-fn describe(
-    element: &IUIAutomationElement,
-    role: UIA_CONTROLTYPE_ID,
-    name: bool,
-    metadata: bool,
-) -> FocusNode {
-    let control_type = match role {
-        UIA_ButtonControlTypeId => "Button",
-        UIA_ComboBoxControlTypeId => "ComboBox",
-        UIA_CustomControlTypeId => "Custom",
-        UIA_DataGridControlTypeId => "DataGrid",
-        UIA_DataItemControlTypeId => "DataItem",
-        UIA_DocumentControlTypeId => "Document",
-        UIA_EditControlTypeId => "Edit",
-        UIA_GroupControlTypeId => "Group",
-        UIA_HeaderControlTypeId => "Header",
-        UIA_ListControlTypeId => "List",
-        UIA_ListItemControlTypeId => "ListItem",
-        UIA_PaneControlTypeId => "Pane",
-        UIA_TabControlTypeId => "Tab",
-        UIA_TabItemControlTypeId => "TabItem",
-        UIA_TextControlTypeId => "Text",
-        UIA_TitleBarControlTypeId => "TitleBar",
-        UIA_ToolBarControlTypeId => "ToolBar",
-        UIA_TreeControlTypeId => "Tree",
-        UIA_TreeItemControlTypeId => "TreeItem",
-        UIA_WindowControlTypeId => "Window",
-        _ => "Other",
-    };
-    FocusNode {
-        control_type: control_type.into(),
-        control_type_id: role.0,
-        name: name
-            .then(|| unsafe { element.CurrentName() }.ok().map(|s| s.to_string()))
-            .flatten(),
-        automation_id: metadata
-            .then(|| {
-                unsafe { element.CurrentAutomationId() }
-                    .ok()
-                    .map(|s| s.to_string())
-            })
-            .flatten(),
-        class_name: metadata
-            .then(|| {
-                unsafe { element.CurrentClassName() }
-                    .ok()
-                    .map(|s| s.to_string())
-            })
-            .flatten(),
-        writable_pattern: None,
-        is_password: false,
     }
 }
 
@@ -1327,6 +1257,15 @@ mod tests {
         assert_eq!(event.context.access, Access::Elevated);
         assert_eq!(event.context.window_title, "[Elevated-App]");
         assert!(matches!(event.input, InputSample::Unavailable));
-        assert!(event.inspection.is_none());
+    }
+
+    #[test]
+    fn peer_cache_refreshes_on_focus_change_draft_start_and_clear() {
+        assert!(should_refresh_peer(None, false));
+        assert!(should_refresh_peer(None, true));
+        assert!(should_refresh_peer(Some(false), true));
+        assert!(should_refresh_peer(Some(true), false));
+        assert!(!should_refresh_peer(Some(false), false));
+        assert!(!should_refresh_peer(Some(true), true));
     }
 }

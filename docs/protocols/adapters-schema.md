@@ -1,6 +1,6 @@
 # 应用语境适配器
 
-内置配置来自 [adapters.example.json](../../poc/capture-win/adapters.example.json)，运行时解析与限制见 [adapter.rs](../../poc/capture-win/src/adapter.rs)。v0.9 C2 的 `adapters_path` 可指定自定义 `adapters.json`。从完整示例复制后修改，保留仍需使用的规则。`blocked_processes` 可独立扩充进程黑名单。
+内置配置来自 [adapters.example.json](../../poc/capture-win/adapters.example.json)，运行时解析与限制见 [adapter.rs](../../poc/capture-win/src/adapter.rs)。`config.json` 中的 `adapters_path` 可指定自定义 `adapters.json`（独立 `typeriary daemon` 也会合并 `config.json` 中的 `adapters_path`、`blocked_processes`、`disable_wechat` 与 `retention_days`）。从完整示例复制后修改，保留仍需使用的规则。`blocked_processes` 可独立扩充进程黑名单。
 
 ## JSON Schema
 

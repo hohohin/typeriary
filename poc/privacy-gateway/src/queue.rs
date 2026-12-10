@@ -63,7 +63,8 @@ impl Queue {
     fn initialize(db: Connection) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(
-            "PRAGMA secure_delete = ON;
+            "PRAGMA journal_mode = DELETE;
+            PRAGMA secure_delete = ON;
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY,
                 payload TEXT NOT NULL,
@@ -149,7 +150,18 @@ impl Queue {
         backend: &dyn InferenceBackend,
         now: impl Fn() -> i64,
     ) -> Result<DrainReport> {
+        enum Outcome {
+            Done(String),
+            Retryable(BackendError),
+            Terminal(String),
+        }
+
         let health = backend.health_check();
+        if let Err(error) = &health
+            && !error.retryable()
+        {
+            return Err(error.clone().into());
+        }
         let cutoff = now();
         self.record_health(health.as_ref().map(|()| ()), cutoff)?;
         let last_id: i64 =
@@ -160,42 +172,48 @@ impl Queue {
         let mut report = DrainReport::default();
 
         while let Some(claim) = self.claim(cutoff, last_id, now())? {
-            let payload;
-            let outcome = match &health {
-                Err(error) => {
-                    payload = claim.payload.clone();
-                    Err(error.clone())
-                }
+            let (payload, outcome) = match &health {
+                Err(error) => (claim.payload.clone(), Outcome::Retryable(error.clone())),
                 Ok(()) => {
                     // Use the current vault, including any aliases registered since enqueue.
-                    let request = PreparedCompilation::load(vault, &claim.payload)?;
-                    payload = serde_json::to_string(&request)?;
-                    match backend.compile(&request) {
-                        Ok(mut result) if result.perspective() == request.perspective() => {
-                            result.protect(vault)?;
-                            Ok(serde_json::to_string(&result)?)
+                    match PreparedCompilation::load(vault, &claim.payload) {
+                        Err(error) => {
+                            (claim.payload.clone(), Outcome::Terminal(sanitize_error(&error)))
                         }
-                        Ok(_) => Err(BackendError::InvalidResponse),
-                        Err(error) => Err(error),
+                        Ok(request) => {
+                            let payload = serde_json::to_string(&request)?;
+                            let outcome = match backend.compile(&request) {
+                                Ok(mut result) if result.perspective() == request.perspective() => {
+                                    result.protect(vault)?;
+                                    Outcome::Done(serde_json::to_string(&result)?)
+                                }
+                                Ok(_) => {
+                                    Outcome::Terminal(BackendError::InvalidResponse.to_string())
+                                }
+                                Err(error) if error.retryable() => Outcome::Retryable(error),
+                                Err(error) => Outcome::Terminal(error.to_string()),
+                            };
+                            (payload, outcome)
+                        }
                     }
                 }
             };
             let (state, due_at, result, error, ids) = match outcome {
-                Ok(result) => ("DONE", 0, Some(result), None, &mut report.completed),
-                Err(error) if error.retryable() => (
-                    "RETRY_WAIT",
-                    now() + backoff_ms(claim.attempt),
-                    None,
-                    Some(error.to_string()),
-                    &mut report.retry_wait,
-                ),
-                Err(error) => (
-                    "FAILED",
-                    0,
-                    None,
-                    Some(error.to_string()),
-                    &mut report.failed,
-                ),
+                Outcome::Done(result) => ("DONE", 0, Some(result), None, &mut report.completed),
+                Outcome::Retryable(error) => {
+                    self.db
+                        .execute("UPDATE queue_health SET offline = 1 WHERE id = 1", [])?;
+                    (
+                        "RETRY_WAIT",
+                        now() + backoff_ms(claim.attempt),
+                        None,
+                        Some(error.to_string()),
+                        &mut report.retry_wait,
+                    )
+                }
+                Outcome::Terminal(message) => {
+                    ("FAILED", 0, None, Some(message), &mut report.failed)
+                }
             };
             let saved = self.db.execute(
                 "UPDATE jobs SET state = ?1, due_at = ?2, result = ?3, last_error = ?4,
@@ -276,8 +294,24 @@ impl Queue {
     }
 }
 
+fn sanitize_error(error: &anyhow::Error) -> String {
+    let scrubbed = crate::scrubber::scrub(&error.to_string()).text;
+    let collapsed: String = scrubbed
+        .split(|ch: char| ch.is_control() || ch.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bounded: String = collapsed.chars().take(200).collect();
+    let bounded = bounded.trim_end();
+    if bounded.is_empty() {
+        "invalid queued compilation payload".to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+
 fn backoff_ms(attempt: i64) -> i64 {
-    (1_000 << (attempt - 1).min(9)).min(300_000)
+    (1_000 << (attempt.max(1) - 1).min(9)).min(300_000)
 }
 
 fn unix_ms() -> i64 {
@@ -384,6 +418,111 @@ mod tests {
                 .is_empty()
         );
         assert!(queue.result(id, &vault)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn backoff_guards_nonpositive_attempts() {
+        assert_eq!(backoff_ms(-10), 1_000);
+        assert_eq!(backoff_ms(0), 1_000);
+        assert_eq!(backoff_ms(1), 1_000);
+        assert_eq!(backoff_ms(2), 2_000);
+    }
+
+    #[test]
+    fn corrupt_queued_payload_fails_only_that_job_and_continues_drain() -> Result<()> {
+        let vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut queue = Queue::in_memory()?;
+        queue.db.execute(
+            "INSERT INTO jobs (payload, state) VALUES (?1, 'PENDING')",
+            ["{not-valid-json"],
+        )?;
+        let bad_id = queue.db.last_insert_rowid();
+        let (good_req, _) =
+            PreparedCompilation::prepare(&vault, Perspective::Daily, &["valid work".into()])?;
+        let good_id = queue.enqueue(&good_req)?;
+
+        let report = queue.drain_with_clock(&vault, &MockBackend::default(), || 100)?;
+        assert_eq!(report.failed, [bad_id]);
+        assert_eq!(report.completed, [good_id]);
+        let bad_job = queue.job(bad_id)?.unwrap();
+        assert_eq!(bad_job.state, JobState::Failed);
+        assert!(bad_job.last_error.is_some());
+        assert_eq!(queue.job(good_id)?.unwrap().state, JobState::Done);
+        Ok(())
+    }
+
+    #[test]
+    fn non_retryable_health_check_preserves_queued_jobs_for_recovery() -> Result<()> {
+        struct AuthGate(std::sync::atomic::AtomicBool);
+
+        impl InferenceBackend for AuthGate {
+            fn health_check(&self) -> BackendResult<()> {
+                if self.0.load(Ordering::Relaxed) {
+                    Ok(())
+                } else {
+                    Err(BackendError::Http(401))
+                }
+            }
+            fn compile(&self, request: &PreparedCompilation) -> BackendResult<Compilation> {
+                MockBackend::default().compile(request)
+            }
+        }
+
+        use std::sync::atomic::Ordering;
+        let vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut queue = Queue::in_memory()?;
+        let (req, _) =
+            PreparedCompilation::prepare(&vault, Perspective::Daily, &["work".into()])?;
+        let id = queue.enqueue(&req)?;
+        let gate = AuthGate(std::sync::atomic::AtomicBool::new(false));
+        assert!(queue.drain_with_clock(&vault, &gate, || 100).is_err());
+        assert_eq!(queue.job(id)?.unwrap().state, JobState::Pending);
+
+        gate.0.store(true, Ordering::Relaxed);
+        let report = queue.drain_with_clock(&vault, &gate, || 101)?;
+        assert_eq!(report.completed, [id]);
+        assert_eq!(queue.job(id)?.unwrap().state, JobState::Done);
+        Ok(())
+    }
+
+    #[test]
+    fn retryable_compile_error_marks_offline_for_fast_forward_recovery() -> Result<()> {
+        struct FlakyCompile(std::sync::atomic::AtomicBool);
+
+        impl InferenceBackend for FlakyCompile {
+            fn health_check(&self) -> BackendResult<()> {
+                Ok(())
+            }
+            fn compile(&self, request: &PreparedCompilation) -> BackendResult<Compilation> {
+                if self.0.load(Ordering::Relaxed) {
+                    MockBackend::default().compile(request)
+                } else {
+                    Err(BackendError::Unavailable)
+                }
+            }
+        }
+
+        use std::sync::atomic::Ordering;
+        let vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut queue = Queue::in_memory()?;
+        let (req, _) =
+            PreparedCompilation::prepare(&vault, Perspective::Daily, &["work".into()])?;
+        let id = queue.enqueue(&req)?;
+        let backend = FlakyCompile(std::sync::atomic::AtomicBool::new(false));
+
+        assert_eq!(
+            queue.drain_with_clock(&vault, &backend, || 100)?.retry_wait,
+            [id]
+        );
+        assert_eq!(queue.job(id)?.unwrap().retry_at_ms, Some(1100));
+
+        backend.0.store(true, Ordering::Relaxed);
+        assert_eq!(
+            queue.drain_with_clock(&vault, &backend, || 101)?.completed,
+            [id]
+        );
+        assert_eq!(queue.job(id)?.unwrap().state, JobState::Done);
         Ok(())
     }
 }

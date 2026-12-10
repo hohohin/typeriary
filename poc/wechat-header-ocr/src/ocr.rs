@@ -1,6 +1,5 @@
-use std::{ffi::c_void, ptr, slice};
+use std::{ffi::c_void, marker::PhantomData, ptr, slice};
 
-use serde::Serialize;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
@@ -18,17 +17,14 @@ use windows::core::{Error, HSTRING};
 
 use crate::Result;
 use crate::crop::{
-    HeaderCropConfig, InputCropConfig, LeftAnchor, MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP,
-    MIN_HEADER_INPUT_GAP_DIP, MIN_HEADER_WIDTH_DIP, ManualCropOverride, Rect, WindowRect, bgra_len,
-    crop_bgra_rect, detect_header_content_top_y, detect_input_card_rect,
-    detect_narrow_header_anchor, detect_right_pane_splitter_x, detect_sidebar_splitter_x,
-    dip_to_px_i32, fallback_left_offset_px, input_text_rect_from_card, median_bgr,
-    px_to_dip_rounded,
+    HeaderCropConfig, LeftAnchor, MIN_HEADER_WIDTH_DIP, Rect, WindowRect, bgra_len,
+    crop_bgra_rect, detect_header_content_top_y, detect_narrow_header_anchor,
+    detect_right_pane_splitter_x, detect_sidebar_splitter_x, dip_to_px_i32,
+    fallback_left_offset_px, median_bgr,
 };
-use crate::input_watcher::DraftFrame;
 use crate::window::Window;
 
-struct WinRtApartment;
+struct WinRtApartment(PhantomData<*mut ()>);
 
 impl Drop for WinRtApartment {
     fn drop(&mut self) {
@@ -45,7 +41,7 @@ pub struct Ocr {
 impl Ocr {
     pub fn new() -> Result<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-        let apartment = WinRtApartment;
+        let apartment = WinRtApartment(PhantomData);
         let engine = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))
             .and_then(|language| OcrEngine::TryCreateFromLanguage(&language))
             .or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages())
@@ -66,111 +62,6 @@ impl Ocr {
         };
         // A window can move, resize, change DPI or disappear while the GDI call is in flight.
         Ok((window.geometry() == Some((position, dpi))).then_some(header.0))
-    }
-
-    pub fn capture_wechat(
-        &self,
-        window: &Window,
-        header_config: HeaderCropConfig,
-        input_config: InputCropConfig,
-        mode: WeChatCaptureMode,
-        manual_override: Option<ManualCropOverride>,
-    ) -> Result<Option<WeChatFrame>> {
-        let window_geometry = || match mode {
-            WeChatCaptureMode::Watch => window.foreground_geometry(),
-            WeChatCaptureMode::Inspect => window.geometry(),
-        };
-        let Some(geometry @ (position, dpi)) = window_geometry() else {
-            return Ok(None);
-        };
-        let capture = |rect| {
-            if window_geometry() != Some(geometry) {
-                return Ok(None);
-            }
-            self.capture_band(rect)
-        };
-        let (header, header_geometry, manual_input) = if let Some(cfg) = manual_override {
-            let Some((header_rect, input_rect)) = cfg.compute_rects(position, dpi) else {
-                return Ok(None);
-            };
-            let Some(header) = capture(header_rect)? else {
-                return Ok(None);
-            };
-            let header_geometry = HeaderGeometry::fixed(header_rect);
-            (header, header_geometry, Some(input_rect))
-        } else {
-            if window_geometry() != Some(geometry) {
-                return Ok(None);
-            }
-            let Some((header, header_geometry)) = self.capture_header(header_config, geometry)?
-            else {
-                return Ok(None);
-            };
-            (header, header_geometry, None)
-        };
-        if window_geometry() != Some(geometry) {
-            return Ok(None);
-        }
-        let input_scan = read_input_scan(&header_geometry, geometry)?;
-        let (input_rect, detected_input_card) = if let Some(rect) = manual_input {
-            (rect, None)
-        } else {
-            let Some(input) =
-                header_geometry.input_rect(input_config, geometry, input_scan.as_ref())
-            else {
-                return Ok(None);
-            };
-            input
-        };
-        let input = match input_scan.and_then(|scan| scan.crop(input_rect)) {
-            Some(band) => {
-                self.validate_crop_dimensions(band.rect)?;
-                band
-            }
-            None => {
-                let Some(band) = capture(input_rect)? else {
-                    return Ok(None);
-                };
-                band
-            }
-        };
-        if matches!(mode, WeChatCaptureMode::Watch) {
-            // A conversation can change between GDI reads. Verify the header before committing.
-            let Some(confirmation) = capture(header.rect)? else {
-                return Ok(None);
-            };
-            if confirmation.rect != header.rect || confirmation.pixels != header.pixels {
-                return Ok(None);
-            }
-        }
-        if window_geometry() != Some(geometry) {
-            return Ok(None);
-        }
-
-        let input_rect = input.rect;
-        Ok(Some(WeChatFrame {
-            geometry,
-            header,
-            header_layout_mode: header_geometry.layout_mode,
-            detected_input_card,
-            detected_splitter_dip: header_geometry
-                .splitter_x
-                .map(|x| px_to_dip_rounded(x, dpi)),
-            detected_right_splitter_dip: header_geometry
-                .right_splitter_x
-                .map(|x| px_to_dip_rounded(x, dpi)),
-            effective_left_dip: px_to_dip_rounded(
-                header_geometry.crop_rect.left - position.bounds.left,
-                dpi,
-            ),
-            effective_right_dip: px_to_dip_rounded(input_rect.right - position.bounds.left, dpi),
-            input_rect,
-            input: DraftFrame {
-                pixels: input.pixels,
-                width: input_rect.width().ok_or("Invalid input width")?,
-                height: input_rect.height().ok_or("Invalid input height")?,
-            },
-        }))
     }
 
     fn capture_header(
@@ -228,21 +119,6 @@ impl Ocr {
         self.recognize(&header.pixels, width, height)
     }
 
-    pub fn recognize_input(&self, draft: DraftFrame) -> Result<Option<String>> {
-        let result = self.recognize_bitmap(&draft.pixels, draft.width, draft.height)?;
-        drop(draft);
-        let mut text = String::new();
-        for line in result.Lines()? {
-            if let Some(line) = normalize_input_line(&line.Text()?.to_string_lossy()) {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&line);
-            }
-        }
-        Ok((!text.is_empty()).then_some(text))
-    }
-
     fn recognize_bitmap(&self, pixels: &[u8], width: i32, height: i32) -> Result<OcrResult> {
         if bgra_len(width, height) != Some(pixels.len()) {
             return Err("Invalid BGRA buffer for OCR".into());
@@ -292,9 +168,8 @@ impl Band {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HeaderLayoutMode {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AutoHeaderLayout {
     Wide,
     Narrow,
     Fallback,
@@ -303,9 +178,11 @@ pub enum HeaderLayoutMode {
 
 struct HeaderGeometry {
     crop_rect: Rect,
-    layout_mode: HeaderLayoutMode,
-    chat_left_px: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    layout: AutoHeaderLayout,
+    #[cfg_attr(not(test), allow(dead_code))]
     splitter_x: Option<i32>,
+    #[cfg_attr(not(test), allow(dead_code))]
     right_splitter_x: Option<i32>,
 }
 
@@ -313,92 +190,11 @@ impl HeaderGeometry {
     fn fixed(crop_rect: Rect) -> Self {
         Self {
             crop_rect,
-            layout_mode: HeaderLayoutMode::Manual,
-            chat_left_px: 0,
+            layout: AutoHeaderLayout::Manual,
             splitter_x: None,
             right_splitter_x: None,
         }
     }
-
-    fn input_rect(
-        &self,
-        input_config: InputCropConfig,
-        (position, dpi): (WindowRect, u32),
-        scan: Option<&Band>,
-    ) -> Option<(Rect, Option<Rect>)> {
-        if self.layout_mode == HeaderLayoutMode::Manual {
-            return Some((
-                input_config.compute_input_rect(position, dpi, self.crop_rect)?,
-                None,
-            ));
-        }
-        if let Some(card) =
-            scan.and_then(|scan| detect_input_card_rect(&scan.pixels, scan.rect, dpi))
-        {
-            let text = input_text_rect_from_card(card, position, dpi, self.crop_rect)?;
-            return Some((text, Some(card)));
-        }
-        let left = if self.layout_mode == HeaderLayoutMode::Wide {
-            self.chat_left_px.checked_add(dip_to_px_i32(8, dpi))?
-        } else {
-            self.chat_left_px
-        };
-        Some((
-            input_config.compute_input_rect_with_bounds(
-                position,
-                dpi,
-                self.crop_rect,
-                left,
-                right_crop_limit(self.right_splitter_x, dpi),
-            )?,
-            None,
-        ))
-    }
-
-    fn input_scan_rect(&self, (position, dpi): (WindowRect, u32)) -> Option<Rect> {
-        if self.layout_mode == HeaderLayoutMode::Manual {
-            return None;
-        }
-        let bounds = position.bounds;
-        let px = |dip| dip_to_px_i32(dip, dpi);
-        let width = bounds.width()?;
-        let rect = Rect {
-            left: bounds.left.checked_add(self.chat_left_px)?,
-            top: bounds
-                .bottom
-                .saturating_sub(px(MAX_INPUT_TOP_INSET_FROM_BOTTOM_DIP))
-                .max(
-                    self.crop_rect
-                        .bottom
-                        .saturating_add(px(MIN_HEADER_INPUT_GAP_DIP)),
-                ),
-            right: bounds.left
-                + right_crop_limit(self.right_splitter_x, dpi)
-                    .unwrap_or(width)
-                    .min(width),
-            bottom: bounds.bottom.saturating_sub(px(8)),
-        };
-        rect.intersect(bounds)
-    }
-}
-
-pub enum WeChatCaptureMode {
-    Watch,
-    Inspect,
-}
-
-pub struct WeChatFrame {
-    pub geometry: (WindowRect, u32),
-    pub header: Band,
-    pub header_layout_mode: HeaderLayoutMode,
-    pub detected_input_card: Option<Rect>,
-    pub detected_splitter_dip: Option<u32>,
-    pub detected_right_splitter_dip: Option<u32>,
-    pub effective_left_dip: u32,
-    /// Actual input crop right edge, measured from the window's left edge.
-    pub effective_right_dip: u32,
-    pub input_rect: Rect,
-    pub input: DraftFrame,
 }
 
 fn right_crop_limit(splitter: Option<i32>, dpi: u32) -> Option<i32> {
@@ -416,19 +212,14 @@ fn auto_header_geometry(
     let px = |dip| dip_to_px_i32(dip, dpi);
     let content_top =
         detect_header_content_top_y(&scan.pixels, scan.rect.width()?, scan.rect.height()?, dpi);
-    let (layout_mode, chat_left_px, title_left_px, splitter_x) =
+    let (layout, title_left_px, splitter_x) =
         if let Some(anchor) = detect_narrow_header_anchor(&scan.pixels, scan.rect, bounds, dpi) {
-            (
-                HeaderLayoutMode::Narrow,
-                anchor.chat_left_px,
-                anchor.title_left_px,
-                None,
-            )
+            (AutoHeaderLayout::Narrow, anchor.title_left_px, None)
         } else if let Some(x) = detect_sidebar_splitter_x(&scan.pixels, scan.rect, bounds, dpi) {
-            (HeaderLayoutMode::Wide, x, x.checked_add(px(10))?, Some(x))
+            (AutoHeaderLayout::Wide, x.checked_add(px(10))?, Some(x))
         } else {
             let left = fallback_left_offset_px(width, dpi, fallback_dip);
-            (HeaderLayoutMode::Fallback, left, left, None)
+            (AutoHeaderLayout::Fallback, left, None)
         };
     let right_splitter_x =
         detect_right_pane_splitter_x(&scan.pixels, scan.rect, bounds, dpi, title_left_px);
@@ -457,8 +248,7 @@ fn auto_header_geometry(
     }
     Some(HeaderGeometry {
         crop_rect,
-        layout_mode,
-        chat_left_px,
+        layout,
         splitter_x,
         right_splitter_x,
     })
@@ -485,58 +275,6 @@ fn read_auto_scan(
         .transpose()
 }
 
-fn read_input_scan(header: &HeaderGeometry, geometry: (WindowRect, u32)) -> Result<Option<Band>> {
-    header
-        .input_scan_rect(geometry)
-        .and_then(|rect| rect.intersect(virtual_screen_rect()))
-        .map(read_screen_band)
-        .transpose()
-}
-
-pub fn preview_wechat_rects(
-    window: &Window,
-    header_config: HeaderCropConfig,
-    input_config: InputCropConfig,
-    manual_override: Option<ManualCropOverride>,
-) -> Result<Option<(WindowRect, u32, Rect, Rect)>> {
-    let Some(geometry @ (position, dpi)) = window.foreground_geometry() else {
-        return Ok(None);
-    };
-    let rects = if let Some(cfg) = manual_override {
-        cfg.compute_rects(position, dpi)
-    } else {
-        let header = if let LeftAnchor::AutoSplitter { fallback_dip } = header_config.left {
-            read_auto_scan(header_config, geometry)?
-                .and_then(|scan| auto_header_geometry(&scan, header_config, geometry, fallback_dip))
-        } else {
-            header_config
-                .compute_header_rect(position, dpi)
-                .map(HeaderGeometry::fixed)
-        };
-        if let Some(header) = header {
-            if window.foreground_geometry() != Some(geometry) {
-                return Ok(None);
-            }
-            let scan = read_input_scan(&header, geometry)?;
-            header
-                .input_rect(input_config, geometry, scan.as_ref())
-                .map(|(input, _)| (header.crop_rect, input))
-        } else {
-            None
-        }
-    };
-    let desktop = virtual_screen_rect();
-    Ok(rects.and_then(|(header, input)| {
-        let clipped = (
-            position,
-            dpi,
-            header.intersect(desktop)?,
-            input.intersect(desktop)?,
-        );
-        (window.foreground_geometry() == Some(geometry)).then_some(clipped)
-    }))
-}
-
 fn read_screen_band(rect: Rect) -> Result<Band> {
     let width = rect.width().ok_or("Invalid crop width")?;
     let height = rect.height().ok_or("Invalid crop height")?;
@@ -545,7 +283,7 @@ fn read_screen_band(rect: Rect) -> Result<Band> {
     Ok(Band { rect, pixels })
 }
 
-pub(crate) fn virtual_screen_rect() -> Rect {
+fn virtual_screen_rect() -> Rect {
     unsafe {
         let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -708,8 +446,8 @@ impl Drop for ScreenDc {
     }
 }
 
-pub(crate) struct BandDib {
-    pub(crate) dc: HDC,
+struct BandDib {
+    dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
     bits: *mut u8,
@@ -717,7 +455,7 @@ pub(crate) struct BandDib {
 }
 
 impl BandDib {
-    pub(crate) fn new(source: Option<HDC>, width: i32, height: i32) -> Result<Self> {
+    fn new(source: Option<HDC>, width: i32, height: i32) -> Result<Self> {
         let len = bgra_len(width, height).ok_or("Invalid crop buffer length")?;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -759,11 +497,6 @@ impl BandDib {
 
     fn clear(&mut self) {
         unsafe { self.bits.write_bytes(0, self.len) };
-    }
-
-    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
-        // Callers flush any pending GDI drawing before accessing the bitmap storage.
-        unsafe { slice::from_raw_parts_mut(self.bits, self.len) }
     }
 
     fn copy_pixels(&self) -> Vec<u8> {
@@ -839,20 +572,6 @@ pub fn normalize_peer_name(input: &str) -> Option<String> {
         }
     }
     (!name.is_empty()).then_some(name)
-}
-
-fn normalize_input_line(input: &str) -> Option<String> {
-    let visible: String = input
-        .chars()
-        .filter(|&ch| {
-            !matches!(
-                ch,
-                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-            )
-        })
-        .collect();
-    normalize_peer_name(&visible)
 }
 
 #[cfg(test)]
@@ -1121,11 +840,11 @@ mod tests {
             let (band, header) = crop_auto_header(scan, config, (position, dpi), 305).unwrap();
             assert_eq!(header.splitter_x, splitter);
             assert_eq!(
-                header.layout_mode,
+                header.layout,
                 if splitter.is_some() {
-                    HeaderLayoutMode::Wide
+                    AutoHeaderLayout::Wide
                 } else {
-                    HeaderLayoutMode::Fallback
+                    AutoHeaderLayout::Fallback
                 }
             );
             assert_eq!(header.crop_rect.left, position.bounds.left + effective_left);
@@ -1185,16 +904,12 @@ mod tests {
                 .chunks_exact(4)
                 .all(|pixel| pixel == [46, 46, 46, 255])
         );
-        let (input, card) = geometry
-            .input_rect(InputCropConfig::default(), (position, dpi), None)
-            .unwrap();
-        assert_eq!(card, None);
-        assert_eq!(input.right, band.rect.right);
     }
 
     #[test]
-    fn narrow_article_pane_keeps_the_header_and_input_in_the_left_chat() {
-        use crate::crop::tests::{wechat_input_pixels, wechat_narrow_article_header};
+    fn narrow_article_pane_keeps_the_header_in_the_left_chat() {
+        use crate::crop::px_to_dip_rounded;
+        use crate::crop::tests::wechat_narrow_article_header;
 
         let (position, rect, pixels) = wechat_narrow_article_header();
         let dpi = 144;
@@ -1203,7 +918,7 @@ mod tests {
         let scan = Band { rect, pixels };
         let (header, geometry) =
             crop_auto_header(scan, HeaderCropConfig::default(), window, 305).unwrap();
-        assert_eq!(geometry.layout_mode, HeaderLayoutMode::Narrow);
+        assert_eq!(geometry.layout, AutoHeaderLayout::Narrow);
         assert_eq!(geometry.splitter_x, None);
         assert_eq!(
             geometry.right_splitter_x.map(|x| px_to_dip_rounded(x, dpi)),
@@ -1223,57 +938,6 @@ mod tests {
         let mut title_pixels = header.pixels.chunks_exact(4);
         assert!(title_pixels.clone().any(|p| p == [225, 225, 225, 255]));
         assert!(title_pixels.all(|p| p == [32, 30, 30, 255] || p == [225, 225, 225, 255]));
-
-        let chat_scan = Rect {
-            left: bounds.left + 84,
-            top: bounds.bottom - 339,
-            right: chat_right,
-            bottom: bounds.bottom - 12,
-        };
-        let article_scan = Rect {
-            left: splitter,
-            right: bounds.right,
-            ..chat_scan
-        };
-        let (chat_pixels, card) = wechat_input_pixels(chat_scan, false);
-        let (article_pixels, _) = wechat_input_pixels(article_scan, true);
-        let gap = [32, 30, 30, 255].repeat((splitter - chat_right) as usize);
-        let mut pixels = Vec::new();
-        for (chat_row, article_row) in chat_pixels
-            .chunks_exact(chat_scan.width().unwrap() as usize * 4)
-            .zip(article_pixels.chunks_exact(article_scan.width().unwrap() as usize * 4))
-        {
-            pixels.extend_from_slice(chat_row);
-            pixels.extend_from_slice(&gap);
-            pixels.extend_from_slice(article_row);
-        }
-        let full_input = Band {
-            rect: Rect {
-                right: bounds.right,
-                ..chat_scan
-            },
-            pixels,
-        };
-        let scan_rect = geometry.input_scan_rect(window).unwrap();
-        assert_eq!(scan_rect, chat_scan);
-        let input_scan = full_input.crop(scan_rect).unwrap();
-        let (input_rect, detected_card) = geometry
-            .input_rect(InputCropConfig::default(), window, Some(&input_scan))
-            .unwrap();
-        assert_eq!(detected_card, Some(card));
-        assert_eq!(
-            input_rect,
-            Rect {
-                left: card.left + 12,
-                top: card.top + 9,
-                right: card.right - 12,
-                bottom: card.bottom - 63,
-            }
-        );
-        let input = input_scan.crop(input_rect).unwrap();
-        let mut pixels = input.pixels.chunks_exact(4);
-        assert!(pixels.clone().any(|p| p == [221, 221, 221, 255]));
-        assert!(pixels.all(|p| p == [31, 30, 30, 255] || p == [221, 221, 221, 255]));
     }
 
     #[test]
@@ -1292,21 +956,21 @@ mod tests {
         let scan = Band { rect, pixels };
         let geometry =
             auto_header_geometry(&scan, HeaderCropConfig::default(), (position, dpi), 305).unwrap();
-        assert_eq!(geometry.layout_mode, HeaderLayoutMode::Narrow);
+        assert_eq!(geometry.layout, AutoHeaderLayout::Narrow);
         assert_eq!(geometry.splitter_x, None);
         assert_eq!(geometry.right_splitter_x, Some(splitter));
     }
 
     #[test]
-    fn auto_layout_crops_wide_and_narrow_titles_and_only_the_card_text() {
-        use crate::crop::tests::{wechat_header_pixels, wechat_input_pixels};
+    fn auto_layout_crops_wide_and_narrow_titles() {
+        use crate::crop::tests::wechat_header_pixels;
 
         let dpi = 144;
         let config = HeaderCropConfig::default();
-        for (wide, window_width, chat_left, title_left, pane) in [
-            (true, 950, 465, 480, None),
-            (true, 2305, 465, 480, Some(920)),
-            (false, 355, 66, 126, None),
+        for (wide, window_width, title_left, pane) in [
+            (true, 950, 480, None),
+            (true, 2305, 480, Some(920)),
+            (false, 355, 126, None),
         ] {
             let bounds = Rect {
                 left: -200,
@@ -1326,12 +990,11 @@ mod tests {
             };
             let (header, geometry) = crop_auto_header(scan, config, (position, dpi), 305).unwrap();
             let expected_mode = if wide {
-                HeaderLayoutMode::Wide
+                AutoHeaderLayout::Wide
             } else {
-                HeaderLayoutMode::Narrow
+                AutoHeaderLayout::Narrow
             };
-            assert_eq!(geometry.layout_mode, expected_mode);
-            assert_eq!(geometry.chat_left_px, chat_left);
+            assert_eq!(geometry.layout, expected_mode);
             assert_eq!(geometry.right_splitter_x, pane);
             let right = bounds.left + pane.map(|x| x - 18).unwrap_or(window_width);
             assert_eq!(
@@ -1355,103 +1018,7 @@ mod tests {
                     .chunks_exact(4)
                     .all(|p| p == [31, 30, 30, 255] || p == [170, 169, 169, 255])
             );
-
-            let input_scan = geometry.input_scan_rect((position, dpi)).unwrap();
-            assert_eq!(
-                input_scan,
-                Rect {
-                    left: bounds.left + chat_left,
-                    top: bounds.bottom - 339,
-                    right,
-                    bottom: bounds.bottom - 12,
-                }
-            );
-            let (pixels, card) = wechat_input_pixels(input_scan, false);
-            let scan = Band {
-                rect: input_scan,
-                pixels,
-            };
-            let (text_rect, detected_card) = geometry
-                .input_rect(InputCropConfig::default(), (position, dpi), Some(&scan))
-                .unwrap();
-            assert_eq!(detected_card, Some(card));
-            assert_eq!(
-                text_rect,
-                Rect {
-                    left: card.left + 12,
-                    right: card.right - 12,
-                    top: card.top + 9,
-                    bottom: card.bottom - 63,
-                }
-            );
-            let input = scan.crop(text_rect).unwrap();
-            assert_eq!(
-                input.pixels.len(),
-                bgra_len(text_rect.width().unwrap(), text_rect.height().unwrap()).unwrap()
-            );
-            assert!(
-                input
-                    .pixels
-                    .chunks_exact(4)
-                    .any(|p| p == [221, 221, 221, 255])
-            );
-            assert!(
-                input
-                    .pixels
-                    .chunks_exact(4)
-                    .all(|p| p == [31, 30, 30, 255] || p == [221, 221, 221, 255])
-            );
-            assert_eq!(
-                serde_json::to_value(geometry.layout_mode).unwrap(),
-                if wide { "wide" } else { "narrow" }
-            );
         }
-    }
-
-    #[test]
-    fn narrow_mode_without_a_card_uses_the_configured_input_band() {
-        let bounds = Rect {
-            left: -200,
-            top: 100,
-            right: 155,
-            bottom: 950,
-        };
-        let position = WindowRect {
-            bounds,
-            minimized: false,
-        };
-        let dpi = 144;
-        let header = HeaderGeometry {
-            crop_rect: Rect {
-                left: bounds.left + 126,
-                top: 133,
-                bottom: 208,
-                ..bounds
-            },
-            layout_mode: HeaderLayoutMode::Narrow,
-            chat_left_px: 66,
-            splitter_x: None,
-            right_splitter_x: None,
-        };
-        let scan = header.input_scan_rect((position, dpi)).unwrap();
-        let scan = Band {
-            rect: scan,
-            pixels: vec![0; bgra_len(scan.width().unwrap(), scan.height().unwrap()).unwrap()],
-        };
-        let (input, card) = header
-            .input_rect(InputCropConfig::default(), (position, dpi), Some(&scan))
-            .unwrap();
-        assert_eq!(card, None);
-        assert_eq!(
-            input,
-            Rect {
-                left: bounds.left + 66,
-                top: 740,
-                right: bounds.right - 36,
-                bottom: 884
-            }
-        );
-        assert!(scan.crop(input).is_some());
     }
 
     #[test]
@@ -1502,15 +1069,5 @@ mod tests {
             upscale_bgra_2x(&[1, 2, 3, 255], 1, 1),
             ([1, 2, 3, 255].repeat(4), 2, 2)
         );
-    }
-
-    #[test]
-    fn cleans_winrt_spaces_and_invisible_chars_in_input_lines() {
-        assert_eq!(
-            normalize_input_line(" \u{feff}今 \u{200d}天\u{0007}  Hello\t  world\u{2060} ")
-                .as_deref(),
-            Some("今天 Hello world")
-        );
-        assert_eq!(normalize_input_line(" \u{200b}\u{200c}\u{0000} "), None);
     }
 }

@@ -37,6 +37,7 @@ pub enum RimeOp {
     Ascii,
     Paste,
     Backspace,
+    Composing,
     Enter,
     Clear,
     Cancel,
@@ -92,6 +93,7 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
                     .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
         }
         RimeOp::Ascii => matches!(event.text.as_bytes(), [b' '..=b'~']),
+        RimeOp::Composing => matches!(event.text.as_str(), "0" | "1"),
         RimeOp::Paste | RimeOp::Backspace | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => {
             event.text.is_empty()
         }
@@ -318,6 +320,9 @@ impl RimeComposerEngine {
         focus: Option<usize>,
         _now: Instant,
     ) -> Option<NewCommit> {
+        if event.op == RimeOp::Composing {
+            return None;
+        }
         self.switch_context(&context);
         if matches!(event.op, RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel) {
             let commit = if event.op == RimeOp::Enter {
@@ -343,7 +348,9 @@ impl RimeComposerEngine {
             RimeOp::Backspace => {
                 draft.buffer.pop();
             }
-            RimeOp::Paste | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => unreachable!(),
+            RimeOp::Composing | RimeOp::Paste | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => {
+                unreachable!()
+            }
         }
         None
     }
@@ -493,6 +500,7 @@ end
 
 function M.init(env)
   env.select_all = false
+  env.composing = false
   pcall(function()
     env.commit_connection = env.engine.context.commit_notifier:connect(function(ctx)
       pcall(function()
@@ -503,6 +511,15 @@ function M.init(env)
             send("clear")
           end
           send("commit", text)
+        end
+      end)
+    end)
+    env.update_connection = env.engine.context.update_notifier:connect(function(ctx)
+      pcall(function()
+        local active = ctx:is_composing() and true or false
+        if active ~= env.composing then
+          env.composing = active
+          send("composing", active and "1" or "0")
         end
       end)
     end)
@@ -569,6 +586,14 @@ function M.fini(env)
   if env.commit_connection then
     pcall(function() env.commit_connection:disconnect() end)
     env.commit_connection = nil
+  end
+  if env.update_connection then
+    pcall(function() env.update_connection:disconnect() end)
+    env.update_connection = nil
+  end
+  if env.composing then
+    env.composing = false
+    send("composing", "0")
   end
 end
 
@@ -1116,6 +1141,16 @@ pub fn patch_schema_grammar_yaml(existing: &str, schema: &str, enabled: bool) ->
     (yaml, changed)
 }
 
+fn empty_flow_mapping_len(value: &str) -> Option<usize> {
+    let inner = value.strip_prefix('{')?;
+    let close_rel = inner.find('}')?;
+    if !inner[..close_rel].trim().is_empty() {
+        return None;
+    }
+    let tail = &inner[close_rel + 1..];
+    (tail.trim().is_empty() || tail.trim_start().starts_with('#')).then_some(close_rel + 2)
+}
+
 pub(crate) fn insert_schema_patch(
     existing: &str,
     entry: &str,
@@ -1131,14 +1166,28 @@ pub(crate) fn insert_schema_patch(
     };
     let mut lines = existing.split_inclusive('\n');
     let mut offset = 0;
+    let mut seen_mapping = false;
     while let Some(line) = lines.next() {
         let end = offset + line.len();
         let root_line = line.trim_start_matches('\u{feff}');
-        if root_line.starts_with(['{', '[']) || root_line.starts_with("- ") {
-            // Appending a block mapping to a flow document or sequence would invalidate it.
-            return (existing.to_owned(), false);
+        let trimmed = root_line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if !seen_mapping
+                && (root_line.starts_with(['{', '['])
+                    || root_line.starts_with("- ")
+                    || trimmed == "-")
+            {
+                // Appending a block mapping to a flow document or top-level sequence would invalidate it.
+                return (existing.to_owned(), false);
+            }
+            if !root_line.starts_with("- ")
+                && trimmed != "---"
+                && yaml_entry(root_line.trim_end()).is_some()
+            {
+                seen_mapping = true;
+            }
         }
-        if let Some(("patch", value)) = yaml_entry(line.trim_start_matches('\u{feff}').trim_end()) {
+        if let Some(("patch", value)) = yaml_entry(root_line.trim_end()) {
             let mut yaml = existing.to_owned();
             let mut indent = None;
             let mut insertion = end;
@@ -1156,14 +1205,17 @@ pub(crate) fn insert_schema_patch(
                         insertion = child_end;
                     }
                 }
-            } else if let Some(empty) = ["{}", "null", "~"].into_iter().find(|empty| {
-                value.strip_prefix(empty).is_some_and(|tail| {
-                    tail.trim().is_empty() || tail.trim_start().starts_with('#')
+            } else if let Some(empty_len) = empty_flow_mapping_len(value).or_else(|| {
+                ["null", "~"].into_iter().find_map(|empty| {
+                    value
+                        .strip_prefix(empty)
+                        .filter(|tail| tail.trim().is_empty() || tail.trim_start().starts_with('#'))
+                        .map(|_| empty.len())
                 })
             }) {
                 let start = offset + line.find(value).unwrap();
-                yaml.replace_range(start..start + empty.len(), "");
-                insertion -= empty.len();
+                yaml.replace_range(start..start + empty_len, "");
+                insertion -= empty_len;
             } else if value.starts_with('{') {
                 let start = offset + line.find(value).unwrap();
                 let Some((close, separator, _)) = flow_mapping_end(&existing[start..], None) else {
@@ -1281,14 +1333,43 @@ fn flow_mapping_end(
 }
 
 fn remove_patch_lines(existing: &str, markers: &[&str]) -> String {
-    existing
-        .split_inclusive('\n')
-        .filter(|line| {
-            !markers
-                .iter()
-                .any(|marker| line.trim_end().ends_with(marker))
-        })
-        .collect()
+    let mut out = String::with_capacity(existing.len());
+    let mut last_non_ws = None;
+    let mut removed_after_open_brace = false;
+    for line in existing.split_inclusive('\n') {
+        if markers
+            .iter()
+            .any(|marker| line.trim_end().ends_with(marker))
+        {
+            if last_non_ws == Some('{') {
+                removed_after_open_brace = true;
+            }
+            continue;
+        }
+        let kept = if removed_after_open_brace {
+            let trimmed_ws = line.trim_start_matches([' ', '\t']);
+            if let Some(after_comma) = trimmed_ws.strip_prefix(',') {
+                removed_after_open_brace = false;
+                let prefix_len = line.len() - trimmed_ws.len();
+                let after_comma = after_comma.strip_prefix(' ').unwrap_or(after_comma);
+                out.push_str(&line[..prefix_len]);
+                after_comma
+            } else {
+                if !trimmed_ws.trim().is_empty() && !trimmed_ws.starts_with('#') {
+                    removed_after_open_brace = false;
+                }
+                line
+            }
+        } else {
+            line
+        };
+        out.push_str(kept);
+        let code = kept.split('#').next().unwrap_or(kept);
+        if let Some(ch) = code.trim_end().chars().rev().find(|c| !c.is_whitespace()) {
+            last_non_ws = Some(ch);
+        }
+    }
+    out
 }
 
 pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
@@ -1359,6 +1440,14 @@ mod tests {
             parse_rime_event(r#"{"v":1,"op":"cancel"}"#)?,
             event(RimeOp::Cancel, "")
         );
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"composing","text":"1"}"#)?,
+            event(RimeOp::Composing, "1")
+        );
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"composing","text":"0"}"#)?,
+            event(RimeOp::Composing, "0")
+        );
         for line in [
             r#"{"v":1,"op":"paste"}"#,
             r#"{"v":1,"op":"paste","text":""}"#,
@@ -1374,6 +1463,9 @@ mod tests {
             r#"{"v":1,"op":"clear","text":"x"}"#,
             r#"{"v":1,"op":"cancel","text":"x"}"#,
             r#"{"v":1,"op":"paste","text":"x"}"#,
+            r#"{"v":1,"op":"composing"}"#,
+            r#"{"v":1,"op":"composing","text":"true"}"#,
+            r#"{"v":1,"op":"composing","text":"2"}"#,
             r#"{"v":1,"op":"commit","text":""}"#,
             r#"{"v":1,"op":"commit","text":"\u0000"}"#,
             r#"{"v":1,"op":"ascii","text":"ab"}"#,
@@ -1578,6 +1670,23 @@ mod tests {
         let commit = engine.ingest(scope, event(RimeOp::Enter, ""), now).unwrap();
         assert_eq!(commit.text, "新草稿\nX");
         assert_eq!(commit.reason, "EnterCommit");
+    }
+
+    #[test]
+    fn composing_events_are_ignored_by_composer_and_present_in_capture_lua() {
+        let now = Instant::now();
+        let scope = context(1, Some("A"));
+        let mut engine = RimeComposerEngine::new();
+        assert!(engine.ingest(scope.clone(), event(RimeOp::Composing, "1"), now).is_none());
+        assert!(engine.draft_text().is_none());
+        engine.ingest(scope.clone(), event(RimeOp::Commit, "你好"), now);
+        assert!(engine.ingest(scope.clone(), event(RimeOp::Composing, "1"), now).is_none());
+        assert_eq!(engine.draft_text(), Some("你好"));
+        assert!(engine.ingest(scope, event(RimeOp::Composing, "0"), now).is_none());
+        assert_eq!(engine.draft_text(), Some("你好"));
+        assert!(RIME_LUA_SCRIPT.contains("update_notifier:connect"));
+        assert!(RIME_LUA_SCRIPT.contains("ctx:is_composing()"));
+        assert!(RIME_LUA_SCRIPT.contains(r#"send("composing""#));
     }
 
     #[test]
@@ -2030,5 +2139,44 @@ mod tests {
     fn corrector_script_includes_extra_key_deletion_and_full_ok_ranking() {
         assert!(RIME_CORRECTOR_LUA_SCRIPT.contains("input:sub(i,i) == input:sub(i+1,i+1)"));
         assert!(RIME_CORRECTOR_LUA_SCRIPT.contains("local penalty = full_ok and 0.5 or 0"));
+    }
+
+    #[test]
+    fn sequence_under_preceding_key_patches_cleanly_while_top_level_sequence_is_rejected() {
+        let before_patch = "menu:\n- a\n- b\npatch:\n  menu/page_size: 7\n";
+        let (patched, changed) = patch_schema_custom_yaml(Some(before_patch));
+        assert!(changed && patched.contains(PROCESSOR));
+        assert!(patched.contains("menu:\n- a\n- b\n"));
+
+        let without_patch = "---\nswitches:\n- name: ascii_mode\n";
+        let (patched, changed) = patch_schema_custom_yaml(Some(without_patch));
+        assert!(changed && patched.contains("patch:\n") && patched.contains(PROCESSOR));
+
+        for top_level_seq in ["- a\n- b\n", "---\n- a\n", "[a, b]\n", "{a: 1}\n"] {
+            assert_eq!(
+                patch_schema_custom_yaml(Some(top_level_seq)),
+                (top_level_seq.into(), false),
+                "{top_level_seq:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn space_padded_flow_mapping_and_first_entry_deletion_never_leave_leading_comma() {
+        let padded = "patch: { }\n";
+        let (step1, changed1) = patch_schema_custom_yaml(Some(padded));
+        assert!(changed1 && !step1.contains("{ ,"));
+        let (step2, changed2) =
+            patch_schema_fuzzy_yaml(&step1, "rime_ice", &RimeFuzzyConfig { enabled: true, ..Default::default() });
+        assert!(changed2 && !step2.contains("{ ,"));
+        let after_remove_first = remove_patch_lines(&step2, &[PATCH_MARKER]);
+        assert!(!after_remove_first.contains("{ ,") && !after_remove_first.contains("{\n  ,"));
+
+        let pre_padded_flow = format!(
+            "patch: {{ \n  \"engine/processors/@next\": {PROCESSOR} {PATCH_MARKER}\n  , \"speller/algebra/+\": [\"derive/a/b/\"] {FUZZY_PATCH_MARKER}\n}}\n"
+        );
+        let cleaned = remove_patch_lines(&pre_padded_flow, &[PATCH_MARKER]);
+        assert!(!cleaned.contains("{ ,") && !cleaned.contains(", \"speller"));
+        assert!(cleaned.contains("  \"speller/algebra/+\":"));
     }
 }

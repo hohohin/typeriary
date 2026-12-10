@@ -12,7 +12,7 @@
 
 - 默认 `rime-hybrid`。Weasel 中 `typeriary_capture.lua` 观察上屏与编辑事件，通过双向 Named Pipe `\\.\pipe\typeriary-rime-v1` 交给采集后台组稿。`typeriary_corrector.lua` 在输入法侧补充拼写候选。窗口、进程或联系人切换时，后台在内存中按焦点作用域暂存近期未发送草稿（最多 16 份、30 分钟过期），切回后优先同步可读控件文本或恢复暂存草稿；普通回车才将非空白草稿作为有效提交交给存储层。粘贴快捷键提示后台在本机确认焦点权限后读取纯文本剪贴板并触发翻译。见 [Rime 帧格式与应答](docs/protocols/rime-pipe-v1.md)。
 - UIA 观察前台焦点并补采语音、粘贴等批量输入。输入框清空时筛选有效提交，并与近期 Rime 输入去重。可编辑焦点持续至少 1000 ms 时写入独立停留记录（`focus_dwells`），有效提交可附带关联的 `dwell_ms`；系统键鼠空闲满 5 分钟自动截断回溯。`adapters.json` 先匹配窗口标题，必要时在当前 HWND 标题栏内查询；UIA 预算 50 ms，按 HWND 缓存 500 ms。密码框、进程黑名单、高权限窗口与自排除进程在采集入口由隐私门控拦截并终止停留计时。见 [适配器协议](docs/protocols/adapters-schema.md)。
-- 微信 4.x 在混合模式使用 `typeriary-poc-wechat-ocr` 的 `header_only` 路径，裁剪会话标题，通过 `Windows.Media.Ocr` 识别联系人。兼容模式可用 `typeriary daemon --capture-mode legacy`，运行旧版 UIA 与微信视觉 OCR 路径。见 [采集后台](mvp/src/daemon.rs)、[微信 OCR](poc/wechat-header-ocr/src/ocr.rs)。
+- 微信 4.x 在 `rime-hybrid` 采集链路中使用 `typeriary-poc-wechat-ocr` 仅裁剪会话标题，通过 `Windows.Media.Ocr` 识别联系人，并在读取前校验进程完整性级别；可通过 `disable_wechat`、`--disable-wechat` 或 `blocked_processes` 停用。见 [采集后台](mvp/src/daemon.rs)、[微信 OCR](poc/wechat-header-ocr/src/ocr.rs)。
 
 ## 持久化与编译
 
@@ -33,4 +33,4 @@ CLI 默认使用 Offline Mock，可独立验证全链路；本地 Ollama 与 Ope
 
 ## Agent 接口
 
-CLI 提供 `typeriary doctor --json` 环境诊断，以及统计、检索、编译、Rime、假名库、配置与记忆治理命令。`typeriary mcp` 以 stdio 提供 MCP 服务，客户端从 `tools/list` 读取该版本工具定义。Agent 可指定与桌面相同的数据目录，共用本机存储与编译网关。开发与操作规范见 [AGENTS.md](AGENTS.md)、项目总控见 [PROJECT.md](PROJECT.md)、领域术语见 [GLOSSARY.md](GLOSSARY.md)、部署步骤见 [Typeriary Skill](skills/typeriary/SKILL.md)。
+CLI 提供 `typeriary doctor --json` 环境诊断，以及统计、检索、编译、Rime、假名库、配置与记忆治理命令。`typeriary mcp` 以 stdio 提供 MCP 服务，客户端从 `tools/list` 读取该版本工具定义。Agent 可指定与桌面相同的数据目录，共用本机存储与编译网关。项目总控见 [PROJECT.md](PROJECT.md)、领域术语见 [GLOSSARY.md](GLOSSARY.md)、部署步骤见 [Typeriary Skill](skills/typeriary/SKILL.md)。

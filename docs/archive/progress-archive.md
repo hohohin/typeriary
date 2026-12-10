@@ -4,6 +4,7 @@
 
 ## 归档条目
 
+- **2026-12-09 · v0.96 翻译条精修、停留追踪、Fluent 控制台与两阶段精翻（`1452a90`）**：落地可编辑焦点停留追踪（`focus_dwells` / `dwell_ms`）与复盘汇总、跨应用切换草稿暂存与粘贴翻译、独立思考开关与停顿自动精翻、高 DPI 翻译悬浮条 Weasel 避让与暂停菜单、深浅色 Fluent 控制台重构及全链路品牌图标。
 - **2026-12-09 · v0.9 底座、CLI/MCP 与托盘治理（`764d921`）**：实现 `memory.sqlite3` FTS5 trigram 索引与 `secure_delete`、DPAPI 凭据保护、`doctor`/`rime`/`vault`/`config`/`memory`/`mcp` 子命令与 stdio MCP、单实例系统托盘、开机自启、内嵌实时重载 Recall HUD 及隐私治理面板。
 - **2026-12-09 · Rime-Ice HTTPS ZIP 回退与 Ollama 硬件内存档位建议（`afe26d1`）**：为雾凇拼音部署补充无 `git.exe` 或克隆失败时的 HTTPS ZIP 下载与离线 `TYPERIARY_RIME_ICE_URL` 目录/归档回退，并在 Ollama 准备流程加入基于物理内存（`SystemMemoryHint`）的千问模型档位建议。
 - **2026-12-09 · v0.9 统一 Cargo Workspace、开源基础文档、Windows CI/Release 与 Agent Skill（`14fb836`）**：合并 5 个 crate 至单一工作区与根 `Cargo.lock`（Rust `1.90.0`、Edition `2024`），补齐 `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`ARCHITECTURE.md`、4 份底层协议文档、`packaging/install.ps1`、`skills/typeriary/SKILL.md` 及 GitHub Windows CI/Release 工作流。

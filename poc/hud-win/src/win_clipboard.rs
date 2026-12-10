@@ -13,7 +13,7 @@ use windows::{
         System::{DataExchange::*, Memory::*, Ole::*},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::GetForegroundWindow},
     },
-    core::Error,
+    core::{Error, PCWSTR, w},
 };
 
 use super::{ClipboardBackend, InjectError};
@@ -77,15 +77,18 @@ impl ClipboardBackend for Clipboard {
 
     fn stage(&mut self, snapshot: &Snapshot, text: &str) -> Result<(), InjectError> {
         let mut data = Data::unicode(text)?;
+        let mut exclude_monitor = Data::zero_u32(w!("ExcludeClipboardContentFromMonitorProcessing"))?;
+        let mut exclude_history = Data::zero_u32(w!("CanIncludeInClipboardHistory"))?;
         let _clipboard = OpenClipboardGuard::open(self.owner)?;
         if unsafe { GetClipboardSequenceNumber() } != snapshot.sequence {
             return Err(InjectError("Clipboard changed before paste".into()));
         }
         unsafe { EmptyClipboard() }.map_err(|err| win_error("EmptyClipboard", err))?;
-        let result = data.transfer();
         // Track even a failed write after EmptyClipboard so the original data can be restored.
         self.staged = true;
-        result
+        data.transfer()?;
+        exclude_monitor.transfer()?;
+        exclude_history.transfer()
     }
 
     fn focus(&mut self, target: &PasteTarget) -> Result<(), InjectError> {
@@ -295,6 +298,28 @@ impl Data {
         Ok(data)
     }
 
+    fn zero_u32(format_name: PCWSTR) -> Result<Self, InjectError> {
+        let format = unsafe { RegisterClipboardFormatW(format_name) };
+        if format == 0 {
+            return Err(win_error("RegisterClipboardFormatW", Error::from_thread()));
+        }
+        let bytes = 0u32.to_ne_bytes();
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+            .map_err(|err| win_error("GlobalAlloc", err))?;
+        let data = Self {
+            format,
+            handle: HANDLE(memory.0),
+            kind: HandleKind::Global,
+        };
+        let dest = unsafe { GlobalLock(memory) }.cast::<u8>();
+        if dest.is_null() {
+            return Err(win_error("GlobalLock", Error::from_thread()));
+        }
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len()) };
+        let _ = unsafe { GlobalUnlock(memory) };
+        Ok(data)
+    }
+
     fn transfer(&mut self) -> Result<(), InjectError> {
         unsafe { SetClipboardData(self.format, Some(self.handle)) }.map_err(|err| {
             win_error(
@@ -354,5 +379,22 @@ mod tests {
         let _ = unsafe { GlobalUnlock(memory) };
         assert_eq!(actual, expected);
         assert!(Data::unicode("truncated\0text").is_err());
+    }
+
+    #[test]
+    fn privacy_marker_formats_register_and_hold_four_zero_bytes() {
+        for name in [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("CanIncludeInClipboardHistory"),
+        ] {
+            let data = Data::zero_u32(name).unwrap();
+            assert_ne!(data.format, 0);
+            let memory = HGLOBAL(data.handle.0);
+            let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
+            assert!(!pointer.is_null());
+            let bytes = unsafe { std::slice::from_raw_parts(pointer, 4) }.to_vec();
+            let _ = unsafe { GlobalUnlock(memory) };
+            assert_eq!(bytes, [0, 0, 0, 0]);
+        }
     }
 }

@@ -20,6 +20,7 @@ Windows 采集后台监听本机 `\\.\pipe\typeriary-rime-v1`。Weasel 的 `type
 | `ascii` | 单个可打印 ASCII 字节，范围 `0x20..0x7e`。 | 追加该字符。 |
 | `paste` | 空串或省略 | Ctrl+V 或 Shift+Insert 提示服务端在本机检查前台焦点后读取 Unicode 纯文本剪贴板。粘贴内容不经过管道。 |
 | `backspace` | 空串或省略 | 弹出末尾一个 Unicode 标量。 |
+| `composing` | 仅允许 `"0"` 或 `"1"` | `update_notifier` 边沿报告小狼毫 `is_composing()` 组词态：`"1"` 进入候选组词期间抑制 `Edit::Uia` 行内预编辑串并挂起翻译防抖/思考精翻，`"0"` 退出后保留 220 ms UIA 沉降窗口再恢复。后台同时以可见 `Weasel` 候选窗作兜底检测。 |
 | `enter` | 空串或省略 | 普通回车将非空白草稿生成为 `EnterCommit`。 |
 | `clear` | 空串或省略 | 丢弃当前草稿。 |
 | `cancel` | 空串或省略 | 丢弃当前草稿。 |

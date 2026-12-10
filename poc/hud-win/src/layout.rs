@@ -62,11 +62,11 @@ pub struct WorkArea {
 }
 
 pub const RECALL_SIZE_DIP: (i32, i32) = (492, 296);
-pub const WHISPER_SIZE_DIP: (i32, i32) = (392, 142);
 
 pub fn scale(dip: i32, dpi: u32) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
-    ((i64::from(dip) * i64::from(dpi) + 48) / 96).min(i64::from(i32::MAX)) as i32
+    ((i64::from(dip) * i64::from(dpi) + 48) / 96).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+        as i32
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,22 +98,6 @@ pub fn place_recall(anchor: Rect, work: WorkArea) -> Option<Placement> {
     })
 }
 
-pub fn place_whisper(work: WorkArea) -> Option<Rect> {
-    let (width, height) = fitted_size(work, WHISPER_SIZE_DIP)?;
-    let inset = scale(16, work.dpi);
-    let right = work
-        .rect
-        .right
-        .saturating_sub(inset)
-        .max(work.rect.left + width);
-    let bottom = work
-        .rect
-        .bottom
-        .saturating_sub(inset)
-        .max(work.rect.top + height);
-    Some(Rect::new(right - width, bottom - height, right, bottom))
-}
-
 fn fitted_size(work: WorkArea, (width, height): (i32, i32)) -> Option<(i32, i32)> {
     let width = scale(width, work.dpi)
         .clamp(1, i32::MAX)
@@ -137,7 +121,6 @@ mod tests {
         let placement = place_recall(Rect::new(-100, 760, -98, 788), work).unwrap();
         assert!(placement.above);
         assert_eq!(placement.rect, Rect::new(-572, 456, -80, 752));
-        assert_eq!(place_whisper(work).unwrap().right, -96);
     }
 
     #[test]
@@ -162,7 +145,6 @@ mod tests {
             place_recall(Rect::point(900, 125), work).unwrap().rect,
             work.rect
         );
-        assert_eq!(place_whisper(work), Some(work.rect));
         assert!(
             place_recall(
                 Rect::point(0, 0),
@@ -187,5 +169,12 @@ mod tests {
         assert_eq!(anchors.preferred().unwrap().0, AnchorSource::FocusedControl);
         anchors.focused_control = None;
         assert_eq!(anchors.preferred().unwrap().0, AnchorSource::Mouse);
+    }
+
+    #[test]
+    fn scale_clamps_both_positive_and_negative_extremes() {
+        assert_eq!(scale(i32::MIN, u32::MAX), i32::MIN);
+        assert_eq!(scale(i32::MAX, u32::MAX), i32::MAX);
+        assert_eq!(scale(-100, 144), -149);
     }
 }

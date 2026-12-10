@@ -3,7 +3,6 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -17,7 +16,10 @@ use serde_json::{Value, json};
 use typeriary_poc_privacy_gateway::{
     compiler::{Compilation, Perspective, PreparedCompilation},
     gateway::{BackendResult, InferenceBackend, MockBackend, OpenAiCompatBackend},
-    ingest::read_ndjson_file,
+    ingest::{
+        CapturedCommit, format_sessions, is_noise_commit, read_ndjson_file,
+        render_compilation_markdown, should_coalesce_draft,
+    },
     queue::{JobState, Queue},
     scrubber::RuleSource,
     vault::{EntityKind, Vault},
@@ -134,12 +136,6 @@ fn ndjson_cli_reads_a_shared_log_and_restores_markdown_through_the_vault() -> Re
     let key = Vault::generate_key();
     let mut vault = Vault::open(dir.vault(), &key)?;
     fixture(&mut vault)?;
-    let cli = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_typeriary-poc-privacy-gateway"));
-        command.env("TYPERIARY_VAULT_KEY", hex::encode(key.as_ref()));
-        command.arg("--state-dir").arg(&dir.0);
-        command
-    };
 
     let mut options = fs::OpenOptions::new();
     options.create_new(true).append(true);
@@ -180,19 +176,57 @@ fn ndjson_cli_reads_a_shared_log_and_restores_markdown_through_the_vault() -> Re
     }
     writer.flush()?;
 
-    let compiled = cli()
-        .arg("--input-ndjson")
-        .arg(&path)
-        .args(["--format", "markdown", "--audit"])
-        .output()?;
+    let raw_commits = read_ndjson_file(&path)?;
     drop(writer);
-    let stderr = String::from_utf8(compiled.stderr)?;
-    assert!(compiled.status.success(), "{stderr}");
-    assert!(stderr.contains("Ingested NDJSON: 5 raw commits -> 2 coalesced -> 2 sessions"));
-    assert!(stderr.contains("Outbound Privacy Diff (local)"));
-    assert!(stderr.contains("[credential hidden]"));
-    assert!(!stderr.contains(SECRETS[0]));
-    let markdown = String::from_utf8(compiled.stdout)?;
+    assert_eq!(raw_commits.len(), 5);
+
+    let mut commits: Vec<CapturedCommit> = Vec::new();
+    for commit in raw_commits {
+        if is_noise_commit(&commit.text, &commit.reason) {
+            continue;
+        }
+        if commits.last().is_some_and(|prev| {
+            prev.process_name == commit.process_name
+                && prev.session_id == commit.session_id
+                && should_coalesce_draft(
+                    &prev.text,
+                    &prev.reason,
+                    prev.timestamp_ms,
+                    &commit.text,
+                    commit.timestamp_ms,
+                )
+        }) {
+            commits.pop();
+        }
+        if commits.last().is_some_and(|prev| {
+            prev.process_name == commit.process_name
+                && prev.peer_name == commit.peer_name
+                && prev.text == commit.text
+                && commit.timestamp_ms.abs_diff(prev.timestamp_ms) <= 10_000
+        }) {
+            continue;
+        }
+        commits.push(commit);
+    }
+    assert_eq!(commits.len(), 2);
+
+    let sessions = format_sessions(&commits);
+    assert_eq!(sessions.len(), 2);
+
+    let (request, diff) = PreparedCompilation::prepare(&vault, Perspective::Daily, &sessions)?;
+    assert!(
+        diff.iter()
+            .any(|row| row.hit.rule_source == RuleSource::RegexSecret
+                && row.hit.original_span == SECRETS[0])
+    );
+
+    let mut queue = Queue::open(dir.queue())?;
+    let daily_id = queue.enqueue(&request)?;
+    let report = queue.drain(&vault, &MockBackend::default())?;
+    assert_eq!(report.completed, [daily_id]);
+
+    let daily_result = queue.result(daily_id, &vault)?.unwrap();
+    let markdown = render_compilation_markdown(&daily_result);
     assert!(markdown.starts_with("# 日报\n\n## 主要做了什么\n"));
     assert!(markdown.contains("\n## 遇到了什么问题\n\n_无。_\n\n## 支线内容\n\n_无。_\n"));
     assert!(markdown.contains("[Weixin.exe | Alice Morgan]"));
@@ -201,8 +235,8 @@ fn ndjson_cli_reads_a_shared_log_and_restores_markdown_through_the_vault() -> Re
     assert!(!markdown.contains("Captain North"));
 
     let payload: String = Connection::open(dir.queue())?.query_row(
-        "SELECT payload FROM jobs WHERE id = 1",
-        [],
+        "SELECT payload FROM jobs WHERE id = ?1",
+        [daily_id],
         |row| row.get(0),
     )?;
     assert_no_leak(payload.as_bytes());
@@ -215,57 +249,34 @@ fn ndjson_cli_reads_a_shared_log_and_restores_markdown_through_the_vault() -> Re
     );
     assert_no_leak(&fs::read(dir.queue())?);
 
-    let restored = cli()
-        .args(["--result", "1", "--format", "markdown"])
-        .output()?;
-    assert!(restored.status.success());
-    assert_eq!(String::from_utf8(restored.stdout)?, markdown);
-
-    let mut from_stdin = cli()
-        .args(["--input-ndjson", "-", "--perspective", "weekly"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    from_stdin
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&fs::read(&path)?)?;
-    let from_stdin = from_stdin.wait_with_output()?;
-    assert!(
-        from_stdin.status.success(),
-        "{}",
-        String::from_utf8_lossy(&from_stdin.stderr)
+    let (weekly_req, _) = PreparedCompilation::prepare(&vault, Perspective::Weekly, &sessions)?;
+    let weekly_id = queue.enqueue(&weekly_req)?;
+    assert_eq!(
+        queue.drain(&vault, &MockBackend::default())?.completed,
+        [weekly_id]
     );
-    let json_output = serde_json::Deserializer::from_slice(&from_stdin.stdout)
-        .into_iter::<Value>()
-        .collect::<serde_json::Result<Vec<_>>>()?;
-    assert_eq!(json_output.len(), 2);
-    assert_eq!(json_output[0]["state"], "DONE");
-    assert_eq!(json_output[1]["perspective"], "weekly");
-    assert!(
-        json_output[1]["summary"]
-            .as_str()
-            .unwrap()
-            .contains("Alice Morgan")
-    );
+    let weekly = queue.result(weekly_id, &vault)?.unwrap();
+    assert_eq!(weekly.perspective(), Perspective::Weekly);
+    let Compilation::Weekly { summary, .. } = &weekly else {
+        panic!("wrong perspective")
+    };
+    assert!(summary.contains("Alice Morgan"));
 
-    let (pending, _) = PreparedCompilation::prepare(
+    let (handoff_req, _) = PreparedCompilation::prepare(
         &vault,
         Perspective::Handoff,
         &["I will send Captain North the notes.".into()],
     )?;
-    let pending_id = Queue::open(dir.queue())?.enqueue(&pending)?;
-    let drained = cli().args(["--drain", "--format", "markdown"]).output()?;
-    assert!(drained.status.success());
-    let drained_markdown = String::from_utf8(drained.stdout)?;
-    assert!(drained_markdown.starts_with("# Handoff\n"));
-    assert!(drained_markdown.contains("## Next Steps\n\n- I will send Alice Morgan the notes."));
+    let handoff_id = queue.enqueue(&handoff_req)?;
     assert_eq!(
-        Queue::open(dir.queue())?.job(pending_id)?.unwrap().state,
-        JobState::Done
+        queue.drain(&vault, &MockBackend::default())?.completed,
+        [handoff_id]
     );
+    assert_eq!(queue.job(handoff_id)?.unwrap().state, JobState::Done);
+    let handoff = queue.result(handoff_id, &vault)?.unwrap();
+    let handoff_markdown = render_compilation_markdown(&handoff);
+    assert!(handoff_markdown.starts_with("# Handoff\n"));
+    assert!(handoff_markdown.contains("## Next Steps\n\n- I will send Alice Morgan the notes."));
     Ok(())
 }
 

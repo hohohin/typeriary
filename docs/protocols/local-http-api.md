@@ -2,7 +2,7 @@
 
 控制面运行期间，`tiny_http` 监听 `127.0.0.1:0`，由操作系统选择端口。桌面窗口打开 `GET /?token=<会话令牌>`；服务端校验查询参数并把本次启动随机生成的 token 注入内嵌 HTML。所有 `/api/*` 请求都必须携带 `X-Typeriary-Token` 请求头，传查询参数不能替代此头。令牌和完整入口 URL 都应按凭据处理。长期 Agent 接入可使用 stdio MCP。
 
-页面使用 `Cache-Control: no-store`、`Referrer-Policy: no-referrer` 和 `X-Content-Type-Options: nosniff`。页面的 CSP 如下，`<nonce>` 对应当前会话值。
+页面使用 `Cache-Control: no-store`、`Referrer-Policy: no-referrer` 和 `X-Content-Type-Options: nosniff`。页面的 CSP 如下，`<nonce>` 为每次 `GET /` 请求独立生成的 16 字节随机十六进制值（与会话 `token` 分离）。
 
 ```text
 default-src 'none'; script-src 'nonce-<nonce>'; style-src 'nonce-<nonce>'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
@@ -10,16 +10,17 @@ default-src 'none'; script-src 'nonce-<nonce>'; style-src 'nonce-<nonce>'; img-s
 
 `GET /favicon.ico` 无需令牌，返回静态应用图标（`image/x-icon`），允许缓存一天（`Cache-Control: public, max-age=86400`）。
 
-JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，仅提供分析/翻译 API Key 的存在标记和掩码提示。普通 JSON 响应过滤已保存凭据，翻译测试也过滤本次覆盖的凭据；流式预览保留可能是密钥前缀的末尾片段。检索结果、报告和本机实体数据仍可能含个人原文。解析 JSON 请求体的上限为 64 KiB。常规成功状态为 200，错误对象含 `error`；常见错误为 400 参数错误、401 令牌错误、404 未匹配方法/路径、413 请求体超限、503 并发请求已满。
+所有请求在令牌校验前先校验 `Host` 与 `Origin` 请求头：仅允许单个 `Host` 为 `127.0.0.1:<port>` 或 `localhost:<port>`（`localhost` 不区分 ASCII 大小写），以及可选的单个 `Origin` 为 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`；缺失合法值或出现重复头时直接返回 **403**。`GET /?token=` 与 `/api/*` 的 `X-Typeriary-Token` 均采用恒定时间字节比较，校验失败返回 **401**。
+
+JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，仅提供分析/翻译 API Key 的存在标记和掩码提示。普通 JSON 响应过滤已保存凭据，翻译测试也过滤本次覆盖的凭据；流式预览保留可能是密钥前缀的末尾片段。检索结果、报告和本机实体数据仍可能含个人原文。解析 JSON 请求体的上限为 64 KiB。常规成功状态为 200，错误对象含 `error`；常见错误为 400 参数错误、401 令牌错误、403 来源非法或口令错误、404 未匹配方法/路径、413 请求体超限、423 记忆库已锁定、429 错密冷却中、503 并发请求已满。
 
 ## 状态与模型
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/state` | 无请求体。返回 `data_dir`、后台状态、`translate_pause`、公开 `config`、`stats`、`ollama`、`setup_job`、`compile_job`、`default_prompts` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`。C2 移除内部 `dogfood_files`。 |
-| `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。例如 `{"translate":{"enabled":false}}` 永久停用实时翻译。显式保存 `{"translate":{"enabled":true}}` 同时清除本次运行的全部翻译暂停状态。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config`。 |
+| `GET /api/state` | 无请求体。返回 `data_dir`、`daemon_running`、`daemon_error`、`translate_pause`、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`ollama`、`setup_job`、`compile_job` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`。 |
+| `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。例如 `{"translate":{"enabled":false}}` 永久停用实时翻译。显式保存 `{"translate":{"enabled":true}}` 同时清除本次运行的全部翻译暂停状态。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config` 或 `GET /api/config`。 |
 | `POST /api/daemon` | `{"action":"start"}` 或 `{"action":"stop"}`，返回 `daemon_running`、`daemon_error`。 |
-| `POST /api/wechat-hud` | `{"enabled":true}` 切换微信 OCR HUD；可选 `start_daemon_if_stopped:false` 抑制启用时自动启动后台。返回 `wechat_hud`、`daemon_running`。 |
 | `POST /api/test-connection` | JSON 为临时模型配置覆盖，省略 `mode` 时测试 `custom_api`。返回 `ok`、`latency_ms`、`message`；连接失败也可为 HTTP 200，检查 `ok`。 |
 | `POST /api/translate/resume` | 可发送空请求体或 `{}`。清除本次运行的全局暂停和所有已静音对话框，返回 `{"translate_pause":{"session_paused":false,"muted_dialog_count":0}}`。磁盘上的实时翻译开关由 `/api/config` 管理。 |
 | `POST /api/translate/test` | `{"text":"示例","translate":{}}`，两项均可省略，`{}` 使用默认样句与已保存的设置。`translate` 为临时翻译配置覆盖。返回 `ok`、`translated`、`ttft_ms`、`latency_ms`、`message`。测试会将待译文本交给所选后端。 |
@@ -46,9 +47,9 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 | `POST /api/privacy-lock/change` | 传入 `current_password` 和 `new_password`。验证当前密码后，用新盐保存新密码的哈希并解锁。隐私锁关闭时返回 400。 |
 | `POST /api/privacy-lock/disable` | 传入 `password`。验证通过后持久化关闭，清除已保存的口令校验材料。隐私锁关闭时返回 400。 |
 
-密码错误返回 **403**。解锁、改密和关闭共用失败计数。第 5 次连续失败后冷却 5 秒，冷却期间的校验请求返回 **429**。冷却结束后继续输错，等待时间依次为 10、20、30 秒，此后上限为 30 秒。
+密码错误返回 **403**。解锁、改密和关闭共用失败计数。第 5 次连续失败后冷却 5 秒，冷却期间的校验请求返回 **429**。冷却结束后继续输错，等待时间依次为 10、20、30 秒，此后上限为 30 秒。连续失败次数与冷却截止时间（`locked_until_unix_ms`，重启加载时剩余时长上限为 30 秒）原子持久化至数据目录的 `privacy-lock-state.json`，跨重启保留冷却状态；成功校验或以关闭隐私锁启动时会清理该状态文件。
 
-锁定期间，`GET /api/recall`、`GET /api/compilations`、`GET /api/vault`、`GET|POST /api/compile`，以及对 `/api/commits/delete`、`/api/commits/purge`、`/api/import-ndjson`、`/api/vault/register`、`/api/vault/forget` 的 POST 请求，均返回 **423** 和 `{"error":"记忆库已锁定，请先输入密码解锁","locked":true}`。向 `POST /api/config` 提交 `prompts`、`register_peers`、`retention_days` 或 `clear_retention_days` 任一字段（包括值为 `null`）也会整笔返回 423。其他设置仍可保存。
+锁定期间，`GET /api/recall`、`GET /api/compilations`、`GET /api/vault`、`GET|POST /api/compile`，以及对 `/api/commits/delete`、`/api/commits/purge`、`/api/import-ndjson`、`/api/vault/register`、`/api/vault/forget`、`/api/daemon`、`/api/test-connection`、`/api/translate/test`、`/api/translate/test/stream` 的 POST 请求，均返回 **423** 和 `{"error":"记忆库已锁定，请先输入密码解锁","locked":true}`。向 `POST /api/config` 提交 `prompts`、`register_peers`、`retention_days`、`clear_retention_days`、`blocked_processes`、`adapters_path`、`disable_wechat`、`translate`、`mode`、`api_endpoint`、`api_key`、`clear_api_key` 或 `ollama_base_url` 任一字段（包括值为 `null`）也会整笔返回 423。其他设置仍可保存。
 
 `GET /api/state` 始终提供 `privacy_lock` 状态。锁定时，`stats` 与 `latest_compilation` 为 `null`，`compile_job` 仅保留真实的 `running` 以及对应的 `running` 或 `idle` 阶段。其 `perspective`、`error`、`report` 均为 `null`，`audit` 为空数组。公开配置同时隐藏自定义 Prompt。口令只通过专用路由的 JSON 请求体提交，校验材料保存在本机配置中。
 
@@ -74,9 +75,9 @@ Rime 的 POST 路由均返回安装管理器的任务状态。安装、更新、
 | `GET /api/recall` | 可选查询参数 `q`、`peer`、`app`、正整数 `limit`（默认 20）。缺少搜索条件时返回最近的有效记录。返回提交对象数组，含 `id`、`timestamp_ms`、`app`、`window_title`、`peer_name`、`text` 等。 |
 | `POST /api/import-ndjson` | `{"path":"D:\\TyperiaryData\\capture.ndjson"}` 指向服务进程可读的本地文件。返回 `parsed`、`inserted`、`duplicates`、`superseded`、`active_commits`。 |
 
-## v0.9 C2 治理扩展
+## 诊断、词表与记忆治理
 
-下列为集成版控制面接口。在仅含 Track A 的构建上，请求尚未实现的路径会得到 404。治理操作使用与其他 `/api/*` 相同的会话鉴权。
+下列为本机诊断、假名词表与记忆治理控制面接口，使用与其他 `/api/*` 相同的会话鉴权与锁定态 423 门控（`GET /api/doctor` 除外）。
 
 | 接口 | 用途 |
 | --- | --- |

@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     mem::size_of,
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -167,6 +168,9 @@ struct Shared {
     commit_tx: Sender<NewCommit>,
     deduper: Arc<Mutex<RecentRimeDeduper>>,
     sources: RimeContextSources,
+    blocked_processes: Vec<String>,
+    adapters_path: Option<PathBuf>,
+    privacy_locked: Arc<AtomicBool>,
     state: Mutex<State>,
     wake: Condvar,
     actions: Sender<Action>,
@@ -181,6 +185,9 @@ struct State {
     draft: Option<Draft>,
     temporary_position: Option<(i32, i32)>,
     active_request: Option<Arc<DraftRequest>>,
+    cache: TranslationCache,
+    was_privacy_locked: bool,
+    composing: bool,
 }
 
 type DraftResult = std::result::Result<StreamResult, StreamError>;
@@ -312,6 +319,47 @@ impl TranslateCoordinator {
         on_pin_change: Option<PinChange>,
         on_enabled_change: Option<EnabledChange>,
     ) -> Result<Self> {
+        let (blocked_processes, adapters_path) = {
+            let cfg = config.lock().unwrap();
+            (
+                cfg.blocked_processes.clone(),
+                cfg.adapters_path.as_ref().map(PathBuf::from),
+            )
+        };
+        Self::start_with_adapters(
+            config,
+            pause,
+            commit_tx,
+            deduper,
+            sources,
+            blocked_processes,
+            adapters_path,
+            None,
+            on_enter_mode_change,
+            on_think_change,
+            on_pin_change,
+            on_enabled_change,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_adapters(
+        config: Arc<Mutex<GuiConfig>>,
+        pause: Arc<Mutex<TranslatePauseState>>,
+        commit_tx: Sender<NewCommit>,
+        deduper: Arc<Mutex<RecentRimeDeduper>>,
+        sources: RimeContextSources,
+        blocked_processes: Vec<String>,
+        adapters_path: Option<PathBuf>,
+        privacy_locked: Option<Arc<AtomicBool>>,
+        on_enter_mode_change: Option<ModeChange>,
+        on_think_change: Option<ThinkChange>,
+        on_pin_change: Option<PinChange>,
+        on_enabled_change: Option<EnabledChange>,
+    ) -> Result<Self> {
+        let privacy_locked = privacy_locked.unwrap_or_else(|| {
+            Arc::new(AtomicBool::new(config.lock().unwrap().privacy_lock.enabled))
+        });
         let (actions, receive) = mpsc::channel();
         let shared = Arc::new(Shared {
             pause,
@@ -319,6 +367,9 @@ impl TranslateCoordinator {
             commit_tx,
             deduper,
             sources,
+            blocked_processes,
+            adapters_path,
+            privacy_locked,
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             actions,
@@ -372,6 +423,16 @@ impl TranslateCoordinator {
         }
         drop(config);
         Ok(coordinator)
+    }
+
+    pub fn set_privacy_locked(&self, locked: bool) {
+        let prev = self.shared.privacy_locked.swap(locked, Ordering::AcqRel);
+        if locked && !prev {
+            let mut state = self.shared.state.lock().unwrap();
+            state.cache.clear();
+            state.was_privacy_locked = true;
+            self.shared.wake.notify_one();
+        }
     }
 }
 
@@ -450,7 +511,63 @@ impl State {
         });
     }
 
+    fn sync_cache_policy(&mut self, translate_enabled: bool, privacy_locked: bool) {
+        if !translate_enabled || (privacy_locked && !self.was_privacy_locked) {
+            self.cache.clear();
+        }
+        self.was_privacy_locked = privacy_locked;
+    }
+
+    fn set_composing(&mut self, composing: bool) -> bool {
+        if self.composing == composing {
+            return false;
+        }
+        self.composing = composing;
+        let Some(draft) = &mut self.draft else {
+            return true;
+        };
+        if composing {
+            if draft.pending_auto_send.is_none() && draft.sending.is_none() {
+                match &mut draft.status {
+                    Translation::Thinking | Translation::Translating(_) => {
+                        draft.status = Translation::Debouncing;
+                        self.cancel_request();
+                    }
+                    Translation::Refining {
+                        base,
+                        phase: RefinePhase::Thinking | RefinePhase::Streaming(_),
+                    } => {
+                        let base = std::mem::take(base);
+                        draft.status = Translation::Refining {
+                            base,
+                            phase: RefinePhase::Waiting,
+                        };
+                        self.cancel_request();
+                    }
+                    _ => {}
+                }
+            }
+        } else if matches!(
+            draft.status,
+            Translation::Debouncing
+                | Translation::Refining {
+                    phase: RefinePhase::Waiting,
+                    ..
+                }
+        ) {
+            draft.edited_at = Some(Instant::now());
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn refresh(&mut self, config: &GuiConfig) -> bool {
+        let was_locked = self.was_privacy_locked;
+        self.refresh_with_lock(config, was_locked)
+    }
+
+    fn refresh_with_lock(&mut self, config: &GuiConfig, privacy_locked: bool) -> bool {
+        self.sync_cache_policy(config.translate.enabled, privacy_locked);
         let Some(draft) = &mut self.draft else {
             return false;
         };
@@ -503,7 +620,7 @@ impl State {
 
 impl Shared {
     fn refresh_settings(&self, state: &mut State, config: &GuiConfig) {
-        if state.refresh(config) {
+        if state.refresh_with_lock(config, self.privacy_locked.load(Ordering::Acquire)) {
             self.wake.notify_one();
         }
     }
@@ -660,6 +777,7 @@ impl Shared {
             PauseOption::UntilRestart => self.pause.lock().unwrap().pause_session(),
             PauseOption::Permanent => {
                 config.translate.enabled = false;
+                state.cache.clear();
                 let _ = self.actions.send(Action::EnabledChanged(false));
             }
         }
@@ -701,6 +819,15 @@ impl RimeTranslateBridge for TranslateCoordinator {
         self.shared.reset_composer.lock().unwrap().take()
     }
 
+    fn set_composing(&self, composing: bool) {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.set_composing(composing) {
+            self.shared.wake.notify_one();
+            drop(state);
+            self.refresh_hud();
+        }
+    }
+
     fn on_clear(&self) {
         self.shared.clear();
         self.refresh_hud();
@@ -715,6 +842,10 @@ impl RimeTranslateBridge for TranslateCoordinator {
     ) {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
+        state.sync_cache_policy(
+            config.translate.enabled,
+            self.shared.privacy_locked.load(Ordering::Acquire),
+        );
         let target = FocusTarget::capture(window, anchor);
         if config.translate.enabled
             && should_translate_draft(draft)
@@ -798,18 +929,22 @@ impl RimeTranslateBridge for TranslateCoordinator {
 }
 
 fn translation_loop(shared: &Arc<Shared>) {
-    let mut cache = TranslationCache::default();
     loop {
         let mut config = shared.config.lock().unwrap();
         let mut state = shared.state.lock().unwrap();
         if shared.stopped.load(Ordering::Acquire) {
             return;
         }
-        state.refresh(&config);
+        state.refresh_with_lock(&config, shared.privacy_locked.load(Ordering::Acquire));
+        let composing = state.composing;
         let work = state
             .draft
             .as_mut()
-            .filter(|draft| !draft.closed && draft.sending.is_none())
+            .filter(|draft| {
+                !draft.closed
+                    && draft.sending.is_none()
+                    && (!composing || draft.pending_auto_send.is_some())
+            })
             .and_then(|draft| {
                 let delay = match draft.status {
                     Translation::Debouncing => draft.settings.debounce_ms,
@@ -834,6 +969,11 @@ fn translation_loop(shared: &Arc<Shared>) {
             drop(shared.wake.wait_timeout(state, wait).unwrap());
             continue;
         }
+        if draft.pending_auto_send.is_none() && (composing || weasel_candidate_visible()) {
+            drop(config);
+            drop(shared.wake.wait_timeout(state, Duration::from_millis(80)).unwrap());
+            continue;
+        }
         if !draft.target.has_focus() {
             state.clear_draft();
             continue;
@@ -847,18 +987,23 @@ fn translation_loop(shared: &Arc<Shared>) {
         };
         let refining = refine_draft.is_some();
         let can_refine = draft.settings.think && local_translation_model(&config).is_some();
-        let refined = if can_refine && (refining || draft.edited_at.is_some()) {
-            cache
+        let edited = draft.edited_at.is_some();
+        let fast_tag = draft.settings.base_provider;
+        let refined = if can_refine && (refining || edited) {
+            state
+                .cache
                 .get(language, provider_tag(&config, true), &original)
                 .map(str::to_owned)
         } else {
             None
         };
         let refine_after_fast = can_refine && !refining && refined.is_none();
-        let fast_tag = draft.settings.base_provider;
         let cached = refined.or_else(|| {
-            if !refining && draft.edited_at.is_some() {
-                cache.get(language, fast_tag, &original).map(str::to_owned)
+            if !refining && edited {
+                state
+                    .cache
+                    .get(language, fast_tag, &original)
+                    .map(str::to_owned)
             } else {
                 None
             }
@@ -866,9 +1011,11 @@ fn translation_loop(shared: &Arc<Shared>) {
         let result = if let Some(translated) = cached {
             Ok(translated)
         } else {
-            if !refining {
-                draft.status = Translation::Translating(String::new());
-            }
+            state.draft.as_mut().unwrap().status = if refining {
+                state.draft.as_mut().unwrap().status.clone()
+            } else {
+                Translation::Translating(String::new())
+            };
             let tag = if refining {
                 provider_tag(&config, true)
             } else {
@@ -905,13 +1052,15 @@ fn translation_loop(shared: &Arc<Shared>) {
             };
             config = shared.config.lock().unwrap();
             state = shared.state.lock().unwrap();
-            state.refresh(&config);
+            state.refresh_with_lock(&config, shared.privacy_locked.load(Ordering::Acquire));
             if state.active_request.take().is_none() {
                 continue;
             }
             match result {
                 Ok(res) => {
-                    cache.insert(language, tag, original, res.translated.clone());
+                    if config.translate.enabled {
+                        state.cache.insert(language, tag, original, res.translated.clone());
+                    }
                     Ok(res.translated)
                 }
                 Err(StreamError::Cancelled) => continue,
@@ -972,9 +1121,10 @@ fn action_loop(
     on_enabled_change: Option<EnabledChange>,
 ) {
     let apartment = Apartment::enter().ok();
-    let inspector = apartment
-        .as_ref()
-        .and_then(|_| ForegroundInspector::new().ok());
+    let inspector = apartment.as_ref().and_then(|_| {
+        ForegroundInspector::with_adapters(shared.adapters_path.as_deref(), &shared.blocked_processes)
+            .ok()
+    });
     while let Ok(action) = actions.recv() {
         match action {
             Action::ModeChanged(mode) => {
@@ -1274,6 +1424,9 @@ impl ClipboardSwap {
 
     fn stage(&mut self, text: &str) -> Result<()> {
         let mut replacement = ClipboardData::unicode(text)?;
+        let mut exclude_monitor =
+            ClipboardData::dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0)?;
+        let mut exclude_history = ClipboardData::dword(w!("CanIncludeInClipboardHistory"), 0)?;
         let _open = OpenClipboardGuard::open(self.owner, Duration::from_millis(100))?;
         let mut format = 0;
         loop {
@@ -1291,7 +1444,9 @@ impl ClipboardSwap {
         // Snapshot and replacement use the same clipboard lock.
         unsafe { EmptyClipboard() }.context("无法准备剪贴板")?;
         self.staged = true;
-        replacement.transfer().context("无法写入剪贴板")
+        replacement.transfer().context("无法写入剪贴板")?;
+        exclude_monitor.transfer().context("无法写入剪贴板")?;
+        exclude_history.transfer().context("无法写入剪贴板")
     }
 
     fn restore(&mut self) -> Result<()> {
@@ -1418,6 +1573,22 @@ impl ClipboardData {
         let dest = unsafe { GlobalLock(memory) }.cast::<u16>();
         ensure!(!dest.is_null(), "无法分配剪贴板文本");
         unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dest, text.len()) };
+        let _ = unsafe { GlobalUnlock(memory) };
+        Ok(data)
+    }
+
+    fn dword(format_name: PCWSTR, value: u32) -> Result<Self> {
+        let format = unsafe { RegisterClipboardFormatW(format_name) };
+        ensure!(format != 0, "无法注册剪贴板隐私标记");
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>()) }?;
+        let data = Self {
+            format,
+            handle: HANDLE(memory.0),
+            kind: ClipboardHandle::Global,
+        };
+        let dest = unsafe { GlobalLock(memory) }.cast::<u32>();
+        ensure!(!dest.is_null(), "无法分配剪贴板隐私标记");
+        unsafe { *dest = value };
         let _ = unsafe { GlobalUnlock(memory) };
         Ok(data)
     }
@@ -2671,6 +2842,38 @@ fn weasel_candidate_windows(work: RECT) -> Vec<WeaselWindow> {
     };
     let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut search) as isize)) };
     search.windows
+}
+
+fn virtual_screen_rect() -> RECT {
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if width > 0 && height > 0 {
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    } else {
+        RECT {
+            left: -32_768,
+            top: -32_768,
+            right: 32_768,
+            bottom: 32_768,
+        }
+    }
+}
+
+pub(crate) fn weasel_candidate_visible() -> bool {
+    weasel_candidate_windows(virtual_screen_rect())
+        .into_iter()
+        .any(|w| w.rect.right - w.rect.left >= 80 && w.rect.bottom - w.rect.top >= 28)
 }
 
 struct WeaselAnchor {
@@ -4206,6 +4409,9 @@ mod tests {
             commit_tx: mpsc::channel().0,
             deduper: Default::default(),
             sources: Default::default(),
+            blocked_processes: Vec::new(),
+            adapters_path: None,
+            privacy_locked: Arc::default(),
             state: Default::default(),
             wake: Default::default(),
             actions,
@@ -5349,6 +5555,121 @@ mod tests {
     }
 
     #[test]
+    fn composing_freezes_active_translation_and_refinement_without_clearing_ready() {
+        let mut config = GuiConfig::default();
+        config.translate.enabled = true;
+        let (bar, _) = test_coordinator(config.clone());
+        let window = foreground_window();
+        let context = RimeContext {
+            window_id: window.0,
+            process_id: window.1,
+            app: "fixture".into(),
+            window_title: String::new(),
+            peer_name: None,
+        };
+        bar.on_draft_changed(window, &context, "你好", None);
+        {
+            let mut state = bar.shared.state.lock().unwrap();
+            state.draft.as_mut().unwrap().status = Translation::Translating("Hel".into());
+            assert!(state.set_composing(true));
+            assert!(!state.set_composing(true));
+            assert!(matches!(
+                state.draft.as_ref().unwrap().status,
+                Translation::Debouncing
+            ));
+            let past = Instant::now() - Duration::from_secs(5);
+            state.draft.as_mut().unwrap().edited_at = Some(past);
+            assert!(state.set_composing(false));
+            assert!(state.draft.as_ref().unwrap().edited_at.unwrap() > past);
+
+            state.draft.as_mut().unwrap().status = Translation::Refining {
+                base: "Hello".into(),
+                phase: RefinePhase::Thinking,
+            };
+            assert!(state.set_composing(true));
+            match &state.draft.as_ref().unwrap().status {
+                Translation::Refining { base, phase } => {
+                    assert_eq!(base, "Hello");
+                    assert!(matches!(phase, RefinePhase::Waiting));
+                }
+                other => panic!("unexpected status: {:?}", other.sendable_text()),
+            }
+            assert!(state.set_composing(false));
+
+            state.draft.as_mut().unwrap().status = Translation::Ready("Hello".into());
+            assert!(state.set_composing(true));
+            assert_eq!(
+                state.draft.as_ref().unwrap().status.sendable_text(),
+                Some("Hello")
+            );
+            assert!(state.set_composing(false));
+        }
+    }
+
+    #[test]
+    fn composing_prevents_translation_requests_until_selection_completes() -> Result<()> {
+        let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", backend.server_addr()),
+            ..Default::default()
+        };
+        config.translate.enabled = true;
+        config.translate.think = true;
+        config.translate.think_delay_ms = 180;
+        config.translate.debounce_ms = 0;
+        let (mut bar, _actions) = test_coordinator(config);
+        let window = foreground_window();
+        let context = RimeContext {
+            window_id: window.0,
+            process_id: window.1,
+            app: "test".into(),
+            window_title: String::new(),
+            peer_name: None,
+        };
+        bar.set_composing(true);
+        bar.on_draft_changed(window, &context, "你好", None);
+        let shared = bar.shared.clone();
+        bar.workers
+            .push(thread::spawn(move || translation_loop(&shared)));
+        thread::sleep(Duration::from_millis(120));
+        assert!(backend.try_recv()?.is_none());
+
+        bar.set_composing(false);
+        receive_chat(&backend, "你好", None)?.respond(Response::from_string(
+            r#"{"message":{"content":"Hello"},"done":true}"#,
+        ))?;
+        let until = Instant::now() + Duration::from_secs(3);
+        while !bar
+            .shared
+            .view()
+            .is_some_and(|v| v.status_label == "待精翻" && v.display_text() == "Hello")
+        {
+            ensure!(Instant::now() < until, "missing 待精翻 state");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Candidate selection re-opens during the thinking delay -> refinement stays parked.
+        bar.set_composing(true);
+        thread::sleep(Duration::from_millis(240));
+        assert!(backend.try_recv()?.is_none());
+
+        bar.set_composing(false);
+        receive_chat(&backend, "你好", Some("Hello"))?.respond(Response::from_string(
+            r#"{"message":{"content":"Good morning!"},"done":true}"#,
+        ))?;
+        let until = Instant::now() + Duration::from_secs(3);
+        while !bar
+            .shared
+            .view()
+            .is_some_and(|v| v.status_label == "就绪" && v.display_text() == "Good morning!")
+        {
+            ensure!(Instant::now() < until, "missing 就绪 state");
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sending_during_refinement_queues_the_complete_base_for_either_send_path() -> Result<()> {
         for mode in [
             TranslateEnterMode::Original,
@@ -6002,5 +6323,42 @@ mod tests {
         assert!(draft.pending_auto_send.is_none());
         assert!(matches!(draft.status, Translation::Debouncing));
         Ok(())
+    }
+
+    #[test]
+    fn translation_cache_clears_when_disabled_or_privacy_lock_activates() {
+        let mut config = GuiConfig::default();
+        config.translate.enabled = true;
+        let (bar, _) = test_coordinator(config.clone());
+        let tag = provider_tag(&config, false);
+        {
+            let mut state = bar.shared.state.lock().unwrap();
+            state
+                .cache
+                .insert(TranslateTarget::English, tag, "你好".into(), "Hello".into());
+            assert!(!state.cache.is_empty());
+            state.refresh_with_lock(&config, true);
+            assert!(state.cache.is_empty());
+
+            state
+                .cache
+                .insert(TranslateTarget::English, tag, "再见".into(), "Bye".into());
+            assert!(!state.cache.is_empty());
+        }
+        bar.set_privacy_locked(false);
+        bar.set_privacy_locked(true);
+        assert!(bar.shared.state.lock().unwrap().cache.is_empty());
+
+        {
+            let mut state = bar.shared.state.lock().unwrap();
+            state
+                .cache
+                .insert(TranslateTarget::English, tag, "早安".into(), "Morning".into());
+            assert!(!state.cache.is_empty());
+            let mut disabled = config;
+            disabled.translate.enabled = false;
+            state.refresh_with_lock(&disabled, false);
+            assert!(state.cache.is_empty());
+        }
     }
 }

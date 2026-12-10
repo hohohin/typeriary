@@ -499,7 +499,8 @@ fn delete_releases_reverse_references_and_removes_duplicates_and_index_row() -> 
     assert_eq!(store.stats()?.active_commits, 1);
     assert!(store.delete_commit(2)?);
     assert!(!store.delete_commit(2)?);
-    assert_eq!(store.recall("memo", None, None, 4)?[0].id, 1);
+    assert!(store.recall("memo", None, None, 4)?.is_empty());
+    assert_eq!(store.stats()?.raw_commits, 0);
     assert_eq!(
         store
             .db
@@ -510,7 +511,29 @@ fn delete_releases_reverse_references_and_removes_duplicates_and_index_row() -> 
     assert_eq!(
         store
             .db
-            .query_row("SELECT count(*) FROM commits_fts WHERE rowid=2", [], |r| {
+            .query_row("SELECT count(*) FROM commits_fts", [], |r| {
+                r.get::<_, i64>(0)
+            })?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn delete_commit_cascades_transitively_superseded_drafts() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    store.insert_commit(&commit(100, "draft one", "IdleTimeout"))?;
+    store.insert_commit(&commit(200, "draft one two", "IdleTimeout"))?;
+    store.insert_commit(&commit(300, "draft one two three", "SendClear"))?;
+    assert_eq!(store.stats()?.raw_commits, 3);
+    assert!(store.delete_commit(3)?);
+    assert_eq!(store.stats()?.raw_commits, 0);
+    assert!(store.recall("draft", None, None, 10)?.is_empty());
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM commits_fts", [], |r| {
                 r.get::<_, i64>(0)
             })?,
         0
@@ -534,10 +557,28 @@ fn purge_preserves_boundary_and_reactivates_newer_referencing_rows() -> Result<(
         "UPDATE commits SET superseded_by=2 WHERE timestamp_ms=10",
         [],
     )?;
+    for ts in [5i64, 10i64] {
+        store.db.execute(
+            "INSERT INTO compilations VALUES(NULL,?1,'daily','date',1,'{}','report')",
+            [ts],
+        )?;
+    }
+    store.db.execute(
+        "INSERT INTO commits_fts(rowid,text,peer_name,window_title,app) VALUES (9999,'orphan','','','')",
+        [],
+    )?;
     assert_eq!(store.purge_older_than(0)?, 0);
     assert_eq!(store.purge_older_than(10)?, 2);
     assert_eq!(store.purge_older_than(10)?, 0);
     assert_eq!(store.recall("retain", None, None, 10)?[0].timestamp_ms, 10);
+    assert_eq!(
+        store
+            .list_compilations(None, 10)?
+            .into_iter()
+            .map(|c| c.created_at_ms)
+            .collect::<Vec<_>>(),
+        [10]
+    );
     assert_eq!(
         store
             .db
@@ -553,6 +594,40 @@ fn purge_preserves_boundary_and_reactivates_newer_referencing_rows() -> Result<(
         0
     );
     assert_eq!(store.purge_older_than(u64::MAX)?, 1);
+    assert!(store.list_compilations(None, 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn open_on_initialized_store_does_not_take_write_lock() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut writer = MemoryStore::open(data.path())?;
+    writer.insert_commit(&commit(1000, "concurrent check", "SendClear"))?;
+    let mut locker = Connection::open(data.path().join("memory.sqlite3"))?;
+    let tx = locker.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let reader = MemoryStore::open(data.path())?;
+    assert_eq!(reader.recall("concurrent", None, None, 5)?.len(), 1);
+    drop(reader);
+    tx.rollback()?;
+    Ok(())
+}
+
+#[test]
+fn save_compilation_uses_local_date_label() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let store = MemoryStore::open(data.path())?;
+    let ts_ms = 1_700_000_000_000u64;
+    let expected: String = store.db.query_row(
+        "SELECT date(?1 / 1000, 'unixepoch', 'localtime')",
+        [ts_ms as i64],
+        |row| row.get(0),
+    )?;
+    let saved = store.save_compilation(ts_ms, 1, &Compilation::Daily {
+        main_work: vec![],
+        problems: vec![],
+        side_tracks: vec![],
+    })?;
+    assert_eq!(saved.date_label, expected);
     Ok(())
 }
 

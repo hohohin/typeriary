@@ -182,7 +182,7 @@ impl ContextResolver {
         )
     }
 
-    pub(crate) fn resolve(&mut self, context: &mut ContextSnapshot, verify_clear: bool) {
+    pub(crate) fn resolve(&mut self, context: &mut ContextSnapshot, refresh_peer: bool) {
         let Some(rule) = self.adapters.rules.get(&context.process_name) else {
             let title = if context.process_name == "notepad.exe" {
                 context.window_title.trim_start_matches('*')
@@ -208,7 +208,7 @@ impl ContextResolver {
             let match_cached = self.cache.get(&context.window_id).filter(|entry| {
                 entry.process_id == context.process_id
                     && entry.window_title == context.window_title
-                    && !(verify_clear && rule.target == Target::PeerName)
+                    && !(refresh_peer && rule.target == Target::PeerName)
             });
             let label = if let Some(entry) = match_cached {
                 entry.label.clone()

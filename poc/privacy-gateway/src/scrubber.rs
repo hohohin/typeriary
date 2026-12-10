@@ -51,14 +51,22 @@ pub(crate) struct Hit {
 
 static CREDENTIALS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(?s)-----BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9]+[ -])*PRIVATE KEY-----|\z)",
-        r"(?-u:\b)(?:sk-[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_]{4,}|xox[baprs]-[A-Za-z0-9_-]{4,})",
-        r"(?i)(?-u:\b)bearer[ \t]+[a-z0-9~+/_-]+(?:\.[a-z0-9~+/_-]*)*=*",
+        r"(?s)-----BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)?-----|\z)",
+        r"(?-u:\b)(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?-u:\b)",
+        r"(?i)(?-u:\b)(?:bearer|basic)[ \t]+[a-z0-9~+/_-]+(?:\.[a-z0-9~+/_-]*)*=*",
+        r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]*:[^\s/@]+@[^\s]+",
         r"(?-u:\b)eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)\.[A-Za-z0-9_-]*|(?-u:\b)eyJ[A-Za-z0-9_-]{12,}",
     ]
     .into_iter()
     .map(|pattern| Regex::new(pattern).expect("valid credential pattern"))
     .collect()
+});
+
+static PREFIXED_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_]{4,}|xox[baprs]-[A-Za-z0-9_-]{4,})",
+    )
+    .expect("valid prefixed API key pattern")
 });
 
 static PHONE: LazyLock<Regex> =
@@ -71,8 +79,14 @@ static CARD: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ENTROPY_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[-A-Za-z0-9_+/]{20,}={0,2}").unwrap());
+static STRONG_PASSWORD_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9!@#$%^&*()\-_=+\[\]{}|;:,.<>?/~]{16,}").unwrap());
 static UUID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$").unwrap());
+static ISO_TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+        .unwrap()
+});
 
 pub fn scrub(input: &str) -> Scrubbed {
     apply(input, secret_hits(input))
@@ -80,16 +94,22 @@ pub fn scrub(input: &str) -> Scrubbed {
 
 pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let mut secret = |range, rule| {
-        hits.push(Hit {
-            range,
-            token: SECRET.to_owned(),
-            rule,
-        });
-    };
     for regex in CREDENTIALS.iter() {
         for found in regex.find_iter(input) {
-            secret(found.range(), RuleSource::RegexSecret);
+            hits.push(Hit {
+                range: found.range(),
+                token: SECRET.to_owned(),
+                rule: RuleSource::RegexSecret,
+            });
+        }
+    }
+    for cap in PREFIXED_API_KEY.captures_iter(input) {
+        if let Some(secret_match) = cap.get(1) {
+            hits.push(Hit {
+                range: secret_match.range(),
+                token: SECRET.to_owned(),
+                rule: RuleSource::RegexSecret,
+            });
         }
     }
     for (regex, card) in [(&*PHONE, false), (&*NATIONAL_ID, false), (&*CARD, true)] {
@@ -105,13 +125,42 @@ pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
                 continue;
             }
             if !card || looks_like_card(found.as_str()) {
-                secret(range, RuleSource::RegexSecret);
+                hits.push(Hit {
+                    range,
+                    token: SECRET.to_owned(),
+                    rule: RuleSource::RegexSecret,
+                });
             }
         }
     }
     for found in ENTROPY_TOKEN.find_iter(input) {
-        if looks_random(found.as_str()) {
-            secret(found.range(), RuleSource::EntropySecret);
+        let range = found.range();
+        let overlaps_regex_secret = hits.iter().any(|existing| {
+            existing.rule == RuleSource::RegexSecret
+                && existing.range.start < range.end
+                && range.start < existing.range.end
+        });
+        if !overlaps_regex_secret && looks_random(found.as_str()) {
+            hits.push(Hit {
+                range,
+                token: SECRET.to_owned(),
+                rule: RuleSource::EntropySecret,
+            });
+        }
+    }
+    for found in STRONG_PASSWORD_TOKEN.find_iter(input) {
+        let range = found.range();
+        let overlaps_regex_secret = hits.iter().any(|existing| {
+            existing.rule == RuleSource::RegexSecret
+                && existing.range.start < range.end
+                && range.start < existing.range.end
+        });
+        if !overlaps_regex_secret && looks_like_strong_secret(found.as_str()) {
+            hits.push(Hit {
+                range,
+                token: SECRET.to_owned(),
+                rule: RuleSource::EntropySecret,
+            });
         }
     }
     hits
@@ -188,6 +237,89 @@ fn looks_random(token: &str) -> bool {
     (digits >= 4 && interior_digits >= 2) || (upper >= 5 && lower >= 5 && case_switches >= 8)
 }
 
+fn looks_like_strong_secret(token: &str) -> bool {
+    const SYMBOLS: &[u8] = b"!@#$%^&*()-_=+[]{}|;:,.<>?/~";
+    if token.len() < 16 || UUID.is_match(token) || ISO_TIMESTAMP.is_match(token) {
+        return false;
+    }
+    if looks_like_url_path_or_structured(token) {
+        return false;
+    }
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    let has_symbol = token.bytes().any(|b| SYMBOLS.contains(&b));
+    if !has_symbol {
+        return false;
+    }
+    let classes =
+        u8::from(has_upper) + u8::from(has_lower) + u8::from(has_digit) + u8::from(has_symbol);
+    classes >= 3 && shannon_entropy(token) >= 3.6
+}
+
+fn looks_like_url_path_or_structured(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    // Plain URLs (credentialed URIs are already caught by CREDENTIALS).
+    if token.contains("://") || token.starts_with("www.") {
+        return true;
+    }
+    // File paths (Unix, relative, home, Windows forward-slash drive, multi-segment).
+    if token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token.starts_with("~/")
+        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+        || token.matches('/').count() >= 2
+        || (token.contains('/')
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)))
+    {
+        return true;
+    }
+    // JSON / code punctuation and structured identifiers.
+    let json_core = token
+        .trim_start_matches([':', ','])
+        .trim_end_matches([',', ';']);
+    if ((json_core.starts_with('{') || json_core.starts_with('['))
+        && (json_core.ends_with('}') || json_core.ends_with(']')))
+        || ["::", "->", "=>", "\":", "\",", ",{", "},", "[{", "}]"]
+            .iter()
+            .any(|marker| token.contains(marker))
+        || (token.matches(',').count() >= 2
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"{}[]:,._-".contains(&b)))
+    {
+        return true;
+    }
+    if token.ends_with(')')
+        && let Some((callee, _)) = token.split_once('(')
+        && !callee.is_empty()
+        && callee
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return true;
+    }
+    if token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_-.+/".contains(&b))
+    {
+        let segments: Vec<_> = token.split(['_', '-', '.', '/']).collect();
+        if segments.len() > 1
+            && segments.iter().all(|part| {
+                !part.is_empty()
+                    && (part.bytes().all(|b| b.is_ascii_alphabetic())
+                        || part.bytes().all(|b| b.is_ascii_digit()))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn shannon_entropy(token: &str) -> f64 {
     let mut counts = [0usize; 256];
     for byte in token.bytes() {
@@ -254,10 +386,16 @@ mod tests {
             "ghp_fakeGitHubPersonalToken",
             "gho_fakeGitHubOAuthToken",
             "xoxb-12345-0123456-example",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIA1234567890ABCDEF",
             "Bearer opaque.test_987",
+            "Basic dXNlcjpwYXNz",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.fakeSignature123",
+            "postgres://appuser:s3cr3tP4ss@db.example.com:5432/prod",
+            "redis://:topsecret@127.0.0.1:6379/0",
             "-----BEGIN OPENSSH PRIVATE KEY-----\r\nYWJjMTIz\r\n-----END OPENSSH PRIVATE KEY-----",
             "-----BEGIN EC PRIVATE KEY-----\ntruncated-private-material",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\nabc123\n-----END PGP PRIVATE KEY BLOCK-----",
             "13800138000",
             "+86 138-0013-8000",
             "11010519491231002X",
@@ -274,6 +412,50 @@ mod tests {
             assert_eq!(&input[hit.start_byte..hit.end_byte], value);
             assert_eq!(hit.masked_token, SECRET);
             assert_eq!(hit.rule_source, RuleSource::RegexSecret);
+        }
+    }
+
+    #[test]
+    fn scrubs_prefix_adjacent_api_keys_while_preserving_delimiters() {
+        for (input, expected, original) in [
+            ("my_sk-1234567890", "my_[SECRET]", "sk-1234567890"),
+            ("env_ghp_xxxx1234", "env_[SECRET]", "ghp_xxxx1234"),
+            ("bot_xoxb-xxxx-1234", "bot_[SECRET]", "xoxb-xxxx-1234"),
+            ("token=sk-abcd1234", "token=[SECRET]", "sk-abcd1234"),
+            ("sk-abcd1234,sk-efgh5678", "[SECRET],[SECRET]", "sk-abcd1234"),
+        ] {
+            let result = scrub(input);
+            assert_eq!(result.text, expected, "{input}");
+            assert_eq!(result.diff[0].original_span, original);
+            assert_eq!(result.diff[0].rule_source, RuleSource::RegexSecret);
+        }
+        assert_eq!(scrub("task-12345678").text, "task-12345678");
+    }
+
+    #[test]
+    fn scrubs_strong_mixed_symbol_passwords_and_spares_urls_paths_and_json() {
+        let secret = "P@ssw0rd!9xK#2mQ$7v";
+        let scrubbed = scrub(&format!("密码：{secret}，请妥善保存"));
+        assert_eq!(scrubbed.text, "密码：[SECRET]，请妥善保存");
+        assert_eq!(scrubbed.diff.len(), 1);
+        assert_eq!(scrubbed.diff[0].original_span, secret);
+        assert_eq!(scrubbed.diff[0].rule_source, RuleSource::EntropySecret);
+
+        let spared = [
+            "https://example.com/v1/chat/completions?model=qwen&limit=20",
+            "http://127.0.0.1:11434/api/tags",
+            "/usr/local/lib/python3.11/site-packages",
+            "poc/privacy-gateway/src/scrubber.rs",
+            "C:/Users/Alice/Documents/Report_2026.md",
+            r#"{"perspective":"daily","main_work":["ok"],"nums":[123,456,789,true,false]}"#,
+            "2026-12-10T02:13:41.123Z",
+            "Vec::with_capacity(16)",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ];
+        for text in spared {
+            let result = scrub(text);
+            assert_eq!(result.text, text, "should not scrub: {text}");
+            assert!(result.diff.is_empty(), "unexpected diff for: {text}");
         }
     }
 
