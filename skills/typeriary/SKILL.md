@@ -8,7 +8,7 @@ description: 在 Windows 安装或诊断 Typeriary，部署 Weasel/Rime，选择
 ## 安装与能力检查
 
 - **预编译**。在目标 tag 的 GitHub Release 下载 `typeriary-windows-x86_64.zip` 和同一版本的 `SHA256SUMS.txt`。用 `Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip` 核对清单中同名文件的哈希，相等后解压。两个 exe 可用绝对路径运行；桌面端需要 Windows 10/11 交互式桌面及 WebView2 Runtime。[Typeriary Releases](https://github.com/hohohin/typeriary/releases)
-- **从源码目录安装**。在仓库根目录运行 `.\packaging\install.ps1` 默认下载校验并安装最新正式发布（如需指定已发布版本可传 `-Version <tag>`，如 `-Version v0.9.7`）；`.\packaging\install.ps1 -FromLocal` 用项目锁文件和工具链本地构建并安装。脚本会将两个 exe 安装到 `%LOCALAPPDATA%\Typeriary\bin`、幂等更新当前用户 PATH，并默认创建开始菜单快捷方式（无需快捷方式可加 `-NoShortcut`）。`-InstallDir` 可指定目录；卸载用 `-Uninstall` 和相同目录。仅需构建时，在配置了 MSVC C++ 工具与 Windows SDK 的机器运行 `cargo build --release --locked --bin typeriary-gui --bin typeriary`。
+- **从源码目录安装**。在仓库根目录运行 `.\packaging\install.ps1` 默认下载校验并安装最新正式发布（如需指定已发布版本可传 `-Version <tag>`，如 `-Version v0.9.8`）；`.\packaging\install.ps1 -FromLocal` 用项目锁文件和工具链本地构建并安装。脚本会将两个 exe 安装到 `%LOCALAPPDATA%\Typeriary\bin`、幂等更新当前用户 PATH，并默认创建开始菜单快捷方式（无需快捷方式可加 `-NoShortcut`）。`-InstallDir` 可指定目录；卸载用 `-Uninstall` 和相同目录。仅需构建时，在配置了 MSVC C++ 工具与 Windows SDK 的机器运行 `cargo build --release --locked --bin typeriary-gui --bin typeriary`。
 - 运行 `typeriary --help` 确认当前构建支持的诊断、治理、JSON 与 MCP 命令。测试时使用独立的 `--data-dir DIR`；连接用户已有假名库时必须沿用其原有密钥。
 
 ## 诊断、采集与模型

@@ -143,7 +143,7 @@ Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip
 
 # install.ps1 常用参数
 .\packaging\install.ps1                  # 拉取最新 Release、校验 SHA-256 并创建开始菜单快捷方式
-.\packaging\install.ps1 -Version v0.9.7  # 安装指定 tag 版本
+.\packaging\install.ps1 -Version v0.9.8  # 安装指定 tag 版本
 .\packaging\install.ps1 -NoShortcut      # 安装但跳过开始菜单快捷方式
 .\packaging\install.ps1 -FromLocal       # 从当前本地工作区编译安装
 .\packaging\install.ps1 -Uninstall       # 卸载程序、清理 PATH、快捷方式与自启项（保留个人数据）
