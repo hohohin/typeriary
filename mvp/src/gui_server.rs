@@ -1719,7 +1719,8 @@ mod tests {
         assert!(html.contains("history.replaceState(null, '', '/')"));
         assert!(html.contains(r#"<link rel="icon" type="image/x-icon" href="/favicon.ico">"#));
         assert!(html.contains("listen('translate-think', 'change'"));
-        assert!(html.contains("status.hardware_hint"));
+        assert!(html.contains("const hint = status.hardware_hint;"));
+        assert!(html.contains("hint?.recommended_preset"));
         assert!(!html.contains("status.hardware "));
         assert!(!html.contains("execCommand"));
         assert!(!html.contains("data:image/svg"));

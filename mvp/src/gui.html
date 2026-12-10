@@ -1670,7 +1670,8 @@
       el('ollama-status').textContent = label;
       el('ollama-status').classList.toggle('good', status.running);
       el('installed-models').textContent = status.installed_models.length ? `已下载 · ${status.installed_models.join('、')}` : '尚未检测到已下载模型';
-      const hardwareText = status.hardware_hint?.advice ?? '';
+      const hint = status.hardware_hint;
+      const hardwareText = hint?.advice ?? '';
       el('model-hardware').hidden = !hardwareText;
       el('model-hardware').textContent = hardwareText ? `本机建议 · ${hardwareText}` : '';
       if (!el('model-options').children.length) {
