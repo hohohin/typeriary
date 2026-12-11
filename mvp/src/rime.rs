@@ -1037,12 +1037,18 @@ pub fn patch_schema_punct_yaml(existing: &str, enabled: bool) -> (String, bool) 
         }
         if patched_any {
             // Legacy presets can merge symbol lists into our commit mappings.
-            yaml = insert_schema_patch(
-                &yaml,
-                &format!("\"punctuator/import_preset\": null {PUNCT_PATCH_MARKER}"),
-                Some("punctuator/import_preset"),
-            )
-            .0;
+            for (key, value) in [
+                ("punctuator/import_preset", "null"),
+                ("punctuator/digit_separators", "\".:\""),
+                ("punctuator/digit_separator_action", "commit"),
+            ] {
+                yaml = insert_schema_patch(
+                    &yaml,
+                    &format!("\"{key}\": {value} {PUNCT_PATCH_MARKER}"),
+                    Some(key),
+                )
+                .0;
+            }
         }
     }
     let changed = yaml != existing;
@@ -1995,12 +2001,19 @@ mod tests {
         let (yaml, changed) = patch_schema_punct_yaml(original, true);
         assert!(changed);
         assert!(yaml.contains("\"punctuator/import_preset\": null # typeriary-punct"));
-        assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 3);
+        assert!(yaml.contains("\"punctuator/digit_separators\": \".:\" # typeriary-punct"));
+        assert!(yaml.contains("\"punctuator/digit_separator_action\": commit # typeriary-punct"));
+        assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 5);
         let maps: Vec<_> = yaml
             .lines()
             .filter_map(|line| {
                 let (key, value) = yaml_entry(line.trim_start().strip_suffix(PUNCT_PATCH_MARKER)?)?;
-                if key == "punctuator/import_preset" {
+                if matches!(
+                    key,
+                    "punctuator/import_preset"
+                        | "punctuator/digit_separators"
+                        | "punctuator/digit_separator_action"
+                ) {
                     return None;
                 }
                 let map: serde_json::Value = serde_json::from_str(value).unwrap();
@@ -2045,21 +2058,27 @@ mod tests {
             "patch: {punctuator/half_shape: {'.': [a,b]}}\n",
         ] {
             let (yaml, _) = patch_schema_punct_yaml(original, true);
-            assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 2);
+            assert_eq!(yaml.matches(PUNCT_PATCH_MARKER).count(), 4);
             assert_eq!(yaml.matches("punctuator/half_shape").count(), 1);
             assert!(yaml.contains("punctuator/full_shape"));
             assert!(yaml.contains("\"punctuator/import_preset\": null # typeriary-punct"));
+            assert!(yaml.contains("\"punctuator/digit_separators\": \".:\" # typeriary-punct"));
+            assert!(yaml.contains("\"punctuator/digit_separator_action\": commit # typeriary-punct"));
             assert_eq!(patch_schema_punct_yaml(&yaml, true), (yaml.clone(), false));
             let (unpatched, _) = unpatch_schema_custom_yaml(&yaml);
             assert_eq!(unpatched.unwrap().replace("\n}", "}"), original);
         }
 
-        let manual_preset = "patch:\n  punctuator/import_preset: symbols\n";
+        let manual_preset = "patch:\n  punctuator/import_preset: symbols\n  punctuator/digit_separators: \",\"\n  punctuator/digit_separator_action: default\n";
         let (yaml, changed) = patch_schema_punct_yaml(manual_preset, true);
         assert!(changed);
         assert!(yaml.contains("punctuator/half_shape") && yaml.contains("punctuator/full_shape"));
         assert!(yaml.contains("punctuator/import_preset: symbols"));
+        assert!(yaml.contains("punctuator/digit_separators: \",\""));
+        assert!(yaml.contains("punctuator/digit_separator_action: default"));
         assert_eq!(yaml.matches("punctuator/import_preset").count(), 1);
+        assert_eq!(yaml.matches("punctuator/digit_separators").count(), 1);
+        assert_eq!(yaml.matches("punctuator/digit_separator_action").count(), 1);
 
         let both_shapes =
             "patch:\n  punctuator/half_shape: {'.': a}\n  punctuator/full_shape: {'.': b}\n";
