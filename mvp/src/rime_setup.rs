@@ -1540,13 +1540,13 @@ mod windows_setup {
         // Pass paths as data so spaces, quotes and PowerShell syntax stay literal.
         let output = quiet_command(Path::new("powershell.exe"))
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Expand-Archive -LiteralPath $env:TYPERIARY_ICE_ZIP -DestinationPath $env:TYPERIARY_ICE_DEST -Force -ErrorAction Stop"])
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:TYPERIARY_ICE_ZIP, $env:TYPERIARY_ICE_DEST)"])
             .env("TYPERIARY_ICE_ZIP", zip)
             .env("TYPERIARY_ICE_DEST", &dest)
             .output().context("无法启动 PowerShell 解压雾凇拼音 ZIP")?;
         ensure!(
             output.status.success(),
-            "PowerShell Expand-Archive 失败（{}）：{}",
+            "PowerShell 解压 ZIP 失败（{}）：{}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
@@ -1632,7 +1632,7 @@ mod windows_setup {
             let zip = fixture.0.join("本地 'ice' [1].zip");
             let status = quiet_command(Path::new("powershell.exe"))
                 .args(["-NoProfile", "-NonInteractive", "-Command",
-                    "Compress-Archive -LiteralPath $env:ICE_TEST_DIR -DestinationPath $env:ICE_TEST_ZIP -ErrorAction Stop"])
+                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:ICE_TEST_DIR, $env:ICE_TEST_ZIP, [System.IO.Compression.CompressionLevel]::Optimal, $true)"])
                 .env("ICE_TEST_DIR", &nested).env("ICE_TEST_ZIP", &zip).status()?;
             assert!(status.success());
             let dest = fixture.0.join("local-user");
