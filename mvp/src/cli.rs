@@ -721,5 +721,8 @@ mod tests {
             parse(&["rime", "install-grammar", "--json"]).command,
             Command::Rime(RimeAction::InstallGrammar)
         ));
+        assert!(
+            Cli::parse(["rime", "install-predict"].into_iter().map(OsString::from)).is_err()
+        );
     }
 }

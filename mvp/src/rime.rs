@@ -24,6 +24,14 @@ pub(crate) const CORRECTOR_PATCH_MARKER: &str = "# typeriary-corrector";
 pub(crate) const PUNCT_PATCH_MARKER: &str = "# typeriary-punct";
 pub(crate) const WEASEL_STYLE_PATCH_MARKER: &str = "# typeriary-style";
 pub(crate) const GRAMMAR_PATCH_MARKER: &str = "# typeriary-grammar";
+pub(crate) const CANTONESE_DICT_NAME: &str = "typeriary_cantonese";
+pub(crate) const CANTONESE_DICT_FILE: &str = "typeriary_cantonese.txt";
+pub(crate) const CANTONESE_TRANSLATOR: &str = "table_translator@typeriary_cantonese";
+pub(crate) const CANTONESE_PATCH_MARKER: &str = "# typeriary-cantonese";
+pub(crate) const CONTEXT_FILTER: &str = "lua_filter@*typeriary_context";
+pub(crate) const CONTEXT_PATCH_MARKER: &str = "# typeriary-context";
+pub(crate) const ASCII_SWITCH_PATCH_MARKER: &str = "# typeriary-ascii";
+pub(crate) const PREDICT_PATCH_MARKER: &str = "# typeriary-predict";
 pub const WANXIANG_GRAMMAR_FILE: &str = "wanxiang-lts-zh-hans.gram";
 pub const WANXIANG_GRAMMAR_NAME: &str = "wanxiang-lts-zh-hans";
 const FUZZY_ALGEBRA_KEY: &str = "speller/algebra/+";
@@ -38,6 +46,7 @@ pub enum RimeOp {
     Paste,
     Backspace,
     Composing,
+    Context,
     Enter,
     Clear,
     Cancel,
@@ -94,9 +103,12 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
         }
         RimeOp::Ascii => matches!(event.text.as_bytes(), [b' '..=b'~']),
         RimeOp::Composing => matches!(event.text.as_str(), "0" | "1"),
-        RimeOp::Paste | RimeOp::Backspace | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => {
-            event.text.is_empty()
-        }
+        RimeOp::Paste
+        | RimeOp::Backspace
+        | RimeOp::Context
+        | RimeOp::Enter
+        | RimeOp::Clear
+        | RimeOp::Cancel => event.text.is_empty(),
     };
     ensure!(valid, "invalid text for RIME event operation");
     Ok(wire)
@@ -320,7 +332,7 @@ impl RimeComposerEngine {
         focus: Option<usize>,
         _now: Instant,
     ) -> Option<NewCommit> {
-        if event.op == RimeOp::Composing {
+        if matches!(event.op, RimeOp::Composing | RimeOp::Context) {
             return None;
         }
         self.switch_context(&context);
@@ -348,7 +360,12 @@ impl RimeComposerEngine {
             RimeOp::Backspace => {
                 draft.buffer.pop();
             }
-            RimeOp::Composing | RimeOp::Paste | RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel => {
+            RimeOp::Composing
+            | RimeOp::Context
+            | RimeOp::Paste
+            | RimeOp::Enter
+            | RimeOp::Clear
+            | RimeOp::Cancel => {
                 unreachable!()
             }
         }
@@ -516,7 +533,7 @@ function M.init(env)
     end)
     env.update_connection = env.engine.context.update_notifier:connect(function(ctx)
       pcall(function()
-        local active = ctx:is_composing() and true or false
+        local active = ctx:is_composing()
         if active ~= env.composing then
           env.composing = active
           send("composing", active and "1" or "0")
@@ -599,6 +616,542 @@ end
 
 return M
 "#;
+
+pub const RIME_CONTEXT_LUA_SCRIPT: &str = r#"
+local M = {}
+local pipe_name = "\\\\.\\pipe\\typeriary-rime-v1"
+local source = "ctx" .. tostring(os.time()) .. tostring(M)
+local sequence = 0
+local escapes = {
+  ['\\'] = '\\\\', ['"'] = '\\"',
+  ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t',
+}
+
+local function quote(text)
+  return '"' .. text:gsub('[%z\1-\31\\"]', function(ch)
+    return escapes[ch] or string.format('\\u%04x', ch:byte())
+  end) .. '"'
+end
+
+local function has_two_utf8_chars(text)
+  local count = 0
+  for i = 1, #text do
+    local b = text:byte(i)
+    if b < 0x80 or b >= 0xC0 then
+      count = count + 1
+      if count >= 2 then return true end
+    end
+  end
+  return false
+end
+
+local function fetch_context()
+  sequence = sequence + 1
+  local pipe = io.open(pipe_name, "r+b")
+  if not pipe then return nil end
+  local ok, line = pcall(function()
+    local req = '{"v":1,"op":"context","reply":true,"source":' .. quote(source)
+        .. ',"sequence":' .. sequence .. '}\n'
+    if not pipe:write(req) or not pipe:flush() then return nil end
+    return pipe:read("*l")
+  end)
+  pipe:close()
+  if not ok or not line then return nil end
+  line = line:gsub("\r$", "")
+  if #line == 0 then return nil end
+  local exact, multi = {}, {}
+  for term, w in line:gmatch("([^\t]+)\t(%d+)") do
+    local weight = tonumber(w)
+    if weight and weight > 0 then
+      local prev = exact[term]
+      if not prev or weight > prev then
+        exact[term] = weight
+      end
+    end
+  end
+  for term, weight in pairs(exact) do
+    if has_two_utf8_chars(term) then
+      multi[#multi + 1] = { term = term, weight = weight }
+    end
+  end
+  if next(exact) == nil then return nil end
+  return { exact = exact, multi = multi }
+end
+
+function M.init(env)
+  env.cache = nil
+  env.last_input = ""
+  env.last_fetch = -1
+  pcall(function()
+    env.commit_connection = env.engine.context.commit_notifier:connect(function()
+      env.last_input = ""
+      env.last_fetch = -1
+    end)
+  end)
+end
+
+function M.func(input, env)
+  local cache = nil
+  pcall(function()
+    local ctx = env.engine and env.engine.context
+    local cur = ctx and ctx.input or ""
+    if type(cur) ~= "string" or #cur == 0 then
+      env.cache = nil
+      env.last_input = ""
+      return
+    end
+    local now = os.clock()
+    local last_input = env.last_input or ""
+    local last_fetch = env.last_fetch or -1
+    local is_new = (#cur <= 1 and cur ~= last_input)
+        or #last_input == 0
+        or cur:sub(1, #last_input) ~= last_input
+    local expired = last_fetch < 0 or now < last_fetch or (now - last_fetch) > 0.4
+    if is_new or expired then
+      env.cache = fetch_context()
+      env.last_fetch = now
+    end
+    env.last_input = cur
+    cache = env.cache
+  end)
+  if not cache then
+    for cand in input:iter() do
+      yield(cand)
+    end
+    return
+  end
+  local max_scan = 24
+  local scanned = 0
+  local flushed = false
+  local first_end = nil
+  local boosted = {}
+  local rest = {}
+  local function flush()
+    if flushed then return end
+    flushed = true
+    if #boosted > 0 then
+      table.sort(boosted, function(a, b)
+        if a.weight ~= b.weight then return a.weight > b.weight end
+        return a.idx < b.idx
+      end)
+      for i = 1, #boosted do
+        yield(boosted[i].cand)
+      end
+    end
+    for i = 1, #rest do
+      yield(rest[i])
+    end
+    boosted, rest = nil, nil
+  end
+  for cand in input:iter() do
+    if flushed then
+      yield(cand)
+    else
+      scanned = scanned + 1
+      if scanned == 1 then
+        if cand.type == "punct" then
+          flushed = true
+          yield(cand)
+        else
+          first_end = cand._end
+        end
+      end
+      if not flushed then
+        local score = 0
+        if cand.type ~= "punct" and cand._end == first_end then
+          local text = cand.text
+          if text and #text > 0 then
+            local w = cache.exact[text]
+            if w then
+              score = w * 2
+            else
+              for i = 1, #cache.multi do
+                local item = cache.multi[i]
+                if #text >= #item.term and text:find(item.term, 1, true) then
+                  local sub = item.weight * 2 - 1
+                  if sub > score then score = sub end
+                end
+              end
+            end
+          end
+        end
+        if score > 0 then
+          boosted[#boosted + 1] = { cand = cand, weight = score, idx = scanned }
+        else
+          rest[#rest + 1] = cand
+        end
+        if scanned >= max_scan then
+          flush()
+        end
+      end
+    end
+  end
+  flush()
+end
+
+function M.fini(env)
+  if env.commit_connection then
+    pcall(function() env.commit_connection:disconnect() end)
+    env.commit_connection = nil
+  end
+  env.cache = nil
+  env.last_input = nil
+  env.last_fetch = nil
+end
+
+return M
+"#;
+
+pub const RIME_CANTONESE_DICT: &str = concat!(
+    "# Rime table\n",
+    "# coding: utf-8\n",
+    "#@/db_name\ttyperiary_cantonese.txt\n",
+    "#@/db_type\ttabledb\n",
+    "#\n",
+    "# 粤语常用口语字词（按普通话全拼检索，供混输方案加载）\n",
+    "#\n",
+    "# 此行之后不能写注释\n",
+    "咗\tzuo\t10\n",
+    "嘢\tye\t10\n",
+    "冇\tmao\t10\n",
+    "唔\twu\t10\n",
+    "喺\txi\t10\n",
+    "咁\tgan\t10\n",
+    "睇\tti\t10\n",
+    "啲\tdi\t10\n",
+    "嘅\tge\t10\n",
+    "佢\tqu\t10\n",
+    "哋\tdi\t10\n",
+    "畀\tbi\t10\n",
+    "啱\tan\t10\n",
+    "啱\tyan\t10\n",
+    "攰\tgui\t10\n",
+    "嚟\tli\t10\n",
+    "乜\tmie\t10\n",
+    "乜\tme\t10\n",
+    "揾\twen\t10\n",
+    "瞓\tfen\t10\n",
+    "攞\tluo\t10\n",
+    "嗰\tge\t10\n",
+    "嬲\tniao\t10\n",
+    "黐\tchi\t10\n",
+    "咩\tmie\t10\n",
+    "喎\two\t10\n",
+    "啫\tze\t10\n",
+    "晒\tshai\t10\n",
+    "晒\tsai\t10\n",
+    "靓\tliang\t10\n",
+    "掂\tdian\t10\n",
+    "咪\tmi\t10\n",
+    "嘈\tcao\t10\n",
+    "梗\tgeng\t10\n",
+    "倾\tqing\t10\n",
+    "唔该\twugai\t200\n",
+    "唔该晒\twugaishai\t180\n",
+    "唔该晒\twugaisai\t160\n",
+    "唔好意思\twuhaoyisi\t180\n",
+    "多谢晒\tduoxieshai\t180\n",
+    "多谢晒\tduoxiesai\t160\n",
+    "冇问题\tmaowenti\t200\n",
+    "唔使\twushi\t180\n",
+    "唔使客气\twushikeqi\t180\n",
+    "搞掂\tgaodian\t200\n",
+    "好掂\thaodian\t150\n",
+    "唔掂\twudian\t150\n",
+    "得闲\tdexian\t180\n",
+    "唔得闲\twudexian\t180\n",
+    "差唔多\tchawuduo\t180\n",
+    "冇计\tmaoji\t150\n",
+    "冇得顶\tmaodeding\t180\n",
+    "冇得弹\tmaodetan\t150\n",
+    "冇得讲\tmaodejiang\t150\n",
+    "冇办法\tmaobanfa\t180\n",
+    "求其\tqiuqi\t150\n",
+    "黐线\tchixian\t160\n",
+    "唔知\twuzhi\t180\n",
+    "唔知道\twuzhidao\t180\n",
+    "唔得\twude\t180\n",
+    "唔得啦\twudela\t150\n",
+    "唔好\twuhao\t180\n",
+    "唔系\twuxi\t180\n",
+    "唔够\twugou\t150\n",
+    "唔想\twuxiang\t180\n",
+    "唔会\twuhui\t180\n",
+    "唔要\twuyao\t160\n",
+    "唔记得\twujide\t180\n",
+    "唔错\twucuo\t180\n",
+    "唔同\twutong\t180\n",
+    "唔明\twuming\t160\n",
+    "唔明白\twumingbai\t160\n",
+    "唔怕\twupa\t150\n",
+    "唔用\twuyong\t150\n",
+    "唔信\twuxin\t150\n",
+    "唔关\twuguan\t150\n",
+    "唔啱\twuan\t150\n",
+    "唔似\twusi\t150\n",
+    "唔攰\twugui\t150\n",
+    "唔舒服\twushufu\t160\n",
+    "唔开心\twukaixin\t160\n",
+    "唔钟意\twuzhongyi\t180\n",
+    "唔可以\twukeyi\t160\n",
+    "唔应该\twuyinggai\t160\n",
+    "唔可能\twukeneng\t160\n",
+    "唔一定\twuyiding\t160\n",
+    "都唔\tdouwu\t150\n",
+    "冇事\tmaoshi\t180\n",
+    "冇人\tmaoren\t180\n",
+    "冇时间\tmaoshijian\t180\n",
+    "冇用\tmaoyong\t160\n",
+    "冇得\tmaode\t160\n",
+    "冇乜\tmaomie\t160\n",
+    "冇乜嘢\tmaomieye\t180\n",
+    "冇意思\tmaoyisi\t160\n",
+    "冇错\tmaocuo\t180\n",
+    "冇见\tmaojian\t150\n",
+    "冇理\tmaoli\t150\n",
+    "都冇\tdoumao\t160\n",
+    "喺度\txidu\t200\n",
+    "喺边\txibian\t160\n",
+    "喺边度\txibiandu\t180\n",
+    "喺呢度\txinidu\t180\n",
+    "喺嗰度\txigedu\t180\n",
+    "喺屋企\txiwuqi\t180\n",
+    "咁样\tganyang\t200\n",
+    "咁多\tganduo\t180\n",
+    "咁好\tganhao\t180\n",
+    "咁快\tgankuai\t180\n",
+    "咁慢\tganman\t150\n",
+    "咁大\tganda\t160\n",
+    "咁细\tganxi\t150\n",
+    "咁嘅\tgange\t150\n",
+    "咁点\tgandian\t160\n",
+    "咁就\tganjiu\t180\n",
+    "咁易\tganyi\t150\n",
+    "咁难\tgannan\t160\n",
+    "咁早\tganzao\t160\n",
+    "咁迟\tganchi\t160\n",
+    "咁贵\tgangui\t160\n",
+    "咁平\tganping\t150\n",
+    "咁靓\tganliang\t160\n",
+    "点解\tdianjie\t200\n",
+    "点样\tdianyang\t180\n",
+    "点算\tdiansuan\t180\n",
+    "点做\tdianzuo\t180\n",
+    "点讲\tdianjiang\t180\n",
+    "点知\tdianzhi\t160\n",
+    "点办\tdianban\t150\n",
+    "点都\tdiandou\t150\n",
+    "点好\tdianhao\t150\n",
+    "仲有\tzhongyou\t200\n",
+    "仲未\tzhongwei\t180\n",
+    "仲系\tzhongxi\t180\n",
+    "仲要\tzhongyao\t180\n",
+    "仲好\tzhonghao\t160\n",
+    "仲多\tzhongduo\t150\n",
+    "仲可以\tzhongkeyi\t160\n",
+    "系咪\tximi\t200\n",
+    "系唔系\txiwuxi\t180\n",
+    "系呀\txiya\t180\n",
+    "系啦\txila\t180\n",
+    "系啰\txiluo\t160\n",
+    "系嘅\txige\t160\n",
+    "系咁\txigan\t160\n",
+    "系咁样\txiganyang\t160\n",
+    "就系\tjiuxi\t180\n",
+    "都系\tdouxi\t180\n",
+    "但系\tdanxi\t180\n",
+    "梗系\tgengxi\t180\n",
+    "原来系\tyuanlaixi\t160\n",
+    "乜嘢\tmieye\t200\n",
+    "乜嘢\tmeye\t160\n",
+    "有乜\tyoumie\t160\n",
+    "有乜嘢\tyoumieye\t180\n",
+    "做乜\tzuomie\t180\n",
+    "做乜嘢\tzuomieye\t180\n",
+    "讲乜\tjiangmie\t160\n",
+    "讲乜嘢\tjiangmieye\t180\n",
+    "睇乜\ttimie\t150\n",
+    "睇乜嘢\ttimieye\t160\n",
+    "食乜\tshimie\t150\n",
+    "食乜嘢\tshimieye\t160\n",
+    "食嘢\tshiye\t180\n",
+    "饮嘢\tyinye\t160\n",
+    "做嘢\tzuoye\t180\n",
+    "买嘢\tmaiye\t180\n",
+    "讲嘢\tjiangye\t180\n",
+    "听嘢\ttingye\t150\n",
+    "睇嘢\ttiye\t160\n",
+    "写嘢\txieye\t150\n",
+    "揾嘢\twenye\t160\n",
+    "攞嘢\tluoye\t160\n",
+    "好嘢\thaoye\t180\n",
+    "正嘢\tzhengye\t160\n",
+    "睇下\ttixia\t180\n",
+    "睇到\ttidao\t160\n",
+    "睇见\ttijian\t150\n",
+    "睇完\ttiwan\t150\n",
+    "睇书\ttishu\t150\n",
+    "睇戏\ttixi\t160\n",
+    "睇住\ttizhu\t150\n",
+    "睇咗\ttizuo\t160\n",
+    "睇晒\ttishai\t150\n",
+    "好睇\thaoti\t160\n",
+    "做咗\tzuozuo\t160\n",
+    "食咗\tshizuo\t160\n",
+    "去咗\tquzuo\t180\n",
+    "买咗\tmaizuo\t160\n",
+    "发咗\tfazuo\t160\n",
+    "讲咗\tjiangzuo\t160\n",
+    "听咗\ttingzuo\t150\n",
+    "忘咗\twangzuo\t150\n",
+    "记咗\tjizuo\t150\n",
+    "写咗\txiezuo\t150\n",
+    "收咗\tshouzuo\t150\n",
+    "打咗\tdazuo\t150\n",
+    "嚟咗\tlizuo\t160\n",
+    "畀咗\tbizuo\t160\n",
+    "一啲\tyidi\t160\n",
+    "一啲啲\tyididi\t160\n",
+    "有啲\tyoudi\t180\n",
+    "呢啲\tnidi\t180\n",
+    "嗰啲\tgedi\t180\n",
+    "边啲\tbiandi\t160\n",
+    "快啲\tkuaidi\t180\n",
+    "慢啲\tmandi\t150\n",
+    "早啲\tzaodi\t160\n",
+    "迟啲\tchidi\t160\n",
+    "好啲\thaodi\t180\n",
+    "多啲\tduodi\t160\n",
+    "少啲\tshaodi\t160\n",
+    "我哋\twodi\t180\n",
+    "你哋\tnidi\t180\n",
+    "佢哋\tqudi\t180\n",
+    "人哋\trendi\t160\n",
+    "我嘅\twoge\t180\n",
+    "你嘅\tnige\t180\n",
+    "佢嘅\tquge\t180\n",
+    "呢度\tnidu\t180\n",
+    "呢个\tnige\t180\n",
+    "呢边\tnibian\t180\n",
+    "嗰度\tgedu\t180\n",
+    "嗰个\tgege\t180\n",
+    "嗰边\tgebian\t180\n",
+    "边度\tbiandu\t180\n",
+    "边个\tbiange\t180\n",
+    "入边\trubian\t150\n",
+    "出边\tchubian\t150\n",
+    "畀我\tbiwo\t180\n",
+    "畀你\tbini\t180\n",
+    "畀佢\tbiqu\t160\n",
+    "畀钱\tbiqian\t160\n",
+    "啱啱\tangang\t180\n",
+    "啱啱\tyangang\t160\n",
+    "啱好\tanhao\t160\n",
+    "啱晒\tanshai\t150\n",
+    "出嚟\tchuli\t180\n",
+    "入嚟\truli\t180\n",
+    "过嚟\tguoli\t180\n",
+    "返嚟\tfanli\t180\n",
+    "上嚟\tshangli\t160\n",
+    "落嚟\tluoli\t160\n",
+    "攞嚟\tluoli\t160\n",
+    "乱嚟\tluanli\t160\n",
+    "揾人\twenren\t160\n",
+    "揾到\twendao\t180\n",
+    "揾钱\twenqian\t160\n",
+    "揾工\twengong\t160\n",
+    "瞓觉\tfenjiao\t180\n",
+    "好攰\thaogui\t180\n",
+    "好嬲\thaoniao\t160\n",
+    "好似\thaosi\t180\n",
+    "好正\thaozheng\t180\n",
+    "好劲\thaojing\t160\n",
+    "好靓\thaoliang\t180\n",
+    "好食\thaoshi\t180\n",
+    "好惨\thaocan\t160\n",
+    "好惊\thaojing\t160\n",
+    "好嘈\thaocao\t150\n",
+    "好衰\thaoshuai\t150\n",
+    "好细\thaoxi\t150\n",
+    "钟意\tzhongyi\t200\n",
+    "好钟意\thaozhongyi\t180\n",
+    "好晒\thaoshai\t150\n",
+    "完晒\twanshai\t150\n",
+    "食晒\tshishai\t160\n",
+    "买晒\tmaishai\t150\n",
+    "做晒\tzuoshai\t160\n",
+    "屋企\twuqi\t200\n",
+    "屋企人\twuqiren\t180\n",
+    "返屋企\tfanwuqi\t180\n",
+    "返工\tfangong\t180\n",
+    "返学\tfanxue\t160\n",
+    "收工\tshougong\t180\n",
+    "听日\ttingri\t180\n",
+    "寻日\txunri\t160\n",
+    "听晚\ttingwan\t160\n",
+    "寻晚\txunwan\t160\n",
+    "朝早\tzhaozao\t160\n",
+    "晏昼\tyanzhou\t160\n",
+    "夜麻麻\tyemama\t150\n",
+    "而家\terjia\t180\n",
+    "依家\tyijia\t180\n",
+    "头先\ttouxian\t180\n",
+    "等阵\tdengzhen\t180\n",
+    "等一阵\tdengyizhen\t180\n",
+    "一阵间\tyizhenjian\t160\n",
+    "转头\tzhuantou\t160\n",
+    "同埋\ttongmai\t180\n",
+    "一齐\tyiqi\t180\n",
+    "倾计\tqingji\t180\n",
+    "倾偈\tqingji\t160\n",
+    "吹水\tchuishui\t180\n",
+    "埋单\tmaidan\t180\n",
+    "打边炉\tdabianlu\t180\n",
+    "行街\txingjie\t180\n",
+    "出街\tchujie\t180\n",
+    "拍拖\tpaituo\t180\n",
+    "冲凉\tchongliang\t180\n",
+    "起身\tqishen\t160\n",
+    "走先\tzouxian\t180\n",
+    "帮手\tbangshou\t180\n",
+    "靓仔\tliangzai\t180\n",
+    "靓女\tliangnv\t180\n",
+    "细路\txilu\t160\n",
+    "细路仔\txiluzai\t180\n",
+    "细佬\txilao\t180\n",
+    "细妹\tximei\t180\n",
+    "老豆\tlaodou\t180\n",
+    "老母\tlaomu\t160\n",
+    "后生仔\thoushengzai\t160\n",
+    "衰仔\tshuaizai\t150\n",
+    "傻仔\tshazai\t150\n",
+    "咪住\tmizhu\t150\n",
+    "咪走\tmizou\t150\n",
+    "咪理\tmili\t150\n",
+    "咪讲\tmijiang\t150\n",
+    "咪做\tmizuo\t150\n",
+    "咪玩\tmiwan\t150\n",
+    "咪嘈\tmicao\t150\n",
+    "食饭\tshifan\t180\n",
+    "煲剧\tbaoju\t180\n",
+    "冻柠茶\tdongningcha\t180\n",
+    "冻奶茶\tdongnaicha\t180\n",
+    "菠萝油\tboluoyou\t180\n",
+    "干炒牛河\tganchaoniuhe\t180\n",
+    "车仔面\tchezaimian\t180\n",
+    "云吞面\tyuntunmian\t180\n",
+    "老火汤\tlaohuotang\t180\n",
+    "白切鸡\tbaiqieji\t180\n",
+    "烧腊\tshaola\t160\n",
+    "鸡蛋仔\tjidanzi\t180\n",
+    "鱼蛋\tyudan\t160\n",
+    "牛杂\tniuza\t180\n",
+    "萝卜糕\tluobogao\t180\n",
+    "马蹄糕\tmataigao\t160\n",
+    "粟米\tsumi\t160\n",
+    "芥兰\tjielan\t160\n",
+    "通菜\ttongcai\t160\n"
+);
 
 pub const RIME_CORRECTOR_LUA_SCRIPT: &str = r#"
 local M = {}
@@ -1124,6 +1677,14 @@ pub fn unpatch_weasel_custom_yaml(existing: &str) -> (Option<String>, bool) {
     patch_weasel_custom_yaml(Some(existing), false)
 }
 
+fn free_indexed_key(existing: &str, base: &str) -> String {
+    let mut key = base.to_owned();
+    while patch_value_offset(existing, &key).is_some() {
+        key.push(' ');
+    }
+    key
+}
+
 pub fn patch_schema_grammar_yaml(existing: &str, schema: &str, enabled: bool) -> (String, bool) {
     let mut yaml = remove_patch_lines(existing, &[GRAMMAR_PATCH_MARKER]);
     if enabled
@@ -1135,8 +1696,12 @@ pub fn patch_schema_grammar_yaml(existing: &str, schema: &str, enabled: bool) ->
             ("grammar/language", WANXIANG_GRAMMAR_NAME),
             ("grammar/collocation_max_length", "6"),
             ("grammar/collocation_min_length", "2"),
+            ("grammar/collocation_penalty", "-12"),
+            ("grammar/non_collocation_penalty", "-12"),
+            ("grammar/weak_collocation_penalty", "-24"),
+            ("grammar/rear_penalty", "-18"),
             ("translator/contextual_suggestions", "true"),
-            ("translator/max_homophones", "7"),
+            ("translator/max_homophones", "8"),
             ("translator/max_homographs", "7"),
         ] {
             let entry = format!("\"{key}\": {value} {GRAMMAR_PATCH_MARKER}");
@@ -1145,6 +1710,78 @@ pub fn patch_schema_grammar_yaml(existing: &str, schema: &str, enabled: bool) ->
     }
     let changed = yaml != existing;
     (yaml, changed)
+}
+
+pub fn patch_schema_cantonese_yaml(existing: &str, schema: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[CANTONESE_PATCH_MARKER]);
+    if enabled
+        && is_fuzzy_pinyin_schema(schema)
+        && !yaml.contains(CANTONESE_TRANSLATOR)
+        && patch_value_offset(&yaml, CANTONESE_DICT_NAME).is_none()
+        && patch_value_offset(&yaml, "typeriary_cantonese/user_dict").is_none()
+    {
+        let translator_key = free_list_key(
+            &yaml,
+            "engine/translators/@next",
+            "engine/translators/@after last",
+        );
+        let translator_entry =
+            format!("\"{translator_key}\": {CANTONESE_TRANSLATOR} {CANTONESE_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &translator_entry, None).0;
+        for (key, value) in [
+            ("typeriary_cantonese/dictionary", "\"\""),
+            ("typeriary_cantonese/user_dict", CANTONESE_DICT_NAME),
+            ("typeriary_cantonese/db_class", "stabledb"),
+            ("typeriary_cantonese/enable_completion", "false"),
+            ("typeriary_cantonese/enable_sentence", "false"),
+            ("typeriary_cantonese/initial_quality", "1.0"),
+            ("typeriary_cantonese/comment_format", "[\"xform/^.+$//\"]"),
+        ] {
+            let entry = format!("\"{key}\": {value} {CANTONESE_PATCH_MARKER}");
+            yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
+        }
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
+pub fn patch_schema_context_yaml(existing: &str, schema: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[CONTEXT_PATCH_MARKER, PREDICT_PATCH_MARKER]);
+    if enabled && is_fuzzy_pinyin_schema(schema) && !yaml.contains(CONTEXT_FILTER) {
+        let key = free_indexed_key(&yaml, "engine/filters/@before 0");
+        let entry = format!("\"{key}\": {CONTEXT_FILTER} {CONTEXT_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &entry, None).0;
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
+pub fn patch_default_ascii_yaml(
+    existing: Option<&str>,
+    commit_code: bool,
+) -> (Option<String>, bool) {
+    let base = existing.unwrap_or("");
+    let mut yaml = remove_patch_lines(base, &[ASCII_SWITCH_PATCH_MARKER]);
+    if commit_code
+        && patch_value_offset(&yaml, "ascii_composer").is_none()
+        && patch_value_offset(&yaml, "ascii_composer/switch_key").is_none()
+    {
+        for key in [
+            "ascii_composer/switch_key/Shift_L",
+            "ascii_composer/switch_key/Shift_R",
+            "ascii_composer/switch_key/Caps_Lock",
+        ] {
+            let entry = format!("\"{key}\": commit_code {ASCII_SWITCH_PATCH_MARKER}");
+            yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
+        }
+    }
+    let result = (!is_empty_patch_doc(&yaml)).then_some(yaml);
+    let changed = result.as_deref() != existing;
+    (result, changed)
+}
+
+pub fn unpatch_default_ascii_yaml(existing: &str) -> (Option<String>, bool) {
+    patch_default_ascii_yaml(Some(existing), false)
 }
 
 fn empty_flow_mapping_len(value: &str) -> Option<usize> {
@@ -1387,6 +2024,9 @@ pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
             CORRECTOR_PATCH_MARKER,
             PUNCT_PATCH_MARKER,
             GRAMMAR_PATCH_MARKER,
+            CANTONESE_PATCH_MARKER,
+            CONTEXT_PATCH_MARKER,
+            PREDICT_PATCH_MARKER,
         ],
     );
     let changed = yaml.len() != existing.len();
@@ -1460,12 +2100,20 @@ mod tests {
         ] {
             assert_eq!(parse_rime_event(line)?, event(RimeOp::Paste, ""));
         }
+        for line in [
+            r#"{"v":1,"op":"context"}"#,
+            r#"{"v":1,"op":"context","text":""}"#,
+        ] {
+            assert_eq!(parse_rime_event(line)?, event(RimeOp::Context, ""));
+        }
+        assert!(parse_wire_event(r#"{"v":1,"op":"context","reply":true}"#)?.reply);
         assert!(parse_wire_event(r#"{"v":1,"op":"enter","reply":true}"#)?.reply);
         assert!(!parse_wire_event(r#"{"v":1,"op":"enter"}"#)?.reply);
         for line in [
             r#"{"v":2,"op":"enter"}"#,
             r#"{"v":1,"op":"noop"}"#,
             r#"{"v":1,"op":"enter","text":"hello"}"#,
+            r#"{"v":1,"op":"context","text":"hello"}"#,
             r#"{"v":1,"op":"clear","text":"x"}"#,
             r#"{"v":1,"op":"cancel","text":"x"}"#,
             r#"{"v":1,"op":"paste","text":"x"}"#,
@@ -1688,11 +2336,14 @@ mod tests {
         engine.ingest(scope.clone(), event(RimeOp::Commit, "你好"), now);
         assert!(engine.ingest(scope.clone(), event(RimeOp::Composing, "1"), now).is_none());
         assert_eq!(engine.draft_text(), Some("你好"));
-        assert!(engine.ingest(scope, event(RimeOp::Composing, "0"), now).is_none());
+        assert!(engine.ingest(scope.clone(), event(RimeOp::Composing, "0"), now).is_none());
+        assert!(engine.ingest(scope, event(RimeOp::Context, ""), now).is_none());
         assert_eq!(engine.draft_text(), Some("你好"));
         assert!(RIME_LUA_SCRIPT.contains("update_notifier:connect"));
         assert!(RIME_LUA_SCRIPT.contains("ctx:is_composing()"));
+        assert!(RIME_LUA_SCRIPT.contains("env.engine.context:is_composing()"));
         assert!(RIME_LUA_SCRIPT.contains(r#"send("composing""#));
+        assert!(!RIME_LUA_SCRIPT.contains("prediction"));
     }
 
     #[test]
@@ -2128,11 +2779,27 @@ mod tests {
         let original = "patch:\n  menu/page_size: 5\n";
         let (yaml, changed) = patch_schema_grammar_yaml(original, "rime_ice", true);
         assert!(changed);
-        assert!(yaml.contains(&format!(
-            "\"grammar/language\": {WANXIANG_GRAMMAR_NAME} {GRAMMAR_PATCH_MARKER}"
-        )));
-        assert!(yaml.contains("translator/contextual_suggestions"));
-        assert_eq!(patch_schema_grammar_yaml(&yaml, "rime_ice", true), (yaml.clone(), false));
+        for (key, val) in [
+            ("grammar/language", WANXIANG_GRAMMAR_NAME),
+            ("grammar/collocation_max_length", "6"),
+            ("grammar/collocation_min_length", "2"),
+            ("grammar/collocation_penalty", "-12"),
+            ("grammar/non_collocation_penalty", "-12"),
+            ("grammar/weak_collocation_penalty", "-24"),
+            ("grammar/rear_penalty", "-18"),
+            ("translator/contextual_suggestions", "true"),
+            ("translator/max_homophones", "8"),
+            ("translator/max_homographs", "7"),
+        ] {
+            assert!(
+                yaml.contains(&format!("\"{key}\": {val} {GRAMMAR_PATCH_MARKER}")),
+                "missing {key}: {val}"
+            );
+        }
+        assert_eq!(
+            patch_schema_grammar_yaml(&yaml, "rime_ice", true),
+            (yaml.clone(), false)
+        );
         assert_eq!(
             patch_schema_grammar_yaml(&yaml, "rime_ice", false),
             (original.into(), true)
@@ -2151,6 +2818,195 @@ mod tests {
         assert_eq!(
             patch_schema_grammar_yaml(manual, "rime_ice", true),
             (manual.into(), false)
+        );
+    }
+
+    #[test]
+    fn cantonese_dict_is_well_formed_and_patch_coexists_with_corrector() {
+        let mut lines = RIME_CANTONESE_DICT.lines();
+        assert_eq!(lines.next(), Some("# Rime table"));
+        let marker_pos = RIME_CANTONESE_DICT
+            .lines()
+            .position(|line| line == "# 此行之后不能写注释")
+            .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for (idx, line) in RIME_CANTONESE_DICT.lines().enumerate().skip(marker_pos + 1) {
+            assert!(!line.is_empty() && !line.starts_with('#'), "line {idx}: {line}");
+            let cols: Vec<_> = line.split('\t').collect();
+            assert!((2..=3).contains(&cols.len()), "line {idx}: {line}");
+            assert!(!cols[0].trim().is_empty(), "empty text on line {idx}");
+            assert!(
+                !cols[1].is_empty() && cols[1].bytes().all(|b| b.is_ascii_lowercase()),
+                "invalid code on line {idx}: {line}"
+            );
+            assert!(
+                seen.insert((cols[0], cols[1])),
+                "duplicate entry on line {idx}: {line}"
+            );
+        }
+        assert!(seen.contains(&("唔该", "wugai")));
+        assert!(seen.contains(&("冇问题", "maowenti")));
+        assert!(seen.contains(&("嘢", "ye")));
+
+        let original = "patch:\n  menu/page_size: 5\n";
+        let (with_corrector, _) = patch_schema_corrector_yaml(original, "rime_ice", true);
+        let (yaml, changed) = patch_schema_cantonese_yaml(&with_corrector, "rime_ice", true);
+        assert!(changed);
+        assert!(yaml.contains(CORRECTOR_TRANSLATOR));
+        assert!(yaml.contains(CANTONESE_TRANSLATOR));
+        assert!(yaml.contains("\"engine/translators/@after last\": table_translator@typeriary_cantonese"));
+        assert!(yaml.contains("\"typeriary_cantonese/user_dict\": typeriary_cantonese"));
+        assert_eq!(
+            patch_schema_cantonese_yaml(&yaml, "rime_ice", true),
+            (yaml.clone(), false)
+        );
+        assert_eq!(
+            patch_schema_cantonese_yaml(&yaml, "rime_ice", false),
+            (with_corrector, true)
+        );
+        assert_eq!(
+            unpatch_schema_custom_yaml(&yaml),
+            (Some(original.into()), true)
+        );
+        assert_eq!(
+            patch_schema_cantonese_yaml(original, "double_pinyin", true),
+            (original.into(), false)
+        );
+        let manual = "patch:\n  typeriary_cantonese/user_dict: custom_cantonese\n";
+        assert_eq!(
+            patch_schema_cantonese_yaml(manual, "rime_ice", true),
+            (manual.into(), false)
+        );
+    }
+
+    #[test]
+    fn context_patch_targets_pinyin_strips_legacy_predict_and_unpatches_cleanly() {
+        let original = "patch:\n  menu/page_size: 5\n";
+        let (yaml, changed) = patch_schema_context_yaml(original, "rime_ice", true);
+        assert!(changed);
+        assert!(yaml.contains(&format!(
+            "\"engine/filters/@before 0\": {CONTEXT_FILTER} {CONTEXT_PATCH_MARKER}"
+        )));
+        assert_eq!(
+            patch_schema_context_yaml(&yaml, "rime_ice", true),
+            (yaml.clone(), false)
+        );
+        assert_eq!(
+            patch_schema_context_yaml(&yaml, "rime_ice", false),
+            (original.into(), true)
+        );
+        assert_eq!(
+            unpatch_schema_custom_yaml(&yaml),
+            (Some(original.into()), true)
+        );
+        assert_eq!(
+            patch_schema_context_yaml(original, "double_pinyin", true),
+            (original.into(), false)
+        );
+
+        let occupied = "patch:\n  \"engine/filters/@before 0\": custom_filter\n";
+        let (yaml_occ, changed) = patch_schema_context_yaml(occupied, "rime_ice", true);
+        assert!(changed);
+        assert!(yaml_occ.contains(&format!(
+            "\"engine/filters/@before 0 \": {CONTEXT_FILTER} {CONTEXT_PATCH_MARKER}"
+        )));
+        assert_eq!(
+            unpatch_schema_custom_yaml(&yaml_occ),
+            (Some(occupied.into()), true)
+        );
+
+        let manual = format!("patch:\n  \"engine/filters/@before 0\": {CONTEXT_FILTER}\n");
+        assert_eq!(
+            patch_schema_context_yaml(&manual, "rime_ice", true),
+            (manual.clone(), false)
+        );
+
+        let with_legacy_predict = format!(
+            "patch:\n  menu/page_size: 5\n  \"predictor/db\": predict-zhs.db {PREDICT_PATCH_MARKER}\n"
+        );
+        let (cleaned_disabled, changed) =
+            patch_schema_context_yaml(&with_legacy_predict, "rime_ice", false);
+        assert!(changed);
+        assert_eq!(cleaned_disabled, original);
+        let (cleaned_enabled, changed) =
+            patch_schema_context_yaml(&with_legacy_predict, "rime_ice", true);
+        assert!(changed);
+        assert!(!cleaned_enabled.contains(PREDICT_PATCH_MARKER));
+        assert!(cleaned_enabled.contains(CONTEXT_FILTER));
+        assert_eq!(
+            unpatch_schema_custom_yaml(&with_legacy_predict),
+            (Some(original.into()), true)
+        );
+
+        assert!(RIME_CONTEXT_LUA_SCRIPT.contains(r#""op":"context","reply":true"#));
+        assert!(RIME_CONTEXT_LUA_SCRIPT.contains(r#"pipe:read("*l")"#));
+        assert!(RIME_CONTEXT_LUA_SCRIPT.contains(r#"line:gmatch("([^\t]+)\t(%d+)")"#));
+        assert!(RIME_CONTEXT_LUA_SCRIPT.contains("max_scan = 24"));
+        assert!(RIME_CONTEXT_LUA_SCRIPT.contains(r#"cand.type == "punct""#));
+        assert!(RIME_CONTEXT_LUA_SCRIPT.contains("cand._end == first_end"));
+    }
+
+    #[test]
+    fn default_ascii_patch_preserves_manual_overrides_and_unpatches_cleanly() {
+        assert_eq!(patch_default_ascii_yaml(None, false), (None, false));
+
+        let (created, changed) = patch_default_ascii_yaml(None, true);
+        assert!(changed);
+        let created = created.unwrap();
+        for key in [
+            "ascii_composer/switch_key/Shift_L",
+            "ascii_composer/switch_key/Shift_R",
+            "ascii_composer/switch_key/Caps_Lock",
+        ] {
+            assert!(
+                created.contains(&format!("\"{key}\": commit_code {ASCII_SWITCH_PATCH_MARKER}")),
+                "missing {key}"
+            );
+        }
+        assert_eq!(
+            patch_default_ascii_yaml(Some(&created), true),
+            (Some(created.clone()), false)
+        );
+        assert_eq!(unpatch_default_ascii_yaml(&created), (None, true));
+
+        let with_schemas = "patch:\n  schema_list:\n    - schema: rime_ice\n";
+        let (merged, changed) = patch_default_ascii_yaml(Some(with_schemas), true);
+        assert!(changed);
+        let merged = merged.unwrap();
+        assert!(merged.contains("schema_list:"));
+        assert_eq!(merged.matches(ASCII_SWITCH_PATCH_MARKER).count(), 3);
+        assert_eq!(
+            unpatch_default_ascii_yaml(&merged),
+            (Some(with_schemas.into()), true)
+        );
+
+        for manual in [
+            "patch:\n  ascii_composer:\n    switch_key:\n      Shift_L: noop\n",
+            "patch:\n  ascii_composer/switch_key:\n    Shift_L: noop\n",
+        ] {
+            assert_eq!(
+                patch_default_ascii_yaml(Some(manual), true),
+                (Some(manual.into()), false)
+            );
+        }
+
+        let partial_manual = "patch:\n  ascii_composer/switch_key/Shift_L: noop\n";
+        let (partial, changed) = patch_default_ascii_yaml(Some(partial_manual), true);
+        assert!(changed);
+        let partial = partial.unwrap();
+        assert!(partial.contains("ascii_composer/switch_key/Shift_L: noop"));
+        assert!(!partial.contains(&format!(
+            "\"ascii_composer/switch_key/Shift_L\": commit_code {ASCII_SWITCH_PATCH_MARKER}"
+        )));
+        assert!(partial.contains(&format!(
+            "\"ascii_composer/switch_key/Shift_R\": commit_code {ASCII_SWITCH_PATCH_MARKER}"
+        )));
+        assert!(partial.contains(&format!(
+            "\"ascii_composer/switch_key/Caps_Lock\": commit_code {ASCII_SWITCH_PATCH_MARKER}"
+        )));
+        assert_eq!(
+            unpatch_default_ascii_yaml(&partial),
+            (Some(partial_manual.into()), true)
         );
     }
 

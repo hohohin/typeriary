@@ -82,6 +82,7 @@ use crate::{
         MAX_DRAFT_BYTES, MAX_EVENT_BYTES, RecentRimeDeduper, RimeComposerEngine, RimeContext,
         RimeOp, RimePipeEvent, WireEvent, parse_wire_event, reconcile_uia_with_commit,
     },
+    rime_context::ContextReranker,
     store::{MIN_FOCUS_DWELL_MS, NewCommit},
     unix_time_ms,
 };
@@ -223,6 +224,7 @@ pub struct RimeContextSources {
     wechat: Arc<Mutex<Option<(WindowKey, String)>>>,
     editable: Arc<Mutex<EditableTracker>>,
     focus_clock: Arc<Mutex<Option<FocusClock>>>,
+    context_reranker: Arc<Mutex<Option<Arc<ContextReranker>>>>,
 }
 
 pub(crate) const MAX_IDLE_CUTOFF: Duration = Duration::from_secs(300);
@@ -322,6 +324,14 @@ impl EditableBuffer {
 }
 
 impl RimeContextSources {
+    pub(crate) fn set_context_reranker(&self, reranker: Arc<ContextReranker>) {
+        *self.context_reranker.lock().unwrap() = Some(reranker);
+    }
+
+    fn context_reranker(&self) -> Option<Arc<ContextReranker>> {
+        self.context_reranker.lock().unwrap().clone()
+    }
+
     pub(crate) fn update_focus_clock(
         &self,
         focus: Option<(WindowKey, Option<String>, Instant, Arc<AtomicUsize>)>,
@@ -368,6 +378,9 @@ impl RimeContextSources {
     ) {
         let window = (context.window_id, context.process_id);
         if context.access != Access::Normal {
+            if let Some(reranker) = self.context_reranker() {
+                reranker.set_restricted(true);
+            }
             self.publish_uia_non_editable(window);
             return;
         }
@@ -375,69 +388,100 @@ impl RimeContextSources {
         let peer = self
             .peer_name(window, observed_at)
             .or_else(|| context.peer_name.clone());
-        let mut edits = self.editable.lock().unwrap();
-        if edits.injecting || edits.ignore_through.is_some_and(|end| observed_at <= end) {
-            return;
-        }
-        let suppressed = edits.composing_window == Some(window)
-            || edits
-                .uia_suppress_until
-                .is_some_and(|until| observed_at <= until);
-        let full_text = editable
-            .map(|(_, text)| text)
-            .filter(|text| is_translatable_uia_buffer(text))
-            .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
-        edits.scope = scope.map(|scope| ObservedScope {
-            window,
-            focus,
-            control: scope_control_id,
-            peer: peer.clone(),
-            observed_at,
-            scope,
-            full_text: full_text.clone(),
-        });
-        let Some(control_id) =
-            editable
-                .map(|(id, _)| id)
-                .or(scope_control_id
-                    .filter(|_| edits.scope.as_ref().is_some_and(|s| s.scope.editable)))
-        else {
-            edits.current = None;
-            edits.seen = edits.edit_seq;
-            return;
-        };
-        // Detect edits in readable oversized buffers without retaining them as drafts.
-        let fingerprint = editable.map(|(_, text)| {
-            let mut hash = DefaultHasher::new();
-            text.hash(&mut hash);
-            hash.finish()
-        });
-        if let Some(buffer) = &mut edits.current
-            && (buffer.window, buffer.control_id, buffer.focus) == (window, control_id, focus)
-            && buffer.peer == peer
+        let mut reranker_update: Option<Option<String>> = None;
         {
-            buffer.observed_at = observed_at;
-            if !suppressed && buffer.fingerprint != fingerprint {
-                buffer.fingerprint = fingerprint;
-                buffer.text = full_text;
-                buffer.seedable = true;
-                edits.edit_seq += 1;
-            } else if suppressed {
-                edits.seen = edits.edit_seq;
+            let mut edits = self.editable.lock().unwrap();
+            if edits.injecting || edits.ignore_through.is_some_and(|end| observed_at <= end) {
+                return;
             }
-            return;
+            let suppressed = edits.composing_window == Some(window)
+                || edits
+                    .uia_suppress_until
+                    .is_some_and(|until| observed_at <= until);
+            let full_text = editable
+                .map(|(_, text)| text)
+                .filter(|text| is_translatable_uia_buffer(text))
+                .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
+            if !suppressed {
+                if let Some(text) = full_text.as_deref() {
+                    reranker_update = Some((!text.trim().is_empty()).then(|| text.to_owned()));
+                } else if let Some(line) = scope
+                    .as_ref()
+                    .filter(|s| s.editable)
+                    .and_then(|s| s.current_line.as_deref())
+                    .filter(|line| !line.trim().is_empty())
+                {
+                    reranker_update = Some(Some(line.to_owned()));
+                }
+            }
+            edits.scope = scope.map(|scope| ObservedScope {
+                window,
+                focus,
+                control: scope_control_id,
+                peer: peer.clone(),
+                observed_at,
+                scope,
+                full_text: full_text.clone(),
+            });
+            let Some(control_id) = editable.map(|(id, _)| id).or(scope_control_id
+                .filter(|_| edits.scope.as_ref().is_some_and(|s| s.scope.editable)))
+            else {
+                edits.current = None;
+                edits.seen = edits.edit_seq;
+                drop(edits);
+                if let (Some(reranker), Some(update)) = (self.context_reranker(), reranker_update) {
+                    match update {
+                        Some(text) => {
+                            reranker.set_restricted(false);
+                            reranker.update_active_for_window(window, &text);
+                        }
+                        None => reranker.clear_active(),
+                    }
+                }
+                return;
+            };
+            // Detect edits in readable oversized buffers without retaining them as drafts.
+            let fingerprint = editable.map(|(_, text)| {
+                let mut hash = DefaultHasher::new();
+                text.hash(&mut hash);
+                hash.finish()
+            });
+            if let Some(buffer) = &mut edits.current
+                && (buffer.window, buffer.control_id, buffer.focus) == (window, control_id, focus)
+                && buffer.peer == peer
+            {
+                buffer.observed_at = observed_at;
+                if !suppressed && buffer.fingerprint != fingerprint {
+                    buffer.fingerprint = fingerprint;
+                    buffer.text = full_text;
+                    buffer.seedable = true;
+                    edits.edit_seq += 1;
+                } else if suppressed {
+                    edits.seen = edits.edit_seq;
+                }
+            } else {
+                edits.seen = edits.edit_seq;
+                edits.current = Some(EditableBuffer {
+                    window,
+                    focus,
+                    control_id,
+                    peer,
+                    observed_at,
+                    text: if suppressed { None } else { full_text },
+                    seedable: !suppressed,
+                    fingerprint: if suppressed { None } else { fingerprint },
+                });
+            }
         }
-        edits.seen = edits.edit_seq;
-        edits.current = Some(EditableBuffer {
-            window,
-            focus,
-            control_id,
-            peer,
-            observed_at,
-            text: if suppressed { None } else { full_text },
-            seedable: !suppressed,
-            fingerprint: if suppressed { None } else { fingerprint },
-        });
+        if let (Some(reranker), Some(update)) = (self.context_reranker(), reranker_update) {
+            match update {
+                Some(text) => {
+                    reranker.set_restricted(false);
+                    reranker.update_active_for_window(window, &text);
+                }
+                None => reranker.clear_active(),
+            }
+        }
     }
 
     pub(crate) fn publish_uia_non_editable(&self, _window: WindowKey) {
@@ -618,6 +662,9 @@ impl RimeContextSources {
             (context.window_id, context.process_id)
         };
         *self.uia.lock().unwrap() = Some((window, context.clone(), now));
+        if let Some(reranker) = self.context_reranker() {
+            reranker.set_restricted(context.access != Access::Normal);
+        }
     }
 
     pub(crate) fn publish_wechat(&self, window: WindowKey, peer: Option<String>) {
@@ -742,6 +789,7 @@ struct PipeDraft {
     fallback_composing: bool,
     reported_composing: bool,
     translation: ScopeTranslation,
+    reranker: Option<Arc<ContextReranker>>,
 }
 
 #[derive(Default)]
@@ -834,6 +882,39 @@ enum Edit {
 }
 
 impl PipeDraft {
+    fn with_reranker(reranker: Option<Arc<ContextReranker>>) -> Self {
+        Self {
+            reranker,
+            ..Self::default()
+        }
+    }
+
+    fn sync_reranker_active(&self, window: WindowKey, scope: Option<&ObservedScope>) {
+        let Some(reranker) = self.reranker.as_ref() else {
+            return;
+        };
+        let draft = self.composer.draft_text().filter(|t| !t.trim().is_empty());
+        let current_line = scope
+            .filter(|s| s.scope.editable)
+            .and_then(|s| s.scope.current_line.as_deref())
+            .filter(|t| !t.trim().is_empty());
+        let text = match (draft, current_line) {
+            (Some(d), Some(line))
+                if scope.is_some_and(|s| s.full_text.is_none()) && !d.contains(line) =>
+            {
+                if line.ends_with(d) { line } else { d }
+            }
+            (Some(d), _) => d,
+            (None, Some(line)) => line,
+            (None, None) => {
+                reranker.clear_active();
+                return;
+            }
+        };
+        reranker.set_restricted(false);
+        reranker.update_active_for_window(window, text);
+    }
+
     fn is_composing(&self, window: WindowKey) -> bool {
         self.lua_composing == Some(window) || self.fallback_composing
     }
@@ -894,6 +975,9 @@ impl PipeDraft {
 
     fn suspend(&mut self, now: Instant, bridge: Option<&dyn RimeTranslateBridge>) {
         self.composer.suspend(self.approved_focus, now);
+        if let Some(reranker) = &self.reranker {
+            reranker.clear_active();
+        }
         self.hide(bridge);
     }
 
@@ -920,6 +1004,9 @@ impl PipeDraft {
                     .is_some_and(|active| active.same_scope(&context))
             {
                 self.composer.clear_scope(Some(&context), focus);
+                if let Some(reranker) = &self.reranker {
+                    reranker.clear_active();
+                }
                 self.hide(bridge);
             } else {
                 self.composer.forget_suspended(&context, focus);
@@ -928,6 +1015,9 @@ impl PipeDraft {
         let Some(active) = self.composer.context() else {
             if sources.privacy_denied(target.window, now) {
                 self.composer.reject_focus(target.window, target.hwnd);
+                if let Some(reranker) = &self.reranker {
+                    reranker.set_restricted(true);
+                }
             }
             return;
         };
@@ -961,6 +1051,9 @@ impl PipeDraft {
         bridge: Option<&dyn RimeTranslateBridge>,
     ) {
         self.composer.reject_focus(target.window, target.hwnd);
+        if let Some(reranker) = &self.reranker {
+            reranker.set_restricted(true);
+        }
         sources.invalidate_seed(target.window);
         self.clear_composing(target.window, sources, Instant::now(), bridge);
         self.hide(bridge);
@@ -1115,6 +1208,7 @@ impl PipeDraft {
                 }
             }
         }
+        self.sync_reranker_active(target.window, scope.as_ref());
         self.approved_anchor = inspected.anchor;
         if from_rime && scope.is_some() {
             // The key hint may arrive before the host updates its UIA range.
@@ -1315,6 +1409,7 @@ fn read_clipboard_text(still_allowed: impl Fn() -> bool) -> Option<String> {
     text.filter(|_| still_allowed())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_rime_pipe_loop_with_translate(
     pipe_name: &str,
     stop: Arc<AtomicBool>,
@@ -1322,6 +1417,7 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
     sources: RimeContextSources,
     deduper: Arc<Mutex<RecentRimeDeduper>>,
     translate: Option<Arc<dyn RimeTranslateBridge>>,
+    context_reranker: Option<Arc<ContextReranker>>,
     extra_blocked: Vec<String>,
     adapters_path: Option<PathBuf>,
     mut on_commit: impl FnMut(NewCommit) -> Result<()>,
@@ -1329,9 +1425,14 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
     let apartment = Apartment::enter().context("initialize RIME password inspection")?;
     let inspector = ForegroundInspector::with_adapters(adapters_path.as_deref(), &extra_blocked)
         .context("start RIME password inspection")?;
-    let mut state = PipeDraft::default();
+    let mut state = PipeDraft::with_reranker(context_reranker.clone());
     let bridge = translate.as_deref();
-    let result = with_pipe_workers(pipe_name, &telemetry, |receive| {
+    let result = with_pipe_workers_with_context(
+        pipe_name,
+        &telemetry,
+        context_reranker,
+        Some(sources.clone()),
+        |receive| {
         let mut next_poll = Instant::now() + POLL;
         while !stop.load(Ordering::Relaxed) {
             let wait = next_poll.saturating_duration_since(Instant::now());
@@ -1375,6 +1476,7 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 .filter(|_| target.still_current())
                         };
                         match wire.event.op {
+                            RimeOp::Context => {}
                             RimeOp::Composing => {
                                 state.set_lua_composing(
                                     window,
@@ -1493,6 +1595,12 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                     }
                                     if intercepted && let Some(bridge) = bridge {
                                         state.deferred = true;
+                                        if let Some(reranker) = &state.reranker {
+                                            if !draft.trim().is_empty() {
+                                                reranker.record_commit(draft);
+                                            }
+                                            reranker.clear_active();
+                                        }
                                         deduper.lock().unwrap().record_clear(&context.app, now);
                                         bridge.request_send_translation(
                                             window,
@@ -1515,6 +1623,10 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                     target.hwnd,
                                     now,
                                 ) {
+                                    if let Some(reranker) = &state.reranker {
+                                        reranker.record_commit(&commit.text);
+                                        reranker.clear_active();
+                                    }
                                     deduper
                                         .lock()
                                         .unwrap()
@@ -1525,6 +1637,8 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                         now,
                                     );
                                     on_commit(commit)?;
+                                } else if let Some(reranker) = &state.reranker {
+                                    reranker.clear_active();
                                 }
                             }
                         }
@@ -1581,6 +1695,9 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
     });
     drop(inspector);
     drop(apartment);
+    if let Some(reranker) = &state.reranker {
+        reranker.clear_active();
+    }
     if let Some(bridge) = bridge {
         bridge.on_clear();
     }
@@ -1725,7 +1842,7 @@ fn create_pipe(name: PCWSTR, first: bool) -> Result<OwnedHandle> {
             flags,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             WORKERS as u32,
-            1024,
+            4096,
             MAX_EVENT_BYTES as u32,
             0,
             Some(&sa),
@@ -1746,9 +1863,20 @@ fn handle(owned: &OwnedHandle) -> HANDLE {
     HANDLE(owned.as_raw_handle())
 }
 
+#[cfg(test)]
 fn with_pipe_workers(
     name: &str,
     telemetry: &RimeTelemetry,
+    consume: impl FnOnce(Receiver<Received>) -> Result<()>,
+) -> Result<()> {
+    with_pipe_workers_with_context(name, telemetry, None, None, consume)
+}
+
+fn with_pipe_workers_with_context(
+    name: &str,
+    telemetry: &RimeTelemetry,
+    context: Option<Arc<ContextReranker>>,
+    sources: Option<RimeContextSources>,
     consume: impl FnOnce(Receiver<Received>) -> Result<()>,
 ) -> Result<()> {
     let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
@@ -1771,9 +1899,21 @@ fn with_pipe_workers(
         for (index, (pipe, ready)) in pipes.into_iter().enumerate() {
             let send = send.clone();
             let shutdown = &shutdown;
+            let context = context.clone();
+            let sources = sources.clone();
             thread::Builder::new()
                 .name(format!("RIME pipe {}", index + 1))
-                .spawn_scoped(scope, move || pipe_worker(pipe, ready, shutdown, send))?;
+                .spawn_scoped(scope, move || {
+                    pipe_worker(
+                        pipe,
+                        ready,
+                        shutdown,
+                        telemetry,
+                        context.as_deref(),
+                        sources.as_ref(),
+                        send,
+                    )
+                })?;
         }
         drop(send);
         telemetry.pipe_listening.store(true, Ordering::Release);
@@ -1807,6 +1947,9 @@ fn pipe_worker(
     pipe: OwnedHandle,
     ready: OwnedHandle,
     shutdown: &OwnedHandle,
+    telemetry: &RimeTelemetry,
+    context: Option<&ContextReranker>,
+    sources: Option<&RimeContextSources>,
     send: Sender<Received>,
 ) {
     let (pipe, ready, shutdown) = (handle(&pipe), handle(&ready), handle(shutdown));
@@ -1827,7 +1970,7 @@ fn pipe_worker(
         if !connected {
             break;
         }
-        read_events(pipe, ready, shutdown, &send);
+        read_events(pipe, ready, shutdown, telemetry, context, sources, &send);
         let _ = unsafe { DisconnectNamedPipe(pipe) };
     }
 }
@@ -1847,7 +1990,35 @@ fn finish_io(pipe: HANDLE, io: &OVERLAPPED, shutdown: HANDLE, timeout_ms: u32) -
     None
 }
 
-fn read_events(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, send: &Sender<Received>) {
+fn write_pipe_reply(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, response: &[u8]) {
+    let mut written = 0;
+    while written < response.len() {
+        let Some(count) = transfer(pipe, ready, shutdown, 80, |count, io| unsafe {
+            WriteFile(pipe, Some(&response[written..]), Some(count), Some(io))
+        }) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        written += count;
+    }
+    // Give the client time to read the buffered response and close.
+    let mut eof = [0];
+    let _ = transfer(pipe, ready, shutdown, 35, |count, io| unsafe {
+        ReadFile(pipe, Some(&mut eof), Some(count), Some(io))
+    });
+}
+
+fn read_events(
+    pipe: HANDLE,
+    ready: HANDLE,
+    shutdown: HANDLE,
+    telemetry: &RimeTelemetry,
+    context: Option<&ContextReranker>,
+    sources: Option<&RimeContextSources>,
+    send: &Sender<Received>,
+) {
     let mut buffer = [0; 8192];
     let mut line = Vec::new();
     let mut remaining = MAX_EVENT_BYTES;
@@ -1877,6 +2048,24 @@ fn read_events(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, send: &Sender<Rece
                 if let Ok(text) = std::str::from_utf8(raw)
                     && let Ok(wire) = parse_wire_event(text)
                 {
+                    if wire.event.op == RimeOp::Context {
+                        telemetry.received();
+                        if wire.reply {
+                            let response = if sources
+                                .is_some_and(|s| s.privacy_denied(window, received_at))
+                            {
+                                "\n".to_owned()
+                            } else if let Some(reranker) = context {
+                                reranker.format_reply_for_window(window)
+                            } else {
+                                "\n".to_owned()
+                            };
+                            write_pipe_reply(pipe, ready, shutdown, response.as_bytes());
+                            return;
+                        }
+                        line.clear();
+                        continue;
+                    }
                     if wire.reply && wire.event.op == RimeOp::Enter {
                         let (tx, rx) = mpsc::sync_channel(1);
                         if send
@@ -1894,17 +2083,7 @@ fn read_events(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, send: &Sender<Rece
                             } else {
                                 b"0\n"
                             };
-                            if transfer(pipe, ready, shutdown, 80, |count, io| unsafe {
-                                WriteFile(pipe, Some(response), Some(count), Some(io))
-                            })
-                            .is_some()
-                            {
-                                // Give the client time to read the buffered response and close.
-                                let mut eof = [0];
-                                let _ = transfer(pipe, ready, shutdown, 35, |count, io| unsafe {
-                                    ReadFile(pipe, Some(&mut eof), Some(count), Some(io))
-                                });
-                            }
+                            write_pipe_reply(pipe, ready, shutdown, response);
                         }
                         return;
                     }
@@ -3302,5 +3481,131 @@ mod tests {
             *bridge.composing_events.lock().unwrap(),
             [true, false, true, false]
         );
+    }
+
+    #[test]
+    fn duplex_context_query_replies_immediately_and_respects_privacy_lock() -> Result<()> {
+        use std::io::{BufRead, BufReader};
+
+        let name = format!(
+            r"\\.\pipe\typeriary-rime-context-test-{}-{}",
+            std::process::id(),
+            hex::encode(typeriary_poc_privacy_gateway::vault::Vault::generate_key().as_ref())
+        );
+        let reranker = Arc::new(ContextReranker::default());
+        reranker.record_commit("昨天修复了命名管道超时问题");
+        reranker.update_active_text("排查命名管道");
+
+        let query_context = |seq: u64| -> Result<String> {
+            let mut pipe = OpenOptions::new().read(true).write(true).open(&name)?;
+            writeln!(
+                pipe,
+                r#"{{"v":1,"op":"context","reply":true,"source":"ctx-test","sequence":{seq}}}"#
+            )?;
+            pipe.flush()?;
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            Ok(line)
+        };
+
+        with_pipe_workers_with_context(
+            &name,
+            &RimeTelemetry::default(),
+            Some(Arc::clone(&reranker)),
+            None,
+            |receive| {
+                // 1. Active context + session co-occurrence replied directly without touching `receive`.
+                let line = query_context(1)?;
+                assert!(line.ends_with('\n'));
+                assert!(line.len() <= crate::rime_context::MAX_REPLY_BYTES);
+                assert!(line.contains("命名管道\t"));
+                assert!(line.contains("超时\t"));
+                assert!(receive.try_recv().is_err());
+
+                // 2. Privacy lock immediately returns empty "\n".
+                reranker.set_privacy_locked(true);
+                assert_eq!(query_context(2)?, "\n");
+
+                // 3. Unlocking stays empty until new active text is observed.
+                reranker.set_privacy_locked(false);
+                assert_eq!(query_context(3)?, "\n");
+
+                // 4. Restricted focus also returns empty "\n".
+                reranker.update_active_text("排查命名管道");
+                assert!(query_context(4)?.contains("超时\t"));
+                reranker.set_restricted(true);
+                assert_eq!(query_context(5)?, "\n");
+
+                // 5. Existing Enter duplex reply continues to work identically on the same pipe.
+                thread::scope(|scope| {
+                    let client = scope.spawn(|| -> Result<()> {
+                        let mut pipe = OpenOptions::new().read(true).write(true).open(&name)?;
+                        writeln!(pipe, r#"{{"v":1,"op":"enter","reply":true}}"#)?;
+                        pipe.flush()?;
+                        let mut response = [0; 2];
+                        pipe.read_exact(&mut response)?;
+                        assert_eq!(&response, b"1\n");
+                        Ok(())
+                    });
+                    let event = receive.recv_timeout(Duration::from_secs(1))?;
+                    assert_eq!(event.wire.event.op, RimeOp::Enter);
+                    event.reply.unwrap().send(true)?;
+                    client.join().unwrap()
+                })
+            },
+        )
+    }
+
+    #[test]
+    fn pipe_draft_and_uia_sources_sync_and_clear_context_reranker() {
+        let now = Instant::now();
+        let target = target();
+        let sources = RimeContextSources::default();
+        let reranker = Arc::new(ContextReranker::default());
+        sources.set_context_reranker(Arc::clone(&reranker));
+        reranker.record_commit("命名管道超时导致阻塞");
+
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::with_reranker(Some(Arc::clone(&reranker)));
+
+        // Rime Commit updates active context for the target window.
+        draft.edit(
+            hint(RimeOp::Commit, "命名管道"),
+            target,
+            &sources,
+            &deduper,
+            None,
+            now,
+            inspected,
+            || None,
+        );
+        let reply = reranker.format_reply_for_window(target.window);
+        assert!(reply.contains("命名管道\t"));
+        assert!(reply.contains("超时\t"));
+
+        // Restricted UIA snapshot immediately clears active context.
+        sources.publish_uia(
+            &ContextSnapshot {
+                access: Access::BlockedPassword,
+                ..sample()
+            },
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(reranker.format_reply(), "\n");
+
+        // Normal UIA editable text restores active context for that window.
+        let normal_at = now + Duration::from_millis(2);
+        sources.publish_uia(&sample(), normal_at);
+        sources.publish_uia_editable(&sample(), 7, "命名管道", normal_at);
+        assert!(
+            reranker
+                .format_reply_for_window(target.window)
+                .contains("超时\t")
+        );
+
+        // Rejecting focus clears active context immediately.
+        draft.reject(target, &sources, None);
+        assert_eq!(reranker.format_reply(), "\n");
     }
 }

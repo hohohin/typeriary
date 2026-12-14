@@ -768,6 +768,9 @@
             <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
               <label class="switch-row"><span>横排候选条<span class="small muted">通过 weasel.custom.yaml 设为横排显示，贴近主流输入法习惯</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-horizontal" checked></label>
               <label class="switch-row"><span>启用上下文语法模型<span class="small muted">结合万象 .gram 模型按前文搭配优化长句与候选排序（需先安装语法模型）</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-grammar" checked></label>
+              <label class="switch-row"><span>前文语境候选重排<span class="small muted">结合输入框已有前文与近期本机共现词，本地实时把更贴合当前语境的候选词提权到前排</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-context-rerank" checked></label>
+              <label class="switch-row"><span>切英文时原码直接上屏<span class="small muted">中文输入中按 Shift 或 CapsLock 切换英文时，直接把已敲字母上屏，无需再按回车确认</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-ascii-commit-code" checked></label>
+              <label class="switch-row"><span>粤语口语混打<span class="small muted">普通话拼音下直接夹杂常见粤语字词（如 wugai → 唔该、maowenti → 冇问题、ye → 嘢）</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-cantonese-mix" checked></label>
               <label class="switch-row"><span>智能错打与漏打纠错<span class="small muted">全拼未能整段成词时，尝试错序（adzi → dazi）、漏打（ceng → cheng）、多打（nihaoo → nihao）与邻键修正。</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-smart-corrector" checked></label>
               <label class="switch-row"><span>标点符号直接上屏</span><input class="toggle-switch" type="checkbox" id="fuzzy-direct-punct" checked></label>
               <label class="switch-row"><span>启用全拼模糊音</span><input class="toggle-switch" type="checkbox" id="fuzzy-enabled" aria-controls="fuzzy-detail-wrap"></label>
@@ -911,6 +914,8 @@
       in_ing: 'fuzzy-in-ing', typo_correction: 'fuzzy-typo',
       smart_corrector: 'fuzzy-smart-corrector', direct_punct: 'fuzzy-direct-punct',
       horizontal_candidates: 'fuzzy-horizontal', grammar_model: 'fuzzy-grammar',
+      context_rerank: 'fuzzy-context-rerank', ascii_commit_code: 'fuzzy-ascii-commit-code',
+      cantonese_mix: 'fuzzy-cantonese-mix',
     };
     let rimeStatus, rimeJob;
     let rimeStarting = false;

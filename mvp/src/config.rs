@@ -38,6 +38,9 @@ pub struct RimeFuzzyConfig {
     pub direct_punct: bool,
     pub horizontal_candidates: bool,
     pub grammar_model: bool,
+    pub cantonese_mix: bool,
+    pub context_rerank: bool,
+    pub ascii_commit_code: bool,
 }
 
 impl Default for RimeFuzzyConfig {
@@ -56,6 +59,9 @@ impl Default for RimeFuzzyConfig {
             direct_punct: true,
             horizontal_candidates: true,
             grammar_model: true,
+            cantonese_mix: true,
+            context_rerank: true,
+            ascii_commit_code: true,
         }
     }
 }
@@ -75,6 +81,9 @@ pub struct RimeFuzzyUpdate {
     pub direct_punct: Option<bool>,
     pub horizontal_candidates: Option<bool>,
     pub grammar_model: Option<bool>,
+    pub cantonese_mix: Option<bool>,
+    pub context_rerank: Option<bool>,
+    pub ascii_commit_code: Option<bool>,
 }
 
 impl RimeFuzzyConfig {
@@ -95,6 +104,9 @@ impl RimeFuzzyConfig {
                 .horizontal_candidates
                 .unwrap_or(self.horizontal_candidates),
             grammar_model: update.grammar_model.unwrap_or(self.grammar_model),
+            cantonese_mix: update.cantonese_mix.unwrap_or(self.cantonese_mix),
+            context_rerank: update.context_rerank.unwrap_or(self.context_rerank),
+            ascii_commit_code: update.ascii_commit_code.unwrap_or(self.ascii_commit_code),
         }
     }
 }
@@ -1172,7 +1184,7 @@ mod tests {
         let dir = ScratchDir::new()?;
         fs::write(
             dir.path().join("config.json"),
-            r#"{"local_model":"old-model"}"#,
+            r#"{"local_model":"old-model","rime_fuzzy":{"word_prediction":true}}"#,
         )?;
         let config = GuiConfig::load(dir.path())?;
         assert_eq!(
@@ -1181,7 +1193,8 @@ mod tests {
                 "enabled": false, "zh_ch_sh": true, "n_l": false, "r_l": false,
                 "f_h": false, "an_ang": true, "en_eng": true, "in_ing": true,
                 "typo_correction": false, "smart_corrector": true, "direct_punct": true,
-                "horizontal_candidates": true, "grammar_model": true
+                "horizontal_candidates": true, "grammar_model": true,
+                "cantonese_mix": true, "context_rerank": true, "ascii_commit_code": true
             })
         );
         let saved: RimeFuzzyConfig = serde_json::from_str(r#"{"enabled":true,"n_l":true}"#)?;
@@ -1218,7 +1231,7 @@ mod tests {
             }
         );
         let punct = updated.updated(serde_json::from_str(
-            r#"{"rime_fuzzy":{"direct_punct":false,"horizontal_candidates":false,"grammar_model":false}}"#,
+            r#"{"rime_fuzzy":{"direct_punct":false,"horizontal_candidates":false,"grammar_model":false,"cantonese_mix":false,"context_rerank":false,"ascii_commit_code":false}}"#,
         )?)?;
         assert_eq!(
             punct.rime_fuzzy,
@@ -1226,6 +1239,9 @@ mod tests {
                 direct_punct: false,
                 horizontal_candidates: false,
                 grammar_model: false,
+                cantonese_mix: false,
+                context_rerank: false,
+                ascii_commit_code: false,
                 ..updated.rime_fuzzy
             }
         );

@@ -11,6 +11,7 @@ pub mod gui_window;
 pub mod mcp;
 pub mod ollama;
 pub mod rime;
+pub mod rime_context;
 #[cfg(windows)]
 pub mod rime_pipe;
 pub mod rime_setup;

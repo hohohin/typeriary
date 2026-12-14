@@ -14,6 +14,7 @@ use anyhow::Result;
 use crate::config::{GuiConfig, TranslateEnterMode};
 #[cfg(windows)]
 use crate::{
+    rime_context::ContextReranker,
     rime_pipe::RimeTelemetry,
     translate_hud::{TranslateCoordinator, TranslatePauseState},
 };
@@ -50,6 +51,8 @@ pub struct DaemonController {
     pub(crate) translate_pause: Arc<Mutex<TranslatePauseState>>,
     #[cfg(windows)]
     translate_coordinator: Arc<Mutex<Option<Weak<TranslateCoordinator>>>>,
+    #[cfg(windows)]
+    context_reranker: Arc<Mutex<Option<Weak<ContextReranker>>>>,
     stop: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -72,6 +75,8 @@ impl DaemonController {
             translate_pause: Arc::default(),
             #[cfg(windows)]
             translate_coordinator: Arc::default(),
+            #[cfg(windows)]
+            context_reranker: Arc::default(),
             stop: None,
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
@@ -99,6 +104,7 @@ impl DaemonController {
             translate_config: self.translate_config.clone(),
             translate_pause: self.translate_pause.clone(),
             translate_coordinator: Some(Arc::clone(&self.translate_coordinator)),
+            context_reranker: Some(Arc::clone(&self.context_reranker)),
         };
         let worker = std::thread::Builder::new()
             .name("GUI capture".into())
@@ -130,6 +136,7 @@ impl DaemonController {
         #[cfg(windows)]
         {
             *self.translate_coordinator.lock().unwrap() = None;
+            *self.context_reranker.lock().unwrap() = None;
         }
     }
 
@@ -146,6 +153,16 @@ impl DaemonController {
             coordinator.set_privacy_locked(locked);
         } else {
             self.privacy_locked.store(locked, Ordering::Release);
+        }
+        #[cfg(windows)]
+        if let Some(reranker) = self
+            .context_reranker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        {
+            reranker.set_privacy_locked(locked);
         }
         #[cfg(not(windows))]
         self.privacy_locked.store(locked, Ordering::Release);
@@ -262,6 +279,7 @@ struct CaptureHealth {
     translate_config: Arc<Mutex<GuiConfig>>,
     translate_pause: Arc<Mutex<TranslatePauseState>>,
     translate_coordinator: Option<Arc<Mutex<Option<Weak<TranslateCoordinator>>>>>,
+    context_reranker: Option<Arc<Mutex<Option<Weak<ContextReranker>>>>>,
 }
 
 #[cfg(windows)]
@@ -385,6 +403,7 @@ mod windows {
                 translate_config,
                 translate_pause: Arc::default(),
                 translate_coordinator: None,
+                context_reranker: None,
             },
         )
     }
@@ -510,9 +529,18 @@ mod windows {
             }
             let auxiliary = WorkerFailure::Report(health.error);
             let voice = VoiceFallback::default();
+            let context_reranker = Arc::new(ContextReranker::new(Some(data_dir.to_owned())));
+            if let Some(slot) = &health.context_reranker {
+                *slot.lock().unwrap() = Some(Arc::downgrade(&context_reranker));
+            }
+            context_reranker.set_privacy_locked(health.privacy_locked.load(Ordering::Acquire));
+            voice
+                .sources
+                .set_context_reranker(Arc::clone(&context_reranker));
             let mut rime_blocked = options.blocked_processes;
             append_self_exclusions(&mut rime_blocked, gui);
             let rime_voice = voice.clone();
+            let rime_reranker = Arc::clone(&context_reranker);
             let rime_privacy_locked = Arc::clone(&health.privacy_locked);
             let rime_coordinator_slot = health.translate_coordinator;
             let rime = spawn_capture(
@@ -546,6 +574,7 @@ mod windows {
                         rime_voice.sources,
                         rime_voice.deduper,
                         Some(translate),
+                        Some(rime_reranker),
                         rime_blocked,
                         options.adapters_path,
                         |commit| {
