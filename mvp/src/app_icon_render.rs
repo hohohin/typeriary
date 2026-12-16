@@ -2,11 +2,33 @@ pub const APP_ICON_SIZES: &[u32] = &[16, 20, 24, 32, 48, 64, 256];
 
 const MARGIN: f32 = 0.04;
 const PLATE: f32 = 1.0 - 2.0 * MARGIN;
-const RADIUS: f32 = PLATE * 0.24;
-const TOP: [f32; 3] = [59.0, 130.0, 246.0];
-const MIDDLE: [f32; 3] = [37.0, 99.0, 235.0];
-const BOTTOM: [f32; 3] = [29.0, 78.0, 216.0];
+const RADIUS: f32 = PLATE * 0.28;
 const WHITE: [f32; 3] = [255.0; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IconPalette {
+    pub top: [f32; 3],
+    pub middle: [f32; 3],
+    pub bottom: [f32; 3],
+    pub mark: [f32; 3],
+    pub rim: [f32; 3],
+}
+
+pub const DEFAULT_ICON_PALETTE: IconPalette = IconPalette {
+    top: [38.0, 35.0, 62.0],
+    middle: [24.0, 24.0, 38.0],
+    bottom: [16.0, 16.0, 26.0],
+    mark: [212.0, 245.0, 66.0],
+    rim: [168.0, 155.0, 255.0],
+};
+
+pub const CLASSIC_BLUE_ICON_PALETTE: IconPalette = IconPalette {
+    top: [59.0, 130.0, 246.0],
+    middle: [37.0, 99.0, 235.0],
+    bottom: [29.0, 78.0, 216.0],
+    mark: WHITE,
+    rim: [29.0, 78.0, 216.0],
+};
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
@@ -28,29 +50,33 @@ fn quill_distance(x: f32, y: f32) -> f32 {
     top.min(barb).min(stem).min(diagonal)
 }
 
-fn sample(x: f32, y: f32, stroke_radius: f32) -> Option<[f32; 3]> {
+fn sample(x: f32, y: f32, stroke_radius: f32, palette: IconPalette) -> Option<[f32; 3]> {
     let edge = plate_distance(x, y);
     if edge > 0.0 {
         return None;
     }
     let scale = PLATE * 0.68 / 16.0;
     if quill_distance((x - 0.5) / scale + 8.0, (y - 0.5) / scale + 8.0) <= stroke_radius {
-        return Some(WHITE);
+        return Some(palette.mark);
     }
     let depth = (y - MARGIN) / PLATE;
-    let blue = if depth < 0.5 {
-        mix(TOP, MIDDLE, 2.0 * depth)
+    let base = if depth < 0.5 {
+        mix(palette.top, palette.middle, 2.0 * depth)
     } else {
-        mix(MIDDLE, BOTTOM, 2.0 * depth - 1.0)
+        mix(palette.middle, palette.bottom, 2.0 * depth - 1.0)
     };
     // A narrow outer rim surrounds the soft, top-lit inner bevel.
-    let rim = (1.0 + edge / 0.009).clamp(0.0, 1.0);
-    let bevel = (1.0 - (edge + 0.012).abs() / 0.012).max(0.0);
+    let rim = (1.0 + edge / 0.012).clamp(0.0, 1.0);
+    let bevel = (1.0 - (edge + 0.014).abs() / 0.014).max(0.0);
     let light = 0.22 * bevel * (1.0 - 2.0 * depth).max(0.0);
-    Some(mix(mix(blue, BOTTOM, 0.45 * rim), WHITE, light))
+    Some(mix(mix(base, palette.rim, 0.55 * rim), WHITE, light))
 }
 
 pub fn render_rgba(size: u32) -> Vec<u8> {
+    render_rgba_with_palette(size, DEFAULT_ICON_PALETTE)
+}
+
+pub fn render_rgba_with_palette(size: u32, palette: IconPalette) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(size as usize * size as usize * 4);
     let stroke_radius = if size <= 24 { 1.30 } else { 0.875 };
     let grid = size as f32 * 4.0;
@@ -62,7 +88,7 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
                 for sx in 0..4 {
                     let u = ((4 * x + sx) as f32 + 0.5) / grid;
                     let v = ((4 * y + sy) as f32 + 0.5) / grid;
-                    if let Some(color) = sample(u, v, stroke_radius) {
+                    if let Some(color) = sample(u, v, stroke_radius, palette) {
                         for i in 0..3 {
                             rgb[i] += color[i];
                         }
@@ -79,7 +105,11 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
 }
 
 pub fn encode_ico_dib(size: u32) -> Vec<u8> {
-    let pixels = render_rgba(size);
+    encode_ico_dib_with_palette(size, DEFAULT_ICON_PALETTE)
+}
+
+pub fn encode_ico_dib_with_palette(size: u32, palette: IconPalette) -> Vec<u8> {
+    let pixels = render_rgba_with_palette(size, palette);
     let mask_stride = size.div_ceil(32) as usize * 4;
     let mask_offset = 40 + pixels.len();
     let mut dib = vec![0; mask_offset + mask_stride * size as usize];
@@ -113,11 +143,15 @@ pub fn icon_entry_prefix(size: u32, dib_len: usize) -> [u8; 12] {
 }
 
 pub fn encode_ico(sizes: &[u32]) -> Vec<u8> {
+    encode_ico_with_palette(sizes, DEFAULT_ICON_PALETTE)
+}
+
+pub fn encode_ico_with_palette(sizes: &[u32], palette: IconPalette) -> Vec<u8> {
     let mut ico = vec![0; 6 + 16 * sizes.len()];
     ico[2..4].copy_from_slice(&1u16.to_le_bytes());
     ico[4..6].copy_from_slice(&(sizes.len() as u16).to_le_bytes());
     for (i, &size) in sizes.iter().enumerate() {
-        let dib = encode_ico_dib(size);
+        let dib = encode_ico_dib_with_palette(size, palette);
         let entry = 6 + 16 * i;
         let offset = ico.len() as u32;
         ico[entry..entry + 12].copy_from_slice(&icon_entry_prefix(size, dib.len()));

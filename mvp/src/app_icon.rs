@@ -3,19 +3,29 @@ use std::sync::OnceLock;
 #[path = "app_icon_render.rs"]
 mod render;
 
-pub use render::{APP_ICON_SIZES, encode_ico, encode_ico_dib, render_rgba};
+pub use render::{
+    APP_ICON_SIZES, CLASSIC_BLUE_ICON_PALETTE, DEFAULT_ICON_PALETTE, IconPalette, encode_ico,
+    encode_ico_dib, encode_ico_dib_with_palette, encode_ico_with_palette, render_rgba,
+    render_rgba_with_palette,
+};
 
 pub fn favicon_ico_bytes() -> &'static [u8] {
     static FAVICON: OnceLock<Vec<u8>> = OnceLock::new();
     FAVICON.get_or_init(|| encode_ico(&[16, 32, 48]))
 }
 
+pub fn favicon_ico_bytes_for(palette: IconPalette) -> Vec<u8> {
+    encode_ico_with_palette(&[16, 32, 48], palette)
+}
+
 #[cfg(windows)]
-pub use native::{OwnedIcon, create_tray_icon, tao_icon};
+pub use native::{OwnedIcon, create_tray_icon, create_tray_icon_for, tao_icon, tao_icon_for};
 
 #[cfg(windows)]
 mod native {
-    use super::{encode_ico_dib, render_rgba};
+    use super::{
+        DEFAULT_ICON_PALETTE, IconPalette, encode_ico_dib_with_palette, render_rgba_with_palette,
+    };
     use anyhow::Result;
     use tao::window::Icon;
     use windows::Win32::UI::{
@@ -27,7 +37,15 @@ mod native {
     };
 
     pub fn tao_icon(size: u32) -> Result<Icon> {
-        Ok(Icon::from_rgba(render_rgba(size), size, size)?)
+        tao_icon_for(size, DEFAULT_ICON_PALETTE)
+    }
+
+    pub fn tao_icon_for(size: u32, palette: IconPalette) -> Result<Icon> {
+        Ok(Icon::from_rgba(
+            render_rgba_with_palette(size, palette),
+            size,
+            size,
+        )?)
     }
 
     pub struct OwnedIcon(HICON);
@@ -49,12 +67,16 @@ mod native {
     }
 
     pub fn create_tray_icon() -> Result<OwnedIcon> {
+        create_tray_icon_for(DEFAULT_ICON_PALETTE)
+    }
+
+    pub fn create_tray_icon_for(palette: IconPalette) -> Result<OwnedIcon> {
         let mut size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
         if size <= 0 {
             size = unsafe { GetSystemMetrics(SM_CXSMICON) };
         }
         let size = size.clamp(16, 64);
-        let dib = encode_ico_dib(size as u32);
+        let dib = encode_ico_dib_with_palette(size as u32, palette);
         let icon = unsafe {
             CreateIconFromResourceEx(&dib, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR)
         }?;
@@ -66,24 +88,66 @@ mod native {
 mod tests {
     use super::*;
 
+    const ASTER_ICON_PALETTE: IconPalette = IconPalette {
+        top: [122.0, 104.0, 240.0],
+        middle: [98.0, 80.0, 224.0],
+        bottom: [74.0, 58.0, 186.0],
+        mark: [255.0, 255.0, 255.0],
+        rim: [212.0, 245.0, 66.0],
+    };
+
     #[test]
-    fn each_size_has_transparent_corners_and_a_white_mark_on_blue() {
+    fn each_size_has_transparent_corners_and_theme_palettes_render_distinct_marks() {
         for &size in APP_ICON_SIZES {
-            let rgba = render_rgba(size);
+            let firefly = render_rgba(size);
             let n = size as usize;
-            assert_eq!(rgba.len(), n * n * 4);
+            assert_eq!(firefly.len(), n * n * 4);
             for corner in [0, n - 1, n * (n - 1), n * n - 1] {
-                assert_eq!(rgba[4 * corner + 3], 0, "{size}px corner");
+                assert_eq!(firefly[4 * corner + 3], 0, "{size}px corner");
             }
-            let pixels = rgba.chunks_exact(4);
-            assert!(pixels.clone().any(|p| p[2] > p[0] && p[3] == 255));
+            let pixels = firefly.chunks_exact(4);
+            // Firefly Cockpit renders a dark obsidian plate with a fluorescent lime mark.
             assert!(
                 pixels
                     .clone()
-                    .any(|p| p[..3].iter().all(|v| *v > 240) && p[3] == 255),
-                "{size}px mark"
+                    .any(|p| p[0] < 45 && p[1] < 45 && p[2] < 70 && p[3] == 255),
+                "{size}px obsidian plate"
+            );
+            assert!(
+                pixels
+                    .clone()
+                    .any(|p| p[0] > 200 && p[1] > 235 && p[2] < 80 && p[3] == 255),
+                "{size}px lime mark"
             );
             assert!(pixels.into_iter().any(|p| (1..255).contains(&p[3])));
+
+            let aster = render_rgba_with_palette(size, ASTER_ICON_PALETTE);
+            assert!(
+                aster
+                    .chunks_exact(4)
+                    .any(|p| p[2] > 180 && p[0] > 70 && p[3] == 255),
+                "{size}px aster lavender plate"
+            );
+            assert!(
+                aster
+                    .chunks_exact(4)
+                    .any(|p| p[..3].iter().all(|v| *v > 240) && p[3] == 255),
+                "{size}px aster white mark"
+            );
+
+            let classic = render_rgba_with_palette(size, CLASSIC_BLUE_ICON_PALETTE);
+            assert!(
+                classic
+                    .chunks_exact(4)
+                    .any(|p| p[2] > p[0] && p[3] == 255),
+                "{size}px classic blue plate"
+            );
+            assert!(
+                classic
+                    .chunks_exact(4)
+                    .any(|p| p[..3].iter().all(|v| *v > 240) && p[3] == 255),
+                "{size}px classic white mark"
+            );
         }
     }
 
@@ -138,7 +202,7 @@ mod tests {
         };
 
         tao_icon(32)?;
-        tao_icon(64)?;
+        tao_icon_for(64, ASTER_ICON_PALETTE)?;
         let icon = create_tray_icon()?;
         let mut info = ICONINFO::default();
         unsafe { GetIconInfo(icon.raw(), &mut info) }?;

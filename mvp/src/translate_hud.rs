@@ -157,6 +157,7 @@ const MENU_CLASS: PCWSTR = w!("TyperiaryTranslateMenu");
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const TICK: u32 = 33;
 const WM_DRAFT_CHANGED: u32 = WM_APP + 1;
+const WM_THEME_REFRESH: u32 = WM_APP + 2;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(250);
 
 pub struct TranslateCoordinator {
@@ -174,6 +175,7 @@ struct Shared {
     sources: RimeContextSources,
     blocked_processes: Vec<String>,
     adapters_path: Option<PathBuf>,
+    theme_data_dir: Mutex<Option<PathBuf>>,
     privacy_locked: Arc<AtomicBool>,
     state: Mutex<State>,
     wake: Condvar,
@@ -411,6 +413,24 @@ enum Action {
 }
 
 impl TranslateCoordinator {
+    pub fn set_theme_data_dir(&self, data_dir: PathBuf) {
+        *self.shared.theme_data_dir.lock().unwrap() = Some(data_dir);
+        self.refresh_theme();
+    }
+
+    pub fn refresh_theme(&self) {
+        if self.window != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd(self.window)),
+                    WM_THEME_REFRESH,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+
     fn refresh_hud(&self) {
         if self.window != 0 {
             let _ = unsafe {
@@ -485,6 +505,7 @@ impl TranslateCoordinator {
             sources,
             blocked_processes,
             adapters_path,
+            theme_data_dir: Mutex::new(None),
             privacy_locked,
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
@@ -2276,8 +2297,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             hud.reset_panel(window);
             unsafe { DefWindowProcW(window, msg, wp, lp) }
         }
-        WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            let palette = ThemePalette::system();
+        WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_THEME_REFRESH => {
+            let palette = ThemePalette::for_shared(&hud.shared);
             hud.palette.set(palette);
             hud.native_border.set(false);
             hud.repaint_bar(window);
@@ -2435,10 +2456,11 @@ fn message_point(lp: LPARAM) -> POINT {
 
 impl Hud {
     fn new(shared: Arc<Shared>) -> Self {
+        let initial_palette = ThemePalette::for_shared(&shared);
         Self {
             shared,
             panel: Default::default(),
-            palette: std::cell::Cell::new(ThemePalette::system()),
+            palette: std::cell::Cell::new(initial_palette),
             native_border: Default::default(),
             tooltip_native_border: Default::default(),
             tooltip: Default::default(),
@@ -2854,7 +2876,7 @@ unsafe extern "system" fn tooltip_proc(window: HWND, msg: u32, wp: WPARAM, lp: L
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             if let Some(hud) = unsafe { hud.as_ref() } {
-                let palette = ThemePalette::system();
+                let palette = ThemePalette::for_shared(&hud.shared);
                 hud.palette.set(palette);
                 hud.tooltip_native_border
                     .set(prefer_rounded_corners(window, palette.border));
@@ -2998,7 +3020,7 @@ unsafe extern "system" fn menu_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            let palette = ThemePalette::system();
+            let palette = ThemePalette::for_shared(&hud.shared);
             hud.palette.set(palette);
             hud.menu_native_border
                 .set(prefer_rounded_corners(window, palette.border));
@@ -4473,6 +4495,7 @@ struct ThemePalette {
 }
 
 impl ThemePalette {
+    #[cfg(test)]
     const LIGHT: Self = Self {
         high_contrast: false,
         surface: rgb(245, 242, 255),
@@ -4506,6 +4529,7 @@ impl ThemePalette {
         status_error: rgb(188, 24, 52),
     };
 
+    #[cfg(test)]
     const DARK: Self = Self {
         high_contrast: false,
         surface: rgb(23, 24, 32),
@@ -4587,11 +4611,8 @@ impl ThemePalette {
         }
     }
 
-    fn system() -> Self {
-        use windows::Win32::{
-            System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-            UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-        };
+    fn high_contrast_system() -> Option<Self> {
+        use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
         let mut hc = HIGHCONTRASTW {
             cbSize: size_of::<HIGHCONTRASTW>() as u32,
             ..Default::default()
@@ -4608,33 +4629,67 @@ impl ThemePalette {
             && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
         {
             let color = |index| COLORREF(unsafe { GetSysColor(index) });
-            return Self::high_contrast(
+            return Some(Self::high_contrast(
                 color(COLOR_WINDOW),
                 color(COLOR_WINDOWTEXT),
                 color(COLOR_HIGHLIGHT),
                 color(COLOR_HIGHLIGHTTEXT),
                 color(COLOR_GRAYTEXT),
-            );
+            ));
         }
-        let mut light = 1u32;
-        let mut len = size_of::<u32>() as u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                w!("AppsUseLightTheme"),
-                RRF_RT_REG_DWORD,
-                None,
-                Some((&raw mut light).cast()),
-                Some(&mut len),
-            )
+        None
+    }
+
+    fn from_hud_rgb(p: &crate::theme::HudRgbPalette) -> Self {
+        let c = |[r, g, b]: [u8; 3]| rgb(r.into(), g.into(), b.into());
+        Self {
+            high_contrast: false,
+            surface: c(p.surface),
+            border: c(p.border),
+            divider: c(p.divider),
+            text_primary: c(p.text_primary),
+            text_muted: c(p.text_muted),
+            accent: c(p.accent),
+            accent_hover: c(p.accent_hover),
+            accent_pressed: c(p.accent_pressed),
+            on_accent: c(p.on_accent),
+            pod_bg: c(p.pod_bg),
+            pod_btn_hover: c(p.pod_btn_hover),
+            pod_btn_pressed: c(p.pod_btn_pressed),
+            pod_btn_fg: c(p.pod_btn_fg),
+            pod_btn_hover_fg: c(p.pod_btn_hover_fg),
+            pod_btn_disabled_text: c(p.pod_btn_disabled_text),
+            active_tint_bg: c(p.active_tint_bg),
+            active_tint_hover: c(p.active_tint_hover),
+            active_tint_fg: c(p.active_tint_fg),
+            think_on_bg: c(p.think_on_bg),
+            think_on_hover: c(p.think_on_hover),
+            think_on_fg: c(p.think_on_fg),
+            close_hover_bg: c(p.close_hover_bg),
+            close_hover_fg: c(p.close_hover_fg),
+            scroll_thumb: c(p.scroll_thumb),
+            scroll_thumb_hover: c(p.scroll_thumb_hover),
+            status_ready: c(p.status_ready),
+            status_loading: c(p.status_loading),
+            status_thinking: c(p.status_thinking),
+            status_error: c(p.status_error),
         }
-        .is_ok();
-        if ok && light == 0 {
-            Self::DARK
-        } else {
-            Self::LIGHT
+    }
+
+    fn for_shared(shared: &Shared) -> Self {
+        if let Some(hc) = Self::high_contrast_system() {
+            return hc;
         }
+        let (theme_id, color_mode) = {
+            let cfg = shared.config.lock().unwrap();
+            (cfg.ui_theme.clone(), cfg.ui_color_mode)
+        };
+        let data_dir = shared.theme_data_dir.lock().unwrap().clone();
+        let registry = match data_dir.as_deref() {
+            Some(dir) => crate::theme::ThemeRegistry::load(dir),
+            None => crate::theme::ThemeRegistry::builtins_only(),
+        };
+        Self::from_hud_rgb(registry.hud_rgb_for(&theme_id, color_mode))
     }
 }
 
@@ -5058,6 +5113,7 @@ mod tests {
             sources: Default::default(),
             blocked_processes: Vec::new(),
             adapters_path: None,
+            theme_data_dir: Mutex::new(None),
             privacy_locked: Arc::default(),
             state: Default::default(),
             wake: Default::default(),
@@ -5785,12 +5841,17 @@ mod tests {
     fn palette_text_contrast_includes_every_button_state() {
         let black = rgb(0, 0, 0);
         let white = rgb(255, 255, 255);
-        for p in [
+        let mut palettes = vec![
             ThemePalette::LIGHT,
             ThemePalette::DARK,
             ThemePalette::high_contrast(black, white, rgb(255, 255, 0), black, rgb(80, 80, 80)),
             ThemePalette::high_contrast(white, black, rgb(0, 0, 110), white, rgb(200, 200, 200)),
-        ] {
+        ];
+        for def in crate::theme::builtin_themes() {
+            palettes.push(ThemePalette::from_hud_rgb(&def.hud_light));
+            palettes.push(ThemePalette::from_hud_rgb(&def.hud_dark));
+        }
+        for p in palettes {
             assert!(contrast(p.text_primary, p.surface) >= 4.5);
             for bg in [p.accent, p.accent_hover, p.accent_pressed] {
                 assert!(contrast(p.on_accent, bg) >= 4.5);

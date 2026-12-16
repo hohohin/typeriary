@@ -16,6 +16,7 @@ pub mod rime_context;
 pub mod rime_pipe;
 pub mod rime_setup;
 pub mod store;
+pub mod theme;
 pub mod translate;
 #[cfg(windows)]
 pub mod translate_hud;

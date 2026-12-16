@@ -8,7 +8,7 @@
 default-src 'none'; script-src 'nonce-<nonce>'; style-src 'nonce-<nonce>'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
 ```
 
-`GET /favicon.ico` 无需令牌，返回静态应用图标（`image/x-icon`），允许缓存一天（`Cache-Control: public, max-age=86400`）。
+`GET /favicon.ico` 无需令牌，返回应用图标（`image/x-icon`）。无参数时返回默认编译时图标（`Cache-Control: public, max-age=86400`）；带 `?theme=<id>` 时按对应主题图标色板实时渲染（`Cache-Control: no-store`）。
 
 所有请求在令牌校验前先校验 `Host` 与 `Origin` 请求头：仅允许单个 `Host` 为 `127.0.0.1:<port>` 或 `localhost:<port>`（`localhost` 不区分 ASCII 大小写），以及可选的单个 `Origin` 为 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`；缺失合法值或出现重复头时直接返回 **403**。`GET /?token=` 与 `/api/*` 的 `X-Typeriary-Token` 均采用恒定时间字节比较，校验失败返回 **401**。
 
@@ -19,7 +19,9 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 | 方法和路径 | 请求与返回 |
 | --- | --- |
 | `GET /api/state` | 无请求体。返回 `data_dir`、`daemon_running`、`daemon_error`、`translate_pause`、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`ollama`、`setup_job`、`compile_job` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`。 |
-| `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。例如 `{"translate":{"enabled":false}}` 永久停用实时翻译。显式保存 `{"translate":{"enabled":true}}` 同时清除本次运行的全部翻译暂停状态。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config` 或 `GET /api/config`。 |
+| `GET /api/themes` | 返回 `active_theme`、`color_mode`、`themes_dir`、`themes`（内置 3 套 + `themes/*.json` 合规扩展主题）与 `custom_css_rules`。 |
+| `POST /api/themes/reload` | 重新扫描 `<data_dir>/themes/*.json`，通过安全 CSS 颜色校验后刷新服务端注册表与原生窗口/浮窗，返回最新主题列表与 `custom_css_rules`。 |
+| `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。支持 `ui_theme`、`ui_color_mode` 变更以即时热更新桌面窗口、托盘、图标与双浮窗（不重启采集后台，隐私锁锁定时同样允许更改外观）。例如 `{"translate":{"enabled":false}}` 永久停用实时翻译。显式保存 `{"translate":{"enabled":true}}` 同时清除本次运行的全部翻译暂停状态。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config` 或 `GET /api/config`。 |
 | `POST /api/daemon` | `{"action":"start"}` 或 `{"action":"stop"}`，返回 `daemon_running`、`daemon_error`。 |
 | `POST /api/test-connection` | JSON 为临时模型配置覆盖，省略 `mode` 时测试 `custom_api`。返回 `ok`、`latency_ms`、`message`；连接失败也可为 HTTP 200，检查 `ok`。 |
 | `POST /api/translate/resume` | 可发送空请求体或 `{}`。清除本次运行的全局暂停和所有已静音对话框，返回 `{"translate_pause":{"session_paused":false,"muted_dialog_count":0}}`。磁盘上的实时翻译开关由 `/api/config` 管理。 |

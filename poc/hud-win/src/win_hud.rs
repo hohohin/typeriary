@@ -10,20 +10,25 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{self, HFONT, HGDIOBJ},
+        Foundation::{
+            ERROR_ACCESS_DENIED, FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        },
+        Graphics::Gdi::{self, HBRUSH, HFONT, HGDIOBJ, HPEN},
         System::{
-            Console::*, LibraryLoader::GetModuleHandleW, SystemServices::SS_LEFTNOWORDWRAP,
+            Console::*,
+            LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            SystemServices::SS_LEFTNOWORDWRAP,
             Threading::GetCurrentThreadId,
         },
         UI::{
-            Controls::EM_SETLIMITTEXT,
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT, MEASUREITEMSTRUCT, ODS_SELECTED},
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, Error, PCWSTR, w},
+    core::{BOOL, Error, PCWSTR, s, w},
 };
 
 use crate::{
@@ -51,6 +56,39 @@ const RELAYOUT_EVENT: u32 = WM_APP + 5;
 const LOST_FOCUS_EVENT: u32 = WM_APP + 6;
 const PANEL_CLASS: PCWSTR = w!("TyperiaryRecallPanel");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudTheme {
+    pub bg: [u8; 3],
+    pub input_bg: [u8; 3],
+    pub list_bg: [u8; 3],
+    pub border: [u8; 3],
+    pub text: [u8; 3],
+    pub text_muted: [u8; 3],
+    pub accent: [u8; 3],
+    pub on_accent: [u8; 3],
+    pub selection_bg: [u8; 3],
+    pub selection_text: [u8; 3],
+    pub dark_mode: bool,
+}
+
+impl Default for HudTheme {
+    fn default() -> Self {
+        Self {
+            bg: [255, 255, 255],
+            input_bg: [250, 249, 254],
+            list_bg: [244, 241, 252],
+            border: [203, 193, 245],
+            text: [27, 28, 36],
+            text_muted: [88, 79, 126],
+            accent: [212, 245, 66],
+            on_accent: [21, 22, 29],
+            selection_bg: [27, 28, 36],
+            selection_text: [255, 255, 255],
+            dark_mode: false,
+        }
+    }
+}
+
 /// Runs the Windows HUD message loop with the caller's memories until the daemon exits.
 pub fn run_daemon_with_store(hotkey_chord: &str, store: RecallStore) -> RunResult {
     let hotkey = parse_hotkey(hotkey_chord)?;
@@ -64,6 +102,16 @@ pub fn run_daemon_with_provider(
     stop: Arc<AtomicBool>,
     loader: Arc<dyn Fn() -> RecallStore + Send + Sync>,
 ) -> RunResult {
+    run_daemon_with_provider_and_theme(hotkey_chord, stop, loader, Arc::new(HudTheme::default))
+}
+
+/// Runs on the calling thread until the host requests shutdown, reloading theme on each open.
+pub fn run_daemon_with_provider_and_theme(
+    hotkey_chord: &str,
+    stop: Arc<AtomicBool>,
+    loader: Arc<dyn Fn() -> RecallStore + Send + Sync>,
+    theme_loader: Arc<dyn Fn() -> HudTheme + Send + Sync>,
+) -> RunResult {
     let hotkey = parse_hotkey(hotkey_chord)?;
     set_process_dpi_awareness()?;
     daemon(
@@ -72,6 +120,7 @@ pub fn run_daemon_with_provider(
         Some(Provider {
             stop: &stop,
             load: loader.as_ref(),
+            theme: theme_loader.as_ref(),
         }),
     )
 }
@@ -79,6 +128,7 @@ pub fn run_daemon_with_provider(
 struct Provider<'a> {
     stop: &'a AtomicBool,
     load: &'a dyn Fn() -> RecallStore,
+    theme: &'a dyn Fn() -> HudTheme,
 }
 
 fn set_process_dpi_awareness() -> windows::core::Result<()> {
@@ -147,7 +197,12 @@ fn parse_hotkey(chord: &str) -> RunResult<Hotkey> {
 fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) -> RunResult {
     let instance = instance()?;
     register_class(instance, PANEL_CLASS, panel_proc, provider.is_some())?;
-    let mut panel = Panel::new(instance, store)?;
+    let initial_theme = provider
+        .as_ref()
+        .map_or_else(HudTheme::default, |p| (p.theme)());
+    let mut panel = Box::new(Panel::new(instance, store, initial_theme)?);
+    unsafe { SetWindowLongPtrW(panel.window.0, GWLP_USERDATA, (&*panel as *const Panel) as isize) };
+    apply_dwm_style(panel.window.0, &panel.theme);
     let _hotkey = RegisteredHotkey::new(panel.window.0, hotkey)?;
     let _stop_timer = provider
         .is_some()
@@ -180,6 +235,7 @@ fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) ->
                     let target = FocusTarget::capture();
                     if let Some(provider) = &provider {
                         panel.store = (provider.load)();
+                        panel.apply_theme((provider.theme)());
                         if provider.stop.load(Ordering::Relaxed) {
                             break Ok(());
                         }
@@ -297,18 +353,30 @@ struct Panel {
     list: HWND,
     help: HWND,
     fonts: Option<Fonts>,
+    dpi: u32,
+    theme: HudTheme,
+    brushes: GdiBrushes,
+    native_border: bool,
     session: Option<Session>,
     action_key: Option<VIRTUAL_KEY>,
 }
 
+impl Drop for Panel {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.window.0, GWLP_USERDATA, 0);
+        }
+    }
+}
+
 impl Panel {
-    fn new(instance: HINSTANCE, store: RecallStore) -> RunResult<Self> {
+    fn new(instance: HINSTANCE, store: RecallStore, theme: HudTheme) -> RunResult<Self> {
         let window = Window::new(
             instance,
             PANEL_CLASS,
             w!("Typeriary /recall"),
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
+            WS_POPUP | WS_CLIPCHILDREN,
         )?;
         let heading = child(
             &window,
@@ -321,17 +389,21 @@ impl Panel {
             &window,
             w!("EDIT"),
             w!(""),
-            WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             EDIT_ID,
         )?;
         let list = child(
             &window,
             w!("LISTBOX"),
             w!(""),
-            WS_BORDER
-                | WS_TABSTOP
+            WS_TABSTOP
                 | WS_VSCROLL
-                | WINDOW_STYLE(LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32),
+                | WINDOW_STYLE(
+                    LBS_OWNERDRAWFIXED as u32
+                        | LBS_HASSTRINGS as u32
+                        | LBS_NOTIFY as u32
+                        | LBS_NOINTEGRALHEIGHT as u32,
+                ),
             LIST_ID,
         )?;
         let help = child(
@@ -350,9 +422,25 @@ impl Panel {
             list,
             help,
             fonts: None,
+            dpi: 96,
+            brushes: GdiBrushes::new(&theme),
+            theme,
+            native_border: false,
             session: None,
             action_key: None,
         })
+    }
+
+    fn apply_theme(&mut self, theme: HudTheme) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.brushes = GdiBrushes::new(&theme);
+        }
+        self.native_border = apply_dwm_style(self.window.0, &self.theme);
+        let _ = unsafe { Gdi::InvalidateRect(Some(self.window.0), None, true) };
+        for control in [self.heading, self.edit, self.list, self.help] {
+            let _ = unsafe { Gdi::InvalidateRect(Some(control), None, true) };
+        }
     }
 
     fn show(&mut self, probe: &AnchorProbe, target: Option<FocusTarget>) -> RunResult {
@@ -395,40 +483,54 @@ impl Panel {
         let placement = layout::place_recall(anchor, work).ok_or("Monitor work area is empty")?;
         position(self.window.0, placement.rect)?;
         let dpi = work.dpi;
+        self.dpi = dpi;
         apply_fonts(
             &mut self.fonts,
             dpi,
             self.heading,
             &[self.edit, self.list, self.help],
         );
+        send(self.list, LB_SETITEMHEIGHT, 0, layout::scale(34, dpi) as isize);
         let (width, height) = client_size(self.window.0)?;
-        let pad = layout::scale(12, dpi);
+        let pad = layout::scale(14, dpi);
         let content = (width - 2 * pad).max(0);
+        let heading_inset = layout::scale(10, dpi);
         let heading_height = layout::scale(24, dpi);
-        let edit_height = layout::scale(30, dpi);
-        let gap = layout::scale(8, dpi);
+        let edit_box_height = layout::scale(34, dpi);
+        let edit_inset_x = layout::scale(8, dpi);
+        let edit_inset_y = layout::scale(7, dpi);
+        let list_inset = layout::scale(2, dpi);
+        let gap = layout::scale(10, dpi);
         let help_height = layout::scale(19, dpi);
         let edit_y = pad + heading_height + gap;
-        let list_y = edit_y + edit_height + gap;
+        let list_y = edit_y + edit_box_height + gap;
         let help_y = height - pad - help_height;
         child_pos(
             self.heading,
             width,
             height,
+            pad + heading_inset,
             pad,
-            pad,
-            content,
+            (content - heading_inset).max(0),
             heading_height,
         )?;
-        child_pos(self.edit, width, height, pad, edit_y, content, edit_height)?;
+        child_pos(
+            self.edit,
+            width,
+            height,
+            pad + edit_inset_x,
+            edit_y + edit_inset_y,
+            (content - 2 * edit_inset_x).max(0),
+            (edit_box_height - 2 * edit_inset_y).max(12),
+        )?;
         child_pos(
             self.list,
             width,
             height,
-            pad,
-            list_y,
-            content,
-            (help_y - gap - list_y).max(0),
+            pad + list_inset,
+            list_y + list_inset,
+            (content - 2 * list_inset).max(0),
+            (help_y - gap - list_y - 2 * list_inset).max(0),
         )?;
         child_pos(
             self.help,
@@ -439,6 +541,7 @@ impl Panel {
             content,
             help_height,
         )?;
+        self.native_border = apply_dwm_style(self.window.0, &self.theme);
         Ok(())
     }
 
@@ -561,19 +664,377 @@ unsafe extern "system" fn panel_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let event = match message {
+    let panel = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Panel).as_ref() };
+    match message {
+        WM_ERASEBKGND => {
+            if let Some(panel) = panel
+                && !high_contrast_active()
+            {
+                let dc = Gdi::HDC(wparam.0 as *mut _);
+                let mut rect = RECT::default();
+                if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+                    unsafe {
+                        let _ = Gdi::FillRect(dc, &rect, panel.brushes.bg);
+                    }
+                    return LRESULT(1);
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        WM_PAINT => {
+            if let Some(panel) = panel
+                && !high_contrast_active()
+            {
+                let mut ps = Gdi::PAINTSTRUCT::default();
+                let dc = unsafe { Gdi::BeginPaint(hwnd, &mut ps) };
+                paint_panel_chrome(dc, panel);
+                let _ = unsafe { Gdi::EndPaint(hwnd, &ps) };
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        WM_CTLCOLORSTATIC => {
+            if let Some(panel) = panel
+                && !high_contrast_active()
+            {
+                let dc = Gdi::HDC(wparam.0 as *mut _);
+                let control = HWND(lparam.0 as *mut _);
+                unsafe {
+                    Gdi::SetBkColor(dc, colorref(panel.theme.bg));
+                    let text = if control == panel.help {
+                        panel.theme.text_muted
+                    } else {
+                        panel.theme.text
+                    };
+                    Gdi::SetTextColor(dc, colorref(text));
+                }
+                return LRESULT(panel.brushes.bg.0 as isize);
+            }
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(panel) = panel
+                && !high_contrast_active()
+            {
+                let dc = Gdi::HDC(wparam.0 as *mut _);
+                unsafe {
+                    Gdi::SetBkColor(dc, colorref(panel.theme.input_bg));
+                    Gdi::SetTextColor(dc, colorref(panel.theme.text));
+                }
+                return LRESULT(panel.brushes.input_bg.0 as isize);
+            }
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        WM_CTLCOLORLISTBOX => {
+            if let Some(panel) = panel
+                && !high_contrast_active()
+            {
+                let dc = Gdi::HDC(wparam.0 as *mut _);
+                unsafe {
+                    Gdi::SetBkColor(dc, colorref(panel.theme.list_bg));
+                    Gdi::SetTextColor(dc, colorref(panel.theme.text));
+                }
+                return LRESULT(panel.brushes.list_bg.0 as isize);
+            }
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        WM_MEASUREITEM => {
+            let measure = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
+            let dpi = panel.map_or(96, |p| p.dpi);
+            measure.itemHeight = layout::scale(34, dpi).max(20) as u32;
+            return LRESULT(1);
+        }
+        WM_DRAWITEM => {
+            if let Some(panel) = panel {
+                let draw = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+                if draw.CtlID == u32::from(LIST_ID) {
+                    draw_list_item(draw, panel);
+                    return LRESULT(1);
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
         WM_COMMAND => match (wparam.0 as u16, (wparam.0 >> 16) as u32) {
-            (EDIT_ID, EN_CHANGE) => FILTER_EVENT,
-            (LIST_ID, LBN_DBLCLK) => ACCEPT_EVENT,
+            (EDIT_ID, EN_CHANGE) => post(hwnd, FILTER_EVENT),
+            (LIST_ID, LBN_DBLCLK) => post(hwnd, ACCEPT_EVENT),
             _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         },
-        WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => LOST_FOCUS_EVENT,
-        WM_CLOSE => CANCEL_EVENT,
-        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => RELAYOUT_EVENT,
+        WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => post(hwnd, LOST_FOCUS_EVENT),
+        WM_CLOSE => post(hwnd, CANCEL_EVENT),
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => post(hwnd, RELAYOUT_EVENT),
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    };
-    post(hwnd, event);
+    }
     LRESULT(0)
+}
+
+const fn colorref(rgb: [u8; 3]) -> windows::Win32::Foundation::COLORREF {
+    windows::Win32::Foundation::COLORREF(
+        (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16),
+    )
+}
+
+struct GdiBrushes {
+    bg: HBRUSH,
+    input_bg: HBRUSH,
+    list_bg: HBRUSH,
+    accent: HBRUSH,
+    border: HPEN,
+}
+
+impl GdiBrushes {
+    fn new(theme: &HudTheme) -> Self {
+        unsafe {
+            Self {
+                bg: Gdi::CreateSolidBrush(colorref(theme.bg)),
+                input_bg: Gdi::CreateSolidBrush(colorref(theme.input_bg)),
+                list_bg: Gdi::CreateSolidBrush(colorref(theme.list_bg)),
+                accent: Gdi::CreateSolidBrush(colorref(theme.accent)),
+                border: Gdi::CreatePen(Gdi::PS_SOLID, 1, colorref(theme.border)),
+            }
+        }
+    }
+}
+
+impl Drop for GdiBrushes {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.bg.0));
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.input_bg.0));
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.list_bg.0));
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.accent.0));
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.border.0));
+        }
+    }
+}
+
+fn high_contrast_active() -> bool {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some((&raw mut hc).cast()),
+            Default::default(),
+        )
+    }
+    .is_ok()
+        && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+fn apply_dwm_style(window: HWND, theme: &HudTheme) -> bool {
+    if high_contrast_active() {
+        return false;
+    }
+    unsafe {
+        let Ok(dwm) = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            return false;
+        };
+        let applied = GetProcAddress(dwm, s!("DwmSetWindowAttribute")).is_some_and(|proc| {
+            type SetAttribute = unsafe extern "system" fn(HWND, u32, *const u32, u32) -> i32;
+            let set: SetAttribute = std::mem::transmute(proc);
+            const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            const DWMWA_BORDER_COLOR: u32 = 34;
+            const DWMWCP_ROUND: u32 = 2;
+            let dark: u32 = u32::from(theme.dark_mode);
+            let border = colorref(theme.border).0;
+            let _ = set(
+                window,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark,
+                size_of::<u32>() as u32,
+            );
+            let _ = set(
+                window,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &DWMWCP_ROUND,
+                size_of::<u32>() as u32,
+            );
+            set(window, DWMWA_BORDER_COLOR, &border, size_of::<u32>() as u32) >= 0
+        });
+        let _ = FreeLibrary(dwm);
+        applied
+    }
+}
+
+fn paint_panel_chrome(dc: Gdi::HDC, panel: &Panel) {
+    let Ok((width, height)) = client_size(panel.window.0) else {
+        return;
+    };
+    let dpi = panel.dpi;
+    let pad = layout::scale(14, dpi);
+    let content = (width - 2 * pad).max(0);
+    let heading_height = layout::scale(24, dpi);
+    let edit_box_height = layout::scale(34, dpi);
+    let gap = layout::scale(10, dpi);
+    let help_height = layout::scale(19, dpi);
+    let edit_y = pad + heading_height + gap;
+    let list_y = edit_y + edit_box_height + gap;
+    let help_y = height - pad - help_height;
+
+    unsafe {
+        let old_pen = Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.border.0));
+        let old_brush = Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.input_bg.0));
+        let edit_r = layout::scale(10, dpi);
+        let _ = Gdi::RoundRect(dc, pad, edit_y, pad + content, edit_y + edit_box_height, edit_r, edit_r);
+
+        Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.list_bg.0));
+        let list_bottom = (help_y - gap).max(list_y);
+        let list_r = layout::scale(12, dpi);
+        let _ = Gdi::RoundRect(dc, pad, list_y, pad + content, list_bottom, list_r, list_r);
+
+        // Left accent pill beside the /recall heading.
+        let pill_w = layout::scale(4, dpi).max(2);
+        let pill_top = pad + layout::scale(4, dpi);
+        let pill_bottom = (pad + heading_height - layout::scale(4, dpi)).max(pill_top + 4);
+        let null_pen = Gdi::GetStockObject(Gdi::NULL_PEN);
+        Gdi::SelectObject(dc, null_pen);
+        Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.accent.0));
+        let _ = Gdi::RoundRect(dc, pad, pill_top, pad + pill_w, pill_bottom, pill_w, pill_w);
+
+        if !panel.native_border {
+            Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.border.0));
+            Gdi::SelectObject(dc, Gdi::GetStockObject(Gdi::NULL_BRUSH));
+            let _ = Gdi::Rectangle(dc, 0, 0, width, height);
+        }
+
+        Gdi::SelectObject(dc, old_brush);
+        Gdi::SelectObject(dc, old_pen);
+    }
+}
+
+fn draw_list_item(draw: &DRAWITEMSTRUCT, panel: &Panel) {
+    if draw.itemID == u32::MAX {
+        return;
+    }
+    let hc = high_contrast_active();
+    let selected = (draw.itemState.0 & ODS_SELECTED.0) != 0;
+    let rect = draw.rcItem;
+    let dc = draw.hDC;
+    if hc {
+        let bg = unsafe {
+            Gdi::GetSysColorBrush(if selected {
+                Gdi::COLOR_HIGHLIGHT
+            } else {
+                Gdi::COLOR_WINDOW
+            })
+        };
+        let fg = unsafe {
+            Gdi::GetSysColor(if selected {
+                Gdi::COLOR_HIGHLIGHTTEXT
+            } else {
+                Gdi::COLOR_WINDOWTEXT
+            })
+        };
+        unsafe {
+            let _ = Gdi::FillRect(dc, &rect, bg);
+            Gdi::SetBkMode(dc, Gdi::TRANSPARENT);
+            Gdi::SetTextColor(dc, windows::Win32::Foundation::COLORREF(fg));
+        }
+        if let Some(entry) = panel
+            .session
+            .as_ref()
+            .and_then(|s| s.results.get(draw.itemID as usize))
+        {
+            let status = entry.status.label();
+            let label = if status.is_empty() {
+                format!("{}  ·  {}", entry.title, entry.peer)
+            } else {
+                format!("{}  ·  {}  ·  {status}", entry.title, entry.peer)
+            };
+            let mut text_rect = rect;
+            text_rect.left += layout::scale(8, panel.dpi);
+            text_rect.right -= layout::scale(8, panel.dpi);
+            let mut w = wide(&label);
+            w.pop();
+            unsafe {
+                Gdi::DrawTextW(
+                    dc,
+                    &mut w,
+                    &mut text_rect,
+                    Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_END_ELLIPSIS | Gdi::DT_NOPREFIX,
+                );
+            }
+        }
+        return;
+    }
+
+    unsafe {
+        let _ = Gdi::FillRect(dc, &rect, panel.brushes.list_bg);
+        Gdi::SetBkMode(dc, Gdi::TRANSPARENT);
+    }
+    let pad_x = layout::scale(4, panel.dpi);
+    let pad_y = layout::scale(2, panel.dpi);
+    let pill = RECT {
+        left: rect.left + pad_x,
+        top: rect.top + pad_y,
+        right: (rect.right - pad_x).max(rect.left + pad_x),
+        bottom: (rect.bottom - pad_y).max(rect.top + pad_y),
+    };
+    if selected {
+        let r = layout::scale(10, panel.dpi);
+        unsafe {
+            let sel_brush = Gdi::CreateSolidBrush(colorref(panel.theme.selection_bg));
+            let null_pen = Gdi::GetStockObject(Gdi::NULL_PEN);
+            let old_pen = Gdi::SelectObject(dc, null_pen);
+            let old_brush = Gdi::SelectObject(dc, HGDIOBJ(sel_brush.0));
+            let _ = Gdi::RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, r, r);
+            if panel.theme.selection_bg != panel.theme.accent {
+                let bar_w = layout::scale(3, panel.dpi).max(2);
+                let bar_x = pill.left + layout::scale(6, panel.dpi);
+                let bar_pad = layout::scale(7, panel.dpi);
+                Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.accent.0));
+                let _ = Gdi::RoundRect(
+                    dc,
+                    bar_x,
+                    pill.top + bar_pad,
+                    bar_x + bar_w,
+                    (pill.bottom - bar_pad).max(pill.top + bar_pad + 4),
+                    bar_w,
+                    bar_w,
+                );
+            }
+            Gdi::SelectObject(dc, old_brush);
+            Gdi::SelectObject(dc, old_pen);
+            let _ = Gdi::DeleteObject(HGDIOBJ(sel_brush.0));
+        }
+    }
+
+    let Some(entry) = panel
+        .session
+        .as_ref()
+        .and_then(|s| s.results.get(draw.itemID as usize))
+    else {
+        return;
+    };
+    let status = entry.status.label();
+    let label = if status.is_empty() {
+        format!("{}  ·  {}", entry.title, entry.peer)
+    } else {
+        format!("{}  ·  {}  ·  {status}", entry.title, entry.peer)
+    };
+    let mut text_rect = pill;
+    text_rect.left += layout::scale(if selected { 15 } else { 10 }, panel.dpi);
+    text_rect.right -= layout::scale(10, panel.dpi);
+    let fg = if selected {
+        panel.theme.selection_text
+    } else {
+        panel.theme.text
+    };
+    let mut w = wide(&label);
+    w.pop();
+    unsafe {
+        Gdi::SetTextColor(dc, colorref(fg));
+        Gdi::DrawTextW(
+            dc,
+            &mut w,
+            &mut text_rect,
+            Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_END_ELLIPSIS | Gdi::DT_NOPREFIX,
+        );
+    }
 }
 
 fn post(hwnd: HWND, message: u32) {

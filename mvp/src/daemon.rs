@@ -175,6 +175,20 @@ impl DaemonController {
 
     pub fn set_translate_config(&self, config: GuiConfig) {
         *self.translate_config.lock().unwrap() = config;
+        self.notify_theme_changed();
+    }
+
+    pub(crate) fn notify_theme_changed(&self) {
+        #[cfg(windows)]
+        if let Some(coordinator) = self
+            .translate_coordinator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        {
+            coordinator.refresh_theme();
+        }
     }
 
     pub(crate) fn lock_translate_config(&self) -> std::sync::MutexGuard<'_, GuiConfig> {
@@ -309,7 +323,10 @@ mod windows {
         privacy::LocalPrivacyGuard,
         win_sensor::{SensorMode, WindowsSensor},
     };
-    use typeriary_poc_hud_win::{recall_store::RecallStore, win_hud::run_daemon_with_provider};
+    use typeriary_poc_hud_win::{
+        recall_store::RecallStore,
+        win_hud::{HudTheme, run_daemon_with_provider_and_theme},
+    };
     use typeriary_poc_wechat_ocr::{WeChatWatchConfig, WeChatWatchEvent, run_watch_loop};
 
     use super::*;
@@ -433,10 +450,19 @@ mod windows {
         daemon_stop: &AtomicBool,
         privacy_locked: Arc<AtomicBool>,
         session_stop: Arc<AtomicBool>,
+        translate_config: Arc<Mutex<GuiConfig>>,
     ) -> Result<()> {
         let gate = Arc::clone(&privacy_locked);
+        let store_dir = data_dir.clone();
         let load: Arc<dyn Fn() -> RecallStore + Send + Sync> =
-            Arc::new(move || load_hud_memories(&data_dir, &gate));
+            Arc::new(move || load_hud_memories(&store_dir, &gate));
+        let theme_loader: Arc<dyn Fn() -> HudTheme + Send + Sync> = Arc::new(move || {
+            let (theme_id, color_mode) = {
+                let cfg = translate_config.lock().unwrap();
+                (cfg.ui_theme.clone(), cfg.ui_color_mode)
+            };
+            crate::theme::ThemeRegistry::load(&data_dir).recall_hud_theme(&theme_id, color_mode)
+        });
         loop {
             session_stop.store(false, Ordering::Release);
             if daemon_stop.load(Ordering::Acquire) {
@@ -446,8 +472,13 @@ mod windows {
                 thread::sleep(POLL_INTERVAL);
                 continue;
             }
-            run_daemon_with_provider(hotkey, Arc::clone(&session_stop), Arc::clone(&load))
-                .map_err(|error| anyhow!("{error}"))?;
+            run_daemon_with_provider_and_theme(
+                hotkey,
+                Arc::clone(&session_stop),
+                Arc::clone(&load),
+                Arc::clone(&theme_loader),
+            )
+            .map_err(|error| anyhow!("{error}"))?;
             if !session_stop.load(Ordering::Acquire) {
                 break;
             }
@@ -508,6 +539,7 @@ mod windows {
                 let hud_data_dir = data_dir.to_owned();
                 let privacy_locked = Arc::clone(&health.privacy_locked);
                 let session_stop = Arc::clone(&health.recall_session_stop);
+                let hud_translate_config = Arc::clone(&health.translate_config);
                 let result = spawn_capture(
                     scope,
                     "Recall HUD",
@@ -516,7 +548,14 @@ mod windows {
                     WorkerFailure::Report(health.error.clone()),
                     move |stop, sender| {
                         drop(sender); // The writer can drain before the native HUD session exits.
-                        run_recall_hud(hud_data_dir, &hotkey, &stop, privacy_locked, session_stop)
+                        run_recall_hud(
+                            hud_data_dir,
+                            &hotkey,
+                            &stop,
+                            privacy_locked,
+                            session_stop,
+                            hud_translate_config,
+                        )
                     },
                 );
                 if let Err(error) = result {
@@ -543,6 +582,7 @@ mod windows {
             let rime_reranker = Arc::clone(&context_reranker);
             let rime_privacy_locked = Arc::clone(&health.privacy_locked);
             let rime_coordinator_slot = health.translate_coordinator;
+            let rime_data_dir = data_dir.to_owned();
             let rime = spawn_capture(
                 scope,
                 "RIME named pipe",
@@ -564,6 +604,7 @@ mod windows {
                         options.on_pin_change,
                         options.on_enabled_change,
                     )?);
+                    translate.set_theme_data_dir(rime_data_dir);
                     if let Some(slot) = &rime_coordinator_slot {
                         *slot.lock().unwrap() = Some(Arc::downgrade(&translate));
                     }

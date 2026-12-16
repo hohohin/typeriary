@@ -1,7 +1,7 @@
 # UI 设计与验收规范
 
 > **修改或审查界面必读入口**：
-> - WebView2 控制台：[gui.html](../mvp/src/gui.html)、[gui_window.rs](../mvp/src/gui_window.rs)、[app_icon.rs](../mvp/src/app_icon.rs)、[rime.rs](../mvp/src/rime.rs)（小狼毫外观补丁）
+> - WebView2 控制台：[gui.html](../mvp/src/gui.html)、[theme.rs](../mvp/src/theme.rs)、[gui_window.rs](../mvp/src/gui_window.rs)、[app_icon.rs](../mvp/src/app_icon.rs)、[rime.rs](../mvp/src/rime.rs)（小狼毫外观补丁）
 > - Win32 原生浮窗：[translate_hud.rs](../mvp/src/translate_hud.rs)、[win_hud.rs](../poc/hud-win/src/win_hud.rs)、[layout.rs](../poc/hud-win/src/layout.rs)
 
 ## 1. 体验设计原则
@@ -18,7 +18,7 @@
 ## 2. WebView2 本地记忆控制台（[gui.html](../mvp/src/gui.html)）
 
 ### 信息架构与导航
-- **左侧导航栏（232px）**：品牌标识 + 5 个主标签页（`模型配置`、`记忆库`、`实时翻译`、`输入法与采集`、`系统与安全`）+ 底部常驻区（`后台采集` 状态卡与启停按钮，按小狼毫插件部署与管道连接区分正常绿色 `.dot.on` 与告警 `.dot.warn` 避免假就绪；只读 `数据目录`；主题切换按钮）。
+- **左侧导航栏（244px）**：品牌标识（动态跟随主题图标色板）+ 5 个主标签页（`模型配置`、`记忆库`、`实时翻译`、`输入法与采集`、`系统与安全`）+ 底部常驻区（`后台采集` 状态卡与启停按钮，按小狼毫插件部署与管道连接区分高亮微光 `.dot.on` 与告警 `.dot.warn` 避免假就绪；只读 `数据目录`；`主题工坊` 快捷入口 `#theme-picker-open` 与深浅色开关 `#theme-toggle`）。
 - **顶部栏**：当前页面标题、可点击跳转至「模型配置」的活跃模型胶囊按钮（`#active-model`）与全局状态反馈（`#global-message`）。
 - **首次上手就绪提示条（`#onboarding-banner`）**：位于 `.canvas` 顶部，包含 3 项可点击直达对应页面的进度芯片（部署小狼毫、验证首条记忆、准备 AI 模型 / API）与轻量「暂不显示」关闭按钮（持久化至 `localStorage` `typeriary.onboardingDismissed`）。仅在未锁定、未手动关闭且 3 项尚未全部就绪时展示；全部就绪或记忆库隐私锁上锁时立即自动隐藏。
 - **`记忆库` 二级分区**：以带滑动指示器的分段标签（`#memory-tabs`，`.segmented.sliding` + `.seg-thumb`）依次切换 **`复盘`**、**`隐私词表`**、**`记忆检索`**，右侧统一挂载 `.memory-lock-bar`（状态徽章、隐私锁开关、立即锁定、修改密码）：
@@ -29,10 +29,10 @@
 
 ### 视觉 Token 与动效变量（与源码实盘对齐）
 - **字体与数字**：正文字体 `"Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif`（14px/1.55）；路径、模型标签、密钥与代码使用 `--mono`（`"Cascadia Mono", Consolas, monospace`）；统计数值与时间戳必须启用 `font-variant-numeric: tabular-nums` 防止数字跳动抖动。
-- **深浅色系统**：基于 CSS `color-scheme: dark light` 与 `light-dark()`，通过 `html[data-theme="light"|"dark"]`（持久化至 `localStorage` 的 `typeriary.theme`）支持手动切换与系统自动跟随：
-  - 主品牌强调色：`--accent: #2563eb`（悬停 `--accent-hover`、按下 `--accent-active`、浅底 `--accent-soft`）
-  - 层级背景：`--bg-app` → `--bg-sidebar` → `--bg-surface`（卡片）→ `--bg-elevated`（控件底/统计块）→ `--bg-field`（输入框）
-  - 语义状态色：`--success*`、`--warning*`、`--danger*`（分别提供前景文字高对比变量 `--*-text` 与柔底 `--*-soft`）
+- **深浅色与可扩展多主题系统（[theme.rs](../mvp/src/theme.rs)）**：基于 CSS `color-scheme: dark light`、`light-dark()`、`html[data-ui-theme]` 与 `html[data-theme="light"|"dark"]`（配置持久化至 `config.json` 的 `ui_theme` / `ui_color_mode`，首屏防闪烁预载至 `localStorage`），支持 GUI 内部**零重启全链路热更替**（控制台画布 + Win11 DWM 标题栏 + 窗口/任务栏/托盘图标 + `/favicon.ico` + Translate HUD + Recall HUD），并通过 `data_dir/themes/*.json` 自动扫描安全校验后的扩展主题包：
+  - 内置 3 套主题（深浅色均通过 WCAG AA ≥ 4.5:1 对比度自动化断言）：① `firefly_cockpit`（默认，**萤光撞色舱**：黑曜石撞色侧栏 × 柔紫雾/深紫炭画布 + 荧光青绿 `#d4f542` 激活胶囊与全胶囊控件）；② `firefly_aster`（**紫菀轻工作台**：薰衣草柔雾/深炭紫轻分层 + 电光薰衣草紫 `#5e4cd8` 胶囊主色 + 荧光青绿微光灯点）；③ `classic_fluent`（**经典蓝**：保留原 `#2563eb` Fluent 蓝与圆角）。
+  - 语义与几何 Token：侧栏与画布解耦（`--bg-sidebar`、`--sidebar-text/muted/hover/active-bg/active-text/card-bg`）、画布层级（`--bg-app` → `--bg-surface` → `--bg-elevated` → `--bg-field`）、高亮微光（`--spark` / `--spark-on`）及圆角梯次（`--r-panel` / `--r-control` / `--r-input` / `--r-card` / `--r-pill` / `--r-badge`）。
+  - 悬浮「主题工坊」（`#theme-drawer`）：半透明遮罩下边预览边热更替，内置「跟随系统 / 浅色 / 深色」三态滑块、`一键同步小狼毫外观`（非侵入式按需触发）与「重新扫描主题包」扩展入口。
 - **动效 Token 与滑动分段控件**：
   - 统一曲线与时长变量：`--ease-out: cubic-bezier(0.22, 1, 0.36, 1)`、`--ease-spring: cubic-bezier(0.32, 0.72, 0, 1)`、`--dur-fast: 150ms`、`--dur-mid: 240ms`。
   - `.segmented.sliding` 通过 `--seg-count` 与 `data-active="0|1|2"`（`--seg-index`）驱动 `.seg-thumb` 仅做 `transform: translateX(...)` 弹簧滑动（`var(--dur-mid) var(--ease-spring)`），覆盖 `记忆库` 三分页、`模型配置` 后端切换与报告 `预览` / `编辑` 切换；`@media (forced-colors: active)` 下隐藏 `.seg-thumb` 改用系统 `Highlight` 边框。
@@ -58,7 +58,7 @@
 - **firefly 萤光派对拼色视觉**：与小狼毫 `firefly_glow_light` / `firefly_glow_dark` 共享紫 × 沉静黑 × 萤光黄绿三段撞色语言——浅色为柔雾紫白译文舱 + 沉静黑胶囊描边 + 沉静黑嵌套工具胶囊舱（`pod_bg`）+ 萤光黄绿主按钮；深色为沉静黑译文舱 + 灵感紫胶囊描边 + 暗紫工具胶囊舱 + 萤光黄绿主按钮；所有按钮均采用圆形/胶囊形态且严格满足 WCAG AA ≥ 4.5:1 对比度。
 - **定位与避让**：按 `Weasel 候选窗 → 光标/TextPattern 选区 → UIA 控件矩形 → 目标窗口` 优先级定位，使用 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 缩放边距与字号；自动避让窗口类名为 `Weasel` 的候选框。
 - **拖动与钉住**：拖动时直接跟手并做工作区边界钳位（`clamp_position`），拖动即记录钉住坐标；控制台与悬浮条双向同步「钉住 / 恢复跟随」状态。
-- **主题同步**：通过 `ThemePalette::system()` 响应 `WM_SETTINGCHANGE`、`WM_SYSCOLORCHANGE`、`WM_THEMECHANGED` 与 `SPI_GETHIGHCONTRAST`，实时同步系统深浅色与高对比模式。
+- **主题同步**：通过 `ThemePalette::for_shared()` 与 `WM_THEME_REFRESH` 响应系统深浅色/高对比（`SPI_GETHIGHCONTRAST`）及控制台 `ui_theme` / `ui_color_mode` 实时热切换，同步重绘主胶囊、菜单与提示气泡。
 - **两阶段译文与暂停菜单**：开启思考精翻时先呈现完整快翻并允许直接发送，停顿后平滑替换为精翻结果；提供独立暂停菜单（仅当前对话静音 / 暂停至下次重开 / 永久停用）。
 - **翻译范围**。有有效选区时优先翻译选中文本，松开鼠标左键后采纳拖拽选区。可编辑框在发生输入、粘贴或文本变化后翻译光标所在逻辑行，按换行符切分，软折行仍属于同一行。单纯移动光标不触发翻译。已编辑输入框取消选区后恢复当前行，优先显示缓存译文。只读和未编辑的场景取消选区后隐藏悬浮条。
 - **划词与复制**。允许窗口中的只读选区显示「划词」，超长输入也可预览有效选区或当前行。主按钮复制译文到系统剪贴板，显示约一秒「已复制」，禁用回车模式切换。这些范围无需模拟按键或写入记忆。
@@ -66,8 +66,8 @@
 - **发送验收**。多行当前行预览的发送按钮和译文回车模式都使用完整译文。选区、只读划词和超长文档的回车交由目标应用处理。验收时检查 4096 字节和 20 行上限、焦点变化时撤销操作，以及左侧替换动作只产生 Ctrl+V。
 
 ### 记忆检索浮窗与系统托盘（[win_hud.rs](../poc/hud-win/src/win_hud.rs)、[gui_window.rs](../mvp/src/gui_window.rs)、[app_icon.rs](../mvp/src/app_icon.rs)）
-- **Recall HUD**：`Alt+Shift+Space` 呼出，基于工作区尺寸与 `PerMonitorV2` DPI 计算定位（基准尺寸 `RECALL_SIZE_DIP = 492×296`）；选中记录后先暂存剪贴板、恢复原宿主焦点粘贴再恢复原剪贴板。隐私锁锁定时暂停响应。
-- **品牌图标与托盘**：托盘、窗口标题栏、任务栏、EXE 资源与 `/favicon.ico` 共用 `app_icon_render` 多尺寸（`16..256`）矢量位图渲染，保证各 DPI 缩放清晰不发虚。
+- **Recall HUD**：`Alt+Shift+Space` 呼出，基于工作区尺寸与 `PerMonitorV2` DPI 计算定位（基准尺寸 `RECALL_SIZE_DIP = 492×296`）；采用自定义着色、DWM 圆角边框与胶囊选中行（`LBS_OWNERDRAWFIXED`），每次呼出实时读取当前激活的 `HudTheme`（无感热切换）；选中记录后先暂存剪贴板、恢复原宿主焦点粘贴再恢复原剪贴板。隐私锁锁定时暂停响应。
+- **品牌图标与托盘**：托盘、窗口标题栏、任务栏、EXE 资源与 `/favicon.ico` 共用 `app_icon_render` 参数化色板（`IconPalette`）与多尺寸（`16..256`）矢量位图渲染，切主题时通过 `Shell_NotifyIconW(NIM_MODIFY)` 与 DWM 属性实时热更新。
 
 ## 4. 动效语言与状态变化标准
 

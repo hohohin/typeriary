@@ -7,6 +7,7 @@ use std::{
         io::{FromRawHandle, OwnedHandle},
     },
     path::Path,
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -25,27 +26,33 @@ use tao::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError, HWND,
-            LPARAM, LRESULT, POINT, WPARAM,
+            ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FreeLibrary,
+            GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
         },
         System::{
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
             Threading::CreateMutexW,
         },
         UI::{
             Shell::{
-                DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+                DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
                 NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
                 ShellExecuteW,
             },
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, PCWSTR, w},
+    core::{HSTRING, PCWSTR, s, w},
 };
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
-use crate::{daemon::ConsoleStop, gui_server::GuiServer};
+use crate::{
+    app_icon::IconPalette,
+    daemon::ConsoleStop,
+    gui_server::GuiServer,
+    theme::ThemeVisualSnapshot,
+};
 
 struct GuiInstance {
     _mutex: OwnedHandle,
@@ -106,12 +113,45 @@ pub fn run(data_dir: &Path, no_daemon: bool, browser: bool) -> Result<()> {
 enum TrayAction {
     Open,
     Exit,
+    ThemeChanged(ThemeVisualSnapshot),
+}
+
+fn colorref_rgb(rgb: [u8; 3]) -> u32 {
+    u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16)
+}
+
+fn apply_window_theme(hwnd: HWND, visual: &ThemeVisualSnapshot) {
+    unsafe {
+        let Ok(dwm) = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            return;
+        };
+        if let Some(proc) = GetProcAddress(dwm, s!("DwmSetWindowAttribute")) {
+            type SetAttribute = unsafe extern "system" fn(HWND, u32, *const u32, u32) -> i32;
+            let set: SetAttribute = std::mem::transmute(proc);
+            const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+            const DWMWA_BORDER_COLOR: u32 = 34;
+            const DWMWA_CAPTION_COLOR: u32 = 35;
+            let dark = u32::from(visual.dark_mode);
+            let border = colorref_rgb(visual.dwm_border);
+            let caption = colorref_rgb(visual.dwm_caption);
+            let _ = set(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark,
+                size_of::<u32>() as u32,
+            );
+            let _ = set(hwnd, DWMWA_BORDER_COLOR, &border, size_of::<u32>() as u32);
+            let _ = set(hwnd, DWMWA_CAPTION_COLOR, &caption, size_of::<u32>() as u32);
+        }
+        let _ = FreeLibrary(dwm);
+    }
 }
 
 fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) -> Result<()> {
     let mut event_loop = EventLoopBuilder::<TrayAction>::with_user_event().build();
-    let window_icon = crate::app_icon::tao_icon(32).ok();
-    let taskbar_icon = crate::app_icon::tao_icon(64).ok();
+    let initial_visual = server.current_theme_visual();
+    let window_icon = crate::app_icon::tao_icon_for(32, initial_visual.icon).ok();
+    let taskbar_icon = crate::app_icon::tao_icon_for(64, initial_visual.icon).ok();
     let window = WindowBuilder::new()
         .with_window_icon(window_icon)
         .with_taskbar_icon(taskbar_icon)
@@ -122,17 +162,24 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
         .with_visible(false)
         .build(&event_loop)
         .context("create desktop window")?;
+    apply_window_theme(HWND(window.hwnd() as _), &initial_visual);
     let mut context = WebContext::new(Some(std::path::absolute(data_dir)?.join("webview2")));
     let allowed = url.to_owned();
+    let bg = initial_visual.bg_app;
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
-        .with_background_color((18, 20, 26, 255))
+        .with_background_color((bg[0], bg[1], bg[2], 255))
         .with_devtools(false)
         .with_navigation_handler(move |target| target == allowed)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .build(&window)
         .context("create WebView2 control")?;
-    let tray = Tray::install(event_loop.create_proxy()).context("create notification area icon")?;
+    let mut tray = Tray::install(event_loop.create_proxy(), initial_visual.icon)
+        .context("create notification area icon")?;
+    let theme_proxy = event_loop.create_proxy();
+    server.set_theme_observer(Arc::new(move |snapshot| {
+        let _ = theme_proxy.send_event(TrayAction::ThemeChanged(snapshot));
+    }));
     window.set_visible(true);
     event_loop.run_return(|event, _, flow| {
         *flow = ControlFlow::Wait;
@@ -164,6 +211,12 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
                 }
             }
             Event::UserEvent(TrayAction::Exit) => *flow = ControlFlow::Exit,
+            Event::UserEvent(TrayAction::ThemeChanged(visual)) => {
+                window.set_window_icon(crate::app_icon::tao_icon_for(32, visual.icon).ok());
+                window.set_taskbar_icon(crate::app_icon::tao_icon_for(64, visual.icon).ok());
+                tray.set_icon(visual.icon);
+                apply_window_theme(HWND(window.hwnd() as _), &visual);
+            }
             _ => {}
         }
     });
@@ -185,9 +238,9 @@ struct Tray {
 }
 
 impl Tray {
-    fn install(proxy: EventLoopProxy<TrayAction>) -> Result<Box<Self>> {
+    fn install(proxy: EventLoopProxy<TrayAction>, palette: IconPalette) -> Result<Box<Self>> {
         unsafe {
-            let owned_icon = crate::app_icon::create_tray_icon().ok();
+            let owned_icon = crate::app_icon::create_tray_icon_for(palette).ok();
             let icon = match &owned_icon {
                 Some(icon) => icon.raw(),
                 None => LoadIconW(None, IDI_APPLICATION)?,
@@ -239,6 +292,23 @@ impl Tray {
             Shell_NotifyIconW(NIM_ADD, &tray.icon).ok()?;
             tray.registered.set(true);
             Ok(tray)
+        }
+    }
+
+    fn set_icon(&mut self, palette: IconPalette) {
+        let Ok(next_owned) = crate::app_icon::create_tray_icon_for(palette) else {
+            return;
+        };
+        self.icon.hIcon = next_owned.raw();
+        let updated = if self.registered.get() {
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.icon) }.as_bool()
+        } else {
+            false
+        };
+        if updated {
+            self._owned_icon = Some(next_owned);
+        } else if let Some(prev) = &self._owned_icon {
+            self.icon.hIcon = prev.raw();
         }
     }
 

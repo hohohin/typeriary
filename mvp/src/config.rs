@@ -383,6 +383,10 @@ pub struct GuiConfig {
     pub recall_hud_enabled: bool,
     #[serde(default = "default_recall_hotkey")]
     pub recall_hud_hotkey: String,
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
+    #[serde(default)]
+    pub ui_color_mode: crate::theme::UiColorMode,
     pub mode: BackendMode,
     #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
@@ -412,6 +416,8 @@ impl Default for GuiConfig {
             minimize_to_tray: true,
             recall_hud_enabled: true,
             recall_hud_hotkey: default_recall_hotkey(),
+            ui_theme: default_ui_theme(),
+            ui_color_mode: crate::theme::UiColorMode::default(),
             mode: BackendMode::LocalOllama,
             rime_fuzzy: RimeFuzzyConfig::default(),
             translate: TranslateConfig::default(),
@@ -447,6 +453,8 @@ pub struct PublicConfig {
     pub recall_hud_enabled: bool,
     #[serde(default = "default_recall_hotkey")]
     pub recall_hud_hotkey: String,
+    pub ui_theme: String,
+    pub ui_color_mode: crate::theme::UiColorMode,
     pub mode: BackendMode,
     #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
@@ -483,6 +491,10 @@ pub struct ConfigUpdate {
     #[serde(default)]
     pub recall_hud_hotkey: Option<String>,
     #[serde(default)]
+    pub ui_theme: Option<String>,
+    #[serde(default)]
+    pub ui_color_mode: Option<crate::theme::UiColorMode>,
+    #[serde(default)]
     pub clear_retention_days: Option<bool>,
     #[serde(default)]
     pub clear_adapters_path: Option<bool>,
@@ -507,6 +519,9 @@ fn enabled_by_default() -> bool {
 }
 fn default_recall_hotkey() -> String {
     "Alt+Shift+Space".into()
+}
+fn default_ui_theme() -> String {
+    crate::theme::DEFAULT_UI_THEME.into()
 }
 
 impl GuiConfig {
@@ -536,8 +551,11 @@ impl GuiConfig {
             Err(error) => return Err(error).context("read GUI configuration"),
         };
         // A JSON parsing error may quote a malformed value that contains the credential.
-        let config: Self = serde_json::from_slice(&content)
+        let mut config: Self = serde_json::from_slice(&content)
             .map_err(|_| anyhow!("invalid GUI configuration JSON"))?;
+        if config.ui_theme.trim().is_empty() {
+            config.ui_theme = default_ui_theme();
+        }
         config.validate()?;
         Ok(config)
     }
@@ -596,6 +614,11 @@ impl GuiConfig {
             recall_hud_hotkey: update
                 .recall_hud_hotkey
                 .unwrap_or_else(|| self.recall_hud_hotkey.clone()),
+            ui_theme: update
+                .ui_theme
+                .map(|theme| theme.trim().to_owned())
+                .unwrap_or_else(|| self.ui_theme.clone()),
+            ui_color_mode: update.ui_color_mode.unwrap_or(self.ui_color_mode),
             mode: update.mode.unwrap_or(self.mode),
             rime_fuzzy: self
                 .rime_fuzzy
@@ -646,6 +669,10 @@ impl GuiConfig {
         );
         validate_recall_hud_hotkey(&self.recall_hud_hotkey)?;
         ensure!(
+            crate::theme::is_valid_theme_id(&self.ui_theme),
+            "invalid ui_theme identifier"
+        );
+        ensure!(
             self.timeout_secs > 0
                 && Instant::now()
                     .checked_add(Duration::from_secs(self.timeout_secs))
@@ -694,6 +721,8 @@ impl GuiConfig {
             minimize_to_tray: self.minimize_to_tray,
             recall_hud_enabled: self.recall_hud_enabled,
             recall_hud_hotkey: self.recall_hud_hotkey.clone(),
+            ui_theme: self.ui_theme.clone(),
+            ui_color_mode: self.ui_color_mode,
             mode: self.mode,
             rime_fuzzy: self.rime_fuzzy,
             translate: self.translate.public(),
@@ -1395,6 +1424,8 @@ mod tests {
         );
         assert!(!public.autostart && public.minimize_to_tray && public.recall_hud_enabled);
         assert_eq!(public.recall_hud_hotkey, "Alt+Shift+Space");
+        assert_eq!(public.ui_theme, crate::theme::DEFAULT_UI_THEME);
+        assert_eq!(public.ui_color_mode, crate::theme::UiColorMode::System);
         let updated = config.updated(serde_json::from_value(serde_json::json!({
             "blocked_processes":["  blocked.exe "," "], "adapters_path":"  custom.json  ",
             "retention_days":31, "autostart":true, "minimize_to_tray":false, "recall_hud_enabled":false, "recall_hud_hotkey":"Ctrl+F12"
@@ -1417,6 +1448,19 @@ mod tests {
             cleared.blocked_processes.is_empty()
                 && cleared.adapters_path.is_none()
                 && cleared.retention_days.is_none()
+        );
+        let theme_updated = config.updated(serde_json::from_str(
+            r#"{"ui_theme":"firefly_aster","ui_color_mode":"dark"}"#,
+        )?)?;
+        assert_eq!(theme_updated.ui_theme, "firefly_aster");
+        assert_eq!(theme_updated.ui_color_mode, crate::theme::UiColorMode::Dark);
+        assert!(
+            config
+                .updated(ConfigUpdate {
+                    ui_theme: Some("../bad".into()),
+                    ..Default::default()
+                })
+                .is_err()
         );
         Ok(())
     }

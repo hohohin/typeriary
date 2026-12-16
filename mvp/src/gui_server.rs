@@ -34,6 +34,7 @@ use crate::{
     daemon::{DaemonController, DaemonOptions},
     ollama::{SetupManager, detect_ollama_status},
     store::{MemoryStore, StoredCompilation},
+    theme::{ThemeRegistry, ThemeVisualSnapshot},
     translate::{
         StreamControl, credential_matches, local_translation_model, translate_text_stream,
         warmup_translation_model, without_key_prefix,
@@ -79,6 +80,7 @@ impl GuiServer {
         controls
             .daemon
             .set_translate_config(controls.config.clone());
+        let themes = ThemeRegistry::load(&data_dir);
         let state = Arc::new(AppState {
             data_dir,
             port,
@@ -86,6 +88,8 @@ impl GuiServer {
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
             privacy_lock: Mutex::new(privacy_lock),
+            themes: Mutex::new(themes),
+            theme_observer: Mutex::new(None),
             enter_mode_change: Mutex::new(None),
             think_change: Mutex::new(None),
             enabled_change: Mutex::new(None),
@@ -120,6 +124,22 @@ impl GuiServer {
     pub fn lock_privacy(&self) {
         self.state.lock_privacy();
     }
+
+    pub fn current_theme_visual(&self) -> ThemeVisualSnapshot {
+        let cfg = self.state.config();
+        self.state
+            .themes
+            .lock()
+            .unwrap()
+            .visual_snapshot(&cfg.ui_theme, cfg.ui_color_mode)
+    }
+
+    pub fn set_theme_observer(
+        &self,
+        observer: Arc<dyn Fn(ThemeVisualSnapshot) + Send + Sync>,
+    ) {
+        *self.state.theme_observer.lock().unwrap() = Some(observer);
+    }
 }
 
 impl Drop for GuiServer {
@@ -145,6 +165,8 @@ struct AppState {
     controls: Mutex<Controls>,
     // Acquire privacy_lock before controls whenever both are needed.
     privacy_lock: Mutex<PrivacyLockRuntime>,
+    themes: Mutex<ThemeRegistry>,
+    theme_observer: Mutex<Option<Arc<dyn Fn(ThemeVisualSnapshot) + Send + Sync>>>,
     enter_mode_change: Mutex<Option<crate::config::TranslateEnterMode>>,
     think_change: Mutex<Option<bool>>,
     enabled_change: Mutex<Option<bool>>,
@@ -508,11 +530,27 @@ impl AppState {
                 .context("restore configuration after autostart failed")?;
             return Err(error);
         }
+        let theme_changed =
+            config.ui_theme != current.ui_theme || config.ui_color_mode != current.ui_color_mode;
+        let visual = theme_changed.then(|| {
+            self.themes
+                .lock()
+                .unwrap()
+                .visual_snapshot(&config.ui_theme, config.ui_color_mode)
+        });
         *runtime = config.clone();
         if resume {
             controls.daemon.resume_translate_pause();
         }
         drop(runtime);
+        if theme_changed {
+            controls.daemon.notify_theme_changed();
+            if let Some(visual) = visual
+                && let Some(observer) = self.theme_observer.lock().unwrap().clone()
+            {
+                observer(visual);
+            }
+        }
         if config.translate.enabled
             && local_translation_model(&config).is_some()
             && (!current.translate.enabled
@@ -838,6 +876,23 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
     let target = request.url().to_owned();
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     if path == "/favicon.ico" && request.method() == &Method::Get {
+        let requested_theme = query_value(query, "theme").ok().flatten();
+        if let Some(theme_id) = requested_theme.filter(|s| !s.is_empty()) {
+            let palette = state
+                .themes
+                .lock()
+                .unwrap()
+                .resolve(&theme_id)
+                .icon
+                .to_icon_palette();
+            let bytes = crate::app_icon::favicon_ico_bytes_for(palette);
+            let response = Response::from_data(bytes)
+                .with_header(header("Content-Type", "image/x-icon"))
+                .with_header(header("Cache-Control", "no-store"))
+                .with_header(header("X-Content-Type-Options", "nosniff"));
+            let _ = request.respond(response);
+            return;
+        }
         let icon = crate::app_icon::favicon_ico_bytes();
         let headers = vec![
             header("Content-Type", "image/x-icon"),
@@ -850,9 +905,11 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
     }
     if path == "/" && request.method() == &Method::Get {
         let nonce = hex::encode(&Vault::generate_key().as_ref()[..16]);
+        let custom_css = state.themes.lock().unwrap().render_custom_themes_css();
         let html = HTML
             .replace("__TYPERIARY_TOKEN__", &state.token)
-            .replace("__TYPERIARY_NONCE__", &nonce);
+            .replace("__TYPERIARY_NONCE__", &nonce)
+            .replace("/* __TYPERIARY_CUSTOM_THEMES_CSS__ */", &custom_css);
         let policy = format!(
             "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         );
@@ -1216,6 +1273,36 @@ fn route(
             })
         }
         (&Method::Get, "/api/state") => Ok(state.snapshot()?),
+        (&Method::Get, "/api/themes") => {
+            let cfg = state.config();
+            let registry = state.themes.lock().unwrap();
+            Ok(json!({
+                "active_theme": cfg.ui_theme,
+                "color_mode": cfg.ui_color_mode,
+                "themes_dir": registry.themes_dir(),
+                "themes": registry.public_list(),
+                "custom_css_rules": registry.custom_theme_rules(),
+            }))
+        }
+        (&Method::Post, "/api/themes/reload") => {
+            state.check_open()?;
+            let registry = ThemeRegistry::load(&state.data_dir);
+            let cfg = state.config();
+            let visual = registry.visual_snapshot(&cfg.ui_theme, cfg.ui_color_mode);
+            let payload = json!({
+                "active_theme": cfg.ui_theme,
+                "color_mode": cfg.ui_color_mode,
+                "themes_dir": registry.themes_dir(),
+                "themes": registry.public_list(),
+                "custom_css_rules": registry.custom_theme_rules(),
+            });
+            *state.themes.lock().unwrap() = registry;
+            state.controls.lock().unwrap().daemon.notify_theme_changed();
+            if let Some(observer) = state.theme_observer.lock().unwrap().clone() {
+                observer(visual);
+            }
+            Ok(payload)
+        }
         #[cfg(windows)]
         (&Method::Get, "/api/rime/setup") => {
             let mut job = json!(state.rime_setup.state());
@@ -1729,6 +1816,8 @@ mod tests {
         assert!(!html.contains("#memory-tabs [aria-selected=true]"));
         assert!(!html.contains("__TYPERIARY_TOKEN__"));
         assert!(!html.contains("__TYPERIARY_NONCE__"));
+        assert!(!html.contains("__TYPERIARY_CUSTOM_THEMES_CSS__"));
+        assert!(!html.contains("onclick="));
         assert!(!html.contains("dogfood-files") && !html.contains(".typeriary-dogfood"));
 
         let page2 = client.agent.get(server.url()).call()?;
@@ -1760,6 +1849,11 @@ mod tests {
             "memory-unlock-form",
             "privacy-lock-dialog",
             "theme-toggle",
+            "theme-picker-open",
+            "theme-drawer",
+            "theme-color-mode",
+            "theme-cards",
+            "theme-reload",
             "mode-segmented",
             "analysis-think-row",
             "analysis-think",
@@ -3107,6 +3201,58 @@ mod tests {
         restarted.state.privacy_lock.lock().unwrap().locked_until = Some(Instant::now());
         client.post("/api/privacy-lock/disable", pass)?;
         assert!(!PrivacyLockRuntime::state_path(dir.path()).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn theme_api_lists_reloads_and_hot_updates_visual_observer() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let server = GuiServer::start(dir.path(), false)?;
+        let client = Client::new(&server);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        server.set_theme_observer(Arc::new(move |snapshot| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((snapshot.theme_id, snapshot.dark_mode));
+        }));
+
+        let initial = client.get("/api/themes")?;
+        assert_eq!(initial["active_theme"], crate::theme::DEFAULT_UI_THEME);
+        assert_eq!(initial["themes"].as_array().unwrap().len(), 3);
+
+        client.post(
+            "/api/config",
+            json!({ "ui_theme": "firefly_aster", "ui_color_mode": "dark" }),
+        )?;
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[("firefly_aster".to_owned(), true)]
+        );
+
+        let mut custom = crate::theme::builtin_themes()[1].clone();
+        custom.id = "custom_sunrise".into();
+        custom.name = "晨曦胶囊".into();
+        std::fs::create_dir_all(dir.path().join("themes"))?;
+        std::fs::write(
+            dir.path().join("themes").join("custom_sunrise.json"),
+            serde_json::to_vec_pretty(&custom)?,
+        )?;
+        let reloaded = client.post("/api/themes/reload", json!({}))?;
+        let themes = reloaded["themes"].as_array().unwrap();
+        assert_eq!(themes.len(), 4);
+        assert!(themes.iter().any(|t| t["id"] == "custom_sunrise"));
+        assert!(!reloaded["custom_css_rules"].as_array().unwrap().is_empty());
+
+        let mut fav = client
+            .agent
+            .get(format!("{}/favicon.ico?theme=classic_fluent", server.base_url))
+            .call()?;
+        assert_eq!(fav.status(), 200);
+        assert_eq!(fav.headers()["Cache-Control"], "no-store");
+        let bytes = fav.body_mut().read_to_vec()?;
+        assert_ne!(bytes, crate::app_icon::favicon_ico_bytes());
         Ok(())
     }
 }
