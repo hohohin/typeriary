@@ -22,6 +22,15 @@ pub enum BackendMode {
     CustomApi,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RimeThemeMode {
+    Default,
+    #[default]
+    FireflyInline,
+    FireflyStacked,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RimeFuzzyConfig {
@@ -37,6 +46,7 @@ pub struct RimeFuzzyConfig {
     pub smart_corrector: bool,
     pub direct_punct: bool,
     pub horizontal_candidates: bool,
+    pub theme_mode: RimeThemeMode,
     pub grammar_model: bool,
     pub cantonese_mix: bool,
     pub context_rerank: bool,
@@ -58,6 +68,7 @@ impl Default for RimeFuzzyConfig {
             smart_corrector: true,
             direct_punct: true,
             horizontal_candidates: true,
+            theme_mode: RimeThemeMode::default(),
             grammar_model: true,
             cantonese_mix: true,
             context_rerank: true,
@@ -80,6 +91,7 @@ pub struct RimeFuzzyUpdate {
     pub smart_corrector: Option<bool>,
     pub direct_punct: Option<bool>,
     pub horizontal_candidates: Option<bool>,
+    pub theme_mode: Option<RimeThemeMode>,
     pub grammar_model: Option<bool>,
     pub cantonese_mix: Option<bool>,
     pub context_rerank: Option<bool>,
@@ -103,6 +115,7 @@ impl RimeFuzzyConfig {
             horizontal_candidates: update
                 .horizontal_candidates
                 .unwrap_or(self.horizontal_candidates),
+            theme_mode: update.theme_mode.unwrap_or(self.theme_mode),
             grammar_model: update.grammar_model.unwrap_or(self.grammar_model),
             cantonese_mix: update.cantonese_mix.unwrap_or(self.cantonese_mix),
             context_rerank: update.context_rerank.unwrap_or(self.context_rerank),
@@ -1193,8 +1206,9 @@ mod tests {
                 "enabled": false, "zh_ch_sh": true, "n_l": false, "r_l": false,
                 "f_h": false, "an_ang": true, "en_eng": true, "in_ing": true,
                 "typo_correction": false, "smart_corrector": true, "direct_punct": true,
-                "horizontal_candidates": true, "grammar_model": true,
-                "cantonese_mix": true, "context_rerank": true, "ascii_commit_code": true
+                "horizontal_candidates": true, "theme_mode": "firefly_inline",
+                "grammar_model": true, "cantonese_mix": true, "context_rerank": true,
+                "ascii_commit_code": true
             })
         );
         let saved: RimeFuzzyConfig = serde_json::from_str(r#"{"enabled":true,"n_l":true}"#)?;
@@ -1231,18 +1245,29 @@ mod tests {
             }
         );
         let punct = updated.updated(serde_json::from_str(
-            r#"{"rime_fuzzy":{"direct_punct":false,"horizontal_candidates":false,"grammar_model":false,"cantonese_mix":false,"context_rerank":false,"ascii_commit_code":false}}"#,
+            r#"{"rime_fuzzy":{"direct_punct":false,"horizontal_candidates":false,"theme_mode":"firefly_stacked","grammar_model":false,"cantonese_mix":false,"context_rerank":false,"ascii_commit_code":false}}"#,
         )?)?;
         assert_eq!(
             punct.rime_fuzzy,
             RimeFuzzyConfig {
                 direct_punct: false,
                 horizontal_candidates: false,
+                theme_mode: RimeThemeMode::FireflyStacked,
                 grammar_model: false,
                 cantonese_mix: false,
                 context_rerank: false,
                 ascii_commit_code: false,
                 ..updated.rime_fuzzy
+            }
+        );
+        let default_theme = punct.updated(serde_json::from_str(
+            r#"{"rime_fuzzy":{"theme_mode":"default"}}"#,
+        )?)?;
+        assert_eq!(
+            default_theme.rime_fuzzy,
+            RimeFuzzyConfig {
+                theme_mode: RimeThemeMode::Default,
+                ..punct.rime_fuzzy
             }
         );
         Ok(())

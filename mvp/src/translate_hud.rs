@@ -16,7 +16,7 @@ use windows::{
     Win32::{
         Foundation::{
             COLORREF, ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND,
-            LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
+            LPARAM, LRESULT, POINT, RECT, SIZE, SetLastError, WPARAM,
         },
         Graphics::Gdi::*,
         System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::*},
@@ -144,7 +144,9 @@ const ICON_SIZE: i32 = 24;
 const ICON_GAP: i32 = 4;
 const PRIMARY_GAP: i32 = 6;
 const TOOL_COUNT: usize = 6;
-const ACTION_ROW_HEIGHT: i32 = 32;
+const POD_MARGIN: i32 = 4;
+const POD_PAD: i32 = 3;
+const ACTION_ROW_HEIGHT: i32 = 38;
 const SCROLLBAR_W: i32 = 6;
 const FADE_H: i32 = 14;
 const BODY_FLAGS: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0);
@@ -2169,7 +2171,7 @@ fn hud_loop(shared: Arc<Shared>, ready: SyncSender<Result<usize>>) {
         let bar_class = WindowClass::register(instance, CLASS, Some(window_proc))?;
         let tip_class = WindowClass::register(instance, TOOLTIP_CLASS, Some(tooltip_proc))?;
         let menu_class = WindowClass::register(instance, MENU_CLASS, Some(menu_proc))?;
-        let window = bar_class.create(&hud, WINDOW_EX_STYLE(0))?;
+        let window = bar_class.create(&hud, WS_EX_LAYERED)?;
         let menu = menu_class.create(&hud, WINDOW_EX_STYLE(0))?;
         hud.menu_window.set(menu.0);
         let tooltip = tip_class.create(&hud, WS_EX_TRANSPARENT)?;
@@ -2277,9 +2279,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_CREATE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             let palette = ThemePalette::system();
             hud.palette.set(palette);
-            hud.native_border
-                .set(prefer_rounded_corners(window, palette.border));
-            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            hud.native_border.set(false);
+            hud.repaint_bar(window);
             let menu = hud.menu_window.get();
             if !menu.is_invalid() {
                 hud.menu_native_border
@@ -2300,10 +2301,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let dc = unsafe { BeginPaint(window, &mut ps) };
-            hud.panel
-                .borrow()
-                .paint_buffered(dc, hud.palette.get(), hud.native_border.get());
+            let _ = unsafe { BeginPaint(window, &mut ps) };
             let _ = unsafe { EndPaint(window, &ps) };
             LRESULT(0)
         }
@@ -2334,7 +2332,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             if capture {
                 unsafe { SetCapture(window) };
             }
-            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            hud.repaint_bar(window);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -2342,7 +2340,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             track_mouse_leave(window);
             hud.drag_to(window, point);
             if hud.panel.borrow_mut().drag_scroll_to(point.y) {
-                let _ = unsafe { InvalidateRect(Some(window), None, false) };
+                hud.repaint_bar(window);
             }
             if wp.0 & 1 == 0 && !hud.panel.borrow().interacting() {
                 hud.hover_at(window, point);
@@ -2357,7 +2355,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             hud.hide_menu();
             hud.clear_hover(window);
             if hud.panel.borrow_mut().wheel(((wp.0 >> 16) as i16) as i32) {
-                let _ = unsafe { InvalidateRect(Some(window), None, false) };
+                hud.repaint_bar(window);
             }
             LRESULT(0)
         }
@@ -2366,7 +2364,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             let mut panel = hud.panel.borrow_mut();
             panel.pressed = None;
             panel.scroll_drag = None;
-            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            drop(panel);
+            hud.repaint_bar(window);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -2400,7 +2399,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             hud.update(window);
             hud.hover_at(window, message_point(lp));
-            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            hud.repaint_bar(window);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -2541,15 +2540,15 @@ impl Hud {
         if !capture {
             release_capture(window);
         }
+        if repaint {
+            self.repaint_bar(window);
+        }
         if (moved || reorder) && position_window(window, bounds, weasel, show).is_err() {
             self.hide(window);
             return;
         }
         if reposition_menu && !close_menu {
             self.show_menu(window);
-        }
-        if repaint {
-            let _ = unsafe { InvalidateRect(Some(window), None, false) };
         }
         if (moved || primary_changed) && self.panel.borrow().hovered.is_some() {
             let mut cursor = POINT::default();
@@ -2560,6 +2559,30 @@ impl Hud {
             }
         }
         self.update_tooltip();
+    }
+
+    fn repaint_bar(&self, window: HWND) {
+        let panel = self.panel.borrow();
+        let (Some(bounds), Some(layout)) = (panel.rect, panel.layout()) else {
+            return;
+        };
+        let (w, h) = (layout.bounds.right, layout.bounds.bottom);
+        let screen = unsafe { GetDC(None) };
+        if screen.is_invalid() {
+            return;
+        }
+        if let Some(mut surface) = DibSurface::compatible(screen, w, h) {
+            panel.paint(&mut surface, &layout, self.palette.get(), self.native_border.get());
+            let _ = unsafe { GdiFlush() };
+            surface.commit_layered(
+                window,
+                POINT {
+                    x: bounds.left,
+                    y: bounds.top,
+                },
+            );
+        }
+        unsafe { ReleaseDC(None, screen) };
     }
 
     fn hide(&self, window: HWND) {
@@ -2587,7 +2610,7 @@ impl Hud {
                 .filter(|t| *t != HoverTarget::Scrollbar)
                 .map(|_| Instant::now());
             drop(panel);
-            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            self.repaint_bar(window);
             self.hide_tooltip();
         }
     }
@@ -2596,9 +2619,11 @@ impl Hud {
         let mut panel = self.panel.borrow_mut();
         panel.hover_since = None;
         if panel.hovered.take().is_some() {
-            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            drop(panel);
+            self.repaint_bar(window);
+        } else {
+            drop(panel);
         }
-        drop(panel);
         self.hide_tooltip();
     }
 
@@ -2625,7 +2650,7 @@ impl Hud {
             self.hide_menu();
         } else {
             let _ = unsafe { InvalidateRect(Some(window), None, false) };
-            let _ = unsafe { InvalidateRect(Some(bar), None, false) };
+            self.repaint_bar(bar);
         }
     }
 
@@ -2633,7 +2658,7 @@ impl Hud {
         let menu = self.panel.borrow_mut().menu.take();
         if let Some(menu) = menu {
             let _ = unsafe { ShowWindow(self.menu_window.get(), SW_HIDE) };
-            let _ = unsafe { InvalidateRect(Some(menu.bar), None, false) };
+            self.repaint_bar(menu.bar);
         }
     }
 
@@ -3524,6 +3549,7 @@ struct Layout {
     body: RECT,
     scrollbar: Option<RECT>,
     scrollbar_thumb: Option<RECT>,
+    toolbar_pod: RECT,
     think: RECT,
     send: RECT,
     send_all: RECT,
@@ -3731,13 +3757,16 @@ impl Panel {
         let icon = px(ICON_SIZE);
         let split = self.view.as_ref().is_some_and(View::split_send);
         let toolbar_w = self.toolbar_width(self.dpi, split);
-        let toolbar_left = width - px(PAD_X) - toolbar_w;
+        let right_inset = px(POD_MARGIN) + px(POD_PAD);
+        let toolbar_left = width - right_inset - toolbar_w;
         let stacked = self.metrics.stacked;
         let row_top = if stacked {
             height - px(ACTION_ROW_HEIGHT)
         } else {
             0
         };
+        let pod_margin = px(POD_MARGIN);
+        let pod_pad = px(POD_PAD);
         let y = (row_top + height - icon) / 2;
         let mut x = toolbar_left;
         let [think, mode, pin, send, pause, close] = BUTTONS.map(|button| {
@@ -3755,6 +3784,12 @@ impl Panel {
             }
             rect(left, y, x, y + icon)
         });
+        let toolbar_pod = rect(
+            think.left - pod_pad,
+            row_top + pod_margin,
+            close.right + pod_pad,
+            height - pod_margin,
+        );
         let (send, send_all) = if split {
             let middle = (send.left + send.right) / 2;
             (
@@ -3769,7 +3804,7 @@ impl Panel {
         let (status_right, divider, mut body) = if stacked {
             let divider = rect(status_left, row_top - 1, width - px(PAD_X), row_top);
             let end = (status_end + px(STATUS_GAP) + self.metrics.label_width)
-                .min(toolbar_left - px(ICON_GAP));
+                .min(toolbar_pod.left - px(8));
             (
                 end,
                 divider,
@@ -3817,6 +3852,7 @@ impl Panel {
             body,
             scrollbar,
             scrollbar_thumb,
+            toolbar_pod,
             think,
             send,
             send_all,
@@ -3835,6 +3871,15 @@ impl Panel {
             .find(|target| unsafe { PtInRect(&layout.target_rect(*target), point) }.as_bool())
     }
 
+    fn capsule_radius(&self, height: i32) -> f32 {
+        if self.metrics.stacked {
+            (scaled(19, self.dpi) as f32).min(height as f32 / 2.0)
+        } else {
+            height as f32 / 2.0
+        }
+    }
+
+    #[cfg(test)]
     fn paint_buffered(&self, dc: HDC, palette: ThemePalette, native_border: bool) {
         let Some(layout) = self.layout() else { return };
         let (w, h) = (layout.bounds.right, layout.bounds.bottom);
@@ -3849,7 +3894,7 @@ impl Panel {
         surface: &mut DibSurface,
         layout: &Layout,
         palette: ThemePalette,
-        native_border: bool,
+        _native_border: bool,
     ) {
         let Some(view) = &self.view else { return };
         let px = |v| scaled(v, self.dpi);
@@ -3869,7 +3914,9 @@ impl Panel {
                 palette.surface,
             );
         }
-        surface.fill_rect(layout.divider, palette.divider);
+        if self.metrics.stacked || palette.high_contrast {
+            surface.fill_rect(layout.divider, palette.divider);
+        }
         let dot = match view.status_kind {
             StatusKind::Ready => palette.status_ready,
             StatusKind::Failed => palette.status_error,
@@ -3902,6 +3949,12 @@ impl Panel {
                 None,
             );
         }
+        surface.aa_round_rect(
+            layout.toolbar_pod,
+            (layout.toolbar_pod.bottom - layout.toolbar_pod.top) as f32 / 2.0,
+            Some(palette.pod_bg),
+            palette.high_contrast.then_some(palette.border),
+        );
         for button in view.buttons() {
             let target = HoverTarget::Button(button);
             paint_button(
@@ -3917,17 +3970,17 @@ impl Panel {
                 self.menu.is_some(),
             );
         }
-        if palette.high_contrast || !native_border {
-            let r = layout.bounds;
-            for edge in [
-                rect(0, 0, r.right, 1),
-                rect(0, r.bottom - 1, r.right, r.bottom),
-                rect(0, 1, 1, r.bottom - 1),
-                rect(r.right - 1, 1, r.right, r.bottom - 1),
-            ] {
-                surface.fill_rect(edge, palette.border);
-            }
-        }
+        let border_px = if palette.high_contrast {
+            1.0
+        } else {
+            (self.dpi as f32 / 96.0).round().max(1.0)
+        };
+        surface.apply_capsule_mask(
+            layout.bounds,
+            self.capsule_radius(layout.bounds.bottom),
+            border_px,
+            palette.border,
+        );
     }
 
     fn draw_labels(&self, dc: HDC, view: &View, layout: &Layout, palette: ThemePalette) {
@@ -4263,6 +4316,83 @@ impl DibSurface {
             }
         }
     }
+
+    fn apply_capsule_mask(
+        &mut self,
+        area: RECT,
+        radius: f32,
+        border_width: f32,
+        border: COLORREF,
+    ) {
+        let hw = (area.right - area.left) as f32 / 2.0;
+        let hh = (area.bottom - area.top) as f32 / 2.0;
+        if hw <= 0.0 || hh <= 0.0 {
+            return;
+        }
+        let r = radius.min(hw).min(hh);
+        let border_ink = bgra(border);
+        let stride = self.width as usize;
+        let clip = self.clip(area);
+        let pixels = self.pixels_mut();
+        let cx0 = area.left as f32 + hw;
+        let cy0 = area.top as f32 + hh;
+        for y in clip.top..clip.bottom {
+            let dy = (y as f32 + 0.5 - cy0).abs() - hh + r;
+            let row = y as usize * stride;
+            for x in clip.left..clip.right {
+                let dx = (x as f32 + 0.5 - cx0).abs() - hw + r;
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                let outer = (0.5 - dist).clamp(0.0, 1.0);
+                let pixel = &mut pixels[row + x as usize];
+                if outer <= 0.0 {
+                    *pixel = 0;
+                } else {
+                    let inner = (0.5 - (dist + border_width)).clamp(0.0, 1.0);
+                    let rgb = blend(border_ink, *pixel, inner);
+                    *pixel = premultiply(rgb, outer);
+                }
+            }
+        }
+    }
+
+    fn commit_layered(&self, window: HWND, origin: POINT) {
+        let size = SIZE {
+            cx: self.width,
+            cy: self.height,
+        };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = unsafe {
+            UpdateLayeredWindow(
+                window,
+                None,
+                Some(&origin),
+                Some(&size),
+                Some(self.dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        };
+    }
+}
+
+fn premultiply(pixel: u32, alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if a == 0 {
+        return 0;
+    }
+    if a == 255 {
+        return 0xff00_0000 | (pixel & 0x00ff_ffff);
+    }
+    let channel = |shift: u32| (((pixel >> shift) & 255) * a + 127) / 255;
+    (a << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 fn pixel_bounds(left: f32, top: f32, right: f32, bottom: f32) -> RECT {
@@ -4320,11 +4450,12 @@ struct ThemePalette {
     accent_hover: COLORREF,
     accent_pressed: COLORREF,
     on_accent: COLORREF,
-    btn_bg: COLORREF,
-    btn_hover: COLORREF,
-    btn_pressed: COLORREF,
-    btn_disabled_bg: COLORREF,
-    btn_disabled_text: COLORREF,
+    pod_bg: COLORREF,
+    pod_btn_hover: COLORREF,
+    pod_btn_pressed: COLORREF,
+    pod_btn_fg: COLORREF,
+    pod_btn_hover_fg: COLORREF,
+    pod_btn_disabled_text: COLORREF,
     active_tint_bg: COLORREF,
     active_tint_hover: COLORREF,
     active_tint_fg: COLORREF,
@@ -4344,68 +4475,68 @@ struct ThemePalette {
 impl ThemePalette {
     const LIGHT: Self = Self {
         high_contrast: false,
-        surface: rgb(255, 255, 255),
-        border: rgb(209, 213, 219),
-        divider: rgb(229, 231, 235),
-        text_primary: rgb(17, 24, 39),
-        text_muted: rgb(75, 85, 99),
-        accent: rgb(37, 99, 235),
-        accent_hover: rgb(29, 78, 216),
-        accent_pressed: rgb(30, 64, 175),
-        on_accent: rgb(255, 255, 255),
-        btn_bg: rgb(255, 255, 255),
-        btn_hover: rgb(243, 244, 246),
-        btn_pressed: rgb(229, 231, 235),
-        btn_disabled_bg: rgb(255, 255, 255),
-        btn_disabled_text: rgb(107, 114, 128),
-        active_tint_bg: rgb(219, 234, 254),
-        active_tint_hover: rgb(191, 219, 254),
-        active_tint_fg: rgb(29, 78, 216),
-        think_on_bg: rgb(254, 243, 199),
-        think_on_hover: rgb(253, 230, 138),
-        think_on_fg: rgb(146, 64, 14),
-        close_hover_bg: rgb(254, 226, 226),
-        close_hover_fg: rgb(185, 28, 28),
-        scroll_thumb: rgb(196, 203, 214),
-        scroll_thumb_hover: rgb(148, 163, 184),
-        // Keep the ready glyph above 4.5:1 against white.
-        status_ready: rgb(2, 136, 82),
-        status_loading: rgb(37, 99, 235),
-        status_thinking: rgb(180, 83, 9),
-        status_error: rgb(185, 28, 28),
+        surface: rgb(245, 242, 255),
+        border: rgb(203, 193, 245),
+        divider: rgb(218, 210, 244),
+        text_primary: rgb(27, 28, 36),
+        text_muted: rgb(88, 79, 126),
+        accent: rgb(212, 245, 66),
+        accent_hover: rgb(224, 250, 96),
+        accent_pressed: rgb(188, 224, 44),
+        on_accent: rgb(21, 22, 29),
+        pod_bg: rgb(27, 28, 36),
+        pod_btn_hover: rgb(45, 47, 64),
+        pod_btn_pressed: rgb(62, 64, 88),
+        pod_btn_fg: rgb(216, 210, 242),
+        pod_btn_hover_fg: rgb(255, 255, 255),
+        pod_btn_disabled_text: rgb(144, 140, 168),
+        active_tint_bg: rgb(102, 84, 224),
+        active_tint_hover: rgb(114, 96, 234),
+        active_tint_fg: rgb(255, 255, 255),
+        think_on_bg: rgb(212, 245, 66),
+        think_on_hover: rgb(224, 250, 96),
+        think_on_fg: rgb(21, 22, 29),
+        close_hover_bg: rgb(120, 32, 48),
+        close_hover_fg: rgb(255, 216, 220),
+        scroll_thumb: rgb(176, 166, 216),
+        scroll_thumb_hover: rgb(102, 84, 224),
+        status_ready: rgb(16, 128, 68),
+        status_loading: rgb(96, 76, 220),
+        status_thinking: rgb(164, 78, 8),
+        status_error: rgb(188, 24, 52),
     };
 
     const DARK: Self = Self {
         high_contrast: false,
-        surface: rgb(30, 32, 40),
-        border: rgb(56, 61, 76),
-        divider: rgb(46, 50, 64),
-        text_primary: rgb(243, 244, 246),
-        text_muted: rgb(156, 163, 175),
-        accent: rgb(37, 99, 235),
-        accent_hover: rgb(45, 109, 240),
-        accent_pressed: rgb(29, 78, 216),
-        on_accent: rgb(255, 255, 255),
-        btn_bg: rgb(30, 32, 40),
-        btn_hover: rgb(44, 48, 62),
-        btn_pressed: rgb(56, 61, 78),
-        btn_disabled_bg: rgb(30, 32, 40),
-        // The disabled glyph still needs 4.5:1 against the ghost surface.
-        btn_disabled_text: rgb(128, 135, 151),
-        active_tint_bg: rgb(34, 48, 78),
-        active_tint_hover: rgb(42, 60, 96),
-        active_tint_fg: rgb(147, 197, 253),
-        think_on_bg: rgb(56, 44, 24),
-        think_on_hover: rgb(72, 56, 30),
-        think_on_fg: rgb(252, 211, 77),
-        close_hover_bg: rgb(68, 36, 42),
-        close_hover_fg: rgb(252, 165, 165),
-        scroll_thumb: rgb(82, 88, 108),
-        scroll_thumb_hover: rgb(122, 130, 156),
-        status_ready: rgb(52, 211, 153),
-        status_loading: rgb(96, 165, 250),
-        status_thinking: rgb(251, 191, 36),
-        status_error: rgb(248, 113, 113),
+        surface: rgb(23, 24, 32),
+        border: rgb(70, 63, 112),
+        divider: rgb(54, 50, 82),
+        text_primary: rgb(245, 243, 255),
+        text_muted: rgb(168, 162, 198),
+        accent: rgb(212, 245, 66),
+        accent_hover: rgb(224, 250, 96),
+        accent_pressed: rgb(188, 224, 44),
+        on_accent: rgb(21, 22, 29),
+        pod_bg: rgb(42, 38, 68),
+        pod_btn_hover: rgb(58, 52, 94),
+        pod_btn_pressed: rgb(72, 65, 114),
+        pod_btn_fg: rgb(220, 214, 248),
+        pod_btn_hover_fg: rgb(255, 255, 255),
+        pod_btn_disabled_text: rgb(156, 150, 190),
+        active_tint_bg: rgb(102, 84, 224),
+        active_tint_hover: rgb(114, 96, 234),
+        active_tint_fg: rgb(255, 255, 255),
+        think_on_bg: rgb(212, 245, 66),
+        think_on_hover: rgb(224, 250, 96),
+        think_on_fg: rgb(21, 22, 29),
+        close_hover_bg: rgb(120, 32, 48),
+        close_hover_fg: rgb(255, 216, 220),
+        scroll_thumb: rgb(88, 82, 126),
+        scroll_thumb_hover: rgb(140, 125, 245),
+        status_ready: rgb(212, 245, 66),
+        status_loading: rgb(164, 150, 255),
+        status_thinking: rgb(252, 218, 86),
+        status_error: rgb(255, 118, 134),
     };
 
     fn high_contrast(
@@ -4437,11 +4568,12 @@ impl ThemePalette {
             status_loading: readable_text(accent, surface),
             status_thinking: muted,
             status_error: text,
-            btn_bg: surface,
-            btn_hover: surface,
-            btn_pressed: surface,
-            btn_disabled_bg: surface,
-            btn_disabled_text: muted,
+            pod_bg: surface,
+            pod_btn_hover: surface,
+            pod_btn_pressed: surface,
+            pod_btn_fg: text,
+            pod_btn_hover_fg: text,
+            pod_btn_disabled_text: muted,
             active_tint_bg: accent,
             active_tint_hover: accent,
             active_tint_fg: on_accent,
@@ -4564,7 +4696,7 @@ fn paint_button(
         _ => false,
     };
     let (mut bg, mut fg) = if !enabled {
-        (p.btn_disabled_bg, p.btn_disabled_text)
+        (p.pod_bg, p.pod_btn_disabled_text)
     } else if button.is_primary() {
         let bg = if pressed {
             p.accent_pressed
@@ -4592,25 +4724,21 @@ fn paint_button(
         (p.close_hover_bg, p.close_hover_fg)
     } else {
         let bg = if pressed {
-            p.btn_pressed
+            p.pod_btn_pressed
         } else if hovered {
-            p.btn_hover
+            p.pod_btn_hover
         } else {
-            p.btn_bg
+            p.pod_bg
         };
-        (bg, if hot { p.text_primary } else { p.text_muted })
+        (bg, if hot { p.pod_btn_hover_fg } else { p.pod_btn_fg })
     };
     if p.high_contrast && enabled && hot && button != Button::Close {
         std::mem::swap(&mut fg, &mut bg);
     }
     let scale = ((area.right - area.left).min(area.bottom - area.top)) as f32 / ICON_SIZE as f32;
     let shape = split_bounds.filter(|_| button.is_primary()).unwrap_or(area);
-    let radius = if button.is_primary() {
-        (area.bottom - area.top) as f32 / 2.0
-    } else {
-        6.0 * scale
-    };
-    if bg != p.surface || p.high_contrast || shape != area {
+    let radius = (area.bottom - area.top) as f32 / 2.0;
+    if bg != p.pod_bg || p.high_contrast || shape != area {
         surface.aa_round_rect_piece(
             shape,
             area,
@@ -4627,7 +4755,11 @@ fn paint_button(
                 area.left + 1,
                 area.bottom - (4.0 * scale) as i32,
             ),
-            p.divider,
+            if enabled {
+                p.on_accent
+            } else {
+                p.pod_btn_disabled_text
+            },
         );
     }
     // Displace only the pressed glyph. The hit target and toolbar stay stationary.
@@ -4773,8 +4905,14 @@ fn measure_card_with_toolbar(
     let line_height = metrics.tmHeight.max(1);
     let max_w = px(MAX_CARD_WIDTH).min(max_work_w).max(1);
     let max_h = px(MAX_CARD_HEIGHT).min(max_work_h).max(1);
-    let chrome_w =
-        2 * px(PAD_X) + px(STATUS_W) + px(STATUS_GAP) + 2 * px(DIVIDER_GAP) + 1 + toolbar;
+    let chrome_w = px(PAD_X)
+        + px(STATUS_W)
+        + px(STATUS_GAP)
+        + 2 * px(DIVIDER_GAP)
+        + 1
+        + toolbar
+        + px(POD_MARGIN)
+        + px(POD_PAD);
     let text = view.layout_text();
     if !text.contains(['\r', '\n']) {
         let width = chrome_w.saturating_add(text_width(dc, text));
@@ -5267,7 +5405,7 @@ mod tests {
                 (px(PAD_X), px(520) - px(PAD_X))
             );
             assert_eq!(card.body.bottom + px(PAD_Y), card.divider.top);
-            assert_eq!(card.bounds.bottom - card.divider.bottom, px(32));
+            assert_eq!(card.bounds.bottom - card.divider.bottom, px(ACTION_ROW_HEIGHT));
             assert!(card.scrollbar.is_none());
             assert!(card.status.right > card.status.left + px(STATUS_W));
 
@@ -5290,12 +5428,34 @@ mod tests {
             assert_eq!(track.right, layout.bounds.right - px(PAD_X));
             assert_eq!(layout.status.top, layout.think.top);
 
+            assert_eq!(
+                bar.toolbar_pod.top,
+                bar.bounds.bottom - bar.toolbar_pod.bottom
+            );
+            assert_eq!(
+                bar.toolbar_pod.top,
+                bar.bounds.right - bar.toolbar_pod.right
+            );
+            assert_eq!(bar.toolbar_pod.top, px(POD_MARGIN));
+            assert_eq!(
+                layout.toolbar_pod.top - layout.divider.bottom,
+                layout.bounds.bottom - layout.toolbar_pod.bottom
+            );
+            assert_eq!(
+                layout.bounds.bottom - layout.toolbar_pod.bottom,
+                layout.bounds.right - layout.toolbar_pod.right
+            );
+            assert_eq!(layout.bounds.bottom - layout.toolbar_pod.bottom, px(POD_MARGIN));
+
             for layout in [&bar, &layout] {
                 assert_eq!(
                     layout.close.right - layout.think.left,
                     toolbar_width(dpi, false)
                 );
-                assert_eq!(layout.close.right + px(PAD_X), layout.bounds.right);
+                assert_eq!(
+                    layout.close.right + px(POD_MARGIN) + px(POD_PAD),
+                    layout.bounds.right
+                );
                 let icons = [
                     layout.think,
                     layout.mode,
@@ -5478,7 +5638,7 @@ mod tests {
             assert_eq!(pixels(toolbar), toolbar_pixels);
 
             let off = pixels(layout.think);
-            assert!(off.contains(&palette.btn_bg) && off.contains(&palette.text_muted));
+            assert!(off.contains(&palette.pod_bg) && off.contains(&palette.pod_btn_fg));
             panel.view.as_mut().unwrap().think_enabled = true;
             panel.paint_buffered(dc.dc, palette, true);
             let on = pixels(layout.think);
@@ -5492,8 +5652,8 @@ mod tests {
             assert_ne!(disabled, off);
             assert_ne!(disabled, on);
             assert!(
-                disabled.contains(&palette.btn_disabled_bg)
-                    && disabled.contains(&palette.btn_disabled_text)
+                disabled.contains(&palette.pod_bg)
+                    && disabled.contains(&palette.pod_btn_disabled_text)
             );
         }
     }
@@ -5590,14 +5750,16 @@ mod tests {
                 assert_eq!(sample(&surface, x + 4, y) != p.surface, halo);
                 let edge = sample(&surface, x + 3, y);
                 assert!(edge != dot && edge != p.surface);
-                assert_eq!(sample(&surface, 0, 0), p.surface);
+                assert_eq!(surface.pixels_mut()[0], 0);
+                assert_eq!(sample(&surface, layout.bounds.right / 2, 0), p.border);
             }
             let view = panel.view.as_mut().unwrap();
             view.mode = TranslateEnterMode::Translation;
             view.pinned_position = Some((0, 0));
             view.send_enabled = false;
             panel.paint(&mut surface, &layout, p, false);
-            assert_eq!(sample(&surface, 0, 0), p.border);
+            assert_eq!(surface.pixels_mut()[0], 0);
+            assert_eq!(sample(&surface, layout.bounds.right / 2, 0), p.border);
             for area in [layout.mode, layout.pin] {
                 assert_eq!(
                     sample(&surface, area.left + 4, area.top + 4),
@@ -5606,7 +5768,7 @@ mod tests {
             }
             assert_eq!(
                 sample(&surface, layout.send.left + 4, layout.send.top + 4),
-                p.surface
+                p.pod_bg
             );
             assert!(
                 panel
@@ -5629,15 +5791,18 @@ mod tests {
             ThemePalette::high_contrast(black, white, rgb(255, 255, 0), black, rgb(80, 80, 80)),
             ThemePalette::high_contrast(white, black, rgb(0, 0, 110), white, rgb(200, 200, 200)),
         ] {
-            for bg in [p.surface, p.btn_bg, p.btn_hover, p.btn_pressed] {
-                assert!(contrast(p.text_primary, bg) >= 4.5);
-            }
+            assert!(contrast(p.text_primary, p.surface) >= 4.5);
             for bg in [p.accent, p.accent_hover, p.accent_pressed] {
                 assert!(contrast(p.on_accent, bg) >= 4.5);
             }
             for (fg, bg) in [
                 (p.text_muted, p.surface),
-                (p.text_muted, p.btn_bg),
+                (p.pod_btn_fg, p.pod_bg),
+                (p.pod_btn_fg, p.pod_btn_hover),
+                (p.pod_btn_fg, p.pod_btn_pressed),
+                (p.pod_btn_hover_fg, p.pod_btn_hover),
+                (p.pod_btn_hover_fg, p.pod_btn_pressed),
+                (p.pod_btn_disabled_text, p.pod_bg),
                 (p.think_on_fg, p.think_on_bg),
                 (p.think_on_fg, p.think_on_hover),
                 (p.active_tint_fg, p.active_tint_bg),
@@ -5650,7 +5815,6 @@ mod tests {
                 assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
             }
             assert!(contrast(p.status_error, p.surface) >= 4.5);
-            assert!(contrast(p.btn_disabled_text, p.btn_disabled_bg) >= 4.5);
         }
     }
 
@@ -6813,7 +6977,7 @@ mod tests {
             w!("TranslateTooltipMouseTest"),
             Some(tooltip_proc),
         )?;
-        let bar = bar_class.create(&hud, WINDOW_EX_STYLE(0))?;
+        let bar = bar_class.create(&hud, WS_EX_LAYERED)?;
         let tip = tip_class.create(&hud, WS_EX_TRANSPARENT)?;
         hud.tooltip.set(tip.0);
         let mut view = view_with_body(&"测试正文\n".repeat(12));
@@ -6908,7 +7072,7 @@ mod tests {
             WindowClass::register(instance, w!("TranslatePauseBarTest"), Some(window_proc))?;
         let menu_class =
             WindowClass::register(instance, w!("TranslatePauseMenuTest"), Some(menu_proc))?;
-        let bar = bar_class.create(&hud, WINDOW_EX_STYLE(0))?;
+        let bar = bar_class.create(&hud, WS_EX_LAYERED)?;
         let popup = menu_class.create(&hud, WINDOW_EX_STYLE(0))?;
         hud.menu_window.set(popup.0);
         let work =

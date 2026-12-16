@@ -146,7 +146,7 @@
     .segmented button { flex: 1; min-width: 0; padding-inline: 6px; background: transparent; border-color: transparent; color: var(--text-secondary); }
     .segmented button[aria-pressed=true] { background: var(--bg-surface); color: var(--accent-text); box-shadow: var(--shadow); }
     .segmented.sliding { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0; padding: 3px; }
-    #memory-tabs { --seg-count: 3; }
+    #memory-tabs, #rime-theme-segmented { --seg-count: 3; }
     #mode-segmented, #report-mode-switch { --seg-count: 2; }
     .segmented.sliding[data-active="0"] { --seg-index: 0; }
     .segmented.sliding[data-active="1"] { --seg-index: 1; }
@@ -271,6 +271,59 @@
     #translate-message { white-space: pre-wrap; }
     .fuzzy-options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); }
     .fuzzy-typo { grid-column: 1/-1; }
+    .rime-theme-card {
+      display: grid; gap: 10px; padding: 12px; border-radius: 10px;
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+    }
+    .rime-theme-head { display: grid; gap: 2px; }
+    .rime-theme-preview {
+      display: flex; justify-content: flex-start; align-items: center; min-height: 54px;
+      padding: 8px 10px; border-radius: 9px; background: var(--bg-field); border: 1px solid var(--border-subtle);
+      overflow-x: auto;
+    }
+    .rime-preview-bar {
+      display: inline-grid; gap: 6px; padding: 5px 7px; border-radius: 999px;
+      border: 1px solid light-dark(#cbc1f5, #463f70);
+      background: light-dark(#efeaff, #181922);
+      box-shadow: 0 4px 12px light-dark(rgba(27,28,36,.10), rgba(0,0,0,.32));
+      transition: border-radius var(--dur-mid) var(--ease-out), background-color var(--dur-mid) var(--ease-out), border-color var(--dur-mid) var(--ease-out);
+    }
+    .rime-theme-preview[data-mode="firefly_stacked"] .rime-preview-bar { border-radius: 18px; padding: 7px 9px; }
+    .rime-theme-preview[data-mode="default"] .rime-preview-bar {
+      border-radius: 6px; padding: 6px 10px; border: 1px solid var(--border-strong);
+      background: light-dark(#eceeee, #2c2f3a); box-shadow: none;
+    }
+    .rime-preview-preedit {
+      justify-self: start; padding: 2px 10px; border-radius: 999px; font-size: .82rem; font-weight: 600;
+      background: #6d5ce8; color: #ffffff;
+    }
+    .rime-theme-preview[data-mode="default"] .rime-preview-preedit {
+      padding: 1px 6px; border-radius: 3px; background: light-dark(#d4d4d4, #3d4252); color: var(--text-primary);
+    }
+    .rime-preview-row { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .rime-preview-chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; font-size: .86rem;
+      background: transparent; border: 1px solid transparent;
+      color: light-dark(#1b1c24, #f3f1fa);
+      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+    }
+    .rime-preview-chip .idx { font-size: .78rem; font-weight: 650; color: light-dark(#6d5ce8, #a89bff); }
+    .rime-preview-chip.active {
+      background: light-dark(#1b1c24, #d4f542); border-color: transparent;
+      color: light-dark(#ffffff, #15161d); font-weight: 600;
+    }
+    .rime-preview-chip.active .idx { color: light-dark(#d8f855, #3a2b96); }
+    .rime-theme-preview[data-mode="default"] .rime-preview-chip {
+      padding: 2px 6px; border-radius: 4px; background: transparent; border-color: transparent; color: var(--text-primary);
+    }
+    .rime-theme-preview[data-mode="default"] .rime-preview-chip .idx { color: var(--text-secondary); font-weight: normal; }
+    .rime-theme-preview[data-mode="default"] .rime-preview-chip.active { background: #0a3afa; border-color: transparent; color: #ffffff; }
+    .rime-theme-preview[data-mode="default"] .rime-preview-chip.active .idx { color: #ffffff; }
+    @media (forced-colors: active) {
+      .rime-preview-bar, .rime-preview-chip { background: Canvas; border-color: ButtonText; color: CanvasText; }
+      .rime-preview-chip.active { background: Highlight; border-color: Highlight; color: HighlightText; }
+      .rime-preview-chip.active .idx { color: HighlightText; }
+    }
     .rime-facts { gap: 8px; margin: 0; }
     .rime-facts > div { display: grid; grid-template-columns: minmax(90px,1fr) minmax(0,1.8fr); gap: 10px; }
     .rime-facts dt { color: var(--text-secondary); }
@@ -766,6 +819,28 @@
           <section class="panel stack" aria-labelledby="fuzzy-heading">
             <h2 id="fuzzy-heading">输入体验与纠错</h2>
             <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
+              <div class="rime-theme-card">
+                <div class="rime-theme-head">
+                  <strong>小狼毫候选条外观（firefly 萤光派对）</strong>
+                  <span class="small muted">紫 × 沉静黑 × 萤光黄绿撞色胶囊，自动跟随系统深浅色；保存并部署后即时生效</span>
+                </div>
+                <div class="segmented sliding" id="rime-theme-segmented" data-active="0" role="group" aria-label="小狼毫候选条外观">
+                  <span class="seg-thumb" aria-hidden="true"></span>
+                  <button type="button" id="rime-theme-firefly-inline" data-mode="firefly_inline" aria-pressed="true">单行真胶囊</button>
+                  <button type="button" id="rime-theme-firefly-stacked" data-mode="firefly_stacked" aria-pressed="false">双层拼色胶囊</button>
+                  <button type="button" id="rime-theme-default" data-mode="default" aria-pressed="false">小狼毫默认</button>
+                </div>
+                <div class="rime-theme-preview" id="rime-theme-preview" data-mode="firefly_inline" aria-hidden="true">
+                  <div class="rime-preview-bar">
+                    <span class="rime-preview-preedit" id="rime-theme-preedit" hidden>ying huo chong</span>
+                    <div class="rime-preview-row">
+                      <span class="rime-preview-chip active"><span class="idx">1</span><span>萤火虫</span></span>
+                      <span class="rime-preview-chip"><span class="idx">2</span><span>灵动</span></span>
+                      <span class="rime-preview-chip"><span class="idx">3</span><span>发光</span></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
               <label class="switch-row"><span>横排候选条<span class="small muted">通过 weasel.custom.yaml 设为横排显示，贴近主流输入法习惯</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-horizontal" checked></label>
               <label class="switch-row"><span>启用上下文语法模型<span class="small muted">结合万象 .gram 模型按前文搭配优化长句与候选排序（需先安装语法模型）</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-grammar" checked></label>
               <label class="switch-row"><span>前文语境候选重排<span class="small muted">结合输入框已有前文与近期本机共现词，本地实时把更贴合当前语境的候选词提权到前排</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-context-rerank" checked></label>
@@ -917,6 +992,8 @@
       context_rerank: 'fuzzy-context-rerank', ascii_commit_code: 'fuzzy-ascii-commit-code',
       cantonese_mix: 'fuzzy-cantonese-mix',
     };
+    const rimeThemeModes = ['firefly_inline', 'firefly_stacked', 'default'];
+    let rimeThemeMode = 'firefly_inline';
     let rimeStatus, rimeJob;
     let rimeStarting = false;
     let checkingRime = false;
@@ -1498,9 +1575,25 @@
       message('doctor-message', `检查完成，共 ${report.checks.length} 项。`);
     }));
 
+    function setRimeThemeMode(mode, markDirty) {
+      const normalized = rimeThemeModes.includes(mode) ? mode : 'firefly_inline';
+      rimeThemeMode = normalized;
+      el('rime-theme-segmented').dataset.active = String(rimeThemeModes.indexOf(normalized));
+      for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.mode === normalized));
+      }
+      el('rime-theme-preview').dataset.mode = normalized;
+      el('rime-theme-preedit').hidden = normalized !== 'firefly_stacked';
+      if (markDirty) {
+        if (normalized !== 'default') el('fuzzy-horizontal').checked = true;
+        markFuzzyEdited();
+      }
+    }
+
     function renderFuzzyConfig(saved) {
       if (fuzzyDirty) return;
       for (const [key, id] of Object.entries(fuzzyFields)) el(id).checked = saved[key];
+      setRimeThemeMode(saved.theme_mode, false);
       syncFuzzyDetails();
     }
 
@@ -1508,6 +1601,9 @@
       fuzzyDirty = true;
       syncFuzzyDetails();
       message('fuzzy-message', '有未保存的设置。');
+    }
+    for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
+      btn.addEventListener('click', () => setRimeThemeMode(btn.dataset.mode, true));
     }
     for (const id of Object.values(fuzzyFields)) listen(id, 'change', markFuzzyEdited);
     for (const preset of ['clean', 'mild']) {
@@ -1652,6 +1748,7 @@
     }
     listen('fuzzy-apply', 'click', () => {
       const fuzzy = Object.fromEntries(Object.entries(fuzzyFields).map(([key, id]) => [key, el(id).checked]));
+      fuzzy.theme_mode = rimeThemeMode;
       return startRimeAction('deploy', fuzzy);
     });
 

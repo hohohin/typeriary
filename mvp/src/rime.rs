@@ -7,7 +7,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{config::RimeFuzzyConfig, store::NewCommit, unix_time_ms};
+use crate::{
+    config::{RimeFuzzyConfig, RimeThemeMode},
+    store::NewCommit,
+    unix_time_ms,
+};
 
 pub const RIME_PIPE_NAME: &str = r"\\.\pipe\typeriary-rime-v1";
 pub(crate) const MAX_EVENT_BYTES: usize = 64 * 1024;
@@ -23,6 +27,7 @@ pub(crate) const CORRECTOR_TRANSLATOR: &str = "lua_translator@*typeriary_correct
 pub(crate) const CORRECTOR_PATCH_MARKER: &str = "# typeriary-corrector";
 pub(crate) const PUNCT_PATCH_MARKER: &str = "# typeriary-punct";
 pub(crate) const WEASEL_STYLE_PATCH_MARKER: &str = "# typeriary-style";
+pub(crate) const WEASEL_THEME_PATCH_MARKER: &str = "# typeriary-theme";
 pub(crate) const GRAMMAR_PATCH_MARKER: &str = "# typeriary-grammar";
 pub(crate) const CANTONESE_DICT_NAME: &str = "typeriary_cantonese";
 pub(crate) const CANTONESE_DICT_FILE: &str = "typeriary_cantonese.txt";
@@ -1661,20 +1666,236 @@ fn is_empty_patch_doc(yaml: &str) -> bool {
     })
 }
 
-pub fn patch_weasel_custom_yaml(existing: Option<&str>, horizontal: bool) -> (Option<String>, bool) {
+pub fn patch_weasel_custom_yaml_with_theme(
+    existing: Option<&str>,
+    horizontal: bool,
+    theme: RimeThemeMode,
+) -> (Option<String>, bool) {
     let base = existing.unwrap_or("");
-    let mut yaml = remove_patch_lines(base, &[WEASEL_STYLE_PATCH_MARKER]);
-    if horizontal && !has_nested_style_horizontal(&yaml) {
-        let entry = format!("\"style/horizontal\": true {WEASEL_STYLE_PATCH_MARKER}");
-        yaml = insert_schema_patch(&yaml, &entry, Some("style/horizontal")).0;
+    let mut yaml = remove_patch_lines(base, &[WEASEL_STYLE_PATCH_MARKER, WEASEL_THEME_PATCH_MARKER]);
+    match theme {
+        RimeThemeMode::Default => {
+            if horizontal && !has_nested_style_horizontal(&yaml) {
+                let entry = format!("\"style/horizontal\": true {WEASEL_STYLE_PATCH_MARKER}");
+                yaml = insert_schema_patch(&yaml, &entry, Some("style/horizontal")).0;
+            }
+        }
+        RimeThemeMode::FireflyInline | RimeThemeMode::FireflyStacked => {
+            let inline = theme == RimeThemeMode::FireflyInline;
+            let entries: &[(&str, &str)] = &[
+                ("style/color_scheme", "firefly_glow_light"),
+                ("style/color_scheme_dark", "firefly_glow_dark"),
+                ("style/horizontal", "true"),
+                ("style/inline_preedit", if inline { "true" } else { "false" }),
+                ("style/preedit_type", "composition"),
+                ("style/antialias_mode", "default"),
+                ("style/hover_type", "semi_light"),
+                ("style/label_format", "\"%s\""),
+                ("style/mark_text", "\"\""),
+                (
+                    "style/font_face",
+                    "\"Segoe UI Variable, Noto Sans SC, Microsoft YaHei UI\"",
+                ),
+                ("style/label_font_face", "\"Segoe UI Variable, Noto Sans SC\""),
+                (
+                    "style/comment_font_face",
+                    "\"Segoe UI Variable, Noto Sans SC\"",
+                ),
+                ("style/font_point", "13"),
+                ("style/label_font_point", "11"),
+                ("style/comment_font_point", "11"),
+                ("style/layout/align_type", "center"),
+                ("style/layout/border_width", "1"),
+                ("style/layout/margin_x", "16"),
+                ("style/layout/margin_y", if inline { "9" } else { "10" }),
+                ("style/layout/spacing", "8"),
+                ("style/layout/candidate_spacing", "14"),
+                ("style/layout/hilite_spacing", "4"),
+                ("style/layout/hilite_padding_x", "9"),
+                ("style/layout/hilite_padding_y", "4"),
+                (
+                    "style/layout/corner_radius",
+                    if inline { "20" } else { "18" },
+                ),
+                (
+                    "style/layout/round_corner",
+                    if inline { "15" } else { "14" },
+                ),
+                ("style/layout/shadow_radius", "8"),
+                ("style/layout/shadow_offset_x", "0"),
+                ("style/layout/shadow_offset_y", "4"),
+                // firefly_glow_light (BGR / ABGR)
+                (
+                    "preset_color_schemes/firefly_glow_light/name",
+                    "\"firefly 萤光派对 · 浅色\"",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/author",
+                    "\"Typeriary × NIO firefly\"",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/back_color",
+                    "0xFFEAEF",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/border_color",
+                    "0xF5C1CB",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/shadow_color",
+                    "0x24241C1B",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/hilited_back_color",
+                    "0xE85C6D",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/hilited_text_color",
+                    "0xFFFFFF",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/text_color",
+                    "0xB82F3E",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/candidate_back_color",
+                    "0xFFEAEF",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/candidate_text_color",
+                    "0x241C1B",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/label_color",
+                    "0xE85C6D",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/comment_text_color",
+                    "0x96747D",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/hilited_candidate_back_color",
+                    "0x241C1B",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/hilited_candidate_border_color",
+                    "0x241C1B",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/hilited_candidate_text_color",
+                    "0xFFFFFF",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/hilited_label_color",
+                    "0x55F8D8",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/hilited_comment_text_color",
+                    "0xFFB9C5",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/prevpage_color",
+                    "0xE85C6D",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_light/nextpage_color",
+                    "0xE85C6D",
+                ),
+                // firefly_glow_dark (BGR / ABGR)
+                (
+                    "preset_color_schemes/firefly_glow_dark/name",
+                    "\"firefly 萤光派对 · 深色\"",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/author",
+                    "\"Typeriary × NIO firefly\"",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/back_color",
+                    "0x221918",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/border_color",
+                    "0x703F46",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/shadow_color",
+                    "0x4C08080D",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/hilited_back_color",
+                    "0xE85C6D",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/hilited_text_color",
+                    "0xBAFFF3",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/text_color",
+                    "0xFFC7CF",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/candidate_back_color",
+                    "0x221918",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/candidate_text_color",
+                    "0xFAF1F3",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/label_color",
+                    "0xFF9BA8",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/comment_text_color",
+                    "0xAA888E",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/hilited_candidate_back_color",
+                    "0x42F5D4",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/hilited_candidate_border_color",
+                    "0x42F5D4",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/hilited_candidate_text_color",
+                    "0x1D1615",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/hilited_label_color",
+                    "0x962B3A",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/hilited_comment_text_color",
+                    "0x293D3A",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/prevpage_color",
+                    "0xFF9BA8",
+                ),
+                (
+                    "preset_color_schemes/firefly_glow_dark/nextpage_color",
+                    "0xFF9BA8",
+                ),
+            ];
+            for &(key, value) in entries {
+                let entry = format!("\"{key}\": {value} {WEASEL_THEME_PATCH_MARKER}");
+                yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
+            }
+        }
     }
     let result = (!is_empty_patch_doc(&yaml)).then_some(yaml);
     let changed = result.as_deref() != existing;
     (result, changed)
 }
 
+pub fn patch_weasel_custom_yaml(existing: Option<&str>, horizontal: bool) -> (Option<String>, bool) {
+    patch_weasel_custom_yaml_with_theme(existing, horizontal, RimeThemeMode::Default)
+}
+
 pub fn unpatch_weasel_custom_yaml(existing: &str) -> (Option<String>, bool) {
-    patch_weasel_custom_yaml(Some(existing), false)
+    patch_weasel_custom_yaml_with_theme(Some(existing), false, RimeThemeMode::Default)
 }
 
 fn free_indexed_key(existing: &str, base: &str) -> String {
@@ -2772,6 +2993,40 @@ mod tests {
                 (Some(manual.into()), false)
             );
         }
+
+        let (inline, changed) =
+            patch_weasel_custom_yaml_with_theme(None, true, RimeThemeMode::FireflyInline);
+        assert!(changed);
+        let inline = inline.unwrap();
+        assert!(inline.contains("\"style/color_scheme\": firefly_glow_light"));
+        assert!(inline.contains("\"style/color_scheme_dark\": firefly_glow_dark"));
+        assert!(inline.contains("\"style/inline_preedit\": true"));
+        assert!(inline.contains("\"style/mark_text\": \"\""));
+        assert!(inline.contains("\"style/layout/border_width\": 1"));
+        assert!(inline.contains("\"style/layout/margin_x\": 16"));
+        assert!(inline.contains("\"style/layout/margin_y\": 9"));
+        assert!(inline.contains("\"style/layout/hilite_padding_x\": 9"));
+        assert!(inline.contains("\"style/layout/corner_radius\": 20"));
+        assert!(inline.contains("\"style/layout/round_corner\": 15"));
+        assert!(inline.contains("\"preset_color_schemes/firefly_glow_light/border_color\": 0xF5C1CB"));
+        assert!(inline.contains("\"preset_color_schemes/firefly_glow_dark/hilited_candidate_back_color\": 0x42F5D4"));
+        assert_eq!(
+            patch_weasel_custom_yaml_with_theme(Some(&inline), true, RimeThemeMode::FireflyInline),
+            (Some(inline.clone()), false)
+        );
+
+        let (stacked, changed) = patch_weasel_custom_yaml_with_theme(
+            Some(&inline),
+            true,
+            RimeThemeMode::FireflyStacked,
+        );
+        assert!(changed);
+        let stacked = stacked.unwrap();
+        assert!(stacked.contains("\"style/inline_preedit\": false"));
+        assert!(stacked.contains("\"style/layout/corner_radius\": 18"));
+        assert!(stacked.contains("\"style/layout/round_corner\": 14"));
+        assert!(stacked.contains("\"style/layout/margin_y\": 10"));
+        assert_eq!(unpatch_weasel_custom_yaml(&stacked), (None, true));
     }
 
     #[test]

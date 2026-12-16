@@ -9,6 +9,8 @@ use serde::Serialize;
 
 #[cfg(windows)]
 use crate::rime_pipe::RimeTelemetry;
+#[cfg(test)]
+use crate::config::RimeThemeMode;
 use crate::{
     config::{RimeFuzzyConfig, atomic_write},
     rime::{
@@ -17,8 +19,8 @@ use crate::{
         patch_default_ascii_yaml, patch_schema_cantonese_yaml, patch_schema_context_yaml,
         patch_schema_corrector_yaml, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
         patch_schema_grammar_yaml, patch_schema_punct_yaml, patch_value_offset,
-        patch_weasel_custom_yaml, unpatch_default_ascii_yaml, unpatch_schema_custom_yaml,
-        unpatch_weasel_custom_yaml, yaml_entry,
+        patch_weasel_custom_yaml_with_theme, unpatch_default_ascii_yaml,
+        unpatch_schema_custom_yaml, unpatch_weasel_custom_yaml, yaml_entry,
     },
 };
 
@@ -650,8 +652,11 @@ pub fn deploy_plugin_with_fuzzy_to(
     }
     let weasel_path = user_dir.join("weasel.custom.yaml");
     let previous_weasel = read_optional(&weasel_path)?;
-    let (next_weasel, weasel_changed) =
-        patch_weasel_custom_yaml(previous_weasel.as_deref(), fuzzy.horizontal_candidates);
+    let (next_weasel, weasel_changed) = patch_weasel_custom_yaml_with_theme(
+        previous_weasel.as_deref(),
+        fuzzy.horizontal_candidates,
+        fuzzy.theme_mode,
+    );
     let default_path = user_dir.join("default.custom.yaml");
     let previous_default = read_optional(&default_path)?;
     let (next_default, default_changed) =
@@ -2364,6 +2369,8 @@ mod tests {
 
         let weasel = fs::read_to_string(dir.path().join("weasel.custom.yaml"))?;
         assert!(weasel.contains("style/horizontal"));
+        assert!(weasel.contains("firefly_glow_light"));
+        assert!(weasel.contains("\"style/inline_preedit\": true"));
         let default_yaml = fs::read_to_string(dir.path().join("default.custom.yaml"))?;
         assert!(default_yaml.contains("schema_list:"));
         assert!(default_yaml.contains("ascii_composer/switch_key/Shift_L"));
@@ -2397,8 +2404,17 @@ mod tests {
                 .contains("grammar/language")
         );
 
+        let stacked = RimeFuzzyConfig {
+            theme_mode: RimeThemeMode::FireflyStacked,
+            ..Default::default()
+        };
+        deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &stacked)?;
+        let weasel_stacked = fs::read_to_string(dir.path().join("weasel.custom.yaml"))?;
+        assert!(weasel_stacked.contains("\"style/inline_preedit\": false"));
+
         let disabled = RimeFuzzyConfig {
             horizontal_candidates: false,
+            theme_mode: RimeThemeMode::Default,
             grammar_model: false,
             cantonese_mix: false,
             context_rerank: false,

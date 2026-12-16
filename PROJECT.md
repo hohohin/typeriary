@@ -8,10 +8,10 @@ Typeriary 当前为面向 Windows 10/11 的本地优先工作记忆桌面应用�
 
 `dev` 分支已合入的核心能力：
 
-- **输入采集、停留追踪与小狼毫精装**：以 `rime-hybrid`（Weasel Lua + 命名管道 `\\.\pipe\typeriary-rime-v1`）为主、UIA 焦点与粘贴/语音补采及微信 4.x 仅标题栏（header-only）OCR 为辅；支持可编辑焦点独立停留计时（`focus_dwells` / `dwell_ms`，空闲 5 分钟回溯）。部署时默认写入 `weasel.custom.yaml` 横排候选条补丁，纠错器支持多打删键与未切分成功时的排序提权，并提供一键流式安装/条件挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram` / `librime-octagram`、`POST /api/rime/install-grammar`、`typeriary rime install-grammar`）。
+- **输入采集、停留追踪与小狼毫精装**：以 `rime-hybrid`（Weasel Lua + 命名管道 `\\.\pipe\typeriary-rime-v1`）为主、UIA 焦点与粘贴/语音补采及微信 4.x 仅标题栏（header-only）OCR 为辅；支持可编辑焦点独立停留计时（`focus_dwells` / `dwell_ms`，空闲 5 分钟回溯）。部署时默认写入 `weasel.custom.yaml` 横排候选条补丁，支持蔚来 firefly「萤光派对」单行真胶囊（`firefly_inline`）、双层拼色胶囊（`firefly_stacked`）与小狼毫默认外观三态切换及深浅色跟随；纠错器支持多打删键与未切分成功时的排序提权，并提供一键流式安装/条件挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram` / `librime-octagram`、`POST /api/rime/install-grammar`、`typeriary rime install-grammar`）。
 - **记忆存储与检索**：`memory.sqlite3` 启用 WAL、`PRAGMA secure_delete = ON` 与 FTS5 trigram 全文索引（短词自动回退）；支持单条删除、按保留天数清理与本地/显式时间范围（`CompileRange`）编译。
 - **隐私脱敏与假名还原**：采集前门控密码框、`SENSITIVE_PROCESSES`、用户自定义 `blocked_processes`、提权窗口与自排除进程；编译前经过本机隐私网关，以正则/高熵规则替换为 `[SECRET]`，并使用 AES-256-GCM 加密的 `vault.sqlite3` 双向映射与还原已登记实体。
-- **实时翻译与双浮窗**：Translate HUD 支持不抢焦点高 DPI 定位、Weasel 候选框避让、拖动/钉住、跨应用草稿暂存、粘贴翻译、暂停菜单与本地 Ollama 两阶段快翻/思考精翻；Recall HUD（`Alt+Shift+Space`）已嵌入桌面并支持实时重载。
+- **实时翻译与双浮窗**：Translate HUD 已采用 `WS_EX_LAYERED` + SDF 抗锯齿真胶囊拼色壳体与嵌套黑曜石操作舱（`toolbar_pod`），支持单行/双行全 DPI 对称留白、不抢焦点高 DPI 定位、Weasel 候选框避让、拖动/钉住、跨应用草稿暂存、粘贴翻译、暂停菜单与本地 Ollama 两阶段快翻/思考精翻；Recall HUD（`Alt+Shift+Space`）已嵌入桌面并支持实时重载。
 - **桌面控制面与开箱体验**：WebView2 Fluent 深浅色控制台（统一 `--ease-out`/`--ease-spring` 动效与 `.segmented.sliding` 滑块）+ 统一品牌图标、Win32 单实例互斥与系统托盘、开机自启、`packaging/install.ps1` 自动创建/清理开始菜单快捷方式、DPAPI 保护配置凭据，以及 `PBKDF2-SHA256` 记忆库隐私锁（托盘隐藏自动上锁、5 次错密指数冷却 429、锁定态 HTTP 423 门控与 Recall HUD 联动暂停）。记忆库按 `复盘 / 隐私词表 / 记忆检索` 排列，支持复盘思考开关就地配置、本地时区「今日/昨日」范围、报告预览/编辑与纯文本/Markdown 双格式复制、顶部 3 步开箱引导条、`hardware_hint` 硬件内存建议与侧栏采集真实状态区分；公开文档已清理内部开发轨道代号并重构桌面快速上手与 FAQ。
 - **Agent / CLI 接口**：提供 `doctor`、`rime`、`vault`、`config`、`memory`、`recall`、`compile` 等 `--json` 子命令及 `typeriary mcp` stdio 服务。
 
@@ -25,6 +25,7 @@ Typeriary 当前为面向 Windows 10/11 的本地优先工作记忆桌面应用�
 
 ## 活跃缺口
 
+- 控制台整体 GUI（`mvp/src/gui.html`）、品牌/托盘图标（`mvp/src/app_icon_render.rs`）与 Recall HUD（`poc/hud-win/src/win_hud.rs`）尚未全面统一至 firefly「萤光派对」视觉体系，待下一步对齐方案后重构。
 - `README.md` 后续可按需补充真实运行态控制台与双浮窗截图/动图。
 - Win32 原生浮窗（`translate_hud.rs` / `win_hud.rs`）当前以即时重定位为主，后续若引入细粒度动画需同步检测系统动态效果开关。
 - 记忆库隐私锁目前作用于桌面回环 HTTP 会话与嵌入式 Recall HUD，独立 CLI 与 stdio MCP 路径仍直接读取本机数据目录，后续按需评估是否纳入统一锁边界。
@@ -49,6 +50,6 @@ Typeriary 当前为面向 Windows 10/11 的本地优先工作记忆桌面应用�
 
 ## 最近里程碑
 
-1. **2026-12-10 · 全仓隐私与安全不变量治理、组词态翻译冻结、历史包袱清理与 README 重构**：修补编译网关脱敏与 `vault_key_check` 防覆盖、扩展凭据/高熵密码与大小写/词边界假名规则、统一 `cli daemon` 配置合并及微信标题 OCR 权限完整性校验、改为递归级联删除草稿与清理过期报告、实现每请求独立 CSP Nonce/`Host`/`Origin`/持久化隐私锁冷却/扩展 423 门控、命名管道当前用户 DACL、`Win+V` 剪贴板历史隔离与本地时区对齐；下线独立 PoC 二进制、`Whisper` 假联系人轮询及微信输入框视觉 OCR（净减 ~4,700 行）；新增 Rime `composing` 边沿事件及候选窗兜底，实现选词前抑制预编辑串并冻结翻译与精翻防抖；重构现代门面版 `README.md` 并将 `AGENTS.md`/`CLAUDE.md` 移出 Git 跟踪（374/374 全工作区测试通过）。
-2. **2026-12-10 · 控制台复盘工作台、开箱体验与小狼毫精装化（横排/多打纠错/万象语法模型，`5ebae5a`）**：记忆库调整为「复盘 / 隐私词表 / 记忆检索」并默认进入复盘，将思考开关迁入复盘板块且非 Ollama 自动隐藏，支持本地时区今日/昨日、报告预览/编辑与纯文本/Markdown 双格式复制；修复 `hardware_hint` 硬件内存建议显示与侧栏假就绪状态，新增 3 步开箱引导条、开始菜单快捷方式及桌面优先 README/FAQ（清理公开文档内部轨道代号）；小狼毫默认开启横排候选条、补齐纠错器多打删键与提权排序，并新增万象中文语法模型（`wanxiang-lts-zh-hans.gram`）流式安装与条件挂载（387/387 全工作区测试通过）。
-3. **2026-12-09 · 记忆库隐私锁与限幅快精翻（`a7a9e9c`）**：新增基于 `PBKDF2-SHA256` 的记忆库隐私锁（开启/解锁/立即锁定/改密/关闭、托盘自动上锁、5 次连续失败指数冷却 429、锁定态 423 门控、Recall HUD 联动暂停），在控制台统一隐私锁交互，并收紧实时翻译快精翻的边界控制。
+1. **2026-12-16 · 蔚来 firefly「萤光派对」真胶囊拼色小狼毫外观与翻译条重构**：为小狼毫新增 `RimeThemeMode`（`firefly_inline` 单行真胶囊 / `firefly_stacked` 双层拼色胶囊 / `default`）并在控制台输入法页提供三态滑块与实时纯 CSS 预览；将 Translate HUD 重构为 `WS_EX_LAYERED` + SDF 抗锯齿真胶囊拼色壳体与嵌套黑曜石操作舱（`toolbar_pod`），深浅色全链路遵循 WCAG AA ≥ 4.5:1。已定位并修复两处视觉根因：① Weasel `hilite_padding_x > margin_x` 导致首末候选融合外边出现左侧突出与内直角（收敛为 `margin_x: 16 > hilite_padding_x: 9`、`margin_y > hilite_padding_y`、`border_width: 1`、柔紫描边并移除多余圆点）；② 翻译条单行右侧与上下留白不对称且双行展开时 `ACTION_ROW_HEIGHT: 32` 吞掉底边距（统一为 `POD_MARGIN: 4`、`POD_PAD: 3`、`ACTION_ROW_HEIGHT: 38`、双行 `19 DIP` 同心圆角并补齐 96–192 DPI 几何与像素回归测试）。本机补齐 MSVC Rust `1.90.0` 工具链并完成 `407/407` 全工作区测试及本地安装部署（剩余缺口：控制台整体 GUI、Recall HUD 与品牌图标视觉统一待重构）。
+2. **2026-12-10 · 全仓隐私与安全不变量治理、组词态翻译冻结、历史包袱清理与 README 重构**：修补编译网关脱敏与 `vault_key_check` 防覆盖、扩展凭据/高熵密码与大小写/词边界假名规则、统一 `cli daemon` 配置合并及微信标题 OCR 权限完整性校验、改为递归级联删除草稿与清理过期报告、实现每请求独立 CSP Nonce/`Host`/`Origin`/持久化隐私锁冷却/扩展 423 门控、命名管道当前用户 DACL、`Win+V` 剪贴板历史隔离与本地时区对齐；下线独立 PoC 二进制、`Whisper` 假联系人轮询及微信输入框视觉 OCR（净减 ~4,700 行）；新增 Rime `composing` 边沿事件及候选窗兜底，实现选词前抑制预编辑串并冻结翻译与精翻防抖；重构现代门面版 `README.md` 并将 `AGENTS.md`/`CLAUDE.md` 移出 Git 跟踪（374/374 全工作区测试通过）。
+3. **2026-12-10 · 控制台复盘工作台、开箱体验与小狼毫精装化（横排/多打纠错/万象语法模型，`5ebae5a`）**：记忆库调整为「复盘 / 隐私词表 / 记忆检索」并默认进入复盘，将思考开关迁入复盘板块且非 Ollama 自动隐藏，支持本地时区今日/昨日、报告预览/编辑与纯文本/Markdown 双格式复制；修复 `hardware_hint` 硬件内存建议显示与侧栏假就绪状态，新增 3 步开箱引导条、开始菜单快捷方式及桌面优先 README/FAQ（清理公开文档内部轨道代号）；小狼毫默认开启横排候选条、补齐纠错器多打删键与提权排序，并新增万象中文语法模型（`wanxiang-lts-zh-hans.gram`）流式安装与条件挂载（387/387 全工作区测试通过）。

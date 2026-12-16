@@ -1,7 +1,7 @@
 # UI 设计与验收规范
 
 > **修改或审查界面必读入口**：
-> - WebView2 控制台：[gui.html](../mvp/src/gui.html)、[gui_window.rs](../mvp/src/gui_window.rs)、[app_icon.rs](../mvp/src/app_icon.rs)
+> - WebView2 控制台：[gui.html](../mvp/src/gui.html)、[gui_window.rs](../mvp/src/gui_window.rs)、[app_icon.rs](../mvp/src/app_icon.rs)、[rime.rs](../mvp/src/rime.rs)（小狼毫外观补丁）
 > - Win32 原生浮窗：[translate_hud.rs](../mvp/src/translate_hud.rs)、[win_hud.rs](../poc/hud-win/src/win_hud.rs)、[layout.rs](../poc/hud-win/src/layout.rs)
 
 ## 1. 体验设计原则
@@ -25,6 +25,7 @@
   - **`复盘`（默认首屏）**：左侧复盘设置支持分析视角（每日复盘 / 周报 / 交接文档）、本地时区时间范围（今日 / 昨日 / 近 7 天 / 全部）、自定义视角 Prompt、复盘思考模式开关（`#analysis-think`，仅本地 Ollama 时可见，非 Ollama 自动 `[hidden]`）及近期编译历史；右侧报告区提供滑动分段视图切换（`#report-mode-switch`：`预览` / `编辑`）、`恢复原稿`、一键 `复制纯文本` / `复制 Markdown` 操作条，以及「本地隐私审计 Diff」。
   - **`隐私词表`**：登记受保护人物/项目的规范名及别名，并管理已登记词表与遗忘映射。
   - **`记忆检索`**：左侧提供关键词、联系人、应用筛选与 Recall HUD 快捷键提示（`#recall-hud-tip`，随启用状态显隐），右侧提供记忆统计、保留天数与立即清理、历史 NDJSON 导入。
+- **`输入法与采集` 小狼毫外观切换（[gui.html](../mvp/src/gui.html) / [rime.rs](../mvp/src/rime.rs)）**：提供「单行真胶囊 / 双层拼色胶囊 / 小狼毫默认」3 档滑动分段开关（`#rime-theme-segmented` + 纯 CSS 缩略预览条），对应 `RimeThemeMode`（`firefly_inline` / `firefly_stacked` / `default`），通过 `# typeriary-theme` 托管行写入 `weasel.custom.yaml`，支持任意切换与卸载干净回退。
 
 ### 视觉 Token 与动效变量（与源码实盘对齐）
 - **字体与数字**：正文字体 `"Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif`（14px/1.55）；路径、模型标签、密钥与代码使用 `--mono`（`"Cascadia Mono", Consolas, monospace`）；统计数值与时间戳必须启用 `font-variant-numeric: tabular-nums` 防止数字跳动抖动。
@@ -53,7 +54,8 @@
 ## 3. Win32 原生浮窗与托盘
 
 ### 翻译悬浮条（[translate_hud.rs](../mvp/src/translate_hud.rs)）
-- **零抢焦点铁律**：窗口扩展样式必须保持 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，绝不激活或截断输入法上屏。
+- **零抢焦点与真胶囊呈现**：窗口扩展样式保持 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`，通过 `DibSurface::apply_capsule_mask` SDF 抗锯齿光栅 + `UpdateLayeredWindow` (`ULW_ALPHA`) 绘制真胶囊外观（单行全半圆 `r = height / 2`，多行平滑过渡为 `18 DIP` 胶囊卡，胶囊外像素全透明穿透），且绝不激活或截断输入法上屏。
+- **firefly 萤光派对拼色视觉**：与小狼毫 `firefly_glow_light` / `firefly_glow_dark` 共享紫 × 沉静黑 × 萤光黄绿三段撞色语言——浅色为柔雾紫白译文舱 + 沉静黑胶囊描边 + 沉静黑嵌套工具胶囊舱（`pod_bg`）+ 萤光黄绿主按钮；深色为沉静黑译文舱 + 灵感紫胶囊描边 + 暗紫工具胶囊舱 + 萤光黄绿主按钮；所有按钮均采用圆形/胶囊形态且严格满足 WCAG AA ≥ 4.5:1 对比度。
 - **定位与避让**：按 `Weasel 候选窗 → 光标/TextPattern 选区 → UIA 控件矩形 → 目标窗口` 优先级定位，使用 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 缩放边距与字号；自动避让窗口类名为 `Weasel` 的候选框。
 - **拖动与钉住**：拖动时直接跟手并做工作区边界钳位（`clamp_position`），拖动即记录钉住坐标；控制台与悬浮条双向同步「钉住 / 恢复跟随」状态。
 - **主题同步**：通过 `ThemePalette::system()` 响应 `WM_SETTINGCHANGE`、`WM_SYSCOLORCHANGE`、`WM_THEMECHANGED` 与 `SPI_GETHIGHCONTRAST`，实时同步系统深浅色与高对比模式。
