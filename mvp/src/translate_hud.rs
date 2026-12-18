@@ -1020,6 +1020,33 @@ impl RimeTranslateBridge for TranslateCoordinator {
         self.refresh_hud();
     }
 
+    fn update_context(&self, window: WindowKey, context: &RimeContext) {
+        let mut state = self.shared.state.lock().unwrap();
+        let cleared = if let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|draft| {
+                draft.target.window == window
+                    && draft.context.peer_name.is_none()
+                    && context.peer_name.is_some()
+            }) {
+            draft.context.peer_name = context.peer_name.clone();
+            if self.shared.is_paused(draft.target, &draft.context) {
+                state.clear_draft();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        drop(state);
+        if cleared {
+            self.shared.wake.notify_one();
+            self.refresh_hud();
+        }
+    }
+
     fn update_anchor(&self, window: WindowKey, context: &RimeContext, anchor: Option<AnchorRect>) {
         let target = FocusTarget::capture(window, anchor);
         if let Some(draft) = self
@@ -1032,6 +1059,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
             .filter(|draft| draft.target.same_focus(target) && draft.context.same_scope(context))
         {
             draft.target.anchor = anchor;
+            draft.target.anchor_window = target.anchor_window;
         }
     }
 
@@ -1582,16 +1610,49 @@ struct FocusTarget {
     window: WindowKey,
     control: usize,
     anchor: Option<AnchorRect>,
+    anchor_window: Option<AnchorRect>,
+}
+
+fn window_anchor_rect(window: WindowKey) -> Option<AnchorRect> {
+    let _dpi = typeriary_poc_wechat_ocr::window::PerMonitorDpi::enter().ok();
+    let mut bounds = RECT::default();
+    unsafe { GetWindowRect(hwnd(window.0 as usize), &mut bounds) }
+        .ok()
+        .map(|()| AnchorRect {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.bottom,
+        })
 }
 
 impl FocusTarget {
     fn capture(window: WindowKey, anchor: Option<AnchorRect>) -> Self {
         let control = gui_thread_info(window).map_or(0, |info| info.hwndFocus.0 as usize);
+        let anchor_window = anchor.and_then(|_| window_anchor_rect(window));
         Self {
             window,
             control,
             anchor,
+            anchor_window,
         }
+    }
+
+    fn resolved_anchor(self, current_window: RECT) -> Option<RECT> {
+        let anchor = self.anchor?;
+        let (dx, dy) = self.anchor_window.map_or((0, 0), |origin| {
+            (
+                current_window.left.saturating_sub(origin.left),
+                current_window.top.saturating_sub(origin.top),
+            )
+        });
+        let moved = RECT {
+            left: anchor.left.saturating_add(dx),
+            top: anchor.top.saturating_add(dy),
+            right: anchor.right.saturating_add(dx),
+            bottom: anchor.bottom.saturating_add(dy),
+        };
+        (overlap_area(moved, current_window) > 0).then_some(moved)
     }
 
     fn same_focus(self, other: Self) -> bool {
@@ -1599,8 +1660,14 @@ impl FocusTarget {
     }
 
     fn has_focus(self) -> bool {
-        foreground_window() == self.window
-            && (self.control == 0 || Self::capture(self.window, None).control == self.control)
+        if foreground_window() != self.window {
+            return false;
+        }
+        if self.control == 0 {
+            return true;
+        }
+        let current = Self::capture(self.window, None).control;
+        current == 0 || current == self.control
     }
 }
 
@@ -2161,7 +2228,6 @@ struct Panel {
     scroll_drag: Option<ScrollDrag>,
     hovered: Option<HoverTarget>,
     hover_since: Option<Instant>,
-    weasel_anchor: Option<WeaselAnchor>,
     weasel_hwnd: Option<HWND>,
     primary_extra_dip: Option<i32>,
     primary_resize: Option<(Instant, i32)>,
@@ -2175,6 +2241,7 @@ struct Panel {
 struct Hud {
     shared: Arc<Shared>,
     panel: RefCell<Panel>,
+    window_weasel_fallback: RefCell<Option<WeaselFallback>>,
     palette: std::cell::Cell<ThemePalette>,
     native_border: std::cell::Cell<bool>,
     tooltip_native_border: std::cell::Cell<bool>,
@@ -2460,6 +2527,7 @@ impl Hud {
         Self {
             shared,
             panel: Default::default(),
+            window_weasel_fallback: Default::default(),
             palette: std::cell::Cell::new(initial_palette),
             native_border: Default::default(),
             tooltip_native_border: Default::default(),
@@ -2529,11 +2597,16 @@ impl Hud {
         }
         let old_work = panel.work;
         let old_primary_width = panel.primary_extra_dip;
-        let Some((bounds, dpi, weasel)) = place_window(window, &view, &mut panel) else {
+        let mut weasel_fallback = self.window_weasel_fallback.borrow_mut();
+        let Some((bounds, dpi, weasel)) =
+            place_window(window, &view, &mut panel, &mut weasel_fallback)
+        else {
+            drop(weasel_fallback);
             drop(panel);
             self.hide(window);
             return;
         };
+        drop(weasel_fallback);
         let moved = panel.rect != Some(bounds);
         let show = panel.rect.is_none();
         let reorder = weasel.is_some() && panel.weasel_hwnd != weasel;
@@ -3187,6 +3260,7 @@ fn avoid_obstacles(
     best
 }
 
+#[derive(Clone, Copy)]
 struct WeaselWindow {
     hwnd: HWND,
     rect: RECT,
@@ -3259,40 +3333,69 @@ pub(crate) fn weasel_candidate_visible() -> bool {
         .any(|w| w.rect.right - w.rect.left >= 80 && w.rect.bottom - w.rect.top >= 28)
 }
 
-struct WeaselAnchor {
-    session: u64,
-    target_window: WindowKey,
-    rect: RECT,
-    live: bool,
-    seen_at: Instant,
+fn is_candidate_popup(rect: RECT, dpi: u32) -> bool {
+    rect.right - rect.left >= scaled(80, dpi) && rect.bottom - rect.top >= scaled(28, dpi)
 }
 
-fn observe_weasel(
-    windows: &[WeaselWindow],
-    anchor: &mut Option<WeaselAnchor>,
-    session: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WeaselFallback {
     target_window: WindowKey,
-    now: Instant,
-) -> Option<HWND> {
-    if let Some(primary) = windows.iter().max_by_key(|w| overlap_area(w.rect, w.rect)) {
-        *anchor = Some(WeaselAnchor {
-            session,
-            target_window,
-            rect: primary.rect,
-            live: true,
-            seen_at: now,
-        });
-        Some(primary.hwnd)
-    } else {
-        if let Some(last) = anchor.as_mut() {
-            if last.session == session && last.target_window == target_window {
-                debug_assert!(last.seen_at <= now);
-                last.live = false;
+    // Stored relative to target window top-left so moving the window stays aligned.
+    offset_left: i32,
+    offset_top: i32,
+    width: i32,
+    height: i32,
+}
+
+impl WeaselFallback {
+    fn rect_in(self, target: RECT) -> RECT {
+        let left = target.left.saturating_add(self.offset_left);
+        let top = target.top.saturating_add(self.offset_top);
+        rect(left, top, left.saturating_add(self.width), top.saturating_add(self.height))
+    }
+
+    fn observe(
+        slot: &mut Option<Self>,
+        windows: &[WeaselWindow],
+        target_window: WindowKey,
+        target: RECT,
+        dpi: u32,
+    ) -> Option<HWND> {
+        if slot.is_some_and(|existing| existing.target_window != target_window) {
+            *slot = None;
+        }
+        let primary = windows
+            .iter()
+            .max_by_key(|w| overlap_area(w.rect, w.rect))
+            .map(|w| w.hwnd);
+        if let Some(cand) = windows
+            .iter()
+            .filter(|w| is_candidate_popup(w.rect, dpi) && overlap_area(w.rect, target) > 0)
+            .max_by_key(|w| overlap_area(w.rect, w.rect))
+        {
+            let offset_left = cand.rect.left - target.left;
+            let offset_top = cand.rect.top - target.top;
+            let width = cand.rect.right - cand.rect.left;
+            let height = cand.rect.bottom - cand.rect.top;
+            if let Some(existing) = slot.as_mut()
+                && (offset_top - existing.offset_top).abs() <= scaled(64, dpi)
+            {
+                if (offset_top - existing.offset_top).abs() > scaled(16, dpi) {
+                    existing.offset_top = existing.offset_top.min(offset_top);
+                }
+                existing.width = existing.width.max(width);
+                existing.height = existing.height.max(height);
             } else {
-                *anchor = None;
+                *slot = Some(Self {
+                    target_window,
+                    offset_left,
+                    offset_top,
+                    width,
+                    height,
+                });
             }
         }
-        None
+        primary
     }
 }
 
@@ -3302,36 +3405,39 @@ fn precise_input(caret: Option<RECT>, uia: Option<RECT>, dpi: u32) -> Option<REC
     caret.or_else(|| uia.filter(|r| (1..=scaled(64, dpi)).contains(&(r.bottom - r.top))))
 }
 
-// UIA supplies a selection rectangle for a caret line when available, otherwise the control bounds.
+// Prefer the caret or UIA input control; Weasel is avoided as an obstacle and used only as a fallback.
 fn placement_anchor(
-    weasel: Option<&WeaselAnchor>,
     caret: Option<RECT>,
     uia: Option<RECT>,
+    weasel_fallback: Option<RECT>,
 ) -> Option<RECT> {
-    weasel.map(|w| w.rect).or(caret).or(uia)
+    caret.or(uia).or(weasel_fallback)
 }
 
-fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32, Option<HWND>)> {
+fn place_window(
+    bar: HWND,
+    view: &View,
+    panel: &mut Panel,
+    weasel_fallback: &mut Option<WeaselFallback>,
+) -> Option<(RECT, u32, Option<HWND>)> {
     let window = hwnd(view.target.window.0 as usize);
     let mut target = RECT::default();
     unsafe { GetWindowRect(window, &mut target) }.ok()?;
+    let target_dpi = unsafe { GetDpiForWindow(window) }.max(96);
     let fixed = panel
         .drag
         .and(panel.rect)
         .map(|r| (r.left, r.top))
         .or(view.pinned_position)
         .or(view.temporary_position);
-    let anchor = view
-        .target
-        .anchor
-        .map(RECT::from)
-        .filter(|r| overlap_area(*r, target) > 0);
+    let anchor = view.target.resolved_anchor(target);
     let caret =
         gui_thread_info(view.target.window).and_then(|info| caret_rect(info, target, window));
-    let precise = if view.selection || view.scope_label == "划词" {
+    let is_selection = view.selection || view.scope_label == "划词";
+    let precise = if is_selection {
         anchor.or(caret)
     } else {
-        precise_input(caret, anchor, unsafe { GetDpiForWindow(window) }.max(96))
+        precise_input(caret, anchor, target_dpi)
     };
     let input_monitor = unsafe {
         if let Some(line) = precise {
@@ -3348,21 +3454,25 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
     };
     let input_work = work_area(input_monitor)?;
     let windows = weasel_candidate_windows(input_work);
-    let primary = observe_weasel(
+    let primary = WeaselFallback::observe(
+        weasel_fallback,
         &windows,
-        &mut panel.weasel_anchor,
-        view.session,
         view.target.window,
-        Instant::now(),
+        target,
+        target_dpi,
     );
     let resized = panel.resize_primary(view, Instant::now());
-    let weasel = panel.weasel_anchor.as_ref();
-    let input = placement_anchor(weasel, precise, anchor);
+    let fallback = if is_selection {
+        None
+    } else {
+        weasel_fallback.map(|w| w.rect_in(target))
+    };
+    let input = placement_anchor(precise, anchor, fallback);
     let monitor = unsafe {
         if let Some((x, y)) = fixed {
             MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
-        } else if let Some(candidate) = weasel {
-            MonitorFromRect(&candidate.rect, MONITOR_DEFAULTTONEAREST)
+        } else if let Some(rect) = input {
+            MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST)
         } else {
             input_monitor
         }
@@ -3406,15 +3516,12 @@ fn place_window(bar: HWND, view: &View, panel: &mut Panel) -> Option<(RECT, u32,
     }
     panel.work = work;
     let size = (panel.metrics.width, panel.metrics.height);
-    let mut obstacles: Vec<_> = windows.iter().map(|w| w.rect).collect();
-    if let Some(last) = weasel.filter(|w| !w.live) {
-        obstacles.push(last.rect);
-    }
+    let obstacles: Vec<_> = windows.iter().map(|w| w.rect).collect();
     let bounds = if let Some(position) = fixed {
         clamp_position(position, size, work)
     } else {
         let bar = default_placement(target, input, work, size, scaled(8, dpi), scaled(110, dpi));
-        avoid_obstacles(bar, &obstacles, caret.or(anchor), work, scaled(8, dpi))
+        avoid_obstacles(bar, &obstacles, input, work, scaled(8, dpi))
     };
     Some((bounds, dpi, primary))
 }
@@ -5026,7 +5133,7 @@ mod tests {
     }
 
     #[test]
-    fn placement_prefers_weasel_then_caret_then_uia_then_window() {
+    fn placement_prefers_caret_then_uia_then_weasel_fallback_then_window() {
         let work = rect(0, 20, 1000, 820);
         let target = rect(100, 60, 900, 700);
         let control = rect(190, 200, 710, 520);
@@ -5039,31 +5146,23 @@ mod tests {
             precise_input(None, Some(scaled_line), 144),
             Some(scaled_line)
         );
-        let candidate = WeaselAnchor {
-            session: 1,
-            target_window: (1, 1),
-            rect: rect(200, 250, 320, 280),
-            live: true,
-            seen_at: Instant::now(),
+        let weasel_box = rect(200, 250, 320, 280);
+        let place = |c, u, w| {
+            default_placement(target, placement_anchor(c, u, w), work, (340, 90), 8, 110)
         };
-        let place =
-            |w, c, a| default_placement(target, placement_anchor(w, c, a), work, (340, 90), 8, 110);
         assert_eq!(
-            place(Some(&candidate), Some(caret), Some(control)),
-            rect(200, 152, 540, 242)
-        );
-        assert_eq!(
-            place(None, Some(caret), Some(control)),
+            place(Some(caret), Some(control), Some(weasel_box)),
             rect(450, 282, 790, 372)
         );
-        assert_eq!(place(None, None, Some(control)), rect(190, 102, 530, 192));
-        assert_eq!(place(None, None, Some(caret)), rect(450, 282, 790, 372));
+        assert_eq!(
+            place(None, Some(control), Some(weasel_box)),
+            rect(190, 102, 530, 192)
+        );
+        assert_eq!(place(None, None, Some(weasel_box)), rect(200, 152, 540, 242));
+        assert_eq!(place(Some(caret), None, None), rect(450, 282, 790, 372));
         assert_eq!(place(None, None, None), rect(330, 500, 670, 590));
-        let top = WeaselAnchor {
-            rect: rect(200, 40, 320, 75),
-            ..candidate
-        };
-        assert_eq!(place(Some(&top), None, None), rect(200, 83, 540, 173));
+        let top = rect(200, 40, 320, 75);
+        assert_eq!(place(None, None, Some(top)), rect(200, 83, 540, 173));
     }
 
     #[test]
@@ -5346,6 +5445,7 @@ mod tests {
             window: (1, 2),
             control: 3,
             anchor: None,
+            anchor_window: None,
         };
         let mut context = RimeContext {
             window_id: 1,
@@ -5395,6 +5495,7 @@ mod tests {
                 window: (0, 0),
                 control: 0,
                 anchor: None,
+                anchor_window: None,
             },
             pinned_position: None,
             temporary_position: None,
@@ -6822,37 +6923,61 @@ mod tests {
     }
 
     #[test]
-    fn hidden_weasel_keeps_placement_only_for_its_session_and_window() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(300);
-        let windows = [WeaselWindow {
-            hwnd: hwnd(2),
-            rect: rect(55, 180, 300, 225),
-        }];
-        let mut anchor = None;
-        let place = |a: &Option<WeaselAnchor>| {
-            default_placement(
-                rect(0, 0, 800, 600),
-                placement_anchor(a.as_ref(), None, None),
-                rect(0, 0, 800, 600),
-                (340, 90),
-                8,
-                110,
-            )
+    fn weasel_fallback_tracks_window_relative_band_and_ignores_status_popups() {
+        let target_a = rect(100, 60, 1000, 800);
+        let status = WeaselWindow {
+            hwnd: hwnd(1),
+            rect: rect(120, 120, 149, 140),
         };
-        for (session, window) in [(2, (1, 2)), (1, (3, 4))] {
-            assert_eq!(
-                observe_weasel(&windows, &mut anchor, 1, (1, 2), now),
-                Some(hwnd(2))
-            );
-            let live = place(&anchor);
-            assert_eq!(observe_weasel(&[], &mut anchor, 1, (1, 2), later), None);
-            assert_eq!(place(&anchor), live);
-            assert!(!anchor.as_ref().unwrap().live);
-            observe_weasel(&[], &mut anchor, session, window, later);
-            assert!(anchor.is_none());
-            assert_ne!(place(&anchor), live);
-        }
+        let main = WeaselWindow {
+            hwnd: hwnd(2),
+            rect: rect(360, 680, 560, 720),
+        };
+        let shifted = WeaselWindow {
+            hwnd: hwnd(2),
+            rect: rect(510, 688, 720, 728),
+        };
+        let jumped = WeaselWindow {
+            hwnd: hwnd(2),
+            rect: rect(220, 120, 420, 160),
+        };
+        let mut slot = None;
+
+        // Status indicator alone never seeds fallback placement.
+        assert_eq!(
+            WeaselFallback::observe(&mut slot, &[status], (1, 2), target_a, 96),
+            Some(hwnd(1))
+        );
+        assert!(slot.is_none());
+
+        // Main candidate popup seeds window-relative coordinates and stays horizontal-stable.
+        assert_eq!(
+            WeaselFallback::observe(&mut slot, &[status, main], (1, 2), target_a, 96),
+            Some(hwnd(2))
+        );
+        let seeded = slot.unwrap().rect_in(target_a);
+        assert_eq!(seeded, rect(360, 680, 560, 720));
+
+        assert_eq!(
+            WeaselFallback::observe(&mut slot, &[shifted], (1, 2), target_a, 96),
+            Some(hwnd(2))
+        );
+        assert_eq!(slot.unwrap().rect_in(target_a).left, 360);
+        assert_eq!(slot.unwrap().rect_in(target_a).top, 680);
+
+        // Moving the target window shifts the remembered fallback rect with it.
+        let moved_target = rect(250, 160, 1150, 900);
+        assert_eq!(slot.unwrap().rect_in(moved_target), rect(510, 780, 720, 820));
+
+        // Large vertical jump (e.g., search box) re-anchors; switching windows clears it.
+        WeaselFallback::observe(&mut slot, &[jumped], (1, 2), target_a, 96);
+        assert_eq!(slot.unwrap().rect_in(target_a), rect(220, 120, 420, 160));
+
+        assert_eq!(
+            WeaselFallback::observe(&mut slot, &[], (3, 4), target_a, 96),
+            None
+        );
+        assert!(slot.is_none());
     }
 
     #[test]
@@ -6905,7 +7030,7 @@ mod tests {
             .collect();
         assert_eq!(windows.len(), 2);
         assert!(windows.iter().any(|w| w.hwnd == status.0));
-        let primary = observe_weasel(&windows, &mut None, 1, (1, 2), Instant::now());
+        let primary = WeaselFallback::observe(&mut None, &windows, (1, 2), work, 96);
         assert_eq!(primary, Some(main.0));
         let outside = rect(x + 260, y + 200, x + 500, y + 400);
         assert!(weasel_candidate_windows(outside).iter().all(|w| !ours(w)));
@@ -7120,7 +7245,7 @@ mod tests {
         assert!(!unsafe { IsWindowVisible(tip.0) }.as_bool());
         let panel = hud.panel.borrow();
         assert_eq!((panel.scroll_y, panel.wheel_accum), (0, 0));
-        assert!(panel.weasel_anchor.is_none());
+        assert!(panel.weasel_hwnd.is_none());
         Ok(())
     }
 
@@ -7267,6 +7392,7 @@ mod tests {
             window: (1, 2),
             control: 3,
             anchor: None,
+            anchor_window: None,
         };
         let context = RimeContext {
             window_id: 1,

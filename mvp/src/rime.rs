@@ -209,6 +209,16 @@ impl RimeComposerEngine {
         Self::default()
     }
 
+    pub(crate) fn adopt_peer(&mut self, peer: String) -> bool {
+        if let Some(draft) = &mut self.draft
+            && draft.context.peer_name.is_none()
+        {
+            draft.context.peer_name = Some(peer);
+            return true;
+        }
+        false
+    }
+
     pub fn suspend(&mut self, focus: Option<usize>, now: Instant) {
         self.expire(now);
         if let Some(draft) = self.draft.take() {

@@ -340,6 +340,17 @@ impl Worker {
         self.dingtalk_peer = None;
     }
 
+    fn clear_focus_for_access(&mut self, window: Window, access: Access) {
+        if access != Access::Unavailable
+            || self
+                .focus
+                .as_ref()
+                .is_some_and(|focus| focus.window.hwnd != window.hwnd || focus.window.pid != window.pid)
+        {
+            self.clear_focus();
+        }
+    }
+
     fn sample(&mut self) -> SensorEvent {
         let window = Window::foreground();
         if window.pid == 0 {
@@ -371,8 +382,9 @@ impl Worker {
         match self.read_focus(window, process) {
             Ok(event) => event,
             Err(error) => {
-                self.clear_focus();
-                window.restricted(error_access(&error))
+                let access = error_access(&error);
+                self.clear_focus_for_access(window, access);
+                window.restricted(access)
             }
         }
     }
@@ -385,7 +397,7 @@ impl Worker {
             return Ok(window.restricted(privacy));
         }
         if unsafe { element.CurrentProcessId()? } as u32 != window.pid || !window.is_foreground() {
-            self.clear_focus();
+            self.clear_focus_for_access(window, Access::Unavailable);
             return Ok(window.restricted(Access::Unavailable));
         }
         let path = self.focus_path(window, &element)?;
@@ -394,7 +406,7 @@ impl Worker {
             return Ok(window.restricted(Access::BlockedPassword));
         }
         if !path.in_window {
-            self.clear_focus();
+            self.clear_focus_for_access(window, Access::Unavailable);
             return Ok(window.restricted(Access::Unavailable));
         }
         let source = if path.in_collection {
@@ -402,8 +414,8 @@ impl Worker {
         } else {
             writable_source(&element, path.control_type)?
         };
-        if let Err(access) = still_focused(window, &element)? {
-            self.clear_focus();
+        if let Err(access) = still_focused(&self.client, window, &element)? {
+            self.clear_focus_for_access(window, access);
             return Ok(window.restricted(access));
         }
         let mut context = ContextSnapshot {
@@ -477,7 +489,7 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|scope| scope.selection.is_some() || scope.current_line.is_some())
         {
-            self.clear_focus();
+            self.clear_focus_for_access(window, Access::Unavailable);
             return Ok(window.restricted(Access::Unavailable));
         }
 
@@ -514,7 +526,7 @@ impl Worker {
     }
 
     fn check_focus(&self, window: Window, element: &IUIAutomationElement) -> WinResult<()> {
-        match still_focused(window, element)? {
+        match still_focused(&self.client, window, element)? {
             Ok(()) => Ok(()),
             Err(Access::BlockedPassword) => Err(Error::from(FOCUS_BECAME_PASSWORD)),
             Err(_) => Err(Error::from(E_FAIL)),
@@ -1157,8 +1169,24 @@ fn strict_bool(value: &VARIANT) -> Option<bool> {
     (value.vt == VT_BOOL).then(|| unsafe { value.Anonymous.boolVal.as_bool() })
 }
 
-fn still_focused(window: Window, element: &IUIAutomationElement) -> WinResult<Result<(), Access>> {
-    if !window.is_foreground() || !unsafe { element.CurrentHasKeyboardFocus()? }.as_bool() {
+fn still_focused(
+    client: &IUIAutomation,
+    window: Window,
+    element: &IUIAutomationElement,
+) -> WinResult<Result<(), Access>> {
+    if !window.is_foreground() {
+        return Ok(Err(Access::Unavailable));
+    }
+    let has_focus = unsafe { element.CurrentHasKeyboardFocus()? }.as_bool();
+    let still_active = has_focus
+        || optional_pattern_call(unsafe { client.GetFocusedElement() })?
+            .and_then(|current| {
+                optional_pattern_call(unsafe { client.CompareElements(&current, element) })
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|same| same.as_bool());
+    if !still_active {
         return Ok(Err(Access::Unavailable));
     }
     if is_password(element)? {

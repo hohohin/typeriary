@@ -67,6 +67,7 @@ use windows::{
                 UIA_DocumentControlTypeId, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
                 UIA_TextPatternId, UIA_ValuePatternId,
             },
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
                 GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
@@ -191,6 +192,7 @@ pub(crate) trait RimeTranslateBridge: Send + Sync {
         anchor: Option<AnchorRect>,
     );
     fn on_clear(&self);
+    fn update_context(&self, _window: WindowKey, _context: &RimeContext) {}
     fn update_anchor(
         &self,
         _window: WindowKey,
@@ -378,7 +380,9 @@ impl RimeContextSources {
     ) {
         let window = (context.window_id, context.process_id);
         if context.access != Access::Normal {
-            if let Some(reranker) = self.context_reranker() {
+            if is_hard_privacy_denial(context.access)
+                && let Some(reranker) = self.context_reranker()
+            {
                 reranker.set_restricted(true);
             }
             self.publish_uia_non_editable(window);
@@ -636,7 +640,7 @@ impl RimeContextSources {
             .unwrap()
             .as_ref()
             .is_some_and(|(key, context, at)| {
-                context.access != Access::Normal
+                is_hard_privacy_denial(context.access)
                     && *key == window
                     && now.saturating_duration_since(*at) < UIA_CONTEXT_TTL
             })
@@ -663,7 +667,11 @@ impl RimeContextSources {
         };
         *self.uia.lock().unwrap() = Some((window, context.clone(), now));
         if let Some(reranker) = self.context_reranker() {
-            reranker.set_restricted(context.access != Access::Normal);
+            if is_hard_privacy_denial(context.access) {
+                reranker.set_restricted(true);
+            } else if context.access == Access::Normal {
+                reranker.set_restricted(false);
+            }
         }
     }
 
@@ -736,6 +744,17 @@ impl RimeContextSources {
     }
 }
 
+fn is_hard_privacy_denial(access: Access) -> bool {
+    matches!(
+        access,
+        Access::BlockedPassword | Access::BlockedProcess | Access::Elevated
+    )
+}
+
+fn peers_conflict(previous: Option<&str>, current: Option<&str>) -> bool {
+    matches!((previous, current), (Some(a), Some(b)) if a != b)
+}
+
 fn update_peer(cache: &SharedPeerCache, key: WindowKey, peer: Option<&str>, now: Instant) {
     let mut cache = cache.lock().unwrap();
     cache.retain(|_, (_, observed)| now.saturating_duration_since(*observed) < PEER_TTL);
@@ -798,10 +817,26 @@ struct ScopeTranslation {
     active: Option<TranslatePayload>,
     selection_anchor: Option<[i32; 4]>,
     edited: bool,
+    last_rime_edit: Option<Instant>,
     pending_edit: Option<(Instant, InputFocus, Option<u64>)>,
 }
 
 impl ScopeTranslation {
+    fn same_target(
+        previous: &(InputFocus, Option<u64>, Option<String>),
+        target: InputFocus,
+        control: Option<u64>,
+        peer: Option<&str>,
+    ) -> bool {
+        if previous.0.window != target.window || previous.0.hwnd != target.hwnd {
+            return false;
+        }
+        let prev_ctrl = previous.1.or(previous.0.control);
+        let next_ctrl = control.or(target.control);
+        let control_ok = !matches!((prev_ctrl, next_ctrl), (Some(a), Some(b)) if a != b);
+        control_ok && !peers_conflict(previous.2.as_deref(), peer)
+    }
+
     fn update(
         &mut self,
         target: InputFocus,
@@ -810,14 +845,26 @@ impl ScopeTranslation {
         edited: bool,
         dragging: bool,
     ) -> Option<Option<TranslatePayload>> {
-        let key = (
-            target,
-            scope.and_then(|s| s.control),
-            scope.and_then(|s| s.peer.clone()),
-        );
+        let control = scope.and_then(|s| s.control);
+        let peer = scope.and_then(|s| s.peer.as_deref());
         let previous = self.active.clone();
-        if self.target.as_ref() != Some(&key) {
-            self.target = Some(key);
+        if let Some(prev) = self
+            .target
+            .as_mut()
+            .filter(|prev| Self::same_target(prev, target, control, peer))
+        {
+            prev.0 = InputFocus {
+                control: target.control.or(prev.0.control),
+                ..target
+            };
+            if control.is_some() {
+                prev.1 = control;
+            }
+            if let Some(peer) = peer {
+                prev.2 = Some(peer.to_owned());
+            }
+        } else {
+            self.target = Some((target, control, peer.map(str::to_owned)));
             self.active = None;
             self.selection_anchor = None;
             self.edited = false;
@@ -1026,20 +1073,38 @@ impl PipeDraft {
         if same_target && sources.privacy_denied(target.window, now) {
             self.reject(target, sources, bridge);
         } else if !same_target
-            || self.approved_control.is_some() && target.control != self.approved_control
+            || matches!(
+                (self.approved_control, target.control),
+                (Some(old), Some(new)) if old != new
+            )
         {
             self.suspend(now, bridge);
         } else {
+            let active_peer = active.peer_name.clone();
+            let active_app = active.app.clone();
             let updated = sources.resolve(
                 target.window,
-                active.app.clone(),
+                active_app,
                 window_title(target.window),
                 now,
             );
-            if updated.peer_name.is_some() && !active.same_scope(&updated) {
+            if peers_conflict(active_peer.as_deref(), updated.peer_name.as_deref()) {
                 self.suspend(now, bridge);
             } else {
-                self.approved_control = target.control;
+                if active_peer.is_none()
+                    && let Some(peer) = updated.peer_name.clone()
+                {
+                    self.composer.adopt_peer(peer.clone());
+                    if let Some((_, _, saved_peer)) = &mut self.translation.target {
+                        *saved_peer = Some(peer);
+                    }
+                    if let Some(bridge) = bridge {
+                        bridge.update_context(target.window, &updated);
+                    }
+                }
+                if target.control.is_some() {
+                    self.approved_control = target.control;
+                }
             }
         }
     }
@@ -1067,21 +1132,35 @@ impl PipeDraft {
         now: Instant,
         bridge: Option<&dyn RimeTranslateBridge>,
     ) -> RimeContext {
-        let context = sources.resolve(
+        let mut context = sources.resolve(
             target.window,
             inspected.app.clone(),
             inspected.title.clone(),
             now,
         );
-        if self
-            .composer
-            .context()
-            .is_some_and(|active| !active.same_scope(&context))
-        {
-            self.suspend(now, bridge);
+        if let Some(active) = self.composer.context() {
+            if (active.window_id, active.process_id) != target.window
+                || peers_conflict(active.peer_name.as_deref(), context.peer_name.as_deref())
+            {
+                self.suspend(now, bridge);
+            } else if active.peer_name.is_none()
+                && let Some(peer) = context.peer_name.clone()
+            {
+                self.composer.adopt_peer(peer.clone());
+                if let Some((_, _, saved_peer)) = &mut self.translation.target {
+                    *saved_peer = Some(peer);
+                }
+                if let Some(bridge) = bridge {
+                    bridge.update_context(target.window, &context);
+                }
+            } else if active.peer_name.is_some() && context.peer_name.is_none() {
+                context.peer_name = active.peer_name.clone();
+            }
         }
         self.approved_focus = target.hwnd;
-        self.approved_control = target.control;
+        if target.control.is_some() || self.composer.context().is_none() {
+            self.approved_control = target.control;
+        }
         context
     }
 
@@ -1210,15 +1289,21 @@ impl PipeDraft {
         }
         self.sync_reranker_active(target.window, scope.as_ref());
         self.approved_anchor = inspected.anchor;
-        if from_rime && scope.is_some() {
+        if from_rime
+            && scope
+                .as_ref()
+                .is_some_and(|s| s.full_text.is_none() || s.scope.multiline)
+        {
             // The key hint may arrive before the host updates its UIA range.
             self.translation.pending_edit =
                 Some((now, target, scope.as_ref().and_then(|s| s.control)));
         } else {
             self.translation.pending_edit = None;
+            self.translation.last_rime_edit = from_rime.then_some(now);
+            let translation_scope = (!from_rime).then_some(scope.as_ref()).flatten();
             self.update_translation(
                 target,
-                scope.as_ref(),
+                translation_scope,
                 &context,
                 inspected.anchor,
                 true,
@@ -1295,34 +1380,69 @@ impl PipeDraft {
         }
         let scope = sources.uia_scope(target, now);
         let control = scope.as_ref().and_then(|scope| scope.control);
-        let peer = scope.as_ref().and_then(|scope| scope.peer.as_ref());
-        if self.translation.target.as_ref().is_some_and(
+        let peer = scope.as_ref().and_then(|scope| scope.peer.as_deref());
+        let reset_translation = self.translation.target.as_ref().is_some_and(
             |(previous, previous_control, previous_peer)| {
-                *previous != target
-                    || *previous_control != control
-                    || previous_peer.as_ref() != peer
+                let control_changed = matches!(
+                    (*previous_control, control),
+                    (Some(old), Some(new)) if old != new
+                ) || matches!(
+                    (previous.control, target.control),
+                    (Some(old), Some(new)) if old != new
+                ) || (previous_control.is_some()
+                    && control.is_none()
+                    && (self.composer.draft_text().is_none()
+                        || self.translation.active.as_ref().is_some_and(|active| {
+                            active.full_text.is_none()
+                                || active.kind != TranslateScopeKind::EditableCurrentLine
+                        })));
+                previous.window != target.window
+                    || previous.hwnd != target.hwnd
+                    || control_changed
+                    || peers_conflict(previous_peer.as_deref(), peer)
             },
-        ) {
+        );
+        if reset_translation {
             self.translation = ScopeTranslation::default();
             bridge.on_clear();
+        } else if let Some((prev_focus, prev_control, saved_peer)) = &mut self.translation.target {
+            if prev_focus.control.is_none() && target.control.is_some() {
+                prev_focus.control = target.control;
+            }
+            if prev_control.is_none() && control.is_some() {
+                *prev_control = control;
+            }
+            if saved_peer.is_none()
+                && let Some(peer) = peer
+            {
+                *saved_peer = Some(peer.to_owned());
+            }
         }
-        if self.is_composing(target.window)
-            || sources.uia_suppressed(
-                target.window,
-                scope.as_ref().map_or(now, |scope| scope.observed_at),
-            )
+        if let Some(rime_at) = self.translation.last_rime_edit
+            && scope.as_ref().is_some_and(|s| s.observed_at <= rime_at)
         {
             return;
         }
-        let edited = self
+        self.translation.last_rime_edit = None;
+        let has_pending = self
             .translation
             .pending_edit
-            .is_some_and(|(at, focus, control)| {
-                focus == target
-                    && control == scope.as_ref().and_then(|s| s.control)
+            .is_some_and(|(at, focus, _)| {
+                focus.window == target.window
+                    && focus.hwnd == target.hwnd
                     && (scope.as_ref().is_some_and(|s| s.observed_at >= at)
-                        || now.saturating_duration_since(at) >= UIA_CONTEXT_TTL)
+                        || now.saturating_duration_since(at) >= Duration::from_millis(150))
             });
+        if self.is_composing(target.window)
+            || (!has_pending
+                && sources.uia_suppressed(
+                    target.window,
+                    scope.as_ref().map_or(now, |scope| scope.observed_at),
+                ))
+        {
+            return;
+        }
+        let edited = has_pending;
         let selection = scope.as_ref().and_then(ObservedScope::selection);
         let prior_selection = self
             .translation
@@ -2211,11 +2331,11 @@ impl ForegroundInspector {
                 .cast::<IUIAutomation2>()
                 .context("cast::<IUIAutomation2>()")?;
             tuning
-                .SetConnectionTimeout(100)
-                .context("SetConnectionTimeout(100)")?;
+                .SetConnectionTimeout(250)
+                .context("SetConnectionTimeout(250)")?;
             tuning
-                .SetTransactionTimeout(100)
-                .context("SetTransactionTimeout(100)")?;
+                .SetTransactionTimeout(250)
+                .context("SetTransactionTimeout(250)")?;
             Ok(Self {
                 automation,
                 integrity: integrity_level(GetCurrentProcess()).context("integrity_level")?,
@@ -2242,11 +2362,28 @@ impl ForegroundInspector {
         let Some(process) = self.allowed_process(window)? else {
             return Ok(None);
         };
-        let focused = self.approved_element(window)?;
+        let focused = match self.approved_element_checked(window) {
+            Ok(element) => element,
+            Err(ApprovalError::Transient(_)) if foreground_window() == window => {
+                thread::sleep(Duration::from_millis(10));
+                self.approved_element(window)?
+            }
+            Err(ApprovalError::Denied | ApprovalError::Transient(_)) => {
+                return Err(Error::from(E_FAIL));
+            }
+        };
         let anchor = focused_anchor(&focused, window);
         let title = window_title(window);
-        if foreground_window() != window || !unsafe { focused.CurrentHasKeyboardFocus()? }.as_bool()
-        {
+        let has_focus = unsafe { focused.CurrentHasKeyboardFocus()? }.as_bool()
+            || unsafe { self.automation.GetFocusedElement() }
+                .ok()
+                .and_then(|current| {
+                    unsafe { self.automation.CompareElements(&current, &focused) }
+                        .ok()
+                        .map(|same| same.as_bool())
+                })
+                .unwrap_or(false);
+        if foreground_window() != window || !has_focus {
             return Err(Error::from(E_FAIL));
         }
         Ok(Some(InspectedWindow {
@@ -2373,31 +2510,63 @@ impl ForegroundInspector {
     }
 
     fn approved_element(&self, window: WindowKey) -> WinResult<IUIAutomationElement> {
+        self.approved_element_checked(window).map_err(|error| match error {
+            ApprovalError::Denied => Error::from(E_FAIL),
+            ApprovalError::Transient(error) => error,
+        })
+    }
+
+    fn approved_element_checked(
+        &self,
+        window: WindowKey,
+    ) -> std::result::Result<IUIAutomationElement, ApprovalError> {
+        let map_com = |error: Error| {
+            if error.code() == E_ACCESSDENIED {
+                ApprovalError::Denied
+            } else {
+                ApprovalError::Transient(error)
+            }
+        };
         unsafe {
-            let focused = self.automation.GetFocusedElement()?;
-            if focused.CurrentProcessId()? as u32 != window.1 || foreground_window() != window {
-                return Err(Error::from(E_FAIL));
+            let focused = self.automation.GetFocusedElement().map_err(map_com)?;
+            if focused.CurrentProcessId().map_err(map_com)? as u32 != window.1
+                || foreground_window() != window
+            {
+                return Err(ApprovalError::Denied);
             }
             // Composite controls can expose IsPassword on the parent of the focused node.
             let root = self
                 .automation
-                .ElementFromHandle(HWND(window.0 as usize as _))?;
-            let walker = self.automation.RawViewWalker()?;
+                .ElementFromHandle(HWND(window.0 as usize as _))
+                .map_err(map_com)?;
+            let walker = self.automation.RawViewWalker().map_err(map_com)?;
             let mut element = focused.clone();
             for _ in 0..=48 {
-                let value = element.GetCurrentPropertyValue(UIA_IsPasswordPropertyId)?;
+                let value = element
+                    .GetCurrentPropertyValue(UIA_IsPasswordPropertyId)
+                    .map_err(map_com)?;
                 let value = &value.Anonymous.Anonymous;
                 if value.vt != VT_BOOL || value.Anonymous.boolVal.as_bool() {
-                    return Err(Error::from(E_FAIL));
+                    return Err(ApprovalError::Denied);
                 }
-                if self.automation.CompareElements(&element, &root)?.as_bool() {
+                if self
+                    .automation
+                    .CompareElements(&element, &root)
+                    .map_err(map_com)?
+                    .as_bool()
+                {
                     return Ok(focused);
                 }
-                element = walker.GetParentElement(&element)?;
+                element = walker.GetParentElement(&element).map_err(map_com)?;
             }
-            Err(Error::from(E_FAIL))
+            Err(ApprovalError::Denied)
         }
     }
+}
+
+enum ApprovalError {
+    Denied,
+    Transient(Error),
 }
 
 fn selection_is_writable(
@@ -2422,17 +2591,37 @@ fn validated_anchor(bounds: RECT, window: RECT) -> Option<AnchorRect> {
     })
 }
 
+fn usable_control_anchor(element: AnchorRect, window: RECT, dpi: u32) -> Option<AnchorRect> {
+    let scale = |dip: i32| ((i64::from(dip) * i64::from(dpi.max(96)) + 48) / 96) as i32;
+    let win_w = window.right.saturating_sub(window.left);
+    let win_h = window.bottom.saturating_sub(window.top);
+    let el_w = element.right.saturating_sub(element.left);
+    let el_h = element.bottom.saturating_sub(element.top);
+    if el_w <= 0 || el_h <= 0 || win_w <= 0 || win_h <= 0 {
+        return None;
+    }
+    let too_tall_for_window = win_h > scale(320)
+        && el_h > scale(260)
+        && i64::from(el_h) * 100 >= i64::from(win_h) * 60;
+    let matches_window_frame = win_h > scale(260)
+        && i64::from(el_w) * 100 >= i64::from(win_w) * 90
+        && i64::from(el_h) * 100 >= i64::from(win_h) * 85;
+    (!too_tall_for_window && !matches_window_frame).then_some(element)
+}
+
 fn focused_anchor(focused: &IUIAutomationElement, window: WindowKey) -> Option<AnchorRect> {
     let _dpi = typeriary_poc_wechat_ocr::window::PerMonitorDpi::enter().ok()?;
     let mut bounds = RECT::default();
-    unsafe { GetWindowRect(HWND(window.0 as usize as _), &mut bounds) }.ok()?;
+    let hwnd = HWND(window.0 as usize as _);
+    unsafe { GetWindowRect(hwnd, &mut bounds) }.ok()?;
     let element = validated_anchor(unsafe { focused.CurrentBoundingRectangle() }.ok()?, bounds)?;
     if element.bottom.saturating_sub(element.top) > 220
         && let Some(line) = selection_anchor(focused, bounds)
     {
         return Some(line);
     }
-    Some(element)
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    usable_control_anchor(element, bounds, dpi)
 }
 
 struct BoundingRectangles(*mut SAFEARRAY);
@@ -2561,6 +2750,7 @@ mod tests {
         drafts: Mutex<Vec<String>>,
         payloads: Mutex<Vec<TranslatePayload>>,
         clears: AtomicU64,
+        contexts: Mutex<Vec<Option<String>>>,
         reset: Mutex<Option<(RimeContext, Option<usize>)>>,
         composing_events: Mutex<Vec<bool>>,
     }
@@ -2577,6 +2767,9 @@ mod tests {
         }
         fn on_clear(&self) {
             self.clears.fetch_add(1, Ordering::Relaxed);
+        }
+        fn update_context(&self, _: WindowKey, context: &RimeContext) {
+            self.contexts.lock().unwrap().push(context.peer_name.clone());
         }
         fn on_draft_changed(
             &self,
@@ -3607,5 +3800,230 @@ mod tests {
         // Rejecting focus clears active context immediately.
         draft.reject(target, &sources, None);
         assert_eq!(reranker.format_reply(), "\n");
+    }
+
+    #[test]
+    fn usable_control_anchor_filters_oversized_containers_and_keeps_inputs() {
+        let win = RECT {
+            left: 100,
+            top: 80,
+            right: 1100,
+            bottom: 800,
+        };
+        let to_rect = |l, t, r, b| AnchorRect {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        assert_eq!(usable_control_anchor(to_rect(100, 80, 1100, 800), win, 96), None);
+        assert_eq!(usable_control_anchor(to_rect(420, 80, 1100, 780), win, 96), None);
+        let input_box = to_rect(420, 620, 1080, 780);
+        assert_eq!(usable_control_anchor(input_box, win, 96), Some(input_box));
+
+        let compact_win = RECT {
+            left: 100,
+            top: 100,
+            right: 400,
+            bottom: 280,
+        };
+        let compact_input = to_rect(120, 160, 380, 260);
+        assert_eq!(
+            usable_control_anchor(compact_input, compact_win, 96),
+            Some(compact_input)
+        );
+    }
+
+    #[test]
+    fn transient_unavailable_access_does_not_trip_privacy_denied() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        sources.publish_uia(
+            &ContextSnapshot {
+                access: Access::Unavailable,
+                ..sample()
+            },
+            now,
+        );
+        assert!(!sources.privacy_denied(target().window, now));
+
+        for denied in [
+            Access::BlockedPassword,
+            Access::BlockedProcess,
+            Access::Elevated,
+        ] {
+            sources.publish_uia(
+                &ContextSnapshot {
+                    access: denied,
+                    ..sample()
+                },
+                now,
+            );
+            assert!(sources.privacy_denied(target().window, now));
+        }
+    }
+
+    #[test]
+    fn late_wechat_peer_and_transient_drop_preserve_active_draft() {
+        let now = Instant::now();
+        let target = target();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+
+        draft.edit(
+            hint(RimeOp::Commit, "你好"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.context().unwrap().peer_name, None);
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
+
+        sources.publish_wechat(target.window, Some("张三".into()));
+        draft.edit(
+            hint(RimeOp::Commit, "世界"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now + Duration::from_millis(10),
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("你好世界"));
+        assert_eq!(draft.composer.context().unwrap().peer_name.as_deref(), Some("张三"));
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
+        assert_eq!(bridge.contexts.lock().unwrap().as_slice(), [Some("张三".to_owned())]);
+
+        // Transient OCR miss must not clear or reset active peer.
+        sources.publish_wechat(target.window, None);
+        draft.edit(
+            hint(RimeOp::Commit, "！"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now + Duration::from_millis(20),
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("你好世界！"));
+        assert_eq!(draft.composer.context().unwrap().peer_name.as_deref(), Some("张三"));
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
+
+        // Switching to a genuinely different peer suspends and clears.
+        sources.publish_wechat(target.window, Some("李四".into()));
+        draft.edit(
+            hint(RimeOp::Commit, "嗨"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now + Duration::from_millis(30),
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("嗨"));
+        assert_eq!(draft.composer.context().unwrap().peer_name.as_deref(), Some("李四"));
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn single_line_rime_commit_triggers_immediately_while_multiline_recovers_if_control_drops() {
+        let now = Instant::now();
+        let target_full = target();
+        let target_no_ctrl = InputFocus {
+            control: None,
+            ..target_full
+        };
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+
+        // Single-line UIA scope + composing settle window still summons immediately on Commit.
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                multiline: false,
+                current_line: Some(String::new()),
+                ..Default::default()
+            }),
+            now,
+        );
+        draft.set_lua_composing(target_full.window, true, &sources, now, Some(&bridge));
+        draft.set_lua_composing(
+            target_full.window,
+            false,
+            &sources,
+            now + Duration::from_millis(10),
+            Some(&bridge),
+        );
+        draft.edit(
+            hint(RimeOp::Commit, "测试"),
+            target_full,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now + Duration::from_millis(10),
+            inspected,
+            || None,
+        );
+        assert_eq!(bridge.drafts.lock().unwrap().as_slice(), ["测试"]);
+
+        // Multiline/oversized doc defers to pending_edit and still recovers even if control drops.
+        let t2 = now + Duration::from_millis(50);
+        sources.publish_uia_scope(
+            &sample(),
+            None,
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                multiline: true,
+                current_line: Some("第一行".into()),
+                ..Default::default()
+            }),
+            t2,
+        );
+        draft.edit(
+            hint(RimeOp::Commit, "加字"),
+            target_full,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            t2,
+            inspected,
+            || None,
+        );
+        assert_eq!(bridge.drafts.lock().unwrap().len(), 1);
+        sources.publish_uia_scope(
+            &sample(),
+            None,
+            None,
+            Some(FocusTextScope {
+                editable: true,
+                multiline: true,
+                current_line: Some("第一行加字".into()),
+                ..Default::default()
+            }),
+            t2 + Duration::from_millis(10),
+        );
+        draft.poll_translation(
+            target_no_ctrl,
+            &sources,
+            t2 + Duration::from_millis(160),
+            Some(&bridge),
+            inspected,
+        );
+        assert_eq!(bridge.drafts.lock().unwrap().as_slice(), ["测试", "第一行加字"]);
     }
 }

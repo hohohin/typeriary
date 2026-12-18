@@ -70,6 +70,14 @@ pub struct WeChatWatchRecord {
     pub event: WeChatWatchEvent,
 }
 
+fn is_transient_header_status(name: &str) -> bool {
+    let trimmed = name
+        .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '…' | '。'));
+    matches!(trimmed, "对方正在输入" | "对方正在讲话")
+        || trimmed.eq_ignore_ascii_case("typing")
+        || trimmed.eq_ignore_ascii_case("speaking")
+}
+
 #[derive(Default)]
 struct HeaderOnlyTracker {
     header_key: Option<(u32, usize, WindowRect, u32, Rect)>,
@@ -122,7 +130,14 @@ impl HeaderOnlyTracker {
 
         let header_hash = hash_bgra(&header.pixels);
         if self.last_header_hash != Some(header_hash) {
-            self.header_peer = normalize_peer_name(&recognize_header(header)?);
+            let recognized = normalize_peer_name(&recognize_header(header)?);
+            if let Some(name) = recognized {
+                if !is_transient_header_status(&name) {
+                    self.header_peer = Some(name);
+                }
+            } else if self.header_peer.is_none() {
+                self.header_peer = None;
+            }
             self.last_header_hash = Some(header_hash);
         }
 
@@ -261,6 +276,60 @@ mod tests {
         assert!(tracker.header_peer.is_none());
         assert_eq!(sample(&mut tracker, 144, &header, Some("  ")), None);
         assert_eq!(sample(&mut tracker, 144, &header, None), None);
+    }
+
+    #[test]
+    fn transient_typing_header_status_preserves_known_peer() {
+        let mut tracker = HeaderOnlyTracker::default();
+        let position = WindowRect {
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 900,
+                bottom: 700,
+            },
+            minimized: false,
+        };
+        let mut header = Band {
+            rect: Rect {
+                left: 305,
+                top: 10,
+                right: 307,
+                bottom: 11,
+            },
+            pixels: vec![0, 0, 0, 255, 255, 255, 255, 255],
+        };
+        let sample = |tracker: &mut HeaderOnlyTracker, header: &Band, text: &str| {
+            let window = Window {
+                hwnd: Default::default(),
+                pid: 42,
+                process_name: DEFAULT_PROCESS.to_owned(),
+                class_name: String::new(),
+            };
+            tracker
+                .sample(window, (position, 96), header, |_| Ok(text.to_owned()))
+                .unwrap()
+                .peer_name
+        };
+
+        assert_eq!(sample(&mut tracker, &header, "张三").as_deref(), Some("张三"));
+        header.pixels[0] ^= 1;
+        assert_eq!(
+            sample(&mut tracker, &header, "对方正在输入...").as_deref(),
+            Some("张三")
+        );
+        header.pixels[0] ^= 2;
+        assert_eq!(
+            sample(&mut tracker, &header, "Typing…").as_deref(),
+            Some("张三")
+        );
+        header.pixels[0] ^= 4;
+        assert_eq!(
+            sample(&mut tracker, &header, "  ").as_deref(),
+            Some("张三")
+        );
+        header.pixels[0] ^= 8;
+        assert_eq!(sample(&mut tracker, &header, "李四").as_deref(), Some("李四"));
     }
 
     #[test]

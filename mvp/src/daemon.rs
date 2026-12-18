@@ -959,10 +959,14 @@ mod windows {
                     event.observed_at,
                 );
             } else {
-                voice
-                    .sources
-                    .publish_uia_non_editable((event.context.window_id, event.context.process_id));
-                // Reset the bulk-input baseline while keys are being injected.
+                if voice.sources.ignores_event(event.observed_at)
+                    || event.context.access != Access::Unavailable
+                {
+                    voice
+                        .sources
+                        .publish_uia_non_editable((event.context.window_id, event.context.process_id));
+                }
+                // Reset the bulk-input baseline while keys are being injected or on transient glitches.
                 event.input = InputSample::Unavailable;
                 event.text_scope = None;
             }
