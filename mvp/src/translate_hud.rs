@@ -132,6 +132,7 @@ type ThinkChange = Arc<dyn Fn(bool) + Send + Sync>;
 type PinChange = Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>;
 const MIN_CARD_WIDTH: i32 = 280;
 const MAX_CARD_WIDTH: i32 = 520;
+const WEASEL_CARET_CLEARANCE_DIP: i32 = 48;
 const MIN_CARD_HEIGHT: i32 = 38;
 const MAX_CARD_HEIGHT: i32 = 148;
 const PAD_X: i32 = 12;
@@ -2222,6 +2223,7 @@ struct Drag {
 struct Panel {
     drag: Option<Drag>,
     metrics: CardMetrics,
+    max_width_px: i32,
     work: RECT,
     scroll_y: i32,
     wheel_accum: i32,
@@ -3192,6 +3194,33 @@ fn default_placement(
     clamp_position(position, size, work)
 }
 
+fn fallback_max_width(zone: RECT, work: RECT, dpi: u32) -> i32 {
+    let work_w = work.right - work.left;
+    let left_space = zone
+        .left
+        .saturating_sub(scaled(8, dpi))
+        .saturating_sub(work.left);
+    if left_space >= scaled(MIN_CARD_WIDTH, dpi) {
+        left_space.min(work_w)
+    } else {
+        work_w
+    }
+}
+
+fn fallback_left_placement(zone: RECT, work: RECT, size: (i32, i32), gap: i32) -> RECT {
+    let left_x = zone.left.saturating_sub(gap).saturating_sub(size.0);
+    if left_x >= work.left {
+        return clamp_position((left_x, zone.top), size, work);
+    }
+    let above = zone.top.saturating_sub(size.1).saturating_sub(gap);
+    let y = if above >= work.top {
+        above
+    } else {
+        zone.bottom.saturating_add(gap)
+    };
+    clamp_position((zone.left, y), size, work)
+}
+
 fn overlap_area(a: RECT, b: RECT) -> i64 {
     let width = i64::from(a.right.min(b.right)) - i64::from(a.left.max(b.left));
     let height = i64::from(a.bottom.min(b.bottom)) - i64::from(a.top.max(b.top));
@@ -3227,9 +3256,12 @@ fn avoid_obstacles(
     let score = |r: RECT| {
         let dx = i64::from(r.left) - i64::from(bar.left);
         let dy = i64::from(r.top) - i64::from(bar.top);
+        let input_overlap = input.map_or(0, |i| overlap_area(r, i));
         (
+            // Never trade a clear typing area for less overlap with a popup.
+            input_overlap > 0,
             obstacles.iter().map(|o| overlap_area(r, *o)).sum::<i64>(),
-            input.map_or(0, |i| overlap_area(r, i)),
+            input_overlap,
             dx * dx + dy * dy,
         )
     };
@@ -3256,6 +3288,12 @@ fn avoid_obstacles(
             consider(r.left - gap - size.0, y);
             consider(r.right + gap, y);
         }
+    }
+    if let Some(zone) = input
+        && bar.right <= zone.left
+    {
+        // A popup may block the whole left dock on a short work area.
+        consider(zone.right.saturating_add(gap), bar.top);
     }
     best
 }
@@ -3354,6 +3392,14 @@ impl WeaselFallback {
         rect(left, top, left.saturating_add(self.width), top.saturating_add(self.height))
     }
 
+    fn protected_zone_in(self, target: RECT, dpi: u32) -> RECT {
+        let mut r = self.rect_in(target);
+        r.top = r
+            .top
+            .saturating_sub(scaled(WEASEL_CARET_CLEARANCE_DIP, dpi));
+        r
+    }
+
     fn observe(
         slot: &mut Option<Self>,
         windows: &[WeaselWindow],
@@ -3380,9 +3426,9 @@ impl WeaselFallback {
             if let Some(existing) = slot.as_mut()
                 && (offset_top - existing.offset_top).abs() <= scaled(64, dpi)
             {
-                if (offset_top - existing.offset_top).abs() > scaled(16, dpi) {
-                    existing.offset_top = existing.offset_top.min(offset_top);
-                }
+                // Follow earlier line starts, but stay put as typing advances or wraps.
+                existing.offset_left = existing.offset_left.min(offset_left);
+                existing.offset_top = existing.offset_top.min(offset_top);
                 existing.width = existing.width.max(width);
                 existing.height = existing.height.max(height);
             } else {
@@ -3462,12 +3508,11 @@ fn place_window(
         target_dpi,
     );
     let resized = panel.resize_primary(view, Instant::now());
-    let fallback = if is_selection {
-        None
-    } else {
-        weasel_fallback.map(|w| w.rect_in(target))
-    };
-    let input = placement_anchor(precise, anchor, fallback);
+    let fallback_zone = (!is_selection)
+        .then(|| weasel_fallback.map(|w| w.protected_zone_in(target, target_dpi)))
+        .flatten();
+    let using_weasel_fallback = precise.is_none() && anchor.is_none() && fallback_zone.is_some();
+    let input = placement_anchor(precise, anchor, fallback_zone);
     let monitor = unsafe {
         if let Some((x, y)) = fixed {
             MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
@@ -3490,8 +3535,14 @@ fn place_window(
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         }
     }
+    let max_width_px = if using_weasel_fallback && let Some(zone) = fallback_zone {
+        fallback_max_width(zone, work, dpi)
+    } else {
+        work.right - work.left
+    };
     let text = view.layout_text();
     if resized
+        || panel.max_width_px != max_width_px
         || panel.work != work
         || panel.dpi != dpi
         || panel.view.as_ref().is_none_or(|old| {
@@ -3507,21 +3558,29 @@ fn place_window(
         panel.metrics = measure_card_with_toolbar(
             dc,
             view,
-            work.right - work.left,
+            max_width_px,
             work.bottom - work.top,
             dpi,
             panel.toolbar_width(dpi, view.split_send()),
         );
         unsafe { ReleaseDC(Some(bar), dc) };
+        panel.max_width_px = max_width_px;
     }
     panel.work = work;
     let size = (panel.metrics.width, panel.metrics.height);
     let obstacles: Vec<_> = windows.iter().map(|w| w.rect).collect();
+    let gap = scaled(8, dpi);
     let bounds = if let Some(position) = fixed {
         clamp_position(position, size, work)
+    } else if using_weasel_fallback {
+        let zone = fallback_zone.unwrap();
+        let bar = fallback_left_placement(zone, work, size, gap);
+        avoid_obstacles(bar, &obstacles, Some(zone), work, gap)
     } else {
-        let bar = default_placement(target, input, work, size, scaled(8, dpi), scaled(110, dpi));
-        avoid_obstacles(bar, &obstacles, input, work, scaled(8, dpi))
+        let bottom_inset =
+            scaled(185, dpi).min(((target.bottom - target.top) / 2).max(scaled(110, dpi)));
+        let bar = default_placement(target, input, work, size, gap, bottom_inset);
+        avoid_obstacles(bar, &obstacles, input, work, gap)
     };
     Some((bounds, dpi, primary))
 }
@@ -5146,23 +5205,96 @@ mod tests {
             precise_input(None, Some(scaled_line), 144),
             Some(scaled_line)
         );
-        let weasel_box = rect(200, 250, 320, 280);
+        let zone = rect(200, 202, 320, 280);
         let place = |c, u, w| {
             default_placement(target, placement_anchor(c, u, w), work, (340, 90), 8, 110)
         };
         assert_eq!(
-            place(Some(caret), Some(control), Some(weasel_box)),
+            place(Some(caret), Some(control), Some(zone)),
             rect(450, 282, 790, 372)
         );
         assert_eq!(
-            place(None, Some(control), Some(weasel_box)),
+            place(None, Some(control), Some(zone)),
             rect(190, 102, 530, 192)
         );
-        assert_eq!(place(None, None, Some(weasel_box)), rect(200, 152, 540, 242));
+        assert_eq!(placement_anchor(None, None, Some(zone)), Some(zone));
         assert_eq!(place(Some(caret), None, None), rect(450, 282, 790, 372));
         assert_eq!(place(None, None, None), rect(330, 500, 670, 590));
         let top = rect(200, 40, 320, 75);
-        assert_eq!(place(None, None, Some(top)), rect(200, 83, 540, 173));
+        assert_eq!(place(None, Some(top), None), rect(200, 83, 540, 173));
+    }
+
+    #[test]
+    fn weasel_zone_reserves_typing_line_and_docks_left_then_above_then_below() {
+        let fallback = WeaselFallback {
+            target_window: (1, 2),
+            offset_left: 400,
+            offset_top: 300,
+            width: 220,
+            height: 48,
+        };
+        let target = rect(100, 60, 900, 700);
+        let work = rect(0, 20, 1000, 820);
+        for (dpi, clearance) in [(96, 48), (144, 72)] {
+            let zone = fallback.protected_zone_in(target, dpi);
+            assert_eq!(zone, rect(500, 360 - clearance, 720, 408));
+            let size = (scaled(280, dpi), scaled(90, dpi));
+            let gap = scaled(8, dpi);
+            let left = fallback_left_placement(zone, work, size, gap);
+            assert_eq!((left.right, left.top), (zone.left - gap, zone.top));
+            assert_eq!(overlap_area(left, zone), 0);
+
+            let narrow = rect(300, 20, 1000, 820);
+            let above = fallback_left_placement(zone, narrow, size, gap);
+            assert_eq!(above.bottom, zone.top - gap);
+            assert_eq!(fallback.rect_in(target).top - above.bottom, scaled(56, dpi));
+            assert_eq!(overlap_area(above, zone), 0);
+
+            let near_top = rect(300, zone.top, 1000, 820);
+            let below = fallback_left_placement(zone, near_top, size, gap);
+            assert_eq!(below.top, zone.bottom + gap);
+            assert_eq!(overlap_area(below, zone), 0);
+        }
+    }
+
+    #[test]
+    fn weasel_left_budget_wraps_card_at_screen_edge() {
+        let dc = DibSurface::new(1000, 550);
+        let view = view_with_body(&"这是一段需要在微信输入框左侧折行的译文。".repeat(3));
+        let work = rect(-1600, 0, 0, 900);
+        for dpi in [96, 144] {
+            let gap = scaled(8, dpi);
+            let zone_at = |space| rect(work.left + space + gap, 550, -600, 700);
+            let min_width = scaled(MIN_CARD_WIDTH, dpi);
+            assert_eq!(fallback_max_width(zone_at(min_width - 1), work, dpi), 1600);
+            assert_eq!(fallback_max_width(zone_at(min_width), work, dpi), min_width);
+
+            let left_space = scaled(305, dpi);
+            let zone = zone_at(left_space);
+            let budget = fallback_max_width(zone, work, dpi);
+            assert_eq!(budget, left_space);
+            let card = measure_card(dc.dc, &view, budget, 900, dpi);
+            assert!(card.stacked && card.width <= left_space);
+            let bar = fallback_left_placement(zone, work, (card.width, card.height), gap);
+            assert!(bar.left >= work.left);
+            assert_eq!(bar.right, zone.left - gap);
+        }
+    }
+
+    #[test]
+    fn weasel_avoidance_never_pushes_left_dock_back_into_typing_zone() {
+        let work = rect(0, 0, 960, 200);
+        let zone = rect(308, 60, 540, 148);
+        let bar = fallback_left_placement(zone, work, (300, 100), 8);
+        let popup = rect(0, 0, 300, 200);
+        let moved = avoid_obstacles(bar, &[popup], Some(zone), work, 8);
+        assert_eq!(overlap_area(moved, zone), 0);
+        assert_eq!(overlap_area(moved, popup), 0);
+
+        // With no free side, even a completely blocked dock must not cover the line.
+        let narrow = rect(0, 0, 600, 200);
+        let moved = avoid_obstacles(bar, &[popup], Some(zone), narrow, 8);
+        assert_eq!(overlap_area(moved, zone), 0);
     }
 
     #[test]
@@ -6968,6 +7100,22 @@ mod tests {
         // Moving the target window shifts the remembered fallback rect with it.
         let moved_target = rect(250, 160, 1150, 900);
         assert_eq!(slot.unwrap().rect_in(moved_target), rect(510, 780, 720, 820));
+
+        // A new message starts farther left and slightly higher, even within 16 DIP.
+        let line_start = WeaselWindow {
+            hwnd: hwnd(2),
+            rect: rect(310, 672, 470, 720),
+        };
+        WeaselFallback::observe(&mut slot, &[line_start], (1, 2), target_a, 96);
+        assert_eq!(slot.unwrap().rect_in(target_a), rect(310, 672, 520, 720));
+
+        // Wrapping down exactly 64 DIP stays in the same band and keeps both maxima.
+        let wrapped = WeaselWindow {
+            hwnd: hwnd(2),
+            rect: rect(450, 736, 640, 776),
+        };
+        WeaselFallback::observe(&mut slot, &[wrapped], (1, 2), target_a, 96);
+        assert_eq!(slot.unwrap().rect_in(target_a), rect(310, 672, 520, 720));
 
         // Large vertical jump (e.g., search box) re-anchors; switching windows clears it.
         WeaselFallback::observe(&mut slot, &[jumped], (1, 2), target_a, 96);
