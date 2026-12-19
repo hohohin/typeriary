@@ -22,7 +22,7 @@ use windows::{
         },
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, w},
+    core::BOOL,
 };
 
 use crate::layout::{Anchors, Rect, WorkArea};
@@ -375,27 +375,15 @@ fn monitor_work_area(monitor: HMONITOR) -> windows::core::Result<WorkArea> {
     unsafe { GetMonitorInfoW(monitor, &mut info) }.ok()?;
     let rect = control_rect(info.rcWork)
         .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
-    // A hidden per-monitor-aware window lets GetDpiForWindow report the effective DPI of this display.
-    let probe = unsafe {
-        CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            w!("STATIC"),
-            w!(""),
-            WS_POPUP,
-            rect.left + rect.width() / 2,
-            rect.top + rect.height() / 2,
-            1,
-            1,
-            None,
-            None,
-            None,
-            None,
-        )?
-    };
-    let dpi = unsafe { GetDpiForWindow(probe) };
-    let _ = unsafe { DestroyWindow(probe) };
-    Ok(WorkArea {
-        rect,
-        dpi: if dpi == 0 { 96 } else { dpi },
-    })
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let dpi =
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            96
+        };
+    Ok(WorkArea { rect, dpi })
 }

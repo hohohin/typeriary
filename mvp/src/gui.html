@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-ui-theme="__TYPERIARY_UI_THEME__" data-theme="__TYPERIARY_COLOR_MODE__" data-initial-tab="__TYPERIARY_INITIAL_TAB__">
 <head>
   <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <meta charset="utf-8">
@@ -12,57 +12,22 @@
     const colorModeKey = 'typeriary.colorMode';
     try {
       const root = document.documentElement;
-      const savedUi = localStorage.getItem(uiThemeKey);
-      root.dataset.uiTheme = (savedUi && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(savedUi)) ? savedUi : 'firefly_cockpit';
-      const savedMode = localStorage.getItem(colorModeKey) || localStorage.getItem(themeKey);
-      if (savedMode === 'light' || savedMode === 'dark') root.dataset.theme = savedMode;
+      const serverUi = root.dataset.uiTheme;
+      if (!serverUi || serverUi.startsWith('__') || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(serverUi)) {
+        const savedUi = localStorage.getItem(uiThemeKey);
+        root.dataset.uiTheme = (savedUi && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(savedUi)) ? savedUi : 'firefly_cockpit';
+      }
+      const serverMode = root.dataset.theme;
+      if (!serverMode || serverMode.startsWith('__')) {
+        const savedMode = localStorage.getItem(colorModeKey) || localStorage.getItem(themeKey);
+        if (savedMode === 'light' || savedMode === 'dark') root.dataset.theme = savedMode;
+        else root.dataset.theme = 'system';
+      }
     } catch { /* System colors also work when storage is unavailable. */ }
   </script>
   <style nonce="__TYPERIARY_NONCE__">
     :root {
       color-scheme: dark;
-      --bg-app: light-dark(#f4f1fc, #151621);
-      --bg-sidebar: light-dark(#171624, #101018);
-      --bg-surface: light-dark(#ffffff, #1d1e2d);
-      --bg-elevated: light-dark(#ebe5fa, #262538);
-      --bg-field: light-dark(#faf9fe, #12131d);
-      --border-subtle: light-dark(#dad1f5, #343052);
-      --border-strong: light-dark(#b4a6e4, #4b4575);
-      --text-primary: light-dark(#1b1c24, #f4f2fc);
-      --text-secondary: light-dark(#4b4766, #b8b3d2);
-      --text-muted: light-dark(#575274, #a09abb);
-      --accent: light-dark(#1b1c24, #d4f542);
-      --accent-hover: light-dark(#2b2c3b, #e0fa60);
-      --accent-active: light-dark(#111218, #bce02c);
-      --on-accent: light-dark(#ffffff, #15161d);
-      --accent-soft: light-dark(rgba(98,80,224,0.12), rgba(168,155,255,0.16));
-      --accent-text: light-dark(#503ec9, #c1b6ff);
-      --spark: #d4f542;
-      --spark-on: #15161d;
-      --sidebar-text: light-dark(#f3f0fc, #f4f2fc);
-      --sidebar-muted: light-dark(#b5afd2, #a7a1c4);
-      --sidebar-border: light-dark(rgba(203,193,245,0.14), rgba(168,155,255,0.14));
-      --sidebar-hover: light-dark(#242236, #1e1d2e);
-      --sidebar-active-bg: #d4f542;
-      --sidebar-active-text: #15161d;
-      --sidebar-card-bg: light-dark(#211f33, #181826);
-      --sidebar-card-border: light-dark(rgba(203,193,245,0.18), #322e4f);
-      --success: light-dark(#0b875b, #d4f542);
-      --success-soft: light-dark(rgba(11,135,91,0.12), rgba(212,245,66,0.14));
-      --warning: light-dark(#b45309, #fcda56);
-      --warning-soft: light-dark(rgba(180,83,9,0.12), rgba(252,218,86,0.14));
-      --danger: light-dark(#c81e3d, #ff7a8a);
-      --danger-soft: light-dark(rgba(200,30,61,0.11), rgba(255,122,138,0.15));
-      --success-text: light-dark(#066c47, #d4f542);
-      --warning-text: light-dark(#8f3f05, #fcda56);
-      --danger-text: light-dark(#a81430, #ff8c9a);
-      --shadow: 0 2px 10px light-dark(rgba(27,24,52,.06), rgba(0,0,0,.34));
-      --r-panel: 20px;
-      --r-control: 999px;
-      --r-input: 12px;
-      --r-card: 14px;
-      --r-pill: 999px;
-      --r-badge: 999px;
       --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
       --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
       --dur-fast: 150ms;
@@ -70,94 +35,7 @@
       --mono: "Cascadia Mono", Consolas, monospace;
       font: 14px/1.55 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
     }
-    html[data-ui-theme="firefly_aster"] {
-      --bg-app: light-dark(#f6f4fd, #13141f);
-      --bg-sidebar: light-dark(#eee9fb, #181927);
-      --bg-surface: light-dark(#ffffff, #1f2031);
-      --bg-elevated: light-dark(#eae3fa, #292a40);
-      --bg-field: light-dark(#fcfbfe, #151624);
-      --border-subtle: light-dark(#d8cff6, #363357);
-      --border-strong: light-dark(#b4a6e4, #4e497a);
-      --text-primary: light-dark(#1c1b29, #f3f1fc);
-      --text-secondary: light-dark(#4b4668, #b8b2d4);
-      --text-muted: light-dark(#595377, #a09abd);
-      --accent: light-dark(#5e4cd8, #6452df);
-      --accent-hover: light-dark(#4f3dc9, #7160e8);
-      --accent-active: light-dark(#4333b5, #5544cc);
-      --on-accent: #ffffff;
-      --accent-soft: light-dark(rgba(94,76,216,0.11), rgba(148,134,255,0.16));
-      --accent-text: light-dark(#4d3bc4, #c7bdff);
-      --spark: #d4f542;
-      --spark-on: #15161d;
-      --sidebar-text: light-dark(#1c1b29, #f3f1fc);
-      --sidebar-muted: light-dark(#534e73, #a8a2c6);
-      --sidebar-border: light-dark(#dad1f5, #302d4c);
-      --sidebar-hover: light-dark(#e3daf8, #25263a);
-      --sidebar-active-bg: light-dark(#5e4cd8, rgba(148,134,255,0.22));
-      --sidebar-active-text: light-dark(#ffffff, #ddd6ff);
-      --sidebar-card-bg: light-dark(#ffffff, #1f2031);
-      --sidebar-card-border: light-dark(#d5cbf4, #363357);
-      --success: light-dark(#0b875b, #d4f542);
-      --success-soft: light-dark(rgba(11,135,91,0.11), rgba(212,245,66,0.13));
-      --warning: light-dark(#b45309, #fcda56);
-      --warning-soft: light-dark(rgba(180,83,9,0.11), rgba(252,218,86,0.13));
-      --danger: light-dark(#c81e3d, #ff7a8a);
-      --danger-soft: light-dark(rgba(200,30,61,0.10), rgba(255,122,138,0.14));
-      --success-text: light-dark(#066c47, #d4f542);
-      --warning-text: light-dark(#8f3f05, #fcda56);
-      --danger-text: light-dark(#a81430, #ff8c9a);
-      --shadow: 0 2px 10px light-dark(rgba(44,34,94,.06), rgba(0,0,0,.32));
-      --r-panel: 18px;
-      --r-control: 999px;
-      --r-input: 11px;
-      --r-card: 14px;
-      --r-pill: 999px;
-      --r-badge: 999px;
-    }
-    html[data-ui-theme="classic_fluent"] {
-      --bg-app: light-dark(#f8fafc, #12141a);
-      --bg-sidebar: light-dark(#f1f5f9, #161921);
-      --bg-surface: light-dark(#ffffff, #1c1f28);
-      --bg-elevated: light-dark(#f1f5f9, #242834);
-      --bg-field: light-dark(#ffffff, #14171f);
-      --border-subtle: light-dark(rgba(15,23,42,0.09), rgba(255,255,255,0.08));
-      --border-strong: light-dark(rgba(15,23,42,0.18), rgba(255,255,255,0.16));
-      --text-primary: light-dark(#0f172a, #f3f4f6);
-      --text-secondary: light-dark(#475569, #9ca3af);
-      --text-muted: light-dark(#556274, #8b93a5);
-      --accent: #2563eb;
-      --accent-hover: light-dark(#1d4ed8, #2d6df0);
-      --accent-active: light-dark(#1e40af, #1d4ed8);
-      --on-accent: #ffffff;
-      --accent-soft: light-dark(rgba(37,99,235,0.10), rgba(37,99,235,0.16));
-      --accent-text: light-dark(#1d4ed8, #93c5fd);
-      --spark: light-dark(#04704f, #34d399);
-      --spark-on: light-dark(#ffffff, #0f172a);
-      --sidebar-text: light-dark(#0f172a, #f3f4f6);
-      --sidebar-muted: light-dark(#475569, #9ca3af);
-      --sidebar-border: light-dark(rgba(15,23,42,0.09), rgba(255,255,255,0.08));
-      --sidebar-hover: light-dark(#e6ecf4, #242834);
-      --sidebar-active-bg: light-dark(rgba(37,99,235,0.11), rgba(37,99,235,0.18));
-      --sidebar-active-text: light-dark(#1d4ed8, #93c5fd);
-      --sidebar-card-bg: light-dark(#ffffff, #1c1f28);
-      --sidebar-card-border: light-dark(rgba(15,23,42,0.09), rgba(255,255,255,0.08));
-      --success: light-dark(#059669, #34d399);
-      --success-soft: light-dark(rgba(5,150,105,0.10), rgba(52,211,153,0.14));
-      --warning: light-dark(#b45309, #fbbf24);
-      --warning-soft: light-dark(rgba(180,83,9,0.10), rgba(251,191,36,0.14));
-      --danger: light-dark(#dc2626, #f87171);
-      --danger-soft: light-dark(rgba(220,38,38,0.10), rgba(248,113,113,0.14));
-      --success-text: light-dark(#04704f, #34d399);
-      --warning-text: light-dark(#92400e, #fbbf24);
-      --danger-text: light-dark(#b91c1c, #f87171);
-      --shadow: 0 2px 8px light-dark(rgba(15,23,42,.04), rgba(0,0,0,.18));
-      --r-panel: 14px;
-      --r-control: 7px;
-      --r-input: 7px;
-      --r-card: 10px;
-      --r-pill: 9px;
-      --r-badge: 999px;
-    }
+    /* __TYPERIARY_ALL_THEMES_CSS__ */
     @media (prefers-color-scheme: light) { :root { color-scheme: light; } }
     html[data-theme="dark"] { color-scheme: dark; }
     html[data-theme="light"] { color-scheme: light; }
@@ -207,6 +85,15 @@
     .primary:hover:enabled { background: var(--accent-hover); border-color: transparent; }
     .primary:active:enabled { background: var(--accent-active); }
     .secondary { background: transparent; }
+    .danger-btn { min-height: 38px; padding-inline: 18px; background: var(--danger); color: #ffffff; border-color: transparent; font-weight: 600; }
+    .danger-btn:hover:enabled { filter: brightness(1.06); background: var(--danger); border-color: transparent; }
+    .danger-btn:active:enabled { filter: brightness(0.95); }
+    .unsaved-banner {
+      padding: 8px 12px; border-radius: var(--r-card);
+      background: var(--warning-soft); color: var(--warning-text);
+      border: 1px solid var(--warning); font-size: .88rem;
+      animation: panelIn 180ms var(--ease-out);
+    }
     input:not([type=checkbox], [type=radio]), select, textarea {
       width: 100%; min-width: 0; min-height: 38px; border-radius: var(--r-input); padding: 6px 12px;
       background: var(--bg-field); color: var(--text-primary); border: 1px solid var(--border-strong);
@@ -229,13 +116,12 @@
     .brand { display: flex; align-items: center; gap: 12px; padding-inline: 8px; }
     .mark {
       display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 12px;
-      color: var(--spark); background: var(--sidebar-card-bg); border: 1px solid var(--sidebar-card-border);
+      color: var(--mark-fg, var(--on-accent)); background: var(--mark-bg, var(--accent)); border: 1px solid var(--mark-border, transparent);
     }
-    html[data-ui-theme="firefly_aster"] .mark,
-    html[data-ui-theme="classic_fluent"] .mark { color: var(--on-accent); background: var(--accent); border-color: transparent; }
     .brand strong { display: block; font-size: 1.32rem; line-height: 1.15; letter-spacing: -.03em; color: var(--sidebar-text); }
     .brand p { color: var(--sidebar-muted); font-size: .88rem; margin-top: 3px; }
     nav { display: grid; gap: 5px; }
+    .nav-divider { height: 1px; margin: 6px 10px; background: var(--sidebar-border); }
     nav button {
       display: flex; align-items: center; gap: 12px; text-align: left;
       padding: 9px 14px; border-radius: var(--r-pill); border-color: transparent; background: transparent; color: var(--sidebar-muted);
@@ -277,12 +163,6 @@
       background: linear-gradient(135deg, var(--pv-side, var(--bg-sidebar)) 0 48%, var(--pv-acc, var(--accent)) 48% 76%, var(--pv-spark, var(--spark)) 76% 100%);
       border: 1px solid var(--sidebar-muted);
     }
-    .theme-card[data-preview-theme="firefly_cockpit"] { --pv-app: light-dark(#f4f1fc,#151621); --pv-side: light-dark(#171624,#101018); --pv-surf: light-dark(#ffffff,#1d1e2d); --pv-acc: light-dark(#1b1c24,#d4f542); --pv-spark: #d4f542; --pv-r: 14px; }
-    .theme-card[data-preview-theme="firefly_aster"] { --pv-app: light-dark(#f6f4fd,#13141f); --pv-side: light-dark(#eee9fb,#181927); --pv-surf: light-dark(#ffffff,#1f2031); --pv-acc: light-dark(#5e4cd8,#6452df); --pv-spark: #d4f542; --pv-r: 14px; }
-    .theme-card[data-preview-theme="classic_fluent"] { --pv-app: light-dark(#f8fafc,#12141a); --pv-side: light-dark(#f1f5f9,#161921); --pv-surf: light-dark(#ffffff,#1c1f28); --pv-acc: #2563eb; --pv-spark: light-dark(#04704f,#34d399); --pv-r: 10px; }
-    .theme-swatch-dot[data-swatch-theme="firefly_cockpit"] { --pv-side: light-dark(#171624,#101018); --pv-acc: light-dark(#1b1c24,#d4f542); --pv-spark: #d4f542; }
-    .theme-swatch-dot[data-swatch-theme="firefly_aster"] { --pv-side: light-dark(#eee9fb,#181927); --pv-acc: light-dark(#5e4cd8,#6452df); --pv-spark: #d4f542; }
-    .theme-swatch-dot[data-swatch-theme="classic_fluent"] { --pv-side: light-dark(#f1f5f9,#161921); --pv-acc: #2563eb; --pv-spark: light-dark(#04704f,#34d399); }
     .workspace { min-width: 0; display: grid; grid-template-rows: auto minmax(0,1fr); }
     .topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 16px 24px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); }
     #active-model {
@@ -337,10 +217,10 @@
     #memory-tabs button { padding-inline: 10px; }
     .lock-status, .entity-token, .entity-kind { border-radius: 999px; padding: 2px 8px; background: var(--bg-elevated); color: var(--text-secondary); }
     .entity-token { background: var(--accent-soft); color: var(--accent-text); }
-    #memory-lock-gate, #privacy-lock-dialog { width: min(100%, 420px); margin-inline: auto; }
-    #memory-lock-gate { margin-top: 36px; }
-    #privacy-lock-dialog { color: var(--text-primary); max-height: 90dvh; overflow: auto; }
-    #privacy-lock-dialog::backdrop { background: rgb(10 15 26 / 65%); }
+    #memory-lock-gate, #privacy-lock-dialog, #confirm-dialog { width: min(100% - 24px, 420px); margin-inline: auto; }
+    #memory-lock-gate { width: min(100%, 420px); margin-top: 36px; }
+    #privacy-lock-dialog, #confirm-dialog { color: var(--text-primary); max-height: 90dvh; overflow: auto; margin: auto; }
+    #privacy-lock-dialog::backdrop, #confirm-dialog::backdrop { background: rgb(10 15 26 / 62%); }
     :is(#privacy-lock-dialog, #memory-lock-gate) input { border-color: var(--text-muted); }
     .status-strip { background: var(--bg-elevated); border-radius: var(--r-card); padding: 11px 14px; display: grid; gap: 4px; border: 1px solid var(--border-subtle); }
     .good, .check-status.ok { color: var(--success-text); }
@@ -352,6 +232,7 @@
     .model-option[aria-pressed=true] { border-color: var(--accent); background: var(--accent-soft); }
     .model-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
     .model-rec-badge { margin-inline-start: 0; font-weight: 600; }
+    .model-installed-badge { margin-inline-start: 0; font-weight: 600; color: var(--success-text); background: var(--success-soft); }
     .model-desc { grid-column: 1/-1; color: var(--text-secondary); font-size: .9rem; }
     .model-size { color: var(--accent-text); align-self: baseline; font-size: .88rem; }
 
@@ -404,9 +285,9 @@
     .toggle-switch {
       appearance: none; position: relative; width: 36px; height: 20px; padding: 0;
       border: 1px solid var(--text-muted); border-radius: 999px; background: var(--bg-elevated); cursor: pointer;
-      transition: background-color 160ms, border-color 160ms;
+      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
     }
-    .toggle-switch::before { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--text-secondary); transition: transform 160ms, background-color 160ms; }
+    .toggle-switch::before { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--text-secondary); transition: transform var(--dur-fast) var(--ease-spring), background-color var(--dur-fast) var(--ease-out); }
     .toggle-switch:checked { border-color: var(--accent); background: var(--accent); }
     .toggle-switch:checked::before { transform: translateX(16px); background: var(--on-accent); }
     @media (forced-colors: active) {
@@ -488,7 +369,27 @@
 
     progress { accent-color: var(--accent); width: 100%; height: 10px; }
     details { border-top: 1px solid var(--border-subtle); }
-    summary { cursor: pointer; padding-block: 8px; }
+    @supports (interpolate-size: allow-keywords) {
+      details { interpolate-size: allow-keywords; }
+      details::details-content {
+        block-size: 0; opacity: 0; overflow: clip;
+        transition: block-size var(--dur-mid) var(--ease-out), opacity var(--dur-fast) var(--ease-out), content-visibility var(--dur-mid) allow-discrete;
+      }
+      details[open]::details-content { block-size: auto; opacity: 1; }
+    }
+    summary {
+      display: flex; align-items: center; gap: 6px; list-style: none;
+      cursor: pointer; padding-block: 8px;
+      transition: color var(--dur-fast) var(--ease-out);
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::after {
+      content: ""; flex: none; margin-inline-start: auto; width: 7px; height: 7px; margin-inline-end: 4px;
+      border-right: 1.75px solid currentColor; border-bottom: 1.75px solid currentColor;
+      transform: rotate(-45deg); opacity: .7;
+      transition: transform var(--dur-fast) var(--ease-spring), opacity var(--dur-fast) var(--ease-out);
+    }
+    details[open] > summary::after { transform: rotate(45deg); opacity: 1; }
     summary:hover { color: var(--text-primary); }
     .prompt-badge, .check-status { display: inline-block; padding: 1px 7px; border-radius: 999px; background: var(--bg-elevated); }
     .prompt-badge { margin-inline-start: 6px; }
@@ -499,6 +400,14 @@
       from { opacity: 0; transform: translateY(4px); }
       to { opacity: 1; transform: translateY(0); }
     }
+    @keyframes slideFromRight {
+      from { opacity: 0; transform: translateX(12px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    @keyframes slideFromLeft {
+      from { opacity: 0; transform: translateX(-12px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
     @keyframes dialogIn {
       from { opacity: 0; transform: scale(0.97); }
       to { opacity: 1; transform: scale(1); }
@@ -508,7 +417,9 @@
       50% { opacity: .76; }
     }
     [role="tabpanel"]:not([hidden]), #report:not([hidden]), #report-editor:not([hidden]) { animation: panelIn 180ms var(--ease-out); }
-    #privacy-lock-dialog[open] { animation: dialogIn 180ms var(--ease-out); }
+    [data-slide="forward"]:not([hidden]) { animation: slideFromRight 180ms var(--ease-out); }
+    [data-slide="backward"]:not([hidden]) { animation: slideFromLeft 180ms var(--ease-out); }
+    #privacy-lock-dialog[open], #confirm-dialog[open] { animation: dialogIn 180ms var(--ease-spring); }
     #compile[data-running="true"] { animation: softPulse 1.4s ease-in-out infinite; }
     .report-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px 12px; }
     .report-title-group { display: grid; gap: 2px; min-width: 0; }
@@ -537,8 +448,14 @@
     .stat { display: grid; align-content: start; gap: 2px; padding: 10px 12px; background: var(--bg-elevated); border-radius: 9px; }
     .stat strong { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .items { list-style: none; padding: 0; margin: 0; }
-    .items li { padding: 8px 0; overflow-wrap: anywhere; }
+    .items li { padding: 8px 0; overflow-wrap: anywhere; transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
+    .items li.item-removing { opacity: 0; transform: translateX(-10px) scale(0.985); pointer-events: none; }
     .items li + li { border-top: 1px solid var(--border-subtle); }
+    .recall-more { display: flex; justify-content: center; padding-top: 4px; }
+    .doctor-check-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px; }
+    .doctor-check-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .doctor-action { min-height: 28px; padding: 2px 10px; font-size: .84rem; }
+    .setting-divider { height: 1px; background: var(--border-subtle); margin-block: 4px; }
     #memories { display: grid; gap: 8px; }
     #memories li { padding: 14px; background: var(--bg-app); border: 1px solid var(--border-subtle); border-radius: var(--r-card); }
     #memories li.empty-state { padding: 14px 16px; background: var(--bg-elevated); border: 1px dashed var(--border-strong); border-radius: 10px; }
@@ -589,6 +506,7 @@
       .sidebar { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 12px 16px; padding: 12px 16px; overflow: visible; border: 0; border-bottom: 1px solid var(--sidebar-border); }
       .brand { padding: 0; }
       nav { grid-column: 1/-1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 4px; }
+      .nav-divider { width: 1px; height: 20px; margin: auto 4px; }
       nav button { flex: auto; justify-content: center; gap: 8px; padding: 6px 10px; }
       .sidebar-footer { display: flex; align-items: center; justify-content: end; flex-wrap: wrap; gap: 8px; margin: 0; min-width: 0; }
       .daemon-card { display: flex; align-items: center; gap: 8px; border: 0; padding: 0; background: transparent; }
@@ -608,6 +526,7 @@
       .data-dir { flex: 1; max-width: none; }
       .theme-actions { width: 100%; }
       #theme-picker-open { flex: 1; }
+      .nav-divider { display: none; }
       nav button { flex: 1 0 auto; flex-direction: column; gap: 3px; padding: 6px 4px; font-size: .86rem; white-space: nowrap; }
       .onboarding-steps { grid-template-columns: minmax(0, 1fr); }
     }
@@ -619,15 +538,18 @@
     @media (max-width: 460px) {
       #memory-tabs { width: 100%; }
       #memory-tabs button { padding-inline: 3px; }
+      .memory-lock-bar { margin-inline-start: 0; width: 100%; }
+      .report-actions { width: 100%; }
+      .rime-facts > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
       .canvas, .topbar, .sidebar { padding-inline: 12px; }
       .panel, .onboarding-banner { padding: 14px; }
       .filters { grid-template-columns: minmax(0,1fr); }
+      nav button { font-size: .82rem; padding: 6px 3px; }
       h1 { font-size: 1.35rem; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
     }
-    /* __TYPERIARY_CUSTOM_THEMES_CSS__ */
   </style>
   <style id="runtime-custom-themes" nonce="__TYPERIARY_NONCE__"></style>
 </head>
@@ -639,9 +561,10 @@
         <div><strong>Typeriary</strong><p>本地记忆控制台</p></div>
       </div>
       <nav role="tablist" aria-label="控制台" aria-orientation="vertical">
-        <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="true"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2M6.5 6.5h3v3h-3z"/></svg><span>模型配置</span></button>
-        <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M2 3h3v10H2zM5 3h3v10H5zM9 3.7l2.7-.7 2.5 9.7-2.7.7z"/></svg><span>记忆库</span></button>
+        <button type="button" role="tab" id="tab-memory" aria-controls="page-memory" aria-selected="true"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M2 3h3v10H2zM5 3h3v10H5zM9 3.7l2.7-.7 2.5 9.7-2.7.7z"/></svg><span>记忆库</span></button>
         <button type="button" role="tab" id="tab-translate" aria-controls="page-translate" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M1.5 4.5h8M5.5 2v2.5m2.7 0c-.6 3.4-3 6-6.2 7.3m1.4-5.2c.8 1.7 2 3 3.6 4M8.5 14l3-7 3 7m-4.8-2.5h3.6"/></svg><span>实时翻译</span></button>
+        <span class="nav-divider" role="separator" aria-hidden="true"></span>
+        <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2M6.5 6.5h3v3h-3z"/></svg><span>模型配置</span></button>
         <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="1" y="3" width="14" height="10" rx="2"/><path d="M4 6h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M4 8.5h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M5.5 11h5"/></svg><span>输入法与采集</span></button>
         <button type="button" role="tab" id="tab-privacy" aria-controls="page-privacy" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5l5.5 2v4c0 3.6-2.5 5.8-5.5 7-3-1.2-5.5-3.4-5.5-7v-4z"/><path d="m5.5 7.8 1.7 1.7 3.4-3.6"/></svg><span>系统与安全</span></button>
       </nav>
@@ -663,7 +586,7 @@
 
     <main class="workspace">
       <header class="topbar">
-        <h1 id="page-title">模型配置</h1>
+        <h1 id="page-title">记忆库</h1>
         <button type="button" id="active-model" title="点击管理模型配置">正在读取模型…</button>
         <p id="global-message" class="message small" role="status"></p>
       </header>
@@ -682,7 +605,7 @@
             <button type="button" id="onboard-step-model" class="onboard-step" data-done="false"><span class="onboard-mark" aria-hidden="true"><svg class="icon onboard-check" width="12" height="12" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-6.5"/></svg></span><span>3. 准备 AI 模型 / API</span></button>
           </div>
         </section>
-        <section id="page-model" role="tabpanel" aria-labelledby="tab-model">
+        <section id="page-model" role="tabpanel" aria-labelledby="tab-model" hidden>
           <section class="panel stack" aria-labelledby="model-heading">
             <h2 id="model-heading">模型配置</h2>
             <div class="segmented sliding" id="mode-segmented" data-active="0" role="group" aria-label="推理后端">
@@ -737,6 +660,7 @@
                 <p id="key-status" class="muted small"></p>
               </div>
               <div class="field"><label for="api-timeout">超时秒数</label><input id="api-timeout" type="number" min="1" step="1" required></div>
+              <p id="api-unsaved" class="unsaved-banner" role="status" hidden>有未保存的 API 配置更改，点击「保存配置」生效。</p>
               <div class="row"><button type="button" id="test-api">测试连接</button><button type="submit" id="save-api" class="primary">保存配置</button></div>
               <p id="api-message" class="message small" role="status"></p>
             </form>
@@ -744,7 +668,7 @@
 
         </section>
 
-        <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
+        <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory">
           <div class="memory-header">
             <div class="segmented sliding" id="memory-tabs" data-active="0" role="tablist" aria-label="记忆库分区" hidden>
               <span class="seg-thumb" aria-hidden="true"></span>
@@ -761,7 +685,7 @@
           </div>
           <section class="panel stack" id="memory-lock-gate" aria-labelledby="gate-heading" hidden>
             <h2 id="gate-heading">记忆库已锁定</h2>
-            <p class="muted">解锁后可查看记忆、复盘报告与隐私词表，并使用桌面检索浮窗。</p>
+            <p class="muted">解锁后可查看记忆、复盘报告与隐私词表，并使用记忆检索浮窗。</p>
             <form id="memory-unlock-form" class="stack">
               <div class="field">
                 <label for="memory-unlock-password">记忆库密码</label>
@@ -815,6 +739,7 @@
                       <button type="button" id="report-mode-preview" aria-pressed="true">预览</button>
                       <button type="button" id="report-mode-edit" aria-pressed="false" disabled>编辑</button>
                     </div>
+                    <button type="button" id="report-save" class="primary" hidden>保存修改</button>
                     <button type="button" id="report-reset" class="secondary" hidden>恢复原稿</button>
                     <button type="button" id="copy-text" class="secondary" data-label="复制纯文本" disabled>复制纯文本</button>
                     <button type="button" id="copy" class="secondary" data-label="复制 Markdown" disabled>复制 Markdown</button>
@@ -827,7 +752,7 @@
                   <summary id="audit-summary">本地隐私审计 Diff</summary>
                   <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
                   <div id="audit-scroll" class="table-scroll" tabindex="0" hidden>
-                    <table><thead><tr><th scope="col">会话</th><th scope="col">字节</th><th scope="col">原文</th><th scope="col">掩码</th><th scope="col">规则</th></tr></thead><tbody id="audit"></tbody></table>
+                    <table><thead><tr><th scope="col">会话</th><th scope="col">原文</th><th scope="col">替换为</th><th scope="col">脱敏规则</th></tr></thead><tbody id="audit"></tbody></table>
                   </div>
                 </details>
               </section>
@@ -870,6 +795,9 @@
                 <p id="recall-hud-tip" class="hud-tip small muted" hidden></p>
                 <p id="recall-message" class="message small" role="status"></p>
                 <ol id="memories" class="items"></ol>
+                <div id="recall-more-wrap" class="recall-more" hidden>
+                  <button type="button" id="recall-more" class="secondary">加载更多</button>
+                </div>
               </section>
               <section class="panel stack" aria-labelledby="stats-heading">
                 <h2 id="stats-heading">记忆统计</h2>
@@ -890,10 +818,10 @@
                   <p id="retention-message" class="message small" role="status"></p>
                 </details>
                 <details>
-                  <summary>导入历史 NDJSON 日志</summary>
+                  <summary>导入历史记录文件</summary>
                   <form id="import-form" class="stack">
                     <div class="controls">
-                      <div class="field"><label for="import-path">自定义日志路径</label><input id="import-path" class="mono" placeholder="C:\日志\capture.ndjson" spellcheck="false" required></div>
+                      <div class="field"><label for="import-path">历史记录文件路径</label><input id="import-path" class="mono" placeholder="C:\备份\history.ndjson" spellcheck="false" required></div>
                       <button id="import-custom" type="submit" class="primary">导入</button>
                     </div>
                     <p id="import-message" class="message small" role="status"></p>
@@ -978,6 +906,7 @@
                     <p id="translate-key-status" class="small muted"></p>
                   </div>
                 </div>
+                <p id="translate-unsaved" class="unsaved-banner" role="status" hidden>有未保存的翻译配置更改，点击「保存翻译设置」生效。</p>
                 <div class="row">
                   <button type="submit" id="translate-save" class="primary">保存翻译设置</button>
                   <button type="button" id="translate-test">测试翻译</button>
@@ -997,7 +926,7 @@
               <div><dt>万象语法模型</dt><dd id="rime-grammar-status">正在检测…</dd></div>
               <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
               <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
-              <div><dt>Named Pipe</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
+              <div><dt>采集通道</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
               <div><dt>已收到事件</dt><dd id="rime-events" class="mono">—</dd></div>
             </dl>
             <div class="row">
@@ -1069,6 +998,7 @@
                 </fieldset>
               </div>
             </fieldset>
+            <p id="fuzzy-unsaved" class="unsaved-banner" role="status" hidden>有未部署的小狼毫外观或纠错更改，点击「保存并部署到小狼毫」生效。</p>
             <div class="row">
               <button id="fuzzy-apply" type="button" class="primary" disabled>保存并部署到小狼毫</button>
             </div>
@@ -1084,7 +1014,7 @@
                 <button type="button" id="privacy-theme-open">打开主题工坊</button>
               </div>
               <p id="privacy-theme-status" class="muted">当前使用：萤光撞色舱 · 跟随系统</p>
-              <p class="small muted">支持全端（控制台、图标、翻译浮窗、Recall 浮窗）即时热更替，并可自动加载扩展主题包。</p>
+              <p class="small muted">支持全端（控制台、图标、翻译悬浮条、记忆检索浮窗）即时热更替，并可自动加载扩展主题包。</p>
             </section>
             <section class="panel stack" aria-labelledby="system-lock-heading">
               <h2 id="system-lock-heading">记忆库隐私锁</h2>
@@ -1099,15 +1029,18 @@
           </div>
           <section class="panel stack" aria-labelledby="advanced-heading">
             <h2 id="advanced-heading">高级采集与桌面设置</h2>
+            <fieldset class="capture-fields" id="advanced-toggles" disabled>
+              <label class="switch-row"><span>启用记忆检索浮窗</span><input class="toggle-switch" type="checkbox" id="recall-hud-enabled"></label>
+              <label class="switch-row"><span>关闭窗口时保留在系统托盘</span><input class="toggle-switch" type="checkbox" id="minimize-to-tray"></label>
+              <label class="switch-row"><span>登录 Windows 时启动 Typeriary</span><input class="toggle-switch" type="checkbox" id="autostart"></label>
+            </fieldset>
+            <div class="setting-divider" aria-hidden="true"></div>
             <form id="advanced-form">
               <fieldset class="capture-fields" id="advanced-fields" disabled>
+                <div class="field"><label for="recall-hud-hotkey">记忆检索浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
                 <div class="field"><label for="blocked-processes">屏蔽的进程（每行一个 .exe 名称）</label><textarea id="blocked-processes" class="mono" rows="3" spellcheck="false"></textarea></div>
                 <div class="field"><label for="adapters-path">自定义适配器 JSON 路径（留空使用内置规则）</label><input id="adapters-path" class="mono" spellcheck="false"></div>
-                <label class="switch-row"><span>启用 /recall 记忆浮窗</span><input class="toggle-switch" type="checkbox" id="recall-hud-enabled"></label>
-                <div class="field"><label for="recall-hud-hotkey">浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
-                <label class="switch-row"><span>关闭窗口时保留在系统托盘</span><input class="toggle-switch" type="checkbox" id="minimize-to-tray"></label>
-                <label class="switch-row"><span>登录 Windows 时启动 Typeriary</span><input class="toggle-switch" type="checkbox" id="autostart"></label>
-                <div class="field" id="advanced-retention" hidden><label for="retention-days">自动保留天数（1–3650，留空关闭）</label><input id="retention-days" type="number" min="1" max="3650"></div>
+                <p id="advanced-unsaved" class="unsaved-banner" role="status" hidden>有未保存的高级设置更改，点击「保存设置」生效。</p>
                 <button id="save-advanced" class="primary">保存设置</button>
               </fieldset>
             </form>
@@ -1144,7 +1077,7 @@
       <div class="row spread">
         <div>
           <h2 id="theme-drawer-heading">主题工坊</h2>
-          <p class="small muted">即时热更替控制台、应用图标、翻译浮窗与 Recall 浮窗。</p>
+          <p class="small muted">即时热更替控制台、应用图标、翻译悬浮条与记忆检索浮窗。</p>
         </div>
         <button type="button" id="theme-drawer-close" class="secondary">完成</button>
       </div>
@@ -1164,6 +1097,17 @@
         <button type="button" id="theme-reload" class="small">重新扫描主题包</button>
       </div>
       <p id="theme-drawer-message" class="message small" role="status"></p>
+    </div>
+  </dialog>
+
+  <dialog id="confirm-dialog" class="panel" aria-labelledby="confirm-dialog-heading" aria-describedby="confirm-dialog-body">
+    <div class="stack">
+      <h2 id="confirm-dialog-heading">请确认操作</h2>
+      <p id="confirm-dialog-body" class="muted"></p>
+      <div class="row spread">
+        <button type="button" id="confirm-dialog-cancel" class="secondary">取消</button>
+        <button type="button" id="confirm-dialog-ok" class="danger-btn">确认</button>
+      </div>
     </div>
   </dialog>
 
@@ -1190,21 +1134,30 @@
     try { onboardingDismissed = localStorage.getItem(onboardingDismissedKey) === '1'; } catch { /* Keep in-memory state. */ }
     let config;
     let defaultPrompts, savedPrompts;
-    let currentTab = 'model';
+    const tabs = ['memory', 'translate', 'model', 'capture', 'privacy'];
+    const serverInitialTab = document.documentElement.dataset.initialTab;
+    let currentTab = tabs.includes(serverInitialTab) ? serverInitialTab : 'memory';
     let memoryTab = 'review';
     let userSelectedTab = false;
-    let initialTabApplied = false;
+    let initialTabApplied = tabs.includes(serverInitialTab);
     let initialStateLoaded = false;
     let latestOllama, latestStats;
     let privacyLock = { enabled: false, unlocked: false, locked: false };
     let privacyVersion = 0;
     let daemonRunning = false;
     let clearKey = false;
+    let apiDirty = false;
+    let advancedDirty = false;
+    let selectedLocalTag = '';
     let latestReport;
+    let historyReports = [];
     let reportId;
     let originalMarkdown = '';
+    let persistedEditedMarkdown = null;
     let markdown = '';
     let reportMode = 'preview';
+    let reportSaveTimer;
+    let reportSaving = false;
     let setupSignature, compileSignature, statsSignature;
     let viewingHistory = false;
     let auditReportId;
@@ -1216,8 +1169,12 @@
     let stateRequest = 0;
     let headerVersion = 0;
     let recallRequest = 0;
+    const RECALL_PAGE_SIZE = 30;
+    let recallOffset = 0;
+    let recallTotal = 0;
+    let recallLoaded = 0;
+    let recallDebounceTimer;
     let checkingJobs = false;
-    const tabs = ['model', 'memory', 'translate', 'capture', 'privacy'];
     const rimeActions = { install: '安装', install_ice: '安装 / 更新雾凇拼音', install_grammar: '安装 / 更新语法模型', deploy: '部署', uninstall: '卸载' };
     const fuzzyFields = {
       enabled: 'fuzzy-enabled', zh_ch_sh: 'fuzzy-zh-ch-sh', n_l: 'fuzzy-n-l',
@@ -1238,8 +1195,61 @@
     let fuzzyDeploying = false;
     let savedTranslate;
     let translateDirty = false;
-    let translateModeDirty = false;
     let translateClearKey = false;
+    const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+    function prefersReducedMotion() { return reducedMotionQuery.matches; }
+    function setSlideDirection(panel, prevIdx, nextIdx) {
+      if (!panel || prevIdx == null || nextIdx == null || prevIdx === nextIdx) {
+        if (panel) delete panel.dataset.slide;
+        return;
+      }
+      panel.dataset.slide = nextIdx > prevIdx ? 'forward' : 'backward';
+    }
+    async function animateItemRemoval(li) {
+      if (!li || !li.isConnected || prefersReducedMotion()) return;
+      li.classList.add('item-removing');
+      await new Promise(resolve => setTimeout(resolve, 160));
+    }
+    function setUnsaved(bannerId, dirty) {
+      const banner = el(bannerId);
+      if (banner) banner.hidden = !dirty;
+    }
+
+    const confirmDialog = el('confirm-dialog');
+    let confirmResolve = null;
+    let confirmReturnFocus = null;
+    function closeConfirmDialog(accepted) {
+      const resolve = confirmResolve;
+      const returnFocus = confirmReturnFocus;
+      confirmResolve = null;
+      confirmReturnFocus = null;
+      if (confirmDialog.open) confirmDialog.close();
+      if (!accepted && returnFocus && returnFocus.isConnected) returnFocus.focus();
+      if (resolve) resolve(accepted);
+    }
+    listen('confirm-dialog-cancel', 'click', () => closeConfirmDialog(false));
+    listen('confirm-dialog-ok', 'click', () => closeConfirmDialog(true));
+    confirmDialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      closeConfirmDialog(false);
+    });
+    confirmDialog.addEventListener('click', event => {
+      if (event.target === confirmDialog) closeConfirmDialog(false);
+    });
+    function confirmAction({ title = '请确认操作', body = '', confirmLabel = '确认删除', danger = true, returnFocusTo = null }) {
+      if (confirmResolve) closeConfirmDialog(false);
+      el('confirm-dialog-heading').textContent = title;
+      el('confirm-dialog-body').textContent = body;
+      const okBtn = el('confirm-dialog-ok');
+      okBtn.textContent = confirmLabel;
+      okBtn.className = danger ? 'danger-btn' : 'primary';
+      confirmReturnFocus = returnFocusTo;
+      return new Promise(resolve => {
+        confirmResolve = resolve;
+        confirmDialog.showModal();
+        el('confirm-dialog-cancel').focus();
+      });
+    }
 
     async function api(path, data) {
       const version = privacyVersion;
@@ -1302,6 +1312,8 @@
     const rimeModeNames = { firefly_inline: '单行真胶囊', firefly_stacked: '双层拼色胶囊', default: '小狼毫默认' };
     let uiTheme = document.documentElement.dataset.uiTheme || 'firefly_cockpit';
     let uiColorMode = (() => {
+      const attr = document.documentElement.dataset.theme;
+      if (attr === 'light' || attr === 'dark' || attr === 'system') return attr;
       try {
         const stored = localStorage.getItem(colorModeKey) || localStorage.getItem(themeKey);
         return (stored === 'light' || stored === 'dark') ? stored : 'system';
@@ -1466,7 +1478,7 @@
       config = saved;
       renderFuzzyConfig(saved.rime_fuzzy);
       const job = await api('/api/rime/deploy', {});
-      renderRimeJob(job);
+      renderRime(null, job);
       updateThemeRimeHint();
       message('theme-drawer-message', `已下发小狼毫「${rimeModeNames[mode] || mode}」部署。`);
     }));
@@ -1480,7 +1492,7 @@
     compactNav.addEventListener('change', updateOrientation);
     updateOrientation();
 
-    function selectTab(name) {
+    function selectTab(name, { initial = false } = {}) {
       currentTab = name;
       for (const tab of tabs) {
         el(`page-${tab}`).hidden = name !== tab;
@@ -1488,13 +1500,14 @@
         el(`tab-${tab}`).tabIndex = name === tab ? 0 : -1;
       }
       el('page-title').textContent = el(`tab-${name}`).textContent.trim();
-      document.querySelector('.canvas').scrollTop = 0;
+      if (!initial) document.querySelector('.canvas').scrollTop = 0;
       if (name === 'memory' && config) {
         if (privacyLock.locked) el('memory-unlock-password').focus();
         else loadMemoryPane();
       }
-      if (name === 'capture') refreshRime();
+      if (name === 'capture' && !initial) refreshRime();
     }
+    selectTab(currentTab, { initial: true });
     for (const [index, tab] of tabs.entries()) {
       listen(`tab-${tab}`, 'click', () => { userSelectedTab = true; selectTab(tab); });
       listen(`tab-${tab}`, 'keydown', event => {
@@ -1517,15 +1530,19 @@
       if (!config || privacyLock.locked) return;
       if (memoryTab === 'review') refreshHistory();
       else if (memoryTab === 'vault') refreshVault();
-      else loadRecall();
+      else loadRecall(false);
     }
     function selectMemoryTab(name) {
+      const prevIndex = memoryTabs.indexOf(memoryTab);
+      const nextIndex = memoryTabs.indexOf(name);
       memoryTab = name;
-      const index = memoryTabs.indexOf(name);
-      if (index >= 0) el('memory-tabs').dataset.active = String(index);
+      if (nextIndex >= 0) el('memory-tabs').dataset.active = String(nextIndex);
       for (const tab of memoryTabs) {
         const active = tab === name;
-        el('mem-pane-' + tab).hidden = !active;
+        const pane = el('mem-pane-' + tab);
+        if (active) setSlideDirection(pane, prevIndex, nextIndex);
+        else delete pane.dataset.slide;
+        pane.hidden = !active;
         el('mem-tab-' + tab).tabIndex = active ? 0 : -1;
         el('mem-tab-' + tab).setAttribute('aria-selected', String(active));
       }
@@ -1568,10 +1585,16 @@
       el('onboarding-progress').textContent = `已完成 ${doneCount}/3 · 点击步骤直达设置`;
       banner.hidden = false;
     }
-    listen('onboarding-dismiss', 'click', () => {
+    listen('onboarding-dismiss', 'click', async () => {
       onboardingDismissed = true;
       try { localStorage.setItem(onboardingDismissedKey, '1'); } catch { /* Keep in-memory dismissal. */ }
       renderOnboarding();
+      try {
+        const saved = await api('/api/config', { onboarding_dismissed: true });
+        config = saved;
+      } catch (error) {
+        message('global-message', error.message, true);
+      }
     });
     listen('onboard-step-rime', 'click', () => {
       userSelectedTab = true;
@@ -1597,7 +1620,13 @@
       ++historyVersion;
       ++vaultVersion;
       latestReport = reportId = auditReportId = compileSignature = statsSignature = savedPrompts = latestStats = undefined;
+      historyReports = [];
+      persistedEditedMarkdown = null;
       originalMarkdown = markdown = '';
+      clearTimeout(reportSaveTimer);
+      clearTimeout(recallDebounceTimer);
+      recallOffset = recallTotal = recallLoaded = 0;
+      el('recall-more-wrap').hidden = true;
       viewingHistory = compileRunning = false;
       promptDrafts.clear();
       reportDrafts.clear();
@@ -1633,10 +1662,10 @@
       el('memory-lock-now').hidden = el('memory-lock-change').hidden = !status.unlocked;
       el('memory-tabs').hidden = el('memory-content').hidden = status.locked;
       el('memory-lock-gate').hidden = !status.locked;
-      el('advanced-retention').hidden = el('retention-days').disabled = status.locked;
       if (changed && status.locked) {
         clearMemory();
         if (lockDialog.open) lockDialog.close();
+        if (confirmDialog.open) closeConfirmDialog(false);
         if (currentTab === 'memory') el('memory-unlock-password').focus();
       }
       renderOnboarding();
@@ -1721,16 +1750,25 @@
       refreshState();
     });
 
-    function showMode(mode) {
+    let currentModelMode = 'local_ollama';
+    function showMode(mode, animateSlide = false) {
+      const prevIdx = currentModelMode === 'local_ollama' ? 0 : 1;
       const local = mode === 'local_ollama';
+      const nextIdx = local ? 0 : 1;
+      currentModelMode = mode;
       el('mode-segmented').dataset.active = local ? '0' : '1';
       el('mode-local').setAttribute('aria-pressed', String(local));
       el('mode-api').setAttribute('aria-pressed', String(!local));
+      const incoming = local ? el('local-panel') : el('api-panel');
+      const outgoing = local ? el('api-panel') : el('local-panel');
+      delete outgoing.dataset.slide;
+      if (animateSlide) setSlideDirection(incoming, prevIdx, nextIdx);
+      else delete incoming.dataset.slide;
       el('local-panel').hidden = !local;
       el('api-panel').hidden = local;
     }
-    listen('mode-local', 'click', () => showMode('local_ollama'));
-    listen('mode-api', 'click', () => showMode('custom_api'));
+    listen('mode-local', 'click', () => showMode('local_ollama', true));
+    listen('mode-api', 'click', () => showMode('custom_api', true));
 
     function renderRecallHudTip() {
       const tip = el('recall-hud-tip');
@@ -1747,8 +1785,26 @@
       );
     }
 
+    function isLocalModelInstalled(tag) {
+      const models = latestOllama?.installed_models;
+      if (!tag || !Array.isArray(models)) return false;
+      return models.some(m => m === tag || (!tag.includes(':') && m === `${tag}:latest`));
+    }
+    function syncPresetSelection() {
+      const activeTag = selectedLocalTag || config?.local_model || '';
+      const localMode = !config || config.mode === 'local_ollama';
+      for (const button of el('model-options').children) {
+        const tag = button.dataset.tag;
+        button.setAttribute('aria-pressed', String(localMode && tag === activeTag));
+        const installedBadge = button.querySelector('.model-installed-badge');
+        if (installedBadge) installedBadge.hidden = !isLocalModelInstalled(tag);
+      }
+    }
+
     function renderConfig(saved) {
+      const wasLoaded = config !== undefined;
       config = saved;
+      onboardingDismissed = Boolean(saved.onboarding_dismissed);
       const local = saved.mode === 'local_ollama';
       const model = local ? saved.local_model : saved.api_model;
       el('active-model').textContent = model ? (local ? `本地 · ${model}` : `API · ${model}`) : '未配置模型';
@@ -1757,18 +1813,20 @@
       if (!el('analysis-think').dataset.busy) el('analysis-think').disabled = !local;
       el('register-peers').checked = saved.register_peers;
       el('capture-wechat').checked = !saved.disable_wechat;
+      if (!el('recall-hud-enabled').dataset.busy) el('recall-hud-enabled').checked = saved.recall_hud_enabled;
+      if (!el('minimize-to-tray').dataset.busy) el('minimize-to-tray').checked = saved.minimize_to_tray;
+      if (!el('autostart').dataset.busy) el('autostart').checked = saved.autostart;
       renderFuzzyConfig(saved.rime_fuzzy);
       if (saved.ui_theme && (saved.ui_theme !== uiTheme || saved.ui_color_mode !== uiColorMode)) {
-        applyVisualTheme(saved.ui_theme, saved.ui_color_mode || 'system', { animate: Boolean(config !== undefined), saveLocal: true });
+        applyVisualTheme(saved.ui_theme, saved.ui_color_mode || 'system', { animate: wasLoaded, saveLocal: true });
       }
       if (!themeCatalogLoaded) {
         refreshThemeCatalog(false).catch(() => {});
       } else {
         updateThemeRimeHint();
       }
-      for (const button of el('model-options').children) {
-        button.setAttribute('aria-pressed', String(local && button.dataset.tag === saved.local_model));
-      }
+      if (!selectedLocalTag) selectedLocalTag = saved.local_model;
+      syncPresetSelection();
       renderKeyStatus();
       renderRecallHudTip();
       if (savedTranslate) renderTranslateFields();
@@ -1776,13 +1834,16 @@
     }
 
     function loadConfig(saved) {
+      selectedLocalTag = saved.local_model;
       el('local-model').value = saved.local_model;
       el('ollama-url').value = saved.ollama_base_url;
       el('api-url').value = saved.api_endpoint;
       el('api-model').value = saved.api_model;
       el('api-timeout').value = saved.timeout_secs;
+      apiDirty = false;
+      setUnsaved('api-unsaved', false);
       renderConfig(saved);
-      showMode(saved.mode);
+      showMode(saved.mode, false);
       el('select-model').disabled = false;
       el('capture-wechat').disabled = false;
       el('blocked-processes').value = saved.blocked_processes.join('\n');
@@ -1791,7 +1852,9 @@
       el('recall-hud-enabled').checked = saved.recall_hud_enabled;
       el('minimize-to-tray').checked = saved.minimize_to_tray;
       el('autostart').checked = saved.autostart;
-      el('advanced-fields').disabled = el('save-retention').disabled = false;
+      advancedDirty = false;
+      setUnsaved('advanced-unsaved', false);
+      el('advanced-toggles').disabled = el('advanced-fields').disabled = el('save-retention').disabled = false;
     }
 
     function syncDaemonIndicator() {
@@ -1876,22 +1939,48 @@
       return value === '' ? { clear_retention_days: true } : { retention_days: Number(value) };
     }
     function loadRetention(days) {
-      el('memory-retention').value = el('retention-days').value = el('retention-days').defaultValue = days ?? '';
+      el('memory-retention').value = days ?? '';
+    }
+    function bindAutoToggle(id, payloadFn, rollbackFn, feedbackId, onSuccess) {
+      listen(id, 'change', () => {
+        if (!config) return;
+        withButton(el(id), feedbackId, async () => {
+          try {
+            const saved = await api('/api/config', payloadFn(el(id).checked));
+            stateRequest++;
+            renderConfig(saved);
+            if (onSuccess) onSuccess(saved);
+          } catch (error) {
+            el(id).checked = rollbackFn(config);
+            throw error;
+          }
+        });
+      });
+    }
+    bindAutoToggle('recall-hud-enabled', v => ({ recall_hud_enabled: v }), c => c.recall_hud_enabled, 'advanced-message',
+      s => message('advanced-message', s.recall_hud_enabled ? '记忆检索浮窗已开启。' : '记忆检索浮窗已关闭。'));
+    bindAutoToggle('minimize-to-tray', v => ({ minimize_to_tray: v }), c => c.minimize_to_tray, 'advanced-message',
+      s => message('advanced-message', s.minimize_to_tray ? '关闭窗口时将保留在系统托盘。' : '关闭窗口时将直接退出。'));
+    bindAutoToggle('autostart', v => ({ autostart: v }), c => c.autostart, 'advanced-message',
+      s => message('advanced-message', s.autostart ? '已开启登录 Windows 时自动启动。' : '已关闭开机自启。'));
+    for (const id of ['recall-hud-hotkey', 'blocked-processes', 'adapters-path']) {
+      listen(id, 'input', () => {
+        advancedDirty = true;
+        setUnsaved('advanced-unsaved', true);
+      });
     }
     listen('advanced-form', 'submit', event => {
       event.preventDefault();
       withButton(el('save-advanced'), 'advanced-message', async () => {
+        const adaptersPath = el('adapters-path').value.trim();
         const saved = await api('/api/config', {
           blocked_processes: el('blocked-processes').value.split(/[\r\n,，]+/).map(s => s.trim()).filter(Boolean),
-          adapters_path: el('adapters-path').value.trim(),
-          recall_hud_enabled: el('recall-hud-enabled').checked,
+          ...(adaptersPath ? { adapters_path: adaptersPath } : { clear_adapters_path: true }),
           recall_hud_hotkey: el('recall-hud-hotkey').value.trim(),
-          minimize_to_tray: el('minimize-to-tray').checked, autostart: el('autostart').checked,
-          ...(!privacyLock.locked && el('retention-days').value !== el('retention-days').defaultValue
-            ? retentionUpdate('retention-days') : {}),
         });
+        advancedDirty = false;
+        setUnsaved('advanced-unsaved', false);
         renderConfig(saved);
-        if (!privacyLock.locked) loadRetention(saved.retention_days);
         message('advanced-message', '设置已保存。');
         await refreshState();
       });
@@ -1904,34 +1993,50 @@
         loadRetention(saved.retention_days);
         message('retention-message', saved.retention_days ? `已设置保留 ${saved.retention_days} 天。` : '已关闭自动清理。');
         await refreshState();
-        await loadRecall();
+        await loadRecall(false);
       });
     });
-    listen('purge-form', 'submit', event => {
+    listen('purge-form', 'submit', async event => {
       event.preventDefault();
       const days = Number(el('purge-days').value);
-      if (!window.confirm(`永久删除 ${days} 天前的记忆？`)) return;
+      const confirmed = await confirmAction({
+        title: '清理历史记忆',
+        body: `将永久删除 ${days} 天前的所有记忆记录，此操作无法撤销。`,
+        confirmLabel: '确认清理',
+        returnFocusTo: el('purge'),
+      });
+      if (!confirmed) return;
       withButton(el('purge'), 'retention-message', async () => {
         const { deleted } = await api('/api/commits/purge', { older_than_days: days });
         message('retention-message', `已删除 ${deleted} 条记忆。`);
         await refreshState();
-        await loadRecall();
+        await loadRecall(false);
       });
     });
 
     function renderVault(entities) {
-      const items = entities.map(entity => {
+      const items = entities.map((entity, idx) => {
         const li = node('li');
         const row = node('div', null, 'row spread');
         const forget = node('button', '忘记', 'secondary');
         forget.type = 'button';
         forget.setAttribute('aria-label', `忘记${entity.canonical}`);
-        forget.addEventListener('click', () => {
-          if (!window.confirm(`从隐私词表移除「${entity.canonical}」及其别名？`)) return;
+        forget.addEventListener('click', async () => {
+          const confirmed = await confirmAction({
+            title: '移除隐私词表实体',
+            body: `从隐私词表移除「${entity.canonical}」及其全部别名？之后编译复盘将不再自动替换为假名代号。`,
+            confirmLabel: '确认移除',
+            returnFocusTo: forget,
+          });
+          if (!confirmed) return;
           withButton(forget, 'vault-message', async () => {
             const result = await api('/api/vault/forget', { selector: entity.token });
+            await animateItemRemoval(li);
             ++vaultVersion;
             renderVault(result.entities);
+            const remaining = el('vault-list').querySelectorAll('button');
+            const target = remaining[Math.min(idx, remaining.length - 1)] || el('vault-canonical');
+            if (target && target.isConnected) target.focus();
             message('vault-message', result.removed ? '已移除实体。' : '实体已不存在。');
           });
         });
@@ -1966,18 +2071,70 @@
         message('vault-message', `已登记 ${result.token}`);
       });
     });
+
+    const doctorStatusLabels = { ok: '正常', warn: '需关注', fail: '异常' };
+    const doctorCheckMeta = {
+      data_dir_sqlite: { label: '数据目录与记忆库', hint: '请检查磁盘空间与目录读写权限。' },
+      config: { label: '配置文件', hint: '配置文件可能损坏，请在备份后检查格式或重置。' },
+      inference_backend: { label: 'AI 推理模型', hint: '请前往「模型配置」启动本地模型服务或补全 API 配置。', actionLabel: '前往模型配置', action: () => { userSelectedTab = true; selectTab('model'); } },
+      adapters_path: { label: '应用语境适配器', hint: '请检查自定义适配器路径是否有效，或留空使用内置规则。', actionLabel: '检查高级设置', action: () => el('adapters-path').focus() },
+      config_credentials: { label: '凭据加密保护', hint: '请在「模型配置」重新保存一次 API 配置，以自动升级为系统加密保护。', actionLabel: '前往模型配置', action: () => { userSelectedTab = true; selectTab('model'); } },
+      vault_key: { label: '隐私词表主密钥', hint: '请确保原始主密钥已备份且归属当前 Windows 账户。', actionLabel: '前往隐私词表', action: () => { userSelectedTab = true; selectTab('memory'); if (!privacyLock.locked) selectMemoryTab('vault'); } },
+      weasel: { label: '小狼毫输入法', hint: '可在「输入法与采集」页面一键安装小狼毫。', actionLabel: '前往输入法与采集', action: () => { userSelectedTab = true; selectTab('capture'); } },
+      rime_ice: { label: '雾凇拼音词库', hint: '可在「输入法与采集」页面一键安装雾凇拼音。', actionLabel: '前往输入法与采集', action: () => { userSelectedTab = true; selectTab('capture'); } },
+      rime_plugin: { label: '小狼毫采集插件', hint: '可在「输入法与采集」页面一键部署采集插件。', actionLabel: '前往输入法与采集', action: () => { userSelectedTab = true; selectTab('capture'); } },
+      webview2: { label: 'WebView2 运行时', hint: '请安装或更新 Microsoft Edge WebView2 运行时。' },
+    };
+    const doctorSummaryMap = {
+      'Data directory is writable and SQLite is ready.': '数据目录可读写，本地记忆库运行正常。',
+      'Cannot use the data directory or SQLite database.': '无法读写数据目录或打开本地记忆库。',
+      'Configuration is valid.': '配置文件格式正常。',
+      'Cannot load config.json.': '无法读取配置文件。',
+      'Configuration unavailable.': '配置文件异常，暂无法检查此项。',
+      'Ollama is unreachable.': '未连接到本地 Ollama 服务。',
+      'The selected Ollama model is unavailable.': '当前选定的本地模型尚未下载。',
+      'Ollama is serving the selected model.': '本地 Ollama 服务运行正常，当前模型已就绪。',
+      'Custom API endpoint, model and credential are configured.': '自定义 API 地址、模型与密钥已就绪。',
+      'Custom API settings are incomplete.': '自定义 API 地址、模型或密钥尚未填写完整。',
+      'Using built-in adapters.': '正在使用内置应用语境识别规则。',
+      'Adapter file is valid.': '自定义应用语境规则文件有效。',
+      'Cannot load the configured adapters.': '无法加载自定义应用语境规则文件。',
+      'No plaintext API keys found in config.json.': 'API 密钥已受系统加密保护，无明文存储。',
+      'config.json stores a plaintext API key.': '检测到旧版明文 API 密钥，建议重新保存以加密。',
+      'DPAPI credential protection check applies on Windows.': '凭据加密保护仅适用于 Windows 环境。',
+      'First use will create a vault key.': '首次使用隐私词表时将自动创建加密主密钥。',
+      'The existing vault has no key.': '已有隐私词表缺少主密钥，无法解锁。',
+      'The key cannot be read or cannot unlock the vault.': '无法读取主密钥或密钥与隐私词表不匹配。',
+      'vault.key uses plaintext storage.': '主密钥当前为明文存储，建议备份并迁移至系统加密保护。',
+      dpapi_file: '主密钥已受 Windows 系统加密保护。',
+      env: '主密钥由环境变量提供。',
+      'Installed.': '已安装就绪。',
+      'Installation not detected.': '尚未安装或未检测到。',
+    };
     listen('doctor', 'click', () => withButton(el('doctor'), 'doctor-message', async () => {
       message('doctor-message', '正在检查本机环境…');
       const report = await api('/api/doctor');
       el('doctor-checks').replaceChildren(...report.checks.map(check => {
+        const meta = doctorCheckMeta[check.name] || { label: check.name };
         const li = node('li');
-        const row = node('div', null, 'row');
-        row.append(node('span', check.status, `check-status ${check.status}`), node('strong', check.name));
-        li.append(row, node('p', check.summary, 'small'));
-        if (check.remediation) li.append(node('p', `建议 · ${check.remediation}`, 'small muted'));
+        const head = node('div', null, 'doctor-check-head');
+        const title = node('div', null, 'doctor-check-title');
+        title.append(node('span', doctorStatusLabels[check.status] || check.status, `check-status ${check.status}`), node('strong', meta.label));
+        head.append(title);
+        if (check.status !== 'ok' && meta.action && meta.actionLabel) {
+          const btn = node('button', meta.actionLabel, 'secondary doctor-action');
+          btn.type = 'button';
+          btn.addEventListener('click', meta.action);
+          head.append(btn);
+        }
+        li.append(head, node('p', doctorSummaryMap[check.summary] || check.summary, 'small'));
+        if (check.status !== 'ok' && meta.hint) {
+          li.append(node('p', `建议 · ${meta.hint}`, 'small muted'));
+        }
         return li;
       }));
-      message('doctor-message', `检查完成，共 ${report.checks.length} 项。`);
+      const issueCount = report.checks.filter(c => c.status !== 'ok').length;
+      message('doctor-message', issueCount ? `检查完成，共 ${report.checks.length} 项，其中 ${issueCount} 项需关注。` : `检查完成，全部 ${report.checks.length} 项均正常。`);
     }));
 
     function setRimeThemeMode(mode, markDirty) {
@@ -2004,8 +2161,9 @@
 
     function markFuzzyEdited() {
       fuzzyDirty = true;
+      setUnsaved('fuzzy-unsaved', true);
       syncFuzzyDetails();
-      message('fuzzy-message', '有未保存的设置。');
+      message('fuzzy-message');
     }
     for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
       btn.addEventListener('click', () => setRimeThemeMode(btn.dataset.mode, true));
@@ -2127,6 +2285,7 @@
           const updated = await api('/api/config', { rime_fuzzy: fuzzy });
           stateRequest++;
           fuzzyDirty = false;
+          setUnsaved('fuzzy-unsaved', false);
           renderConfig(updated);
           saved = true;
           message('fuzzy-message', '设置已保存，正在部署…');
@@ -2165,11 +2324,16 @@
     }
     async function selectLocalModel(model) {
       const { base } = localFields(model);
+      selectedLocalTag = model;
       renderConfig(await api('/api/config', { mode: 'local_ollama', local_model: model, ollama_base_url: base }));
       el('local-model').value = model;
       message('local-message', `当前模型已设为 ${model}`);
     }
     listen('select-model', 'click', () => withButton(el('select-model'), 'local-message', () => selectLocalModel(el('local-model').value.trim())));
+    listen('local-model', 'input', () => {
+      selectedLocalTag = el('local-model').value.trim();
+      syncPresetSelection();
+    });
 
     function renderOllama(status) {
       latestOllama = status;
@@ -2188,12 +2352,23 @@
           button.dataset.tag = preset.tag;
           const titleRow = node('span', null, 'model-title-row');
           titleRow.append(node('strong', preset.label));
-          const badge = node('span', '推荐本机', 'prompt-badge custom small model-rec-badge');
-          badge.hidden = true;
-          titleRow.append(badge);
+          const recBadge = node('span', '推荐本机', 'prompt-badge custom small model-rec-badge');
+          recBadge.hidden = true;
+          const installedBadge = node('span', '已下载', 'prompt-badge small model-installed-badge');
+          installedBadge.hidden = true;
+          titleRow.append(recBadge, installedBadge);
           button.append(titleRow, node('span', preset.size, 'model-size mono'));
           button.append(node('span', preset.description, 'model-desc'));
-          button.addEventListener('click', () => withButton(button, 'local-message', () => selectLocalModel(preset.tag)));
+          button.addEventListener('click', () => {
+            selectedLocalTag = preset.tag;
+            el('local-model').value = preset.tag;
+            syncPresetSelection();
+            if (isLocalModelInstalled(preset.tag)) {
+              withButton(button, 'local-message', () => selectLocalModel(preset.tag));
+            } else {
+              message('local-message', `已选中 ${preset.tag}（尚未下载）。点击下方「一键安装并拉取模型」下载并启用，或点击「设为当前模型」仅保存标签。`);
+            }
+          });
           el('model-options').append(button);
         }
         if (config) renderConfig(config);
@@ -2205,6 +2380,7 @@
         if (badge) badge.hidden = !isRec;
         button.classList.toggle('recommended', isRec);
       }
+      syncPresetSelection();
       renderOnboarding();
     }
 
@@ -2256,20 +2432,28 @@
       el(prefix + 'key-visibility').setAttribute('aria-pressed', String(show));
       el(prefix + 'key-visibility').textContent = show ? '隐藏' : '显示';
     }
+    function markApiDirty() {
+      apiDirty = true;
+      setUnsaved('api-unsaved', true);
+    }
     listen('key-visibility', 'click', () => showKey(el('key-visibility').getAttribute('aria-pressed') !== 'true'));
     listen('clear-key', 'click', () => {
       el('api-key').value = '';
       showKey(false);
       clearKey = !clearKey;
+      markApiDirty();
       renderKeyStatus();
     });
-    listen('api-key', 'input', () => { clearKey = false; renderKeyStatus(); });
-    listen('api-url', 'input', renderKeyStatus);
+    listen('api-key', 'input', () => { clearKey = false; markApiDirty(); renderKeyStatus(); });
+    listen('api-url', 'input', () => { markApiDirty(); renderKeyStatus(); });
+    listen('api-model', 'input', markApiDirty);
+    listen('api-timeout', 'input', markApiDirty);
     document.querySelectorAll('[data-provider]').forEach(button => button.addEventListener('click', () => {
       const [url, model] = providers[button.dataset.provider];
       if (origin(url) !== origin(el('api-url').value)) { el('api-key').value = ''; showKey(false); }
       el('api-url').value = url;
       el('api-model').value = model;
+      markApiDirty();
       renderKeyStatus();
     }));
     function apiFields() {
@@ -2297,6 +2481,8 @@
         const saved = await api('/api/config', apiFields());
         el('api-key').value = '';
         clearKey = false;
+        apiDirty = false;
+        setUnsaved('api-unsaved', false);
         showKey(false);
         renderConfig(saved);
         message('api-message', '配置已保存');
@@ -2338,12 +2524,10 @@
     }
     function renderTranslate(saved) {
       if (!saved) return;
-      if (!translateDirty || (savedTranslate && saved.enabled !== savedTranslate.enabled)) {
-        el('translate-enabled').checked = saved.enabled;
-      }
       savedTranslate = saved;
+      if (!el('translate-enabled').dataset.busy) el('translate-enabled').checked = saved.enabled;
       el('translate-pin-row').hidden = savedTranslate.pinned_position == null;
-      if (!translateModeDirty) el('translate-enter-' + saved.enter_mode).checked = true;
+      if (!el('translate-enter-original').dataset.busy) el('translate-enter-' + saved.enter_mode).checked = true;
       if (!el('translate-think').dataset.busy) el('translate-think').checked = saved.think;
       if (!translateDirty) {
         el('translate-provider').value = saved.provider_mode;
@@ -2359,26 +2543,60 @@
     }
     function collectTranslate(includeThink = false) {
       const translate = {
-        enabled: el('translate-enabled').checked, target: el('translate-target').value,
+        target: el('translate-target').value,
         provider_mode: el('translate-provider').value, local_model: el('translate-local-model').value.trim(),
         api_endpoint: el('translate-api-url').value.trim(), api_model: el('translate-api-model').value.trim(),
         debounce_ms: Number(el('translate-debounce').value),
         think_delay_ms: Number(el('translate-think-delay').value),
       };
       if (includeThink) translate.think = el('translate-think').checked;
-      if (translateModeDirty) translate.enter_mode = el('translate-enter-translation').checked ? 'translation' : 'original';
       const key = el('translate-api-key').value.trim();
       if (key) translate.api_key = key;
       else if (translateClearKey || (savedTranslate.has_api_key && translateEndpointChanged())) translate.clear_api_key = true;
       return translate;
     }
     listen('translate-fields', 'input', event => {
-      if (event.target.id === 'translate-think') return;
-      if (event.target.name === 'translate-enter') translateModeDirty = true;
-      else translateDirty = true;
+      if (['translate-think', 'translate-enabled'].includes(event.target.id) || event.target.name === 'translate-enter') return;
+      translateDirty = true;
+      setUnsaved('translate-unsaved', true);
       if (event.target.id === 'translate-api-key') translateClearKey = false;
       renderTranslateFields();
     });
+    listen('translate-enabled', 'change', () => {
+      if (!savedTranslate) return;
+      const enabled = el('translate-enabled').checked;
+      withButton(el('translate-enabled'), 'translate-message', async () => {
+        try {
+          const saved = await api('/api/config', { translate: { enabled } });
+          stateRequest++;
+          renderTranslate(saved.translate);
+          message('translate-message', saved.translate.enabled ? '实时翻译已开启' : '实时翻译已关闭');
+          if (saved.translate.enabled) refreshState();
+        } catch (error) {
+          el('translate-enabled').checked = savedTranslate.enabled;
+          throw error;
+        }
+      });
+    });
+    for (const id of ['translate-enter-original', 'translate-enter-translation']) {
+      listen(id, 'change', () => {
+        if (!savedTranslate) return;
+        const enterMode = el('translate-enter-translation').checked ? 'translation' : 'original';
+        const radios = [el('translate-enter-original'), el('translate-enter-translation')];
+        for (const r of radios) { r.disabled = true; r.dataset.busy = 'true'; }
+        message('translate-message');
+        api('/api/config', { translate: { enter_mode: enterMode } }).then(saved => {
+          stateRequest++;
+          renderTranslate(saved.translate);
+          message('translate-message', saved.translate.enter_mode === 'translation' ? '已设为按回车发送译文' : '已设为按回车发送原文');
+        }).catch(error => {
+          el('translate-enter-' + savedTranslate.enter_mode).checked = true;
+          message('translate-message', error.message, true);
+        }).finally(() => {
+          for (const r of radios) { delete r.dataset.busy; r.disabled = false; }
+        });
+      });
+    }
     listen('translate-think', 'change', () => {
       if (!savedTranslate) return;
       const enabled = el('translate-think').checked;
@@ -2401,6 +2619,7 @@
       el('translate-api-key').value = '';
       showKey(false, 'translate-');
       translateDirty = true;
+      setUnsaved('translate-unsaved', true);
       translateClearKey = !translateClearKey;
       renderTranslateFields();
     });
@@ -2431,10 +2650,10 @@
           stateRequest++;
           el('translate-api-key').value = '';
           showKey(false, 'translate-');
-          translateDirty = translateModeDirty = translateClearKey = false;
+          translateDirty = translateClearKey = false;
+          setUnsaved('translate-unsaved', false);
           renderTranslate(saved.translate);
           message('translate-message', '翻译设置已保存');
-          if (update.enabled) refreshState();
         } finally { el('translate-fields').disabled = false; }
       });
     });
@@ -2565,20 +2784,74 @@
 
     function syncReportEditState() {
       const hasReport = reportId != null;
-      const edited = hasReport && markdown !== originalMarkdown;
+      const baseline = persistedEditedMarkdown ?? originalMarkdown;
+      const hasUnsaved = hasReport && markdown !== baseline;
+      const edited = hasReport && (markdown !== originalMarkdown || persistedEditedMarkdown != null);
       el('report-edited-badge').hidden = !edited;
       el('report-reset').hidden = !edited;
+      el('report-save').hidden = !hasUnsaved;
+      el('report-save').disabled = !hasUnsaved || reportSaving;
       el('report-mode-edit').disabled = !hasReport;
       el('copy').disabled = el('copy-text').disabled = !hasReport;
     }
 
-    function setReportMode(mode) {
+    function updateCachedReport(updated) {
+      if (!updated) return;
+      if (latestReport && latestReport.id === updated.id) latestReport = updated;
+      const idx = historyReports.findIndex(r => r.id === updated.id);
+      if (idx >= 0) historyReports[idx] = updated;
+    }
+
+    async function persistReportEdit(targetId, content, originalRef, { reset = false, auto = false } = {}) {
+      if (targetId == null || privacyLock.locked) return;
+      clearTimeout(reportSaveTimer);
+      const editedMarkdown = (reset || content === originalRef) ? null : content;
+      reportSaving = true;
+      syncReportEditState();
+      if (!auto) message('report-copy-status', reset ? '正在恢复原稿…' : '正在保存修改…');
+      try {
+        const updated = await api('/api/compilations/edit', { id: targetId, edited_markdown: editedMarkdown });
+        updateCachedReport(updated);
+        if (targetId === reportId) {
+          persistedEditedMarkdown = updated.edited_markdown ?? null;
+          if (reset) {
+            markdown = originalMarkdown;
+            el('report-editor').value = markdown;
+            if (reportMode === 'preview') el('report').replaceChildren(renderMarkdown(markdown));
+          }
+          if (markdown === (persistedEditedMarkdown ?? originalMarkdown)) {
+            reportDrafts.delete(targetId);
+          }
+          message('report-copy-status', reset ? '已恢复原稿' : (auto ? '修改已自动保存' : '修改已保存'));
+        }
+      } catch (error) {
+        if (targetId === reportId) message('report-copy-status', error.message, true);
+      } finally {
+        reportSaving = false;
+        syncReportEditState();
+      }
+    }
+
+    function setReportMode(mode, animateSlide = false) {
       if (mode === 'edit' && reportId == null) mode = 'preview';
+      const prevIdx = reportMode === 'edit' ? 1 : 0;
+      const nextIdx = mode === 'edit' ? 1 : 0;
+      if (reportMode === 'edit' && mode === 'preview' && reportId != null) {
+        const baseline = persistedEditedMarkdown ?? originalMarkdown;
+        if (markdown !== baseline) {
+          persistReportEdit(reportId, markdown, originalMarkdown, { auto: true });
+        }
+      }
       reportMode = mode;
       const editing = mode === 'edit';
       el('report-mode-switch').dataset.active = editing ? '1' : '0';
       el('report-mode-preview').setAttribute('aria-pressed', String(!editing));
       el('report-mode-edit').setAttribute('aria-pressed', String(editing));
+      const incoming = editing ? el('report-editor') : el('report');
+      const outgoing = editing ? el('report') : el('report-editor');
+      delete outgoing.dataset.slide;
+      if (animateSlide) setSlideDirection(incoming, prevIdx, nextIdx);
+      else delete incoming.dataset.slide;
       el('report').hidden = editing;
       el('report-editor').hidden = !editing;
       if (editing) {
@@ -2589,24 +2862,32 @@
       }
     }
 
-    listen('report-mode-preview', 'click', () => setReportMode('preview'));
-    listen('report-mode-edit', 'click', () => setReportMode('edit'));
+    listen('report-mode-preview', 'click', () => setReportMode('preview', true));
+    listen('report-mode-edit', 'click', () => setReportMode('edit', true));
     listen('report-editor', 'input', () => {
       markdown = el('report-editor').value;
-      if (reportId != null) {
-        if (markdown === originalMarkdown) reportDrafts.delete(reportId);
-        else reportDrafts.set(reportId, markdown);
+      const capturedId = reportId;
+      const capturedOriginal = originalMarkdown;
+      if (capturedId != null) {
+        if (markdown === (persistedEditedMarkdown ?? capturedOriginal)) reportDrafts.delete(capturedId);
+        else reportDrafts.set(capturedId, markdown);
+        clearTimeout(reportSaveTimer);
+        const capturedMarkdown = markdown;
+        reportSaveTimer = setTimeout(() => {
+          if (capturedId === reportId && markdown === capturedMarkdown) {
+            persistReportEdit(capturedId, capturedMarkdown, capturedOriginal, { auto: true });
+          }
+        }, 800);
       }
       syncReportEditState();
     });
+    listen('report-save', 'click', () => {
+      if (reportId == null) return;
+      persistReportEdit(reportId, markdown, originalMarkdown, { auto: false });
+    });
     listen('report-reset', 'click', () => {
       if (reportId == null) return;
-      markdown = originalMarkdown;
-      reportDrafts.delete(reportId);
-      el('report-editor').value = markdown;
-      if (reportMode === 'preview') el('report').replaceChildren(renderMarkdown(markdown));
-      syncReportEditState();
-      message('report-copy-status', '已恢复原稿');
+      persistReportEdit(reportId, originalMarkdown, originalMarkdown, { reset: true });
     });
 
     function updateHistorySelection() {
@@ -2626,7 +2907,7 @@
         const box = node('div', null, 'empty-state');
         box.append(
           node('strong', '暂无可复盘的记忆'),
-          node('p', '先在「输入法与采集」部署小狼毫并切到小狼毫打一句回车（或在「记忆检索」导入历史 NDJSON 日志），记录首条记忆后再点击「开始分析」。', 'small muted')
+          node('p', '先在「输入法与采集」部署小狼毫并切到小狼毫打一句回车（或在「记忆检索」导入历史记录文件），记录首条记忆后再点击「开始分析」。', 'small muted')
         );
         container.replaceChildren(box);
       } else {
@@ -2635,11 +2916,26 @@
     }
 
     function renderReport(report) {
-      if (!report || report.id === reportId) return;
+      if (!report) return;
+      if (report.id === reportId) {
+        if (!reportDrafts.has(report.id) && (report.edited_markdown ?? null) !== persistedEditedMarkdown) {
+          persistedEditedMarkdown = report.edited_markdown ?? null;
+          markdown = persistedEditedMarkdown ?? originalMarkdown;
+          el('report-editor').value = markdown;
+          if (reportMode === 'preview') el('report').replaceChildren(renderMarkdown(markdown));
+          syncReportEditState();
+        }
+        return;
+      }
+      if (reportId != null && reportDrafts.has(reportId)) {
+        persistReportEdit(reportId, markdown, originalMarkdown, { auto: true });
+      }
+      clearTimeout(reportSaveTimer);
       reportId = report.id;
       delete el('report').dataset.emptyState;
       originalMarkdown = report.report_markdown;
-      markdown = reportDrafts.get(report.id) ?? originalMarkdown;
+      persistedEditedMarkdown = report.edited_markdown ?? null;
+      markdown = reportDrafts.get(report.id) ?? persistedEditedMarkdown ?? originalMarkdown;
       el('report-editor').value = markdown;
       el('report').replaceChildren(renderMarkdown(markdown));
       el('report-meta').textContent = `${perspectiveLabels[report.perspective]} · ${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`;
@@ -2655,6 +2951,7 @@
       try {
         const reports = await api('/api/compilations');
         if (version !== historyVersion) return;
+        historyReports = reports;
         el('history-list').replaceChildren(...reports.map(report => {
           const li = node('li');
           const button = node('button', `${perspectiveLabels[report.perspective]} · ${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`, 'secondary');
@@ -2662,7 +2959,8 @@
           button.dataset.reportId = String(report.id);
           button.addEventListener('click', () => {
             viewingHistory = true;
-            renderReport(report);
+            const latest = historyReports.find(r => r.id === report.id) || report;
+            renderReport(latest);
             el(reportMode === 'edit' ? 'report-editor' : 'report').focus();
           });
           li.append(button);
@@ -2711,11 +3009,25 @@
       el('audit-summary').textContent = job.audit.length ? `本地隐私审计 Diff · ${job.audit.length} 条` : '本地隐私审计 Diff';
       el('audit-empty').hidden = !!job.audit.length;
       el('audit-scroll').hidden = !job.audit.length;
+      const auditRuleLabels = {
+        REGEX_SECRET: '敏感凭据规则',
+        ENTROPY_SECRET: '高熵密钥识别',
+        ENTITY_PERSON: '隐私词表 · 人物',
+        ENTITY_PROJECT: '隐私词表 · 项目',
+      };
       const table = document.createDocumentFragment();
       for (const entry of job.audit) {
         const tr = node('tr');
-        const cells = [entry.session_index + 1, `${entry.start_byte}–${entry.end_byte}`, entry.original_span, entry.masked_token, entry.rule_source];
-        tr.append(...cells.map(value => node('td', value)));
+        const hiddenCred = entry.original_span === '[credential hidden]';
+        const origTd = node('td', hiddenCred ? '凭据已隐藏' : entry.original_span, hiddenCred ? 'muted' : '');
+        const maskTd = node('td');
+        maskTd.append(node('code', entry.masked_token));
+        tr.append(
+          node('td', `第 ${entry.session_index + 1} 段`),
+          origTd,
+          maskTd,
+          node('td', auditRuleLabels[entry.rule_source] || entry.rule_source)
+        );
         table.append(tr);
       }
       el('audit').replaceChildren(table);
@@ -2828,66 +3140,147 @@
       renderReportPlaceholder();
       renderOnboarding();
     }
-    async function loadRecall() {
+    function updateRecallSummary() {
+      const moreWrap = el('recall-more-wrap');
+      const moreBtn = el('recall-more');
+      const remaining = Math.max(0, recallTotal - recallLoaded);
+      moreWrap.hidden = remaining === 0;
+      if (remaining > 0) {
+        moreBtn.textContent = `加载更多（剩余 ${remaining} 条）`;
+      }
+      if (recallLoaded > 0) {
+        message('recall-message', recallTotal > recallLoaded ? `共 ${recallTotal} 条记忆，已显示 ${recallLoaded} 条` : `共 ${recallTotal} 条记忆`);
+      } else {
+        message('recall-message', '没有匹配的记忆。');
+      }
+    }
+    function buildRecallEmptyState() {
+      const empty = node('li', null, 'empty-state');
+      empty.append(
+        node('strong', '还没有记录到记忆'),
+        node('p', '按 Win+Space 切到小狼毫，在任意输入框打一句并回车即可自动记录；也可以在右侧展开「导入历史记录文件」导入旧记录。', 'small muted')
+      );
+      if (!rimeStatus?.plugin_deployed) {
+        const cta = node('button', '前往部署小狼毫', 'secondary small');
+        cta.type = 'button';
+        cta.addEventListener('click', () => { userSelectedTab = true; selectTab('capture'); });
+        empty.append(cta);
+      }
+      return empty;
+    }
+    function buildRecallItem(commit) {
+      const li = node('li');
+      const source = [commit.app, commit.peer_name].filter(Boolean).join(' · ');
+      const row = node('div', null, 'memory-head');
+      const meta = node('div', null, 'memory-meta muted small');
+      const time = node('time', dateFormat.format(commit.timestamp_ms));
+      time.dateTime = new Date(commit.timestamp_ms).toISOString();
+      meta.append(time);
+      if (commit.dwell_ms >= 1000) meta.append(node('span', `思考停留 ${formatDuration(commit.dwell_ms)}`));
+      if (commit.window_title) meta.append(node('span', commit.window_title));
+      const remove = node('button', '删除', 'memory-remove');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `删除记忆 ${commit.id}`);
+      remove.addEventListener('click', async () => {
+        const confirmed = await confirmAction({
+          title: '删除记忆',
+          body: '永久删除这条记忆？删除后无法恢复。',
+          confirmLabel: '确认删除',
+          returnFocusTo: remove,
+        });
+        if (!confirmed) return;
+        withButton(remove, 'recall-message', async () => {
+          const nextFocus = li.nextElementSibling?.querySelector('.memory-remove')
+            || li.previousElementSibling?.querySelector('.memory-remove')
+            || el('query');
+          await api('/api/commits/delete', { id: commit.id });
+          await animateItemRemoval(li);
+          li.remove();
+          recallLoaded = Math.max(0, recallLoaded - 1);
+          recallTotal = Math.max(0, recallTotal - 1);
+          recallOffset = Math.max(0, recallOffset - 1);
+          if (recallLoaded === 0) {
+            const hasFilter = Boolean(el('query').value.trim() || el('peer').value || el('app').value);
+            if (!hasFilter && recallTotal === 0) {
+              message('recall-message');
+              el('recall-more-wrap').hidden = true;
+              el('memories').replaceChildren(buildRecallEmptyState());
+            } else if (recallTotal > 0) {
+              loadRecall(false);
+            } else {
+              updateRecallSummary();
+            }
+          } else {
+            updateRecallSummary();
+          }
+          if (nextFocus && nextFocus.isConnected) nextFocus.focus();
+          refreshState();
+        });
+      });
+      row.append(node('strong', source), remove);
+      li.append(row, node('p', commit.text, 'memory-text'), meta);
+      return li;
+    }
+    async function loadRecall(append = false) {
       if (privacyLock.locked) return;
+      clearTimeout(recallDebounceTimer);
       const request = ++recallRequest;
-      message('recall-message', '正在查询…');
+      const offset = append ? recallOffset : 0;
+      if (!append) {
+        message('recall-message', '正在查询…');
+        el('recall-more-wrap').hidden = true;
+      } else {
+        el('recall-more').disabled = true;
+      }
       const q = el('query').value.trim();
       const peer = el('peer').value;
       const app = el('app').value;
       const hasFilter = Boolean(q || peer || app);
-      const query = new URLSearchParams({ q, peer, app, limit: '30' });
+      const query = new URLSearchParams({
+        paginated: '1',
+        q,
+        peer,
+        app,
+        limit: String(RECALL_PAGE_SIZE),
+        offset: String(offset),
+      });
       try {
-        const commits = await api(`/api/recall?${query}`);
+        const result = await api(`/api/recall?${query}`);
         if (request !== recallRequest) return;
-        if (!commits.length && !hasFilter) {
+        const commits = Array.isArray(result) ? result : (result.items || []);
+        const total = Array.isArray(result) ? commits.length : (result.total ?? commits.length);
+        if (!append && !commits.length && !hasFilter) {
+          recallOffset = recallTotal = recallLoaded = 0;
           message('recall-message');
-          const empty = node('li', null, 'empty-state');
-          empty.append(
-            node('strong', '还没有记录到记忆'),
-            node('p', '按 Win+Space 切到小狼毫，在任意输入框打一句并回车即可自动记录；也可以在右侧展开「导入历史 NDJSON 日志」导入旧记录。', 'small muted')
-          );
-          if (!rimeStatus?.plugin_deployed) {
-            const cta = node('button', '前往部署小狼毫', 'secondary small');
-            cta.type = 'button';
-            cta.addEventListener('click', () => { userSelectedTab = true; selectTab('capture'); });
-            empty.append(cta);
-          }
-          el('memories').replaceChildren(empty);
+          el('recall-more-wrap').hidden = true;
+          el('memories').replaceChildren(buildRecallEmptyState());
           return;
         }
-        message('recall-message', commits.length ? `显示 ${commits.length} 条记忆` : '没有匹配的记忆。');
-        el('memories').replaceChildren(...commits.map(commit => {
-          const li = node('li');
-          const source = [commit.app, commit.peer_name].filter(Boolean).join(' · ');
-          const row = node('div', null, 'memory-head');
-          const meta = node('div', null, 'memory-meta muted small');
-          const time = node('time', dateFormat.format(commit.timestamp_ms));
-          time.dateTime = new Date(commit.timestamp_ms).toISOString();
-          meta.append(time);
-          if (commit.dwell_ms >= 1000) meta.append(node('span', `思考停留 ${formatDuration(commit.dwell_ms)}`));
-          if (commit.window_title) meta.append(node('span', commit.window_title));
-          const remove = node('button', '删除', 'memory-remove');
-          remove.type = 'button';
-          remove.setAttribute('aria-label', `删除记忆 ${commit.id}`);
-          remove.addEventListener('click', () => {
-            if (!window.confirm('永久删除这条记忆？')) return;
-            withButton(remove, 'recall-message', async () => {
-              await api('/api/commits/delete', { id: commit.id });
-              await refreshState();
-              await loadRecall();
-            });
-          });
-          row.append(node('strong', source), remove);
-          li.append(row, node('p', commit.text, 'memory-text'), meta);
-          return li;
-        }));
-      } catch (error) { if (request === recallRequest) message('recall-message', error.message, true); }
+        recallTotal = total;
+        if (append) {
+          el('memories').append(...commits.map(buildRecallItem));
+          recallLoaded += commits.length;
+        } else {
+          el('memories').replaceChildren(...commits.map(buildRecallItem));
+          recallLoaded = commits.length;
+        }
+        recallOffset = offset + commits.length;
+        updateRecallSummary();
+      } catch (error) {
+        if (request === recallRequest) message('recall-message', error.message, true);
+      } finally {
+        el('recall-more').disabled = false;
+      }
     }
-    listen('recall-form', 'submit', event => { event.preventDefault(); loadRecall(); });
-    listen('peer', 'change', loadRecall);
-    listen('app', 'change', loadRecall);
-    listen('query', 'search', loadRecall);
+    listen('recall-form', 'submit', event => { event.preventDefault(); loadRecall(false); });
+    listen('peer', 'change', () => loadRecall(false));
+    listen('app', 'change', () => loadRecall(false));
+    listen('query', 'search', () => loadRecall(false));
+    listen('query', 'input', () => {
+      clearTimeout(recallDebounceTimer);
+      recallDebounceTimer = setTimeout(() => loadRecall(false), 200);
+    });
+    listen('recall-more', 'click', () => loadRecall(true));
 
     function isModelReady(cfg, ollama) {
       if (!cfg) return false;
@@ -2907,11 +3300,11 @@
       const path = el('import-path').value.trim().replace(/^"(.*)"$/, '$1');
       if (!path) return;
       withButton(el('import-custom'), 'import-message', async () => {
-        message('import-message', '正在导入日志…');
+        message('import-message', '正在导入历史记录文件…');
         const stats = await api('/api/import-ndjson', { path });
         message('import-message', `新增 ${stats.inserted} 条，重复 ${stats.duplicates} 条，合并 ${stats.superseded} 条。`);
         await refreshState();
-        await loadRecall();
+        await loadRecall(false);
       });
     });
 
@@ -2937,6 +3330,7 @@
         renderTranslatePause(data.translate_pause);
         if (refreshSetup) {
           setupRefreshPending = false;
+          selectedLocalTag = data.config.local_model;
           el('local-model').value = data.config.local_model;
           el('ollama-url').value = data.config.ollama_base_url;
           renderConfig(data.config);
@@ -2966,7 +3360,9 @@
         renderOnboarding();
         if (!initialTabApplied) {
           initialTabApplied = true;
-          if (!userSelectedTab && isModelReady(data.config, data.ollama)) selectTab('memory');
+          if (!userSelectedTab) {
+            selectTab(isModelReady(data.config, data.ollama) || privacyLock.locked ? 'memory' : 'model');
+          }
         }
         if (first || (!data.setup_job.running && data.setup_job.phase === setupPhase)) {
           renderSetup(data.setup_job);
@@ -2985,11 +3381,21 @@
       finally { checkingJobs = false; }
     }
     refreshState();
-    setInterval(refreshState, 4500);
-    setInterval(pollJobs, 750);
     setInterval(() => {
-      if (currentTab === 'capture' || rimeJob?.running) refreshRime();
+      if (!document.hidden) refreshState();
+    }, 4500);
+    setInterval(() => {
+      if (!document.hidden) pollJobs();
     }, 750);
+    setInterval(() => {
+      if (!document.hidden && (currentTab === 'capture' || rimeJob?.running)) refreshRime();
+    }, 750);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      refreshState();
+      pollJobs();
+      if (currentTab === 'capture' || rimeJob?.running) refreshRime();
+    });
   </script>
 </body>
 </html>

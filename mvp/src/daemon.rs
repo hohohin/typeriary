@@ -16,14 +16,19 @@ use crate::config::{GuiConfig, TranslateEnterMode};
 use crate::{
     rime_context::ContextReranker,
     rime_pipe::RimeTelemetry,
+    theme::ThemeRegistry,
     translate_hud::{TranslateCoordinator, TranslatePauseState},
 };
+#[cfg(windows)]
+use typeriary_poc_hud_win::win_hud::HudWakeHandle;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct TranslatePauseSnapshot {
     pub session_paused: bool,
     pub muted_dialog_count: usize,
 }
+
+pub type PinChangeCallback = Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>;
 
 #[derive(Default)]
 pub struct DaemonOptions {
@@ -34,10 +39,11 @@ pub struct DaemonOptions {
     pub recall_hud_enabled: bool,
     pub recall_hud_hotkey: String,
     pub retention_days: Option<u32>,
-    pub on_pin_change: Option<Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>>,
+    pub on_pin_change: Option<PinChangeCallback>,
     pub on_enter_mode_change: Option<Arc<dyn Fn(TranslateEnterMode) + Send + Sync>>,
     pub on_think_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     pub on_enabled_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    pub on_open_console: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct DaemonController {
@@ -45,7 +51,9 @@ pub struct DaemonController {
     data_dir: PathBuf,
     privacy_locked: Arc<AtomicBool>,
     #[cfg(windows)]
-    recall_session_stop: Arc<AtomicBool>,
+    recall_hud_wake: Arc<Mutex<HudWakeHandle>>,
+    #[cfg(windows)]
+    theme_registry: Arc<Mutex<ThemeRegistry>>,
     translate_config: Arc<Mutex<GuiConfig>>,
     #[cfg(windows)]
     pub(crate) translate_pause: Arc<Mutex<TranslatePauseState>>,
@@ -69,7 +77,9 @@ impl DaemonController {
             data_dir: data_dir.to_owned(),
             privacy_locked: Arc::default(),
             #[cfg(windows)]
-            recall_session_stop: Arc::default(),
+            recall_hud_wake: Arc::new(Mutex::new(HudWakeHandle::new())),
+            #[cfg(windows)]
+            theme_registry: Arc::new(Mutex::new(ThemeRegistry::load(data_dir))),
             translate_config: Arc::new(Mutex::new(GuiConfig::default())),
             #[cfg(windows)]
             translate_pause: Arc::default(),
@@ -96,9 +106,13 @@ impl DaemonController {
         let worker_stop = Arc::clone(&stop);
         let error = Arc::clone(&self.last_error);
         let data_dir = self.data_dir.clone();
+        let recall_hud_wake = HudWakeHandle::new();
+        *self.recall_hud_wake.lock().unwrap() = recall_hud_wake.clone();
+        *self.theme_registry.lock().unwrap() = ThemeRegistry::load(&data_dir);
         let health = CaptureHealth {
             privacy_locked: Arc::clone(&self.privacy_locked),
-            recall_session_stop: Arc::clone(&self.recall_session_stop),
+            recall_hud_wake,
+            theme_registry: Arc::clone(&self.theme_registry),
             telemetry: self.rime_telemetry(),
             error: Some(Arc::clone(&error)),
             translate_config: self.translate_config.clone(),
@@ -128,6 +142,8 @@ impl DaemonController {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
+        #[cfg(windows)]
+        self.recall_hud_wake.lock().unwrap().request_stop();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
@@ -166,11 +182,10 @@ impl DaemonController {
         }
         #[cfg(not(windows))]
         self.privacy_locked.store(locked, Ordering::Release);
-        // End the native session too: its panel and contextual toast cache the last loaded store.
+        // Keep RegisterHotKey active while locked; notify Recall HUD to clear any cached memories
+        // and close an open unlocked panel immediately.
         #[cfg(windows)]
-        if locked {
-            self.recall_session_stop.store(true, Ordering::Release);
-        }
+        self.recall_hud_wake.lock().unwrap().notify_lock_changed();
     }
 
     pub fn set_translate_config(&self, config: GuiConfig) {
@@ -180,14 +195,18 @@ impl DaemonController {
 
     pub(crate) fn notify_theme_changed(&self) {
         #[cfg(windows)]
-        if let Some(coordinator) = self
-            .translate_coordinator
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade)
         {
-            coordinator.refresh_theme();
+            *self.theme_registry.lock().unwrap() = ThemeRegistry::load(&self.data_dir);
+            if let Some(coordinator) = self
+                .translate_coordinator
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+            {
+                coordinator.refresh_theme();
+            }
+            self.recall_hud_wake.lock().unwrap().notify_theme_changed();
         }
     }
 
@@ -287,7 +306,8 @@ pub use windows::run;
 #[cfg(windows)]
 struct CaptureHealth {
     privacy_locked: Arc<AtomicBool>,
-    recall_session_stop: Arc<AtomicBool>,
+    recall_hud_wake: HudWakeHandle,
+    theme_registry: Arc<Mutex<ThemeRegistry>>,
     telemetry: Arc<RimeTelemetry>,
     error: Option<Arc<Mutex<Option<String>>>>,
     translate_config: Arc<Mutex<GuiConfig>>,
@@ -324,8 +344,8 @@ mod windows {
         win_sensor::{SensorMode, WindowsSensor},
     };
     use typeriary_poc_hud_win::{
-        recall_store::RecallStore,
-        win_hud::{HudTheme, run_daemon_with_provider_and_theme},
+        recall_store::Memory,
+        win_hud::{HudHost, HudSearchFn, HudTheme, run_daemon_with_host},
     };
     use typeriary_poc_wechat_ocr::{WeChatWatchConfig, WeChatWatchEvent, run_watch_loop};
 
@@ -414,7 +434,8 @@ mod windows {
             Some(&CONSOLE_STOP),
             CaptureHealth {
                 privacy_locked,
-                recall_session_stop: Arc::default(),
+                recall_hud_wake: HudWakeHandle::new(),
+                theme_registry: Arc::new(Mutex::new(ThemeRegistry::load(data_dir))),
                 telemetry: Arc::default(),
                 error: None,
                 translate_config,
@@ -435,55 +456,80 @@ mod windows {
         capture(data_dir, log.as_mut(), options, stop, true, None, health)
     }
 
-    fn load_hud_memories(data_dir: &Path, privacy_locked: &AtomicBool) -> RecallStore {
+    const HUD_SEARCH_LIMIT: usize = 80;
+
+    fn search_hud_memories_guarded(
+        data_dir: &Path,
+        privacy_locked: &AtomicBool,
+        store_slot: &Mutex<Option<MemoryStore>>,
+        query: &str,
+    ) -> Vec<Memory> {
         if privacy_locked.load(Ordering::Acquire) {
-            return RecallStore::from_memories(Vec::new());
+            *store_slot.lock().unwrap() = None;
+            return Vec::new();
         }
-        MemoryStore::open(data_dir)
-            .and_then(|store| store.to_hud_recall_store(200))
-            .unwrap_or_else(|_| RecallStore::from_memories(Vec::new()))
+        let mut slot = store_slot.lock().unwrap();
+        if slot.is_none() {
+            match MemoryStore::open(data_dir) {
+                Ok(store) => *slot = Some(store),
+                Err(_) => return Vec::new(),
+            }
+        }
+        let result = slot
+            .as_ref()
+            .map(|store| store.search_hud_memories(query, HUD_SEARCH_LIMIT));
+        match result {
+            Some(Ok(items)) => items,
+            _ => {
+                *slot = None;
+                Vec::new()
+            }
+        }
     }
 
     fn run_recall_hud(
         data_dir: PathBuf,
         hotkey: &str,
-        daemon_stop: &AtomicBool,
+        wake: HudWakeHandle,
         privacy_locked: Arc<AtomicBool>,
-        session_stop: Arc<AtomicBool>,
         translate_config: Arc<Mutex<GuiConfig>>,
+        theme_registry: Arc<Mutex<ThemeRegistry>>,
+        on_open_console: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<()> {
-        let gate = Arc::clone(&privacy_locked);
-        let store_dir = data_dir.clone();
-        let load: Arc<dyn Fn() -> RecallStore + Send + Sync> =
-            Arc::new(move || load_hud_memories(&store_dir, &gate));
-        let theme_loader: Arc<dyn Fn() -> HudTheme + Send + Sync> = Arc::new(move || {
+        let store_slot: Arc<Mutex<Option<MemoryStore>>> = Arc::new(Mutex::new(None));
+        let search_slot = Arc::clone(&store_slot);
+        let search_gate = Arc::clone(&privacy_locked);
+        let search: HudSearchFn = Arc::new(move |query| {
+            search_hud_memories_guarded(&data_dir, &search_gate, &search_slot, query)
+        });
+        let clear_slot = Arc::clone(&store_slot);
+        let on_clear_cache: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            *clear_slot.lock().unwrap() = None;
+        });
+        let is_locked: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || privacy_locked.load(Ordering::Acquire));
+        let theme: Arc<dyn Fn() -> HudTheme + Send + Sync> = Arc::new(move || {
             let (theme_id, color_mode) = {
                 let cfg = translate_config.lock().unwrap();
                 (cfg.ui_theme.clone(), cfg.ui_color_mode)
             };
-            crate::theme::ThemeRegistry::load(&data_dir).recall_hud_theme(&theme_id, color_mode)
+            theme_registry
+                .lock()
+                .unwrap()
+                .recall_hud_theme(&theme_id, color_mode)
         });
-        loop {
-            session_stop.store(false, Ordering::Release);
-            if daemon_stop.load(Ordering::Acquire) {
-                break;
-            }
-            if privacy_locked.load(Ordering::Acquire) {
-                thread::sleep(POLL_INTERVAL);
-                continue;
-            }
-            run_daemon_with_provider_and_theme(
-                hotkey,
-                Arc::clone(&session_stop),
-                Arc::clone(&load),
-                Arc::clone(&theme_loader),
-            )
-            .map_err(|error| anyhow!("{error}"))?;
-            if !session_stop.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        Ok(())
+        run_daemon_with_host(
+            hotkey,
+            HudHost {
+                wake,
+                search,
+                is_locked,
+                on_clear_cache: Some(on_clear_cache),
+                theme,
+                on_open_console,
+            },
+        )
+        .map_err(|error| anyhow!("{error}"))
     }
 
     fn open_capture_store(data_dir: &Path, retention_days: Option<u32>) -> Result<MemoryStore> {
@@ -524,7 +570,7 @@ mod windows {
                 .check(WECHAT_PROCESS, false)
                 != Access::Normal;
         thread::scope(|scope| {
-            let _stop_recall_on_exit = StopOnDrop(&health.recall_session_stop);
+            let _stop_recall_on_exit = StopHudOnDrop(&health.recall_hud_wake);
             let _stop_on_exit = StopOnDrop(&stop);
             let (send, receive) = mpsc::channel();
             let (dwell_tx, dwell_rx) = mpsc::channel();
@@ -538,23 +584,26 @@ mod windows {
                 .to_owned();
                 let hud_data_dir = data_dir.to_owned();
                 let privacy_locked = Arc::clone(&health.privacy_locked);
-                let session_stop = Arc::clone(&health.recall_session_stop);
+                let recall_wake = health.recall_hud_wake.clone();
                 let hud_translate_config = Arc::clone(&health.translate_config);
+                let hud_theme_registry = Arc::clone(&health.theme_registry);
+                let on_open_console = options.on_open_console.clone();
                 let result = spawn_capture(
                     scope,
                     "Recall HUD",
                     &stop,
                     send.clone(),
                     WorkerFailure::Report(health.error.clone()),
-                    move |stop, sender| {
+                    move |_stop, sender| {
                         drop(sender); // The writer can drain before the native HUD session exits.
                         run_recall_hud(
                             hud_data_dir,
                             &hotkey,
-                            &stop,
+                            recall_wake,
                             privacy_locked,
-                            session_stop,
                             hud_translate_config,
+                            hud_theme_registry,
+                            on_open_console,
                         )
                     },
                 );
@@ -633,15 +682,7 @@ mod windows {
                 send.clone(),
                 auxiliary.clone(),
                 move |stop, send| {
-                    capture_uia(
-                        stop,
-                        send,
-                        dwell_tx,
-                        gui,
-                        uia_voice,
-                        disable_wechat,
-                        adapters,
-                    )
+                    capture_uia(stop, send, dwell_tx, gui, uia_voice, adapters)
                 },
             )?;
             let wechat = if disable_wechat {
@@ -669,6 +710,7 @@ mod windows {
             drop(send);
             let writes = write_commits(&mut store, log, receive, dwell_rx, &stop, console_stop);
             stop.store(true, Ordering::Relaxed);
+            health.recall_hud_wake.request_stop();
             let uia_result = join_capture(uia, "Windows UIA");
             let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
             let rime_result = join_capture(rime, "RIME named pipe");
@@ -685,6 +727,14 @@ mod windows {
     impl Drop for StopOnDrop<'_> {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    struct StopHudOnDrop<'a>(&'a HudWakeHandle);
+
+    impl Drop for StopHudOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.request_stop();
         }
     }
 
@@ -774,6 +824,17 @@ mod windows {
             idle: Duration,
             event: &SensorEvent,
         ) -> Option<FocusSession> {
+            // Detect Windows Modern Standby / Sleep gaps even when the wake key resets GetLastInputInfo.
+            if let Some(active) = &self.active
+                && now.saturating_duration_since(active.last_seen) >= MAX_IDLE_CUTOFF
+            {
+                let gap_end = active.last_seen;
+                let elapsed_ms = gap_end
+                    .saturating_duration_since(active.clock.started_at)
+                    .as_millis() as u64;
+                let gap_end_ms = active.row.started_at_ms.saturating_add(elapsed_ms);
+                return self.close(gap_end, gap_end_ms);
+            }
             if idle >= MAX_IDLE_CUTOFF {
                 return self.end_idle(now, now_ms, idle);
             }
@@ -880,14 +941,9 @@ mod windows {
         dwell_tx: Sender<NewFocusDwell>,
         gui: bool,
         voice: VoiceFallback,
-        disable_wechat: bool,
         mut adapters: Adapters,
     ) -> Result<()> {
-        // Apply the exclusion before the sensor reads editable values.
-        let exclude_weixin = disable_wechat;
-        if exclude_weixin {
-            adapters.blocked_processes.push(WECHAT_PROCESS.into());
-        }
+        // Apply self-exclusions before the sensor reads editable values.
         append_self_exclusions(&mut adapters.blocked_processes, gui);
         crate::rime_pipe::check_sensor_integrity()?;
         let sensor =
@@ -923,19 +979,6 @@ mod windows {
             };
             let now = Instant::now();
             let now_ms = unix_time_ms();
-            if exclude_weixin
-                && event
-                    .context
-                    .process_name
-                    .eq_ignore_ascii_case(WECHAT_PROCESS)
-            {
-                event.context = typeriary_poc_capture_win::core::ContextSnapshot::restricted(
-                    0,
-                    0,
-                    Access::BlockedProcess,
-                );
-                event.input = InputSample::Unavailable;
-            }
             // Injection suppresses text ingestion only. The guarded sensor still
             // observes the real focus, including a switch to a restricted control.
             voice.sources.publish_uia(&event.context, event.observed_at);
@@ -1337,6 +1380,8 @@ mod windows {
                     .map(FocusSession::into_row)
             };
             assert!(sample(5, 0).is_none());
+            assert!(sample(11, 0).is_none());
+            assert!(sample(200, 189).is_none());
             assert!(sample(310, 299).is_none());
             let first = sample(311, 300).unwrap();
             assert_eq!(
@@ -1346,6 +1391,7 @@ mod windows {
             assert!(sample(800, 789).is_none());
             assert!(sample(801, 0).is_none());
             assert!(sample(900, 0).is_none());
+            assert!(sample(1100, 0).is_none());
             assert!(sample(1205, 0).is_none());
             let sources = tracker.sources.clone();
             assert_eq!(
@@ -1481,30 +1527,60 @@ mod windows {
         }
 
         #[test]
-        fn recall_lock_closes_the_hud_session_and_skips_opening_the_store() -> Result<()> {
+        fn recall_lock_keeps_hotkey_alive_skips_opening_store_and_searches_full_history()
+        -> Result<()> {
             let dir = ScratchDir::new()?;
             let controller = DaemonController::new(dir.path());
-            let load = || load_hud_memories(dir.path(), &controller.privacy_locked);
+            let store_slot = Mutex::new(None);
+            let search = |q: &str| {
+                search_hud_memories_guarded(dir.path(), &controller.privacy_locked, &store_slot, q)
+            };
             controller.set_privacy_locked(true);
-            assert!(controller.recall_session_stop.load(Ordering::Acquire));
-            assert!(load().is_empty());
+            assert!(
+                !controller.recall_hud_wake.lock().unwrap().is_stopped(),
+                "privacy lock must keep the Recall HUD hotkey active"
+            );
+            assert!(search("").is_empty());
             assert!(!dir.path().join("memory.sqlite3").exists());
-            MemoryStore::open(dir.path())?.insert_commit(&NewCommit {
+            let mut db = MemoryStore::open(dir.path())?;
+            let base = unix_time_ms().saturating_sub(500_000);
+            db.insert_commit(&NewCommit {
                 dwell_ms: None,
-                timestamp_ms: unix_time_ms(),
+                timestamp_ms: base,
                 session_id: 1,
                 app: "editor.exe".into(),
-                window_title: "Notes".into(),
-                peer_name: None,
+                window_title: "Archive".into(),
+                peer_name: Some("老张".into()),
                 origin: "Typing".into(),
                 reason: "SendClear".into(),
-                text: "Synthetic recall entry".into(),
+                text: "深层历史归档里程碑记录".into(),
             })?;
-            assert!(load().is_empty());
+            for i in 2..=210u64 {
+                db.insert_commit(&NewCommit {
+                    dwell_ms: None,
+                    timestamp_ms: base + i * 1000,
+                    session_id: i,
+                    app: "editor.exe".into(),
+                    window_title: "Notes".into(),
+                    peer_name: None,
+                    origin: "Typing".into(),
+                    reason: "SendClear".into(),
+                    text: format!("常规条目编号 {i}"),
+                })?;
+            }
+            drop(db);
+            assert!(search("里程碑").is_empty());
             controller.set_privacy_locked(false);
-            assert_eq!(load().len(), 1);
+            let hits = search("里程碑");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].text, "深层历史归档里程碑记录");
+            assert_eq!(hits[0].peer, "老张");
             controller.set_privacy_locked(true);
-            assert!(load().is_empty());
+            assert!(search("里程碑").is_empty());
+            assert!(
+                store_slot.lock().unwrap().is_none(),
+                "locking must release cached SQLite store handle"
+            );
             Ok(())
         }
 
@@ -1671,6 +1747,29 @@ mod windows {
             );
             assert!(!explicit.disable_wechat);
             assert_eq!(explicit.retention_days, Some(3));
+        }
+
+        #[test]
+        fn focus_dwell_closes_at_last_seen_across_sleep_gap() {
+            let start = Instant::now();
+            let mut tracker = FocusDwellTracker::default();
+            let event = editable(start);
+            assert!(tracker.observe(start, 1_000, Duration::ZERO, &event).is_none());
+            let before_sleep = start + Duration::from_secs(10);
+            assert!(
+                tracker
+                    .observe(before_sleep, 11_000, Duration::ZERO, &event)
+                    .is_none()
+            );
+            // System sleeps for 10 minutes; wake keypress resets system idle to 0s.
+            let after_wake = before_sleep + Duration::from_secs(600);
+            let closed = tracker
+                .observe(after_wake, 611_000, Duration::ZERO, &event)
+                .expect("sleep gap must close active dwell at last_seen")
+                .into_row();
+            assert_eq!(closed.duration_ms, 10_000);
+            assert_eq!(closed.ended_at_ms, 11_000);
+            assert!(tracker.active.is_none());
         }
     }
 }

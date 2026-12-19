@@ -31,11 +31,6 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if let Ok(files) = fs::read_dir(&self.0) {
-            for file in files.flatten() {
-                let _ = fs::remove_file(file.path());
-            }
-        }
-        let _ = fs::remove_dir(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }

@@ -129,7 +129,7 @@ pub fn format_dwell_duration(ms: u64) -> String {
     let seconds = ms / 1000;
     match seconds {
         0..60 => format!("{seconds}s"),
-        60..3600 if seconds % 60 == 0 => format!("{}m", seconds / 60),
+        60..3600 if seconds.is_multiple_of(60) => format!("{}m", seconds / 60),
         60..3600 => format!("{}m{:02}s", seconds / 60, seconds % 60),
         _ => format!("{}h{:02}m", seconds / 3600, seconds / 60 % 60),
     }
@@ -169,6 +169,7 @@ pub fn mask_unregistered_peers(
         return Ok(Vec::new());
     }
     let matcher = AhoCorasick::builder()
+        .ascii_case_insensitive(true)
         .match_kind(MatchKind::LeftmostLongest)
         .build(names)?;
     let mut audit = Vec::new();
@@ -177,8 +178,19 @@ pub fn mask_unregistered_peers(
             continue;
         }
         let protected = redactor.protect(session);
+        let bytes = session.as_bytes();
+        let reserved_tokens: Vec<_> = crate::vault::TOKEN
+            .find_iter(session.as_str())
+            .map(|m| m.range())
+            .collect();
         let mut hits: Vec<_> = matcher
             .find_iter(session.as_str())
+            .filter(|m| {
+                !crate::vault::ascii_word_boundary_blocked(bytes, m.start(), m.end())
+                    && !reserved_tokens
+                        .iter()
+                        .any(|tok| tok.start < m.end() && m.start() < tok.end)
+            })
             .filter(|m| {
                 let i = protected
                     .diff
@@ -536,5 +548,20 @@ mod tests {
             render_compilation_markdown(&handoff),
             "# Handoff\n\n## Status\n\nReviewed.\n\n## Next Steps\n\n- Send notes\n\n## Open Questions\n\n- Ready?\n"
         );
+    }
+
+    #[test]
+    fn mask_unregistered_peers_respects_case_insensitivity_and_word_boundaries() -> Result<()> {
+        let vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut sessions =
+            vec!["[chat | Alice]\n- alice checked Algorithm with Al and AL".to_owned()];
+        let peers = BTreeSet::from(["Alice", "Al"]);
+        let diff = mask_unregistered_peers(&vault, &mut sessions, &peers)?;
+        assert_eq!(
+            sessions[0],
+            "[chat | [SECRET]]\n- [SECRET] checked Algorithm with [SECRET] and [SECRET]"
+        );
+        assert_eq!(diff.len(), 4);
+        Ok(())
     }
 }

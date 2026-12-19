@@ -57,10 +57,18 @@ impl Ocr {
         let Some((position, dpi)) = window.geometry() else {
             return Ok(None);
         };
+        if let Some(scan_rect) = config.compute_header_scan_rect(position, dpi)
+            && crate::window::is_rect_occluded_above(window.hwnd, scan_rect)
+        {
+            return Ok(None);
+        }
         let Some(header) = self.capture_header(config, (position, dpi))? else {
             return Ok(None);
         };
-        // A window can move, resize, change DPI or disappear while the GDI call is in flight.
+        // A window can move, resize, change DPI, get covered by a topmost window, or disappear while BitBlt is in flight.
+        if crate::window::is_rect_occluded_above(window.hwnd, header.0.rect) {
+            return Ok(None);
+        }
         Ok((window.geometry() == Some((position, dpi))).then_some(header.0))
     }
 
@@ -152,7 +160,7 @@ impl Ocr {
         let buffer = writer.DetachBuffer()?;
         let bitmap =
             SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, width, height)?;
-        Ok(self.engine.RecognizeAsync(&bitmap)?.get()?)
+        Ok(self.engine.RecognizeAsync(&bitmap)?.join()?)
     }
 }
 
@@ -434,7 +442,7 @@ impl ScreenDc {
     fn new() -> Result<Self> {
         let dc = unsafe { GetDC(None) };
         if dc.is_invalid() {
-            return Err(Error::from_win32().into());
+            return Err(Error::from_thread().into());
         }
         Ok(Self { dc })
     }
@@ -478,7 +486,7 @@ impl BandDib {
             len,
         };
         if dib.dc.is_invalid() {
-            return Err(Error::from_win32().into());
+            return Err(Error::from_thread().into());
         }
         let mut bits: *mut c_void = ptr::null_mut();
         dib.bitmap =
@@ -489,7 +497,7 @@ impl BandDib {
         dib.bits = bits.cast();
         let previous = unsafe { SelectObject(dib.dc, dib.bitmap.into()) };
         if previous.is_invalid() {
-            return Err(Error::from_win32().into());
+            return Err(Error::from_thread().into());
         }
         dib.previous = previous;
         Ok(dib)

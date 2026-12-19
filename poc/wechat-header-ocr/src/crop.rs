@@ -1392,7 +1392,7 @@ pub(crate) mod tests {
         let pixels = [0, 30, 80, 255, 220, 210, 200, 255];
         let mut changed = pixels;
         changed[6] ^= 1;
-        assert_eq!(hash_bgra(&pixels), hash_bgra(&pixels.to_vec()));
+        assert_eq!(hash_bgra(&pixels), hash_bgra(pixels.as_ref()));
         assert_ne!(hash_bgra(&pixels), hash_bgra(&changed));
     }
 }

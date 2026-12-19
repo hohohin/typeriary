@@ -1,23 +1,24 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
 use typeriary_poc_hud_win::recall_store::{Memory, RecallStore, Status};
 use typeriary_poc_privacy_gateway::{
     compiler::{Compilation, Perspective},
     ingest::{self, CapturedCommit},
+    queue::Queue,
 };
 
 pub const MIN_FOCUS_DWELL_MS: u64 = 1_000;
 const COMMIT_COLUMNS: &str = "id, timestamp_ms, app, window_title, peer_name, session_id, origin, reason, text, superseded_by, dwell_ms";
 const COMPILATION_COLUMNS: &str =
-    "id, created_at_ms, perspective, date_label, commit_count, report_json, report_markdown";
+    "id, created_at_ms, perspective, date_label, commit_count, report_json, report_markdown, edited_markdown";
 const REPEAT_WINDOW_MS: i64 = 10_000;
 
 // Use Rust's Unicode lowercase expansion for both the index and final scoring.
@@ -61,12 +62,19 @@ fn initialize_fts(db: &mut Connection) -> Result<bool> {
                 |row| row.get(0),
             )
             .unwrap_or(false);
-        let needs_sync: bool = db.query_row(
-            "SELECT EXISTS(SELECT id FROM commits EXCEPT SELECT rowid FROM commits_fts)",
+        // Fast index-only parity check avoids scanning every row on every GUI poll open.
+        let (commit_count, commit_max): (i64, i64) = db.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM commits",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if secure_delete_enabled && !needs_sync {
+        let (fts_count, fts_max): (i64, i64) = db.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM commits_fts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let counts_match = commit_count == fts_count && commit_max == fts_max;
+        if secure_delete_enabled && counts_match {
             return Ok(true);
         }
     }
@@ -269,6 +277,8 @@ pub struct StoredCompilation {
     pub commit_count: usize,
     pub report_json: String,
     pub report_markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_markdown: Option<String>,
 }
 
 impl StoredCompilation {
@@ -281,11 +291,13 @@ impl StoredCompilation {
             commit_count: unsigned_column(row, 4)?,
             report_json: row.get(5)?,
             report_markdown: row.get(6)?,
+            edited_markdown: row.get(7)?,
         })
     }
 }
 
 pub struct MemoryStore {
+    data_dir: PathBuf,
     db: Connection,
     has_fts: bool,
 }
@@ -362,7 +374,8 @@ impl MemoryStore {
                      date_label TEXT NOT NULL,
                      commit_count INTEGER NOT NULL,
                      report_json TEXT NOT NULL,
-                     report_markdown TEXT NOT NULL
+                     report_markdown TEXT NOT NULL,
+                     edited_markdown TEXT
                  );",
             )?;
         }
@@ -383,8 +396,29 @@ impl MemoryStore {
             }
             tx.commit()?;
         }
+        let has_edited_md: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('compilations') WHERE name = 'edited_markdown')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_edited_md {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let has_edited_md: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('compilations') WHERE name = 'edited_markdown')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_edited_md {
+                tx.execute("ALTER TABLE compilations ADD COLUMN edited_markdown TEXT", [])?;
+            }
+            tx.commit()?;
+        }
         let has_fts = initialize_fts(&mut db)?;
-        Ok(Self { db, has_fts })
+        Ok(Self {
+            data_dir: data_dir.to_owned(),
+            db,
+            has_fts,
+        })
     }
 
     pub fn insert_commit(&mut self, commit: &NewCommit) -> Result<InsertOutcome> {
@@ -692,10 +726,20 @@ impl MemoryStore {
             )?;
         }
         tx.commit()?;
+        let queue_path = self.data_dir.join("queue.sqlite3");
+        if queue_path.exists()
+            && let Ok(queue) = Queue::open(&queue_path)
+        {
+            let _ = queue.purge_older_than(cutoff_ms);
+        }
         Ok(deleted)
     }
 
     pub fn purge_older_than_days(&mut self, days: u64) -> Result<usize> {
+        ensure!(
+            (1..=3650).contains(&days),
+            "older_than_days must be between 1 and 3650"
+        );
         self.purge_older_than(
             crate::unix_time_ms().saturating_sub(days.saturating_mul(crate::compile::DAY_MS)),
         )
@@ -793,6 +837,17 @@ impl MemoryStore {
         app: Option<&str>,
         limit: usize,
     ) -> Result<Vec<StoredCommit>> {
+        Ok(self.recall_page(query, peer, app, limit, 0)?.0)
+    }
+
+    pub fn recall_page(
+        &self,
+        query: &str,
+        peer: Option<&str>,
+        app: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<StoredCommit>, usize)> {
         let terms: BTreeSet<_> = query.split_whitespace().map(str::to_lowercase).collect();
         let peer = peer.map(|value| value.trim().to_lowercase());
         let app = app.map(|value| value.trim().to_lowercase());
@@ -804,24 +859,56 @@ impl MemoryStore {
             !terms.is_empty() || peer.is_some() || app.is_some(),
             "recall requires a query, --peer, or --app"
         );
+        let mut clauses: Vec<String> = vec!["superseded_by IS NULL".into()];
+        let mut bind_values: Vec<String> = Vec::new();
+        let fts_terms: Vec<&String> = if self.has_fts {
+            terms.iter().filter(|t| t.chars().count() >= 3).collect()
+        } else {
+            Vec::new()
+        };
+        if !fts_terms.is_empty() {
+            let phrases = fts_terms
+                .iter()
+                .map(|t| format!("\"{}\"", t.replace('\0', " ").replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            bind_values.push(phrases);
+            clauses.push(format!(
+                "id IN (SELECT rowid FROM commits_fts WHERE commits_fts MATCH ?{})",
+                bind_values.len()
+            ));
+        }
+        // Push SQLite-safe case-insensitive filters (ASCII + caseless CJK) to avoid loading the full table.
+        let sql_case_safe = |value: &str| {
+            value
+                .chars()
+                .all(|c| c.is_ascii() || c.to_uppercase().eq(c.to_lowercase()))
+        };
+        if let Some(peer_filter) = peer.as_deref().filter(|v| sql_case_safe(v)) {
+            bind_values.push(peer_filter.to_owned());
+            clauses.push(format!("LOWER(COALESCE(peer_name, '')) = ?{}", bind_values.len()));
+        }
+        if let Some(app_filter) = app.as_deref().filter(|v| sql_case_safe(v)) {
+            bind_values.push(app_filter.to_owned());
+            clauses.push(format!("LOWER(app) = ?{}", bind_values.len()));
+        }
+        for term in terms.iter().filter(|t| t.chars().count() < 3 && sql_case_safe(t)) {
+            bind_values.push(term.clone());
+            let idx = bind_values.len();
+            clauses.push(format!(
+                "(INSTR(LOWER(text), ?{idx}) > 0 OR INSTR(LOWER(COALESCE(peer_name, '')), ?{idx}) > 0 OR INSTR(LOWER(window_title), ?{idx}) > 0 OR INSTR(LOWER(app), ?{idx}) > 0)"
+            ));
+        }
+        let sql = format!(
+            "SELECT {COMMIT_COLUMNS} FROM commits WHERE {}",
+            clauses.join(" AND ")
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let candidates = stmt
+            .query_map(params_from_iter(bind_values.iter()), StoredCommit::from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
         let mut matches = Vec::new();
-        let candidates =
-            if self.has_fts && !terms.is_empty() && terms.iter().all(|t| t.chars().count() >= 3) {
-                let phrases = terms
-                    .iter()
-                    .map(|t| format!("\"{}\"", t.replace('\0', " ").replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                self.db
-                    .prepare(&format!(
-                        "SELECT {COMMIT_COLUMNS} FROM commits WHERE superseded_by IS NULL
-                AND id IN (SELECT rowid FROM commits_fts WHERE commits_fts MATCH ?1)"
-                    ))?
-                    .query_map([phrases], StoredCommit::from_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                self.active_commits(None)?
-            };
         for commit in candidates {
             let peer_name = commit
                 .peer_name
@@ -858,11 +945,82 @@ impl MemoryStore {
         matches.sort_unstable_by_key(|(score, commit)| {
             std::cmp::Reverse((*score, commit.timestamp_ms, commit.id))
         });
-        Ok(matches
+        let total = matches.len();
+        let page = matches
             .into_iter()
+            .skip(offset)
             .take(limit)
             .map(|(_, commit)| commit)
-            .collect())
+            .collect();
+        Ok((page, total))
+    }
+
+    pub fn active_commits_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<StoredCommit>, usize)> {
+        let total: usize = self.db.query_row(
+            "SELECT COUNT(*) FROM commits WHERE superseded_by IS NULL",
+            [],
+            |row| unsigned_column(row, 0),
+        )?;
+        let mut statement = self.db.prepare(&format!(
+            "SELECT {COMMIT_COLUMNS} FROM commits WHERE superseded_by IS NULL
+             ORDER BY timestamp_ms DESC, id DESC LIMIT ?1 OFFSET ?2"
+        ))?;
+        let commits = statement
+            .query_map(
+                params![
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    i64::try_from(offset).unwrap_or(i64::MAX)
+                ],
+                StoredCommit::from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((commits, total))
+    }
+
+    pub fn search_hud_memories(&self, query: &str, limit: usize) -> Result<Vec<Memory>> {
+        let query = query.trim();
+        let commits = if query.is_empty() {
+            let mut recent = self.active_commits(Some(limit))?;
+            recent.reverse();
+            recent
+        } else {
+            let mut peer_filter: Option<String> = None;
+            let mut app_filter: Option<String> = None;
+            let mut terms = Vec::new();
+            for raw in query.split_whitespace() {
+                if let Some((prefix, val)) = raw.split_once(':')
+                    && !val.is_empty()
+                {
+                    if prefix.eq_ignore_ascii_case("peer") {
+                        peer_filter = Some(val.to_owned());
+                        continue;
+                    }
+                    if prefix.eq_ignore_ascii_case("app") || prefix.eq_ignore_ascii_case("tag") {
+                        app_filter = Some(val.to_owned());
+                        continue;
+                    }
+                }
+                terms.push(raw);
+            }
+            let joined = terms.join(" ");
+            if joined.is_empty() && peer_filter.is_none() && app_filter.is_none() {
+                let mut recent = self.active_commits(Some(limit))?;
+                recent.reverse();
+                recent
+            } else {
+                self.recall(
+                    &joined,
+                    peer_filter.as_deref(),
+                    app_filter.as_deref(),
+                    limit,
+                )?
+            }
+        };
+        Ok(commits.into_iter().map(commit_to_hud_memory).collect())
     }
 
     pub fn to_hud_recall_store(&self, limit: usize) -> Result<RecallStore> {
@@ -870,22 +1028,27 @@ impl MemoryStore {
             .active_commits(Some(limit))?
             .into_iter()
             .rev()
-            .map(|commit| {
-                let title = if commit.window_title.trim().is_empty() {
-                    commit.app.clone()
-                } else {
-                    commit.window_title
-                };
-                Memory::new(
-                    commit.peer_name.unwrap_or_default(),
-                    title,
-                    commit.app,
-                    Status::Memory,
-                    commit.text,
-                )
-            })
+            .map(commit_to_hud_memory)
             .collect();
         Ok(RecallStore::from_memories(memories))
+    }
+
+    pub fn update_compilation_edited_markdown(
+        &self,
+        id: i64,
+        edited_markdown: Option<&str>,
+    ) -> Result<Option<StoredCompilation>> {
+        let updated = self
+            .db
+            .query_row(
+                &format!(
+                    "UPDATE compilations SET edited_markdown = ?2 WHERE id = ?1 RETURNING {COMPILATION_COLUMNS}"
+                ),
+                params![id, edited_markdown],
+                StoredCompilation::from_row,
+            )
+            .optional()?;
+        Ok(updated)
     }
 
     pub fn save_compilation(
@@ -937,4 +1100,19 @@ impl MemoryStore {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
+
+fn commit_to_hud_memory(commit: StoredCommit) -> Memory {
+    let title = if commit.window_title.trim().is_empty() {
+        commit.app.clone()
+    } else {
+        commit.window_title
+    };
+    Memory::new(
+        commit.peer_name.unwrap_or_default(),
+        title,
+        commit.app,
+        Status::Memory,
+        commit.text,
+    )
 }

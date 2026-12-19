@@ -83,6 +83,7 @@ struct HeaderOnlyTracker {
     header_key: Option<(u32, usize, WindowRect, u32, Rect)>,
     last_header_hash: Option<u64>,
     header_peer: Option<String>,
+    empty_samples: u8,
 }
 
 impl HeaderOnlyTracker {
@@ -132,13 +133,22 @@ impl HeaderOnlyTracker {
         if self.last_header_hash != Some(header_hash) {
             let recognized = normalize_peer_name(&recognize_header(header)?);
             if let Some(name) = recognized {
+                self.empty_samples = 0;
                 if !is_transient_header_status(&name) {
                     self.header_peer = Some(name);
                 }
-            } else if self.header_peer.is_none() {
-                self.header_peer = None;
+            } else {
+                // Clear stale peer after 2 consecutive empty header views (e.g. blank chat or emoji-only title).
+                self.empty_samples = self.empty_samples.saturating_add(1);
+                if self.empty_samples >= 2 {
+                    self.header_peer = None;
+                }
             }
             self.last_header_hash = Some(header_hash);
+        } else if self.empty_samples == 1 {
+            // Confirming the same blank header frame on the next tick clears the previous peer.
+            self.empty_samples = 2;
+            self.header_peer = None;
         }
 
         Ok(WeChatContext::new(window, self.header_peer.clone()))

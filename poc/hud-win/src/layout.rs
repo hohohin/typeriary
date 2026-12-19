@@ -62,6 +62,7 @@ pub struct WorkArea {
 }
 
 pub const RECALL_SIZE_DIP: (i32, i32) = (492, 296);
+pub const LOCKED_BANNER_SIZE_DIP: (i32, i32) = (472, 84);
 
 pub fn scale(dip: i32, dpi: u32) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
@@ -77,7 +78,16 @@ pub struct Placement {
 
 /// Anchor and work-area coordinates are physical screen pixels. Size and gap are DIPs.
 pub fn place_recall(anchor: Rect, work: WorkArea) -> Option<Placement> {
-    let (width, height) = fitted_size(work, RECALL_SIZE_DIP)?;
+    place_recall_sized(anchor, work, RECALL_SIZE_DIP)
+}
+
+/// Places a Recall HUD surface with a custom DIP size (e.g. compact locked-state banner).
+pub fn place_recall_sized(
+    anchor: Rect,
+    work: WorkArea,
+    size_dip: (i32, i32),
+) -> Option<Placement> {
+    let (width, height) = fitted_size(work, size_dip)?;
     let gap = i64::from(scale(8, work.dpi));
     let bounds = work.rect;
     let top = i64::from(bounds.top);

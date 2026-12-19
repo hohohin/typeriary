@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod gui_server;
 #[cfg(windows)]
 pub mod gui_window;
+pub mod keystore;
 pub mod mcp;
 pub mod ollama;
 pub mod rime;

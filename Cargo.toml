@@ -13,3 +13,6 @@ version = "0.9.9"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/hohohin/typeriary"
+
+[workspace.dependencies]
+windows = "0.62.2"

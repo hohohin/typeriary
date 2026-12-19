@@ -137,7 +137,8 @@ impl StreamTagFilter {
     }
 }
 
-pub fn strip_think_tags(raw: &str) -> String {
+#[cfg(test)]
+pub(crate) fn strip_think_tags(raw: &str) -> String {
     let mut filter = StreamTagFilter::new(false);
     filter.push(raw);
     unquote(&filter.finish()).to_owned()
@@ -263,21 +264,64 @@ pub struct StreamResult {
 const RESPONSE_LIMIT: u64 = 1024 * 1024;
 const NORMAL_NUM_PREDICT: u32 = 256;
 const REFINE_NUM_PREDICT: u32 = 512;
+const NUM_CTX_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type NumCtxCache = std::sync::Mutex<std::collections::HashMap<(String, String), (Instant, Option<u32>)>>;
+
+fn ollama_num_ctx_cache() -> &'static NumCtxCache {
+    static CACHE: std::sync::OnceLock<NumCtxCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 
 fn query_ollama_loaded_num_ctx(base: &str, model: &str) -> Option<u32> {
+    query_ollama_loaded_num_ctx_with_refresh(base, model, false)
+}
+
+fn query_ollama_loaded_num_ctx_fresh(base: &str, model: &str) -> Option<u32> {
+    query_ollama_loaded_num_ctx_with_refresh(base, model, true)
+}
+
+fn query_ollama_loaded_num_ctx_with_refresh(
+    base: &str,
+    model: &str,
+    refresh: bool,
+) -> Option<u32> {
+    let key = (base.trim_end_matches('/').to_owned(), model.to_owned());
+    let now = Instant::now();
+    if !refresh
+        && let Ok(cache) = ollama_num_ctx_cache().lock()
+        && let Some((ts, cached)) = cache.get(&key)
+        && now.saturating_duration_since(*ts) < NUM_CTX_CACHE_TTL
+    {
+        return *cached;
+    }
+    let result = fetch_ollama_loaded_num_ctx(&key.0, &key.1);
+    if let Ok(mut cache) = ollama_num_ctx_cache().lock() {
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key, (now, result));
+    }
+    result
+}
+
+fn fetch_ollama_loaded_num_ctx(base: &str, model: &str) -> Option<u32> {
     let timeout = Some(Duration::from_millis(300));
-    let agent: Agent = Agent::config_builder()
-        .proxy(None)
+    let mut builder = Agent::config_builder()
         .max_redirects(0)
         .timeout_connect(timeout)
         .timeout_recv_response(timeout)
-        .timeout_recv_body(timeout)
-        .build()
-        .into();
-    let mut response = agent
-        .get(format!("{}/api/ps", base.trim_end_matches('/')))
-        .call()
-        .ok()?;
+        .timeout_recv_body(timeout);
+    if base
+        .parse::<Uri>()
+        .ok()
+        .and_then(|uri| uri.host().map(crate::ollama::is_loopback))
+        .unwrap_or(false)
+    {
+        builder = builder.proxy(None);
+    }
+    let agent: Agent = builder.build().into();
+    let mut response = agent.get(format!("{base}/api/ps")).call().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -319,19 +363,20 @@ pub fn warmup_translation_model(config: &GuiConfig) {
     let Some((base, model)) = local_translation_model(config) else {
         return;
     };
-    if crate::ollama::parse_base_url(base).is_err() {
+    let Ok(uri) = crate::ollama::parse_base_url(base) else {
         return;
-    }
-    let agent: Agent = Agent::config_builder()
+    };
+    let mut builder = Agent::config_builder()
         .max_redirects(0)
-        .proxy(None)
         .timeout_connect(Some(Duration::from_secs(2)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+        .timeout_recv_body(Some(Duration::from_secs(15)));
+    if uri.host().is_some_and(crate::ollama::is_loopback) {
+        builder = builder.proxy(None);
+    }
+    let agent: Agent = builder.build().into();
     let mut body = json!({"model": model, "messages": [], "keep_alive": "15m"});
-    if let Some(ctx) = query_ollama_loaded_num_ctx(base, model) {
+    if let Some(ctx) = query_ollama_loaded_num_ctx_fresh(base, model) {
         body["options"] = json!({"num_ctx": ctx});
     }
     let _ = agent
@@ -340,18 +385,13 @@ pub fn warmup_translation_model(config: &GuiConfig) {
 }
 
 pub(crate) fn translation_agent(config: &GuiConfig) -> Agent {
-    let direct = match provider(config) {
-        Provider::Ollama { .. } => true,
-        Provider::OpenAi { endpoint, .. } => endpoint.parse::<Uri>().is_ok_and(|uri| {
-            uri.host().is_some_and(|host| {
-                host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            })
-        }),
+    let endpoint_url = match provider(config) {
+        Provider::Ollama { base, .. } => base,
+        Provider::OpenAi { endpoint, .. } => endpoint,
     };
+    let direct = endpoint_url
+        .parse::<Uri>()
+        .is_ok_and(|uri| uri.host().is_some_and(crate::ollama::is_loopback));
     let (response_secs, body_secs) = if config.translate.think {
         (20, 35)
     } else {
@@ -363,6 +403,7 @@ pub(crate) fn translation_agent(config: &GuiConfig) -> Agent {
         .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_recv_response(Some(Duration::from_secs(response_secs)))
         .timeout_recv_body(Some(Duration::from_secs(body_secs)))
+        .timeout_per_call(Some(Duration::from_secs(body_secs + 5)))
         .http_status_as_error(false);
     (if direct { builder.proxy(None) } else { builder })
         .build()
@@ -478,7 +519,7 @@ pub(crate) fn credential_matches<'a>(
 
 fn check_credential(text: &str, key: Option<&str>) -> Result<()> {
     ensure!(
-        !key.is_some_and(|k| credential_matches(text, k).next().is_some()),
+        key.is_none_or(|k| credential_matches(text, k).next().is_none()),
         "翻译服务响应包含凭据"
     );
     Ok(())
@@ -750,7 +791,7 @@ pub(crate) fn translate_with_agent_draft(
     if truncated && refine {
         return Err(anyhow!("思考输出超出长度上限，译文不完整").into());
     }
-    publish(TranslationEvent::Content(&visible))?;
+    publish(TranslationEvent::Content(translated))?;
     Ok(StreamResult {
         translated: translated.to_owned(),
         ttft_ms,

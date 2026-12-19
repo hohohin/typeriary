@@ -245,7 +245,48 @@ function Get-LocalBinaries([string]$Destination) {
     } finally { Pop-Location }
 }
 
+function Stop-InstalledProcesses([string]$Directory) {
+    $dirNorm = $Directory.Replace('/', '\').TrimEnd('\')
+    foreach ($procName in @('typeriary-gui', 'typeriary')) {
+        $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
+        foreach ($p in $procs) {
+            $exe = $null
+            try { $exe = $p.MainModule.FileName } catch { }
+            if (!$exe) { continue }
+            $parent = [IO.Path]::GetDirectoryName($exe).Replace('/', '\').TrimEnd('\')
+            if ($parent -ine $dirNorm) { continue }
+            try {
+                if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+                    $null = $p.CloseMainWindow()
+                    $null = $p.WaitForExit(3000)
+                }
+                if (!$p.HasExited) {
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                    $null = $p.WaitForExit(3000)
+                }
+            } catch {
+                Write-Warning "Failed to stop running process $($p.Name) ($($p.Id)): $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
+function Invoke-RimeUninstallIfPresent([string]$Directory) {
+    $cli = Join-Path $Directory 'typeriary.exe'
+    if (![IO.File]::Exists($cli)) { return }
+    try {
+        $proc = Start-Process -FilePath $cli -ArgumentList 'rime', 'uninstall' -NoNewWindow -PassThru
+        if (!$proc.WaitForExit(20000)) {
+            try { $proc.Kill() } catch { }
+        }
+    } catch {
+        Write-Warning "Skipped Rime plugin cleanup: $($_.Exception.Message)"
+    }
+}
+
 function Set-Installation([string]$Source, [bool]$Remove) {
+    if ($Remove) { Invoke-RimeUninstallIfPresent $InstallDir }
+    Stop-InstalledProcesses $InstallDir
     if (!$Remove) { $null = [IO.Directory]::CreateDirectory($InstallDir) }
     $incoming = @{}
     $saved = @{}
@@ -285,6 +326,16 @@ function Set-Installation([string]$Source, [bool]$Remove) {
         } catch {
             Write-Warning "Failed to remove backup binary at ${backup}: $($_.Exception.Message)"
         }
+    }
+    if ($Remove -and [IO.Directory]::Exists($InstallDir)) {
+        foreach ($stale in [IO.Directory]::GetFiles($InstallDir, '*.bak')) {
+            try { [IO.File]::Delete($stale) } catch { }
+        }
+        try {
+            if (@([IO.Directory]::GetFileSystemEntries($InstallDir)).Count -eq 0) {
+                [IO.Directory]::Delete($InstallDir)
+            }
+        } catch { }
     }
     return $pathChanged
 }

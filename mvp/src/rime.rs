@@ -21,6 +21,7 @@ const DRAFT_TTL: Duration = Duration::from_secs(30 * 60);
 const DEDUP_WINDOW: Duration = Duration::from_secs(10);
 const CLEAR_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
 pub(crate) const PROCESSOR: &str = "lua_processor@*typeriary_capture";
+pub(crate) const PROCESSOR_ASCII: &str = "lua_processor@*typeriary_capture_ascii";
 pub(crate) const PATCH_MARKER: &str = "# typeriary-capture";
 pub(crate) const FUZZY_PATCH_MARKER: &str = "# typeriary-fuzzy";
 pub(crate) const CORRECTOR_TRANSLATOR: &str = "lua_translator@*typeriary_corrector";
@@ -28,6 +29,7 @@ pub(crate) const CORRECTOR_PATCH_MARKER: &str = "# typeriary-corrector";
 pub(crate) const PUNCT_PATCH_MARKER: &str = "# typeriary-punct";
 pub(crate) const WEASEL_STYLE_PATCH_MARKER: &str = "# typeriary-style";
 pub(crate) const WEASEL_THEME_PATCH_MARKER: &str = "# typeriary-theme";
+const WEASEL_THEME_BACKUP_PREFIX: &str = "# typeriary-theme-backup ";
 pub(crate) const GRAMMAR_PATCH_MARKER: &str = "# typeriary-grammar";
 pub(crate) const CANTONESE_DICT_NAME: &str = "typeriary_cantonese";
 pub(crate) const CANTONESE_DICT_FILE: &str = "typeriary_cantonese.txt";
@@ -42,6 +44,7 @@ pub const WANXIANG_GRAMMAR_NAME: &str = "wanxiang-lts-zh-hans";
 const FUZZY_ALGEBRA_KEY: &str = "speller/algebra/+";
 const NEXT: &str = "engine/processors/@next";
 const AFTER_LAST: &str = "engine/processors/@after last";
+const BEFORE_FIRST: &str = "engine/processors/@before 0";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -482,920 +485,13 @@ fn normalize(text: &str) -> String {
         .collect()
 }
 
-pub const RIME_LUA_SCRIPT: &str = r#"
-local M = {}
-local pipe_name = "\\\\.\\pipe\\typeriary-rime-v1"
-local source = tostring(os.time()) .. tostring(M)
-local sequence = 0
-local escapes = {
-  ['\\'] = '\\\\', ['"'] = '\\"',
-  ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t',
-}
-
-local function quote(text)
-  return '"' .. text:gsub('[%z\1-\31\\"]', function(ch)
-    return escapes[ch] or string.format('\\u%04x', ch:byte())
-  end) .. '"'
-end
-
-local function send(op, text)
-  if text and #text > 65536 then return end
-  sequence = sequence + 1
-  local line = '{"v":1,"op":"' .. op .. '","source":' .. quote(source)
-      .. ',"sequence":' .. sequence
-  if text then line = line .. ',"text":' .. quote(text) end
-  line = line .. '}\n'
-  -- Keep each write within the server's inbound buffer. Busy or absent pipes drop the event.
-  if #line > 65536 then return end
-  local pipe = io.open(pipe_name, "wb")
-  if not pipe then return end
-  pcall(function()
-    pipe:write(line)
-    pipe:flush()
-  end)
-  pipe:close()
-end
-
-local function send_enter_query()
-  sequence = sequence + 1
-  local pipe = io.open(pipe_name, "r+b")
-  if not pipe then return false end
-  local ok, reply = pcall(function()
-    local line = '{"v":1,"op":"enter","reply":true,"source":' .. quote(source)
-        .. ',"sequence":' .. sequence .. '}\n'
-    if not pipe:write(line) or not pipe:flush() then return nil end
-    return pipe:read(1)
-  end)
-  local closed = pipe:close()
-  return ok and closed and reply == "1"
-end
-
-function M.init(env)
-  env.select_all = false
-  env.composing = false
-  pcall(function()
-    env.commit_connection = env.engine.context.commit_notifier:connect(function(ctx)
-      pcall(function()
-        local text = ctx:get_commit_text()
-        if text and #text > 0 then
-          if env.select_all then
-            env.select_all = false
-            send("clear")
-          end
-          send("commit", text)
-        end
-      end)
-    end)
-    env.update_connection = env.engine.context.update_notifier:connect(function(ctx)
-      pcall(function()
-        local active = ctx:is_composing()
-        if active ~= env.composing then
-          env.composing = active
-          send("composing", active and "1" or "0")
-        end
-      end)
-    end)
-  end)
-end
-
-function M.func(key, env)
-  local result = 2
-  pcall(function()
-    if key:release() or key:alt() or key:super()
-        or env.engine.context:is_composing() then return end
-    local code = key.keycode
-    -- Modifier presses can occur between selecting and replacing the text.
-    if code >= 0xffe1 and code <= 0xffee then return end
-    if (key:ctrl() and (code == 0x76 or code == 0x56))
-        or (key:shift() and code == 0xff63) then
-      if env.select_all then
-        env.select_all = false
-        send("clear")
-      end
-      send("paste")
-      return
-    end
-    if key:ctrl() then
-      if code == 0x61 or code == 0x41 then
-        env.select_all = true
-      elseif (code == 0x78 or code == 0x58) and env.select_all then
-        env.select_all = false
-        send("clear")
-      else
-        env.select_all = false
-      end
-      return
-    end
-    if env.select_all then
-      env.select_all = false
-      if code == 0xff08 or code == 0xffff then
-        send("clear")
-        return
-      elseif code >= 0x20 and code <= 0x7e then
-        send("clear")
-        send("ascii", string.char(code))
-        return
-      end
-    end
-    if code == 0xff0d or code == 0xff8d then
-      if key:shift() then
-        send("commit", "\n")
-      elseif send_enter_query() then
-        result = 1
-      end
-    elseif code == 0xff1b then
-      send("cancel")
-    elseif code == 0xff08 then
-      send("backspace")
-    elseif code >= 0x20 and code <= 0x7e then
-      send("ascii", string.char(code))
-    end
-  end)
-  return result
-end
-
-function M.fini(env)
-  if env.commit_connection then
-    pcall(function() env.commit_connection:disconnect() end)
-    env.commit_connection = nil
-  end
-  if env.update_connection then
-    pcall(function() env.update_connection:disconnect() end)
-    env.update_connection = nil
-  end
-  if env.composing then
-    env.composing = false
-    send("composing", "0")
-  end
-end
-
-return M
-"#;
-
-pub const RIME_CONTEXT_LUA_SCRIPT: &str = r#"
-local M = {}
-local pipe_name = "\\\\.\\pipe\\typeriary-rime-v1"
-local source = "ctx" .. tostring(os.time()) .. tostring(M)
-local sequence = 0
-local escapes = {
-  ['\\'] = '\\\\', ['"'] = '\\"',
-  ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t',
-}
-
-local function quote(text)
-  return '"' .. text:gsub('[%z\1-\31\\"]', function(ch)
-    return escapes[ch] or string.format('\\u%04x', ch:byte())
-  end) .. '"'
-end
-
-local function has_two_utf8_chars(text)
-  local count = 0
-  for i = 1, #text do
-    local b = text:byte(i)
-    if b < 0x80 or b >= 0xC0 then
-      count = count + 1
-      if count >= 2 then return true end
-    end
-  end
-  return false
-end
-
-local function fetch_context()
-  sequence = sequence + 1
-  local pipe = io.open(pipe_name, "r+b")
-  if not pipe then return nil end
-  local ok, line = pcall(function()
-    local req = '{"v":1,"op":"context","reply":true,"source":' .. quote(source)
-        .. ',"sequence":' .. sequence .. '}\n'
-    if not pipe:write(req) or not pipe:flush() then return nil end
-    return pipe:read("*l")
-  end)
-  pipe:close()
-  if not ok or not line then return nil end
-  line = line:gsub("\r$", "")
-  if #line == 0 then return nil end
-  local exact, multi = {}, {}
-  for term, w in line:gmatch("([^\t]+)\t(%d+)") do
-    local weight = tonumber(w)
-    if weight and weight > 0 then
-      local prev = exact[term]
-      if not prev or weight > prev then
-        exact[term] = weight
-      end
-    end
-  end
-  for term, weight in pairs(exact) do
-    if has_two_utf8_chars(term) then
-      multi[#multi + 1] = { term = term, weight = weight }
-    end
-  end
-  if next(exact) == nil then return nil end
-  return { exact = exact, multi = multi }
-end
-
-function M.init(env)
-  env.cache = nil
-  env.last_input = ""
-  env.last_fetch = -1
-  pcall(function()
-    env.commit_connection = env.engine.context.commit_notifier:connect(function()
-      env.last_input = ""
-      env.last_fetch = -1
-    end)
-  end)
-end
-
-function M.func(input, env)
-  local cache = nil
-  pcall(function()
-    local ctx = env.engine and env.engine.context
-    local cur = ctx and ctx.input or ""
-    if type(cur) ~= "string" or #cur == 0 then
-      env.cache = nil
-      env.last_input = ""
-      return
-    end
-    local now = os.clock()
-    local last_input = env.last_input or ""
-    local last_fetch = env.last_fetch or -1
-    local is_new = (#cur <= 1 and cur ~= last_input)
-        or #last_input == 0
-        or cur:sub(1, #last_input) ~= last_input
-    local expired = last_fetch < 0 or now < last_fetch or (now - last_fetch) > 0.4
-    if is_new or expired then
-      env.cache = fetch_context()
-      env.last_fetch = now
-    end
-    env.last_input = cur
-    cache = env.cache
-  end)
-  if not cache then
-    for cand in input:iter() do
-      yield(cand)
-    end
-    return
-  end
-  local max_scan = 24
-  local scanned = 0
-  local flushed = false
-  local first_end = nil
-  local boosted = {}
-  local rest = {}
-  local function flush()
-    if flushed then return end
-    flushed = true
-    if #boosted > 0 then
-      table.sort(boosted, function(a, b)
-        if a.weight ~= b.weight then return a.weight > b.weight end
-        return a.idx < b.idx
-      end)
-      for i = 1, #boosted do
-        yield(boosted[i].cand)
-      end
-    end
-    for i = 1, #rest do
-      yield(rest[i])
-    end
-    boosted, rest = nil, nil
-  end
-  for cand in input:iter() do
-    if flushed then
-      yield(cand)
-    else
-      scanned = scanned + 1
-      if scanned == 1 then
-        if cand.type == "punct" then
-          flushed = true
-          yield(cand)
-        else
-          first_end = cand._end
-        end
-      end
-      if not flushed then
-        local score = 0
-        if cand.type ~= "punct" and cand._end == first_end then
-          local text = cand.text
-          if text and #text > 0 then
-            local w = cache.exact[text]
-            if w then
-              score = w * 2
-            else
-              for i = 1, #cache.multi do
-                local item = cache.multi[i]
-                if #text >= #item.term and text:find(item.term, 1, true) then
-                  local sub = item.weight * 2 - 1
-                  if sub > score then score = sub end
-                end
-              end
-            end
-          end
-        end
-        if score > 0 then
-          boosted[#boosted + 1] = { cand = cand, weight = score, idx = scanned }
-        else
-          rest[#rest + 1] = cand
-        end
-        if scanned >= max_scan then
-          flush()
-        end
-      end
-    end
-  end
-  flush()
-end
-
-function M.fini(env)
-  if env.commit_connection then
-    pcall(function() env.commit_connection:disconnect() end)
-    env.commit_connection = nil
-  end
-  env.cache = nil
-  env.last_input = nil
-  env.last_fetch = nil
-end
-
-return M
-"#;
-
-pub const RIME_CANTONESE_DICT: &str = concat!(
-    "# Rime table\n",
-    "# coding: utf-8\n",
-    "#@/db_name\ttyperiary_cantonese.txt\n",
-    "#@/db_type\ttabledb\n",
-    "#\n",
-    "# 粤语常用口语字词（按普通话全拼检索，供混输方案加载）\n",
-    "#\n",
-    "# 此行之后不能写注释\n",
-    "咗\tzuo\t10\n",
-    "嘢\tye\t10\n",
-    "冇\tmao\t10\n",
-    "唔\twu\t10\n",
-    "喺\txi\t10\n",
-    "咁\tgan\t10\n",
-    "睇\tti\t10\n",
-    "啲\tdi\t10\n",
-    "嘅\tge\t10\n",
-    "佢\tqu\t10\n",
-    "哋\tdi\t10\n",
-    "畀\tbi\t10\n",
-    "啱\tan\t10\n",
-    "啱\tyan\t10\n",
-    "攰\tgui\t10\n",
-    "嚟\tli\t10\n",
-    "乜\tmie\t10\n",
-    "乜\tme\t10\n",
-    "揾\twen\t10\n",
-    "瞓\tfen\t10\n",
-    "攞\tluo\t10\n",
-    "嗰\tge\t10\n",
-    "嬲\tniao\t10\n",
-    "黐\tchi\t10\n",
-    "咩\tmie\t10\n",
-    "喎\two\t10\n",
-    "啫\tze\t10\n",
-    "晒\tshai\t10\n",
-    "晒\tsai\t10\n",
-    "靓\tliang\t10\n",
-    "掂\tdian\t10\n",
-    "咪\tmi\t10\n",
-    "嘈\tcao\t10\n",
-    "梗\tgeng\t10\n",
-    "倾\tqing\t10\n",
-    "唔该\twugai\t200\n",
-    "唔该晒\twugaishai\t180\n",
-    "唔该晒\twugaisai\t160\n",
-    "唔好意思\twuhaoyisi\t180\n",
-    "多谢晒\tduoxieshai\t180\n",
-    "多谢晒\tduoxiesai\t160\n",
-    "冇问题\tmaowenti\t200\n",
-    "唔使\twushi\t180\n",
-    "唔使客气\twushikeqi\t180\n",
-    "搞掂\tgaodian\t200\n",
-    "好掂\thaodian\t150\n",
-    "唔掂\twudian\t150\n",
-    "得闲\tdexian\t180\n",
-    "唔得闲\twudexian\t180\n",
-    "差唔多\tchawuduo\t180\n",
-    "冇计\tmaoji\t150\n",
-    "冇得顶\tmaodeding\t180\n",
-    "冇得弹\tmaodetan\t150\n",
-    "冇得讲\tmaodejiang\t150\n",
-    "冇办法\tmaobanfa\t180\n",
-    "求其\tqiuqi\t150\n",
-    "黐线\tchixian\t160\n",
-    "唔知\twuzhi\t180\n",
-    "唔知道\twuzhidao\t180\n",
-    "唔得\twude\t180\n",
-    "唔得啦\twudela\t150\n",
-    "唔好\twuhao\t180\n",
-    "唔系\twuxi\t180\n",
-    "唔够\twugou\t150\n",
-    "唔想\twuxiang\t180\n",
-    "唔会\twuhui\t180\n",
-    "唔要\twuyao\t160\n",
-    "唔记得\twujide\t180\n",
-    "唔错\twucuo\t180\n",
-    "唔同\twutong\t180\n",
-    "唔明\twuming\t160\n",
-    "唔明白\twumingbai\t160\n",
-    "唔怕\twupa\t150\n",
-    "唔用\twuyong\t150\n",
-    "唔信\twuxin\t150\n",
-    "唔关\twuguan\t150\n",
-    "唔啱\twuan\t150\n",
-    "唔似\twusi\t150\n",
-    "唔攰\twugui\t150\n",
-    "唔舒服\twushufu\t160\n",
-    "唔开心\twukaixin\t160\n",
-    "唔钟意\twuzhongyi\t180\n",
-    "唔可以\twukeyi\t160\n",
-    "唔应该\twuyinggai\t160\n",
-    "唔可能\twukeneng\t160\n",
-    "唔一定\twuyiding\t160\n",
-    "都唔\tdouwu\t150\n",
-    "冇事\tmaoshi\t180\n",
-    "冇人\tmaoren\t180\n",
-    "冇时间\tmaoshijian\t180\n",
-    "冇用\tmaoyong\t160\n",
-    "冇得\tmaode\t160\n",
-    "冇乜\tmaomie\t160\n",
-    "冇乜嘢\tmaomieye\t180\n",
-    "冇意思\tmaoyisi\t160\n",
-    "冇错\tmaocuo\t180\n",
-    "冇见\tmaojian\t150\n",
-    "冇理\tmaoli\t150\n",
-    "都冇\tdoumao\t160\n",
-    "喺度\txidu\t200\n",
-    "喺边\txibian\t160\n",
-    "喺边度\txibiandu\t180\n",
-    "喺呢度\txinidu\t180\n",
-    "喺嗰度\txigedu\t180\n",
-    "喺屋企\txiwuqi\t180\n",
-    "咁样\tganyang\t200\n",
-    "咁多\tganduo\t180\n",
-    "咁好\tganhao\t180\n",
-    "咁快\tgankuai\t180\n",
-    "咁慢\tganman\t150\n",
-    "咁大\tganda\t160\n",
-    "咁细\tganxi\t150\n",
-    "咁嘅\tgange\t150\n",
-    "咁点\tgandian\t160\n",
-    "咁就\tganjiu\t180\n",
-    "咁易\tganyi\t150\n",
-    "咁难\tgannan\t160\n",
-    "咁早\tganzao\t160\n",
-    "咁迟\tganchi\t160\n",
-    "咁贵\tgangui\t160\n",
-    "咁平\tganping\t150\n",
-    "咁靓\tganliang\t160\n",
-    "点解\tdianjie\t200\n",
-    "点样\tdianyang\t180\n",
-    "点算\tdiansuan\t180\n",
-    "点做\tdianzuo\t180\n",
-    "点讲\tdianjiang\t180\n",
-    "点知\tdianzhi\t160\n",
-    "点办\tdianban\t150\n",
-    "点都\tdiandou\t150\n",
-    "点好\tdianhao\t150\n",
-    "仲有\tzhongyou\t200\n",
-    "仲未\tzhongwei\t180\n",
-    "仲系\tzhongxi\t180\n",
-    "仲要\tzhongyao\t180\n",
-    "仲好\tzhonghao\t160\n",
-    "仲多\tzhongduo\t150\n",
-    "仲可以\tzhongkeyi\t160\n",
-    "系咪\tximi\t200\n",
-    "系唔系\txiwuxi\t180\n",
-    "系呀\txiya\t180\n",
-    "系啦\txila\t180\n",
-    "系啰\txiluo\t160\n",
-    "系嘅\txige\t160\n",
-    "系咁\txigan\t160\n",
-    "系咁样\txiganyang\t160\n",
-    "就系\tjiuxi\t180\n",
-    "都系\tdouxi\t180\n",
-    "但系\tdanxi\t180\n",
-    "梗系\tgengxi\t180\n",
-    "原来系\tyuanlaixi\t160\n",
-    "乜嘢\tmieye\t200\n",
-    "乜嘢\tmeye\t160\n",
-    "有乜\tyoumie\t160\n",
-    "有乜嘢\tyoumieye\t180\n",
-    "做乜\tzuomie\t180\n",
-    "做乜嘢\tzuomieye\t180\n",
-    "讲乜\tjiangmie\t160\n",
-    "讲乜嘢\tjiangmieye\t180\n",
-    "睇乜\ttimie\t150\n",
-    "睇乜嘢\ttimieye\t160\n",
-    "食乜\tshimie\t150\n",
-    "食乜嘢\tshimieye\t160\n",
-    "食嘢\tshiye\t180\n",
-    "饮嘢\tyinye\t160\n",
-    "做嘢\tzuoye\t180\n",
-    "买嘢\tmaiye\t180\n",
-    "讲嘢\tjiangye\t180\n",
-    "听嘢\ttingye\t150\n",
-    "睇嘢\ttiye\t160\n",
-    "写嘢\txieye\t150\n",
-    "揾嘢\twenye\t160\n",
-    "攞嘢\tluoye\t160\n",
-    "好嘢\thaoye\t180\n",
-    "正嘢\tzhengye\t160\n",
-    "睇下\ttixia\t180\n",
-    "睇到\ttidao\t160\n",
-    "睇见\ttijian\t150\n",
-    "睇完\ttiwan\t150\n",
-    "睇书\ttishu\t150\n",
-    "睇戏\ttixi\t160\n",
-    "睇住\ttizhu\t150\n",
-    "睇咗\ttizuo\t160\n",
-    "睇晒\ttishai\t150\n",
-    "好睇\thaoti\t160\n",
-    "做咗\tzuozuo\t160\n",
-    "食咗\tshizuo\t160\n",
-    "去咗\tquzuo\t180\n",
-    "买咗\tmaizuo\t160\n",
-    "发咗\tfazuo\t160\n",
-    "讲咗\tjiangzuo\t160\n",
-    "听咗\ttingzuo\t150\n",
-    "忘咗\twangzuo\t150\n",
-    "记咗\tjizuo\t150\n",
-    "写咗\txiezuo\t150\n",
-    "收咗\tshouzuo\t150\n",
-    "打咗\tdazuo\t150\n",
-    "嚟咗\tlizuo\t160\n",
-    "畀咗\tbizuo\t160\n",
-    "一啲\tyidi\t160\n",
-    "一啲啲\tyididi\t160\n",
-    "有啲\tyoudi\t180\n",
-    "呢啲\tnidi\t180\n",
-    "嗰啲\tgedi\t180\n",
-    "边啲\tbiandi\t160\n",
-    "快啲\tkuaidi\t180\n",
-    "慢啲\tmandi\t150\n",
-    "早啲\tzaodi\t160\n",
-    "迟啲\tchidi\t160\n",
-    "好啲\thaodi\t180\n",
-    "多啲\tduodi\t160\n",
-    "少啲\tshaodi\t160\n",
-    "我哋\twodi\t180\n",
-    "你哋\tnidi\t180\n",
-    "佢哋\tqudi\t180\n",
-    "人哋\trendi\t160\n",
-    "我嘅\twoge\t180\n",
-    "你嘅\tnige\t180\n",
-    "佢嘅\tquge\t180\n",
-    "呢度\tnidu\t180\n",
-    "呢个\tnige\t180\n",
-    "呢边\tnibian\t180\n",
-    "嗰度\tgedu\t180\n",
-    "嗰个\tgege\t180\n",
-    "嗰边\tgebian\t180\n",
-    "边度\tbiandu\t180\n",
-    "边个\tbiange\t180\n",
-    "入边\trubian\t150\n",
-    "出边\tchubian\t150\n",
-    "畀我\tbiwo\t180\n",
-    "畀你\tbini\t180\n",
-    "畀佢\tbiqu\t160\n",
-    "畀钱\tbiqian\t160\n",
-    "啱啱\tangang\t180\n",
-    "啱啱\tyangang\t160\n",
-    "啱好\tanhao\t160\n",
-    "啱晒\tanshai\t150\n",
-    "出嚟\tchuli\t180\n",
-    "入嚟\truli\t180\n",
-    "过嚟\tguoli\t180\n",
-    "返嚟\tfanli\t180\n",
-    "上嚟\tshangli\t160\n",
-    "落嚟\tluoli\t160\n",
-    "攞嚟\tluoli\t160\n",
-    "乱嚟\tluanli\t160\n",
-    "揾人\twenren\t160\n",
-    "揾到\twendao\t180\n",
-    "揾钱\twenqian\t160\n",
-    "揾工\twengong\t160\n",
-    "瞓觉\tfenjiao\t180\n",
-    "好攰\thaogui\t180\n",
-    "好嬲\thaoniao\t160\n",
-    "好似\thaosi\t180\n",
-    "好正\thaozheng\t180\n",
-    "好劲\thaojing\t160\n",
-    "好靓\thaoliang\t180\n",
-    "好食\thaoshi\t180\n",
-    "好惨\thaocan\t160\n",
-    "好惊\thaojing\t160\n",
-    "好嘈\thaocao\t150\n",
-    "好衰\thaoshuai\t150\n",
-    "好细\thaoxi\t150\n",
-    "钟意\tzhongyi\t200\n",
-    "好钟意\thaozhongyi\t180\n",
-    "好晒\thaoshai\t150\n",
-    "完晒\twanshai\t150\n",
-    "食晒\tshishai\t160\n",
-    "买晒\tmaishai\t150\n",
-    "做晒\tzuoshai\t160\n",
-    "屋企\twuqi\t200\n",
-    "屋企人\twuqiren\t180\n",
-    "返屋企\tfanwuqi\t180\n",
-    "返工\tfangong\t180\n",
-    "返学\tfanxue\t160\n",
-    "收工\tshougong\t180\n",
-    "听日\ttingri\t180\n",
-    "寻日\txunri\t160\n",
-    "听晚\ttingwan\t160\n",
-    "寻晚\txunwan\t160\n",
-    "朝早\tzhaozao\t160\n",
-    "晏昼\tyanzhou\t160\n",
-    "夜麻麻\tyemama\t150\n",
-    "而家\terjia\t180\n",
-    "依家\tyijia\t180\n",
-    "头先\ttouxian\t180\n",
-    "等阵\tdengzhen\t180\n",
-    "等一阵\tdengyizhen\t180\n",
-    "一阵间\tyizhenjian\t160\n",
-    "转头\tzhuantou\t160\n",
-    "同埋\ttongmai\t180\n",
-    "一齐\tyiqi\t180\n",
-    "倾计\tqingji\t180\n",
-    "倾偈\tqingji\t160\n",
-    "吹水\tchuishui\t180\n",
-    "埋单\tmaidan\t180\n",
-    "打边炉\tdabianlu\t180\n",
-    "行街\txingjie\t180\n",
-    "出街\tchujie\t180\n",
-    "拍拖\tpaituo\t180\n",
-    "冲凉\tchongliang\t180\n",
-    "起身\tqishen\t160\n",
-    "走先\tzouxian\t180\n",
-    "帮手\tbangshou\t180\n",
-    "靓仔\tliangzai\t180\n",
-    "靓女\tliangnv\t180\n",
-    "细路\txilu\t160\n",
-    "细路仔\txiluzai\t180\n",
-    "细佬\txilao\t180\n",
-    "细妹\tximei\t180\n",
-    "老豆\tlaodou\t180\n",
-    "老母\tlaomu\t160\n",
-    "后生仔\thoushengzai\t160\n",
-    "衰仔\tshuaizai\t150\n",
-    "傻仔\tshazai\t150\n",
-    "咪住\tmizhu\t150\n",
-    "咪走\tmizou\t150\n",
-    "咪理\tmili\t150\n",
-    "咪讲\tmijiang\t150\n",
-    "咪做\tmizuo\t150\n",
-    "咪玩\tmiwan\t150\n",
-    "咪嘈\tmicao\t150\n",
-    "食饭\tshifan\t180\n",
-    "煲剧\tbaoju\t180\n",
-    "冻柠茶\tdongningcha\t180\n",
-    "冻奶茶\tdongnaicha\t180\n",
-    "菠萝油\tboluoyou\t180\n",
-    "干炒牛河\tganchaoniuhe\t180\n",
-    "车仔面\tchezaimian\t180\n",
-    "云吞面\tyuntunmian\t180\n",
-    "老火汤\tlaohuotang\t180\n",
-    "白切鸡\tbaiqieji\t180\n",
-    "烧腊\tshaola\t160\n",
-    "鸡蛋仔\tjidanzi\t180\n",
-    "鱼蛋\tyudan\t160\n",
-    "牛杂\tniuza\t180\n",
-    "萝卜糕\tluobogao\t180\n",
-    "马蹄糕\tmataigao\t160\n",
-    "粟米\tsumi\t160\n",
-    "芥兰\tjielan\t160\n",
-    "通菜\ttongcai\t160\n"
-);
-
-pub const RIME_CORRECTOR_LUA_SCRIPT: &str = r#"
-local M = {}
-
--- Keyboard spellings of complete toneless syllables (including syllabic nasals).
-local syllables = {}
-for syllable in ([[
-a ai an ang ao e ei en eng er o ou m n ng hm hng
-ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
-pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu
-ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu
-fa fan fang fei fen feng fiao fo fou fu
-da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo
-ta tai tan tang tao te tei teng ti tian tiao tie ting tong tou tu tuan tui tun tuo
-na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nun nv nve nue
-la lai lan lang lao le lei leng lia li lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve lue
-ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo
-ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo
-ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo
-ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun
-qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun
-xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun
-zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo
-cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo
-sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo
-ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo
-za zai zan zang zao ze zei zen zeng zi zong zou zu zuan zui zun zuo
-ca cai can cang cao ce cen ceng ci cong cou cu cuan cui cun cuo
-sa sai san sang sao se sen seng si song sou su suan sui sun suo
-ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun
-wa wai wan wang wei wen weng wo wu
-]]):gmatch("%S+") do
-  syllables[syllable] = true
-end
-
-local function segment_full(s)
-  local count, furthest = { [0] = 0 }, 0
-  for pos = 0, #s - 1 do
-    if count[pos] then
-      for last = pos + 1, math.min(pos + 6, #s) do
-        if syllables[s:sub(pos + 1, last)] then
-          count[last] = math.min(count[last] or math.huge, count[pos] + 1)
-          furthest = math.max(furthest, last)
-        end
-      end
-    end
-  end
-  return count[#s] ~= nil, count[furthest], furthest + 1
-end
-
-local neighbors = {
-  q="wa", w="eqas", e="wrsd", r="etdf", t="ryfg", y="tugh", u="yihj", i="uojk", o="iplk", p="ol",
-  a="sqwz", s="dawexz", d="sferxc", f="dgrtcv", g="fhtyvb", h="gjyubn", j="hkuinm", k="jliom", l="kop",
-  z="asx", x="zcsd", c="xvdf", v="cbfg", b="vngh", n="bmhj", m="njk",
-}
-
-local function repairs(input, full_ok, bad_pos)
-  local result, seen = {}, { [input] = true }
-  local function add(fixed, tier)
-    if seen[fixed] then return end
-    seen[fixed] = true
-    local ok, count = segment_full(fixed)
-    if ok then
-      result[#result + 1] = { fixed = fixed, tier = tier, count = count, order = #result + 1 }
-    end
-  end
-  for i = 1, #input - 1 do
-    add(input:sub(1,i-1) .. input:sub(i+1,i+1) .. input:sub(i,i) .. input:sub(i+2), 1)
-    if input:sub(i,i) == input:sub(i+1,i+1) then
-      add(input:sub(1,i) .. input:sub(i+2), 1)
-    end
-  end
-  for i = 1, #input do
-    local prefix, suffix = input:sub(1,i), input:sub(i+1)
-    if prefix:match("[zcs]$") and not suffix:match("^h") then add(prefix .. "h" .. suffix, 2) end
-    if prefix:match("[aeio]n$") then add(prefix .. "g" .. suffix, 2) end
-    -- xu+a is segmentable even when the intended single syllable was xuan.
-    if prefix:match("[jqx]ua$") then add(prefix .. "n" .. suffix, 2) end
-    if not full_ok and prefix:match("[zcs]h$") and suffix:match("^g") then
-      add(prefix .. "an" .. suffix, 2)
-    end
-  end
-  if not full_ok then
-    for i = math.max(1, bad_pos-2), math.min(#input+1, bad_pos+2) do
-      for letter in ("hgniuaeo"):gmatch(".") do
-        add(input:sub(1,i-1) .. letter .. input:sub(i), 2)
-      end
-    end
-    for i = math.max(1, bad_pos-2), math.min(#input, bad_pos+2) do
-      add(input:sub(1,i-1) .. input:sub(i+1), 2)
-    end
-  end
-  if #input >= 4 and #input <= 12 and (not full_ok or #result < 3) then
-    for i = 1, #input do
-      local ch = input:sub(i, i)
-      local prev = i > 1 and neighbors[input:sub(i-1, i-1)] or nil
-      local next_n = i < #input and neighbors[input:sub(i+1, i+1)] or nil
-      if (prev and prev:find(ch, 1, true)) or (next_n and next_n:find(ch, 1, true)) then
-        add(input:sub(1,i-1) .. input:sub(i+1), 2)
-      end
-    end
-  end
-  local function replace(first, last)
-    for i = first, last do
-      for letter in neighbors[input:sub(i,i)]:gmatch(".") do
-        add(input:sub(1,i-1) .. letter .. input:sub(i+1), 3)
-      end
-    end
-  end
-  local try_all_keys = #input <= 10 and #result < 3
-  if not full_ok then replace(math.max(1,bad_pos-1), math.min(#input,bad_pos+1)) end
-  if try_all_keys then replace(1, #input) end
-  table.sort(result, function(a, b)
-    if a.tier ~= b.tier then return a.tier < b.tier end
-    if a.count ~= b.count then return a.count < b.count end
-    return a.order < b.order
-  end)
-  return result
-end
-
-local function translator(env, name)
-  local ok, component = pcall(Component.Translator, env.engine, "", name)
-  if ok and component then return component end
-  ok, component = pcall(Component.Translator, env.engine, env.engine.schema, "", name)
-  if ok then return component end
-end
-
-function M.init(env)
-  local schema = env.engine.schema
-  local config = schema and schema.config
-  -- In Weasel 0.17 a bare ticket with an empty namespace reads "/dictionary".
-  -- Bind the component to the same "translator" section as the schema's native engine.
-  if config and config:get_string("translator/dictionary") then
-    env.translator = translator(env, "script_translator@translator")
-  end
-  env.translator = env.translator or translator(env, "script_translator")
-  if not config or config:get_string("melt_eng/dictionary") then
-    env.eng_translator = translator(env, "table_translator@melt_eng")
-  end
-end
-
-local function is_phrase(c)
-  return c.type == "phrase" or c.type == "user_phrase"
-end
-
--- Translators can expose thousands of prefix completions. Never drain the iterator.
-local function probe(translator, input, seg, limit, accept)
-  local translation = translator:query(input, seg)
-  if translation then
-    local scans = 0
-    for cand in translation:iter() do
-      if accept(cand) then return true end
-      scans = scans + 1
-      if scans >= limit then break end
-    end
-  end
-  return false
-end
-
-local function correct(input, seg, env, output)
-  if env.eng_translator then
-    local ok, exact = pcall(probe, env.eng_translator, input, seg, 8, function(c)
-      return c._end == seg._end and c.text:lower() == input
-    end)
-    if ok and exact then return end
-  end
-  local full_ok, _, bad_pos = segment_full(input)
-  if full_ok and probe(env.translator, input, seg, 2, function(c)
-    return c._end == seg._end and is_phrase(c)
-  end) then return end
-
-  local seen, seconds, sentences = {}, {}, {}
-  local function emit(cand, fixed)
-    if seen[cand.text] then return end
-    seen[cand.text] = true
-    local c = Candidate("corrector", seg.start, seg._end, cand.text, "〔" .. fixed .. "〕")
-    local penalty = full_ok and 0.5 or 0
-    pcall(function() c.quality = (cand.quality or 0) - penalty end)
-    output[#output+1] = c
-  end
-  local fixes = repairs(input, full_ok, bad_pos)
-  for i = 1, math.min(6, #fixes) do
-    local fixed = fixes[i].fixed
-    local phrases, sentence = {}, nil
-    probe(env.translator, fixed, seg, 8, function(c)
-      -- Native offsets refer to the queried spelling, which may be longer than input.
-      if c._end == seg.start + #fixed and not seen[c.text] then
-        if is_phrase(c) and (not phrases[1] or phrases[1].text ~= c.text) then
-          phrases[#phrases+1] = c
-        elseif not full_ok and c.type == "sentence" and not sentence then
-          sentence = c
-        end
-      end
-      return #phrases == 2
-    end)
-    if phrases[1] then
-      emit(phrases[1], fixed)
-      if #output == 4 then return end
-      if phrases[2] then seconds[#seconds+1] = {phrases[2], fixed} end
-    elseif sentence then
-      sentences[#sentences+1] = {sentence, fixed}
-    end
-  end
-  -- Give distinct spellings a slot before filling with homophones or synthetic sentences.
-  for _, batch in ipairs({seconds, sentences}) do
-    for _, item in ipairs(batch) do
-      emit(item[1], item[2])
-      if #output == 4 then return end
-    end
-  end
-end
-
-function M.func(input, seg, env)
-  if env.busy then return end
-  if not env.translator or #input < 3 or #input > 20 or not input:match("^[a-z]+$") then return end
-  env.busy = true
-  local output = {}
-  local ok = pcall(correct, input, seg, env, output)
-  -- A translation coroutine may be discarded after its first yield.
-  env.busy = false
-  if ok then for _, c in ipairs(output) do yield(c) end end
-end
-
-function M.fini(env)
-  env.translator, env.eng_translator, env.busy = nil, nil, false
-end
-
-return M
-"#;
+pub const RIME_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_capture.lua");
+pub const RIME_ASCII_LUA_SCRIPT: &str =
+    include_str!("../assets/rime/typeriary_capture_ascii.lua");
+pub const RIME_CONTEXT_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_context.lua");
+pub const RIME_CANTONESE_DICT: &str = include_str!("../assets/rime/typeriary_cantonese.txt");
+pub const RIME_CORRECTOR_LUA_SCRIPT: &str =
+    include_str!("../assets/rime/typeriary_corrector.lua");
 
 pub fn is_fuzzy_pinyin_schema(schema: &str) -> bool {
     schema == "rime_ice" || (schema.contains("pinyin") && !schema.contains("double_pinyin"))
@@ -1471,12 +567,34 @@ pub fn patch_schema_fuzzy_yaml(
 
 pub fn patch_schema_custom_yaml(existing: Option<&str>) -> (String, bool) {
     let existing = existing.unwrap_or_default();
-    if existing.contains(PROCESSOR) {
+    let has_main = existing.contains(PROCESSOR);
+    let has_ascii = existing.contains(PROCESSOR_ASCII);
+    // Respect manual unmarked user configuration.
+    if has_main && (!existing.contains(PATCH_MARKER) || has_ascii) {
         return (existing.to_owned(), false);
     }
-    let key = free_list_key(existing, NEXT, AFTER_LAST);
-    let entry = format!("\"{key}\": {PROCESSOR} {PATCH_MARKER}");
-    insert_schema_patch(existing, &entry, None)
+    let mut yaml = existing.to_owned();
+    let mut changed = false;
+    if !has_main {
+        let key = free_list_key(&yaml, NEXT, AFTER_LAST);
+        let entry = format!("\"{key}\": {PROCESSOR} {PATCH_MARKER}");
+        let (next, inserted) = insert_schema_patch(&yaml, &entry, None);
+        if !inserted {
+            return (existing.to_owned(), false);
+        }
+        yaml = next;
+        changed = true;
+    }
+    if !has_ascii {
+        let key = free_indexed_key(&yaml, BEFORE_FIRST);
+        let entry = format!("\"{key}\": {PROCESSOR_ASCII} {PATCH_MARKER}");
+        let (next, inserted) = insert_schema_patch(&yaml, &entry, None);
+        if inserted {
+            yaml = next;
+            changed = true;
+        }
+    }
+    (yaml, changed)
 }
 
 fn free_list_key(existing: &str, next: &str, after_last: &str) -> String {
@@ -1676,13 +794,81 @@ fn is_empty_patch_doc(yaml: &str) -> bool {
     })
 }
 
+fn restore_weasel_theme_backups(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len());
+    for line in yaml.split_inclusive('\n') {
+        let trimmed_ws = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed_ws.strip_prefix(WEASEL_THEME_BACKUP_PREFIX) {
+            let prefix_len = line.len() - trimmed_ws.len();
+            out.push_str(&line[..prefix_len]);
+            out.push_str(rest);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn backup_conflicting_weasel_style(yaml: &str, keys: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(yaml.len() + 64);
+    let mut in_patch = false;
+    let mut patch_indent = None;
+    let mut backup_block_indent: Option<usize> = None;
+    for raw in yaml.split_inclusive('\n') {
+        let line = raw.trim_start_matches('\u{feff}');
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if let Some(block_indent) = backup_block_indent {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= block_indent {
+                backup_block_indent = None;
+            } else {
+                let prefix_len = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+                out.push_str(&raw[..prefix_len]);
+                out.push_str(WEASEL_THEME_BACKUP_PREFIX);
+                out.push_str(&raw[prefix_len..]);
+                continue;
+            }
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if indent == 0 {
+                in_patch = matches!(
+                    yaml_entry(trimmed),
+                    Some(("patch", value)) if value.is_empty() || value.starts_with('#')
+                );
+                patch_indent = None;
+            } else if in_patch {
+                let child_indent = *patch_indent.get_or_insert(indent);
+                if indent == child_indent
+                    && let Some((key, value)) = yaml_entry(trimmed)
+                {
+                    let conflicts_nested = key == "style";
+                    let conflicts_flat = keys.iter().any(|(target, _)| *target == key);
+                    if conflicts_nested || conflicts_flat {
+                        let prefix_len = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+                        out.push_str(&raw[..prefix_len]);
+                        out.push_str(WEASEL_THEME_BACKUP_PREFIX);
+                        out.push_str(&raw[prefix_len..]);
+                        if conflicts_nested && (value.is_empty() || value.starts_with('#')) {
+                            backup_block_indent = Some(indent);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(raw);
+    }
+    out
+}
+
 pub fn patch_weasel_custom_yaml_with_theme(
     existing: Option<&str>,
     horizontal: bool,
     theme: RimeThemeMode,
 ) -> (Option<String>, bool) {
     let base = existing.unwrap_or("");
-    let mut yaml = remove_patch_lines(base, &[WEASEL_STYLE_PATCH_MARKER, WEASEL_THEME_PATCH_MARKER]);
+    let stripped = remove_patch_lines(base, &[WEASEL_STYLE_PATCH_MARKER, WEASEL_THEME_PATCH_MARKER]);
+    let mut yaml = restore_weasel_theme_backups(&stripped);
     match theme {
         RimeThemeMode::Default => {
             if horizontal && !has_nested_style_horizontal(&yaml) {
@@ -1889,6 +1075,7 @@ pub fn patch_weasel_custom_yaml_with_theme(
                     "0xFF9BA8",
                 ),
             ];
+            yaml = backup_conflicting_weasel_style(&yaml, entries);
             for &(key, value) in entries {
                 let entry = format!("\"{key}\": {value} {WEASEL_THEME_PATCH_MARKER}");
                 yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
@@ -2406,21 +1593,24 @@ mod tests {
 
     #[test]
     fn lua_notifies_paste_after_clearing_any_select_all() {
-        let processor = RIME_LUA_SCRIPT.split_once("function M.func").unwrap().1;
+        let script = RIME_LUA_SCRIPT.replace("\r\n", "\n");
+        let processor = script.split_once("function M.handle_key(key, env)").unwrap().1;
         assert!(
-            processor
-                .contains("if code == 0x61 or code == 0x41 then\n        env.select_all = true")
+            processor.contains("if code == 0x61 or code == 0x41 then\n        select_all = true")
         );
         assert!(processor.contains(
             r#"if (key:ctrl() and (code == 0x76 or code == 0x56))
         or (key:shift() and code == 0xff63) then
-      if env.select_all then
-        env.select_all = false
+      if select_all then
+        select_all = false
         send("clear")
       end
       send("paste")
       return"#
         ));
+        let ascii_script = RIME_ASCII_LUA_SCRIPT.replace("\r\n", "\n");
+        assert!(ascii_script.contains("get_option(\"ascii_mode\")"));
+        assert!(ascii_script.contains("return capture.handle_key(key, env)"));
     }
 
     #[test]
@@ -3037,6 +2227,35 @@ mod tests {
         assert!(stacked.contains("\"style/layout/round_corner\": 14"));
         assert!(stacked.contains("\"style/layout/margin_y\": 10"));
         assert_eq!(unpatch_weasel_custom_yaml(&stacked), (None, true));
+
+        // WeaselSetup.exe writes flat style/color_scheme & nested style: blocks; Firefly must override and restore cleanly.
+        let weasel_setup = "customization:\n  distribution_code_name: Weasel\npatch:\n  \"style/color_scheme\": aqua\n  \"style/font_face\": Consolas\n  \"style/horizontal\": false\n";
+        let (overridden, changed) = patch_weasel_custom_yaml_with_theme(
+            Some(weasel_setup),
+            true,
+            RimeThemeMode::FireflyInline,
+        );
+        assert!(changed);
+        let overridden = overridden.unwrap();
+        assert!(overridden.contains("\"style/color_scheme\": firefly_glow_light"));
+        assert!(overridden.contains("\"style/font_face\": \"Segoe UI Variable"));
+        assert!(overridden.contains("# typeriary-theme-backup \"style/color_scheme\": aqua"));
+        assert_eq!(
+            patch_weasel_custom_yaml_with_theme(
+                Some(&overridden),
+                true,
+                RimeThemeMode::FireflyInline,
+            ),
+            (Some(overridden.clone()), false)
+        );
+        assert_eq!(
+            patch_weasel_custom_yaml_with_theme(Some(&overridden), true, RimeThemeMode::Default),
+            (Some(weasel_setup.into()), true)
+        );
+        assert_eq!(
+            unpatch_weasel_custom_yaml(&overridden),
+            (Some(weasel_setup.into()), true)
+        );
     }
 
     #[test]

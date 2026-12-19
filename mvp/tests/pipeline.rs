@@ -9,7 +9,10 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
 use support::ScratchDir;
-use typeriary::{compile::compile_memories, store::MemoryStore};
+use typeriary::{
+    compile::{CompileRange, CompileSettings, compile_memories_in_range},
+    store::MemoryStore,
+};
 use typeriary_poc_privacy_gateway::{
     compiler::{Compilation, Perspective, PreparedCompilation},
     gateway::{BackendResult, InferenceBackend, MockBackend},
@@ -99,15 +102,18 @@ fn imports_multiple_apps_and_saves_rehydrated_daily_and_handoff_reports() -> Res
     let mut queue = Queue::open(&queue_path)?;
     let backend = InspectingMock::default();
     for perspective in [Perspective::Daily, Perspective::Handoff] {
-        let report =
-            compile_memories(
-                &store,
-                &mut vault,
-                &mut queue,
-                &backend,
+        let report = compile_memories_in_range(
+            &store,
+            &mut vault,
+            &mut queue,
+            &backend,
+            CompileSettings {
                 perspective,
-                true,
-                |diff| {
+                range: CompileRange::all(),
+                register_peers: true,
+                ..Default::default()
+            },
+            |diff| {
                     assert!(diff.iter().any(|entry| entry.hit.original_span == "张三"
                         && entry.hit.masked_token == "[P1]"));
                     assert!(diff.iter().any(|entry| entry.hit.original_span == "李四"

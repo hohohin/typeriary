@@ -43,15 +43,35 @@ pub struct CompileRange {
     pub until_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CompileSettings<'a> {
+    pub perspective: Perspective,
+    pub range: CompileRange,
+    pub register_peers: bool,
+    pub custom_prompt: Option<&'a str>,
+    pub lease_ms: Option<i64>,
+}
+
 impl CompileRange {
     pub fn all() -> Self {
         Self::default()
     }
 
     pub fn for_window(window: CompileWindow, now_ms: u64) -> Self {
-        Self::for_window_with_offset(window, now_ms, local_utc_offset_ms())
+        match window {
+            CompileWindow::All => Self::all(),
+            CompileWindow::Today => Self {
+                since_ms: Some(local_midnight_ms(now_ms)),
+                until_ms: Some(now_ms),
+            },
+            CompileWindow::Last7Days => Self {
+                since_ms: Some(now_ms.saturating_sub(7 * DAY_MS)),
+                until_ms: Some(now_ms),
+            },
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn for_window_with_offset(
         window: CompileWindow,
         now_ms: u64,
@@ -87,6 +107,7 @@ impl CompileRange {
     }
 }
 
+#[cfg(any(test, not(windows)))]
 fn local_day_start_ms(now_ms: u64, utc_offset_ms: i64) -> u64 {
     let day = i128::from(DAY_MS);
     let offset = i128::from(utc_offset_ms);
@@ -96,9 +117,18 @@ fn local_day_start_ms(now_ms: u64, utc_offset_ms: i64) -> u64 {
     u64::try_from(utc_midnight.max(0)).unwrap_or(0)
 }
 
+/// Computes exact local midnight in Unix milliseconds, accounting for DST transitions on Windows.
 #[cfg(windows)]
-fn local_utc_offset_ms() -> i64 {
+fn local_midnight_ms(now_ms: u64) -> u64 {
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
     struct SystemTime {
         year: u16,
         month: u16,
@@ -110,36 +140,60 @@ fn local_utc_offset_ms() -> i64 {
         milliseconds: u16,
     }
 
-    #[repr(C)]
-    struct TimeZoneInformation {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: SystemTime,
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: SystemTime,
-        daylight_bias: i32,
-    }
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+        fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTime) -> i32;
+        fn SystemTimeToFileTime(st: *const SystemTime, ft: *mut FileTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            tz: *const std::ffi::c_void,
+            utc: *const SystemTime,
+            local: *mut SystemTime,
+        ) -> i32;
+        fn TzSpecificLocalTimeToSystemTime(
+            tz: *const std::ffi::c_void,
+            local: *const SystemTime,
+            utc: *mut SystemTime,
+        ) -> i32;
     }
 
-    let mut tzi = unsafe { std::mem::zeroed::<TimeZoneInformation>() };
-    let id = unsafe { GetTimeZoneInformation(&mut tzi) };
-    let bias_minutes = match id {
-        0 => tzi.bias,
-        1 => tzi.bias.saturating_add(tzi.standard_bias),
-        2 => tzi.bias.saturating_add(tzi.daylight_bias),
-        _ => 0,
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let Some(ft_ticks) = now_ms
+        .checked_mul(10_000)
+        .and_then(|t| t.checked_add(EPOCH_DIFF_100NS))
+    else {
+        return 0;
     };
-    -i64::from(bias_minutes) * 60_000
+    let ft = FileTime {
+        low: ft_ticks as u32,
+        high: (ft_ticks >> 32) as u32,
+    };
+    let mut utc = SystemTime::default();
+    let mut local = SystemTime::default();
+    let mut midnight_utc = SystemTime::default();
+    let mut out_ft = FileTime::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return now_ms - (now_ms % DAY_MS);
+        }
+        local.hour = 0;
+        local.minute = 0;
+        local.second = 0;
+        local.milliseconds = 0;
+        if TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut midnight_utc) == 0
+            || SystemTimeToFileTime(&midnight_utc, &mut out_ft) == 0
+        {
+            return now_ms - (now_ms % DAY_MS);
+        }
+    }
+    let out_ticks = (u64::from(out_ft.high) << 32) | u64::from(out_ft.low);
+    out_ticks.saturating_sub(EPOCH_DIFF_100NS) / 10_000
 }
 
 #[cfg(not(windows))]
-fn local_utc_offset_ms() -> i64 {
-    0
+fn local_midnight_ms(now_ms: u64) -> u64 {
+    local_day_start_ms(now_ms, 0)
 }
 
 pub fn custom_api_backend(config: &GuiConfig) -> Result<Box<dyn InferenceBackend>> {
@@ -154,10 +208,6 @@ pub fn custom_api_backend(config: &GuiConfig) -> Result<Box<dyn InferenceBackend
         )?
         .with_prompts(config.prompts.clone()),
     ))
-}
-
-pub fn configured_backend(config: &GuiConfig) -> Result<Box<dyn InferenceBackend>> {
-    config.analysis_backend()
 }
 
 fn select_commits_within_budget(
@@ -180,27 +230,6 @@ fn select_commits_within_budget(
     }
     selected.reverse();
     selected
-}
-
-pub fn compile_memories(
-    store: &MemoryStore,
-    vault: &mut Vault,
-    queue: &mut Queue,
-    backend: &dyn InferenceBackend,
-    perspective: Perspective,
-    register_peers: bool,
-    audit: impl FnOnce(&[SessionDiff]) -> Result<()>,
-) -> Result<StoredCompilation> {
-    compile_memories_in_range(
-        store,
-        vault,
-        queue,
-        backend,
-        perspective,
-        CompileRange::all(),
-        register_peers,
-        audit,
-    )
 }
 
 fn format_focus_dwells(dwells: &[StoredFocusDwell]) -> String {
@@ -258,11 +287,16 @@ pub fn compile_memories_in_range(
     vault: &mut Vault,
     queue: &mut Queue,
     backend: &dyn InferenceBackend,
-    perspective: Perspective,
-    range: CompileRange,
-    register_peers: bool,
+    options: CompileSettings<'_>,
     audit: impl FnOnce(&[SessionDiff]) -> Result<()>,
 ) -> Result<StoredCompilation> {
+    let CompileSettings {
+        perspective,
+        range,
+        register_peers,
+        custom_prompt,
+        lease_ms,
+    } = options;
     let commits: Vec<CapturedCommit> = store
         .active_commits_in_range(range.since_ms, range.until_ms, None)?
         .into_iter()
@@ -275,11 +309,16 @@ pub fn compile_memories_in_range(
         .iter()
         .filter_map(|c| c.peer_name.as_deref())
         .chain(dwells.iter().filter_map(|d| d.peer_name.as_deref()))
-        .filter(|p| !p.trim().is_empty())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
         .collect();
     let mut anonymous_peers = BTreeSet::new();
     if register_peers {
         for &peer in &peers {
+            if typeriary_poc_privacy_gateway::vault::contains_reserved_token(peer) {
+                anonymous_peers.insert(peer);
+                continue;
+            }
             let protected = vault.protect(peer)?;
             if protected.diff.iter().any(|hit| hit.rule_source.is_secret()) {
                 // Adapter labels can themselves contain credentials. Never register those.
@@ -287,8 +326,10 @@ pub fn compile_memories_in_range(
                 continue;
             }
             let already_registered = protected.diff.iter().any(|hit| {
-                hit.rule_source == RuleSource::EntityPerson
-                    && hit.start_byte == 0
+                matches!(
+                    hit.rule_source,
+                    RuleSource::EntityPerson | RuleSource::EntityProject
+                ) && hit.start_byte == 0
                     && hit.end_byte == peer.len()
             });
             if !already_registered {
@@ -309,14 +350,21 @@ pub fn compile_memories_in_range(
     } else {
         Vec::new()
     };
-    let (prepared, mut diff) = PreparedCompilation::prepare(vault, perspective, &sessions)?;
+    let (prepared, mut diff) =
+        PreparedCompilation::prepare_with_prompt(vault, perspective, &sessions, custom_prompt)?;
     if !anonymous_diff.is_empty() {
         diff.append(&mut anonymous_diff);
         diff.sort_by_key(|row| (row.session_index, row.hit.start_byte));
     }
     audit(&diff)?;
+    // Discard stale RETRY_WAIT jobs from prior outages so recovering runs only this interactive compile.
+    let _ = queue.cancel_retry_wait();
     let id = queue.enqueue(&prepared)?;
-    queue.drain(vault, backend)?;
+    if let Some(lease_ms) = lease_ms {
+        queue.drain_with_lease(vault, backend, lease_ms)?;
+    } else {
+        queue.drain(vault, backend)?;
+    }
     let Some(report) = queue.result(id, vault)? else {
         let job = queue
             .job(id)?
@@ -413,14 +461,9 @@ mod tests {
             );
         }
         let today = CompileRange::for_window(CompileWindow::Today, now);
-        assert_eq!(
-            today,
-            CompileRange::for_window_with_offset(
-                CompileWindow::Today,
-                now,
-                local_utc_offset_ms()
-            )
-        );
+        assert_eq!(today.until_ms, Some(now));
+        let since = today.since_ms.unwrap();
+        assert!(since <= now && now - since < DAY_MS + HOUR_MS);
     }
 
     #[test]
@@ -464,9 +507,12 @@ mod tests {
             &mut vault,
             &mut queue,
             &backend,
-            Perspective::Daily,
-            CompileRange::all(),
-            false,
+            CompileSettings {
+                perspective: Perspective::Daily,
+                range: CompileRange::all(),
+                register_peers: false,
+                ..Default::default()
+            },
             |diff| {
                 assert!(diff.iter().any(|d| d.hit.original_span == "合成测试人"
                     && d.hit.masked_token == "[SECRET]"));
@@ -490,9 +536,12 @@ mod tests {
             &mut vault2,
             &mut queue2,
             &backend,
-            Perspective::Daily,
-            CompileRange::all(),
-            true,
+            CompileSettings {
+                perspective: Perspective::Daily,
+                range: CompileRange::all(),
+                register_peers: true,
+                ..Default::default()
+            },
             |diff| {
                 assert!(diff.iter().any(|d| d.hit.masked_token == "[SECRET]"));
                 Ok(())
@@ -543,9 +592,12 @@ mod tests {
             &mut vault,
             &mut queue,
             &backend,
-            Perspective::Daily,
-            range,
-            true,
+            CompileSettings {
+                perspective: Perspective::Daily,
+                range,
+                register_peers: true,
+                ..Default::default()
+            },
             |_| Ok(()),
         )?;
         assert_eq!(payload()?, ["[app | 会]\n- 周报"]);
@@ -574,9 +626,12 @@ mod tests {
                 &mut vault,
                 &mut queue,
                 &backend,
-                Perspective::Daily,
-                range,
-                register,
+                CompileSettings {
+                    perspective: Perspective::Daily,
+                    range,
+                    register_peers: register,
+                    ..Default::default()
+                },
                 |diff| {
                     assert!(diff.iter().any(|d| d.session_index == 1
                         && d.hit.original_span == "合成甲"
@@ -608,12 +663,15 @@ mod tests {
             &mut vault,
             &mut queue,
             &backend,
-            Perspective::Daily,
-            CompileRange {
-                since_ms: Some(8000),
-                until_ms: None,
+            CompileSettings {
+                perspective: Perspective::Daily,
+                range: CompileRange {
+                    since_ms: Some(8000),
+                    until_ms: None,
+                },
+                register_peers: true,
+                ..Default::default()
             },
-            true,
             |_| panic!("empty commit range reached audit"),
         )
         .unwrap_err();
@@ -639,12 +697,15 @@ mod tests {
             &mut vault,
             &mut queue,
             &backend,
-            Perspective::Daily,
-            CompileRange {
-                since_ms: Some(2),
-                until_ms: Some(2),
+            CompileSettings {
+                perspective: Perspective::Daily,
+                range: CompileRange {
+                    since_ms: Some(2),
+                    until_ms: Some(2),
+                },
+                register_peers: true,
+                ..Default::default()
             },
-            true,
             |diff| {
                 assert!(diff.iter().any(|row| row.hit.original_span == "Inside"));
                 Ok(())
@@ -660,17 +721,76 @@ mod tests {
                 &mut vault,
                 &mut queue,
                 &backend,
-                Perspective::Daily,
-                CompileRange {
-                    since_ms: Some(3),
-                    until_ms: None
+                CompileSettings {
+                    perspective: Perspective::Daily,
+                    range: CompileRange {
+                        since_ms: Some(3),
+                        until_ms: None,
+                    },
+                    register_peers: true,
+                    ..Default::default()
                 },
-                true,
                 |_| panic!("unexpected audit")
             )
             .is_err()
         );
         assert_eq!(store.list_compilations(None, 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn peer_matching_existing_project_and_custom_prompt_are_protected_without_crashing() -> Result<()> {
+        use typeriary_poc_privacy_gateway::gateway::{BackendResult, MockBackend};
+        struct PromptCapture(std::sync::Mutex<Option<String>>);
+        impl InferenceBackend for PromptCapture {
+            fn health_check(&self) -> BackendResult<()> {
+                Ok(())
+            }
+            fn compile(
+                &self,
+                request: &PreparedCompilation,
+            ) -> BackendResult<typeriary_poc_privacy_gateway::compiler::Compilation> {
+                *self.0.lock().unwrap() = request.custom_prompt().map(str::to_owned);
+                MockBackend::default().compile(request)
+            }
+        }
+
+        let dir = crate::test_support::ScratchDir::new()?;
+        let mut store = MemoryStore::open(dir.path())?;
+        let mut c = commit(1000, "跟进星辰平台-hotfix2分支并同步张总");
+        c.peer_name = Some(" 星辰平台 ".into());
+        store.insert_commit(&c.into())?;
+
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        vault.register(EntityKind::Project, "星辰平台", &[])?;
+        vault.register(EntityKind::Person, "张总", &[])?;
+        let mut queue = Queue::in_memory()?;
+        let backend = PromptCapture(std::sync::Mutex::new(None));
+
+        let report = compile_memories_in_range(
+            &store,
+            &mut vault,
+            &mut queue,
+            &backend,
+            CompileSettings {
+                perspective: Perspective::Daily,
+                range: CompileRange::all(),
+                register_peers: true,
+                custom_prompt: Some("重点关注星辰平台与张总的结论，不要泄露 sk-secretTest1234"),
+                lease_ms: None,
+            },
+            |_| Ok(()),
+        )?;
+        let seen_prompt = backend.0.lock().unwrap().clone().unwrap();
+        assert!(seen_prompt.contains("[PROJ_1]"));
+        assert!(seen_prompt.contains("[P1]"));
+        assert!(seen_prompt.contains("[SECRET]"));
+        assert!(!seen_prompt.contains("星辰平台"));
+        assert!(!seen_prompt.contains("张总"));
+        assert!(!seen_prompt.contains("sk-secretTest1234"));
+        // Rehydrated report must keep 星辰平台 intact (not clobbered by STRONG_PASSWORD_TOKEN on [PROJ_1]-hotfix2).
+        assert!(report.report_markdown.contains("星辰平台-hotfix2"));
+        assert!(report.report_markdown.contains("张总"));
         Ok(())
     }
 }

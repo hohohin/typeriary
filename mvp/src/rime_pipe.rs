@@ -19,7 +19,9 @@ use serde::Serialize;
 use typeriary_poc_capture_win::{
     core::{Access, ContextSnapshot, FocusTextScope, PrivacyGuard},
     privacy::{LocalPrivacyGuard, window_access},
+    win_sensor::{integrity_level, process_identity},
 };
+pub(crate) use typeriary_poc_capture_win::win_sensor::Apartment;
 use windows::{
     Win32::{
         Foundation::{
@@ -28,20 +30,16 @@ use windows::{
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_REVISION, ACL, AddAccessAllowedAce, GetLengthSid,
-            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl,
-            InitializeSecurityDescriptor, IsValidSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-            TOKEN_USER, TokenIntegrityLevel, TokenUser,
+            GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, IsValidSid,
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+            SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::{
             FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
             FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
         },
         System::{
-            Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize, SAFEARRAY,
-            },
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY},
             DataExchange::GetClipboardData,
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
@@ -54,9 +52,8 @@ use windows::{
                 PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
             },
             Threading::{
-                CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResetEvent,
-                SetEvent, WaitForMultipleObjects,
+                CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
+                WaitForMultipleObjects,
             },
             Variant::{VT_BOOL, VT_R8},
         },
@@ -75,7 +72,7 @@ use windows::{
             },
         },
     },
-    core::{Error, Interface, PCWSTR, PWSTR, Result as WinResult},
+    core::{Error, Interface, PCWSTR, Result as WinResult},
 };
 
 use crate::{
@@ -1895,7 +1892,7 @@ impl CurrentUserPipeSecurity {
         let mut needed = 0u32;
         let _ = unsafe { GetTokenInformation(handle(&token), TokenUser, None, 0, &mut needed) };
         if needed == 0 {
-            return Err(Error::from_win32()).context("size TokenUser for pipe ACL");
+            return Err(Error::from_thread()).context("size TokenUser for pipe ACL");
         }
         let mut token_buf = vec![0u8; needed as usize];
         unsafe {
@@ -1969,7 +1966,7 @@ fn create_pipe(name: PCWSTR, first: bool) -> Result<OwnedHandle> {
         )
     };
     if pipe.is_invalid() {
-        return Err(Error::from_win32()).context("create local RIME named pipe");
+        return Err(Error::from_thread()).context("create local RIME named pipe");
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(pipe.0) })
 }
@@ -2291,21 +2288,6 @@ fn window_title(window: WindowKey) -> String {
     let mut title = [0; 1024];
     let length = unsafe { GetWindowTextW(HWND(window.0 as usize as _), &mut title) };
     String::from_utf16_lossy(&title[..length.max(0) as usize])
-}
-
-pub(crate) struct Apartment;
-
-impl Apartment {
-    pub(crate) fn enter() -> WinResult<Self> {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
 }
 
 pub(crate) struct ForegroundInspector {
@@ -2664,7 +2646,8 @@ fn selection_anchor(focused: &IUIAutomationElement, window: RECT) -> Option<Anch
 fn line_anchor([left, top, width, height]: [f64; 4], window: RECT) -> Option<AnchorRect> {
     let right = left + width.max(1.0);
     let bottom = top + height;
-    if !(width >= 0.0 && height > 0.0)
+    if width < 0.0
+        || height <= 0.0
         || ![left, top, right, bottom]
             .iter()
             .all(|v| v.is_finite() && (i32::MIN as f64..=i32::MAX as f64).contains(v))
@@ -2680,63 +2663,6 @@ fn line_anchor([left, top, width, height]: [f64; 4], window: RECT) -> Option<Anc
         },
         window,
     )
-}
-
-fn process_identity(pid: u32) -> WinResult<(String, u32)> {
-    unsafe {
-        let process = OwnedHandle::from_raw_handle(
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?.0,
-        );
-        let mut path = vec![0; 32_768];
-        let mut len = path.len() as u32;
-        QueryFullProcessImageNameW(
-            handle(&process),
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )?;
-        let path = String::from_utf16_lossy(&path[..len as usize]);
-        let app = process_basename(&path);
-        Ok((app, integrity_level(handle(&process))?))
-    }
-}
-
-fn process_basename(path: &str) -> String {
-    path.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-fn integrity_level(process: HANDLE) -> WinResult<u32> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
-        let token = OwnedHandle::from_raw_handle(token.0);
-        let mut bytes = 0;
-        let _ = GetTokenInformation(handle(&token), TokenIntegrityLevel, None, 0, &mut bytes);
-        if (bytes as usize) < size_of::<TOKEN_MANDATORY_LABEL>() || bytes > 4096 {
-            return Err(Error::from(E_FAIL));
-        }
-        // Windows puts the integrity SID inside this aligned buffer.
-        let mut label = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-        GetTokenInformation(
-            handle(&token),
-            TokenIntegrityLevel,
-            Some(label.as_mut_ptr().cast()),
-            bytes,
-            &mut bytes,
-        )?;
-        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-        if !IsValidSid(sid).as_bool() {
-            return Err(Error::from(E_FAIL));
-        }
-        let count = *GetSidSubAuthorityCount(sid);
-        if count == 0 {
-            return Err(Error::from(E_FAIL));
-        }
-        Ok(*GetSidSubAuthority(sid, u32::from(count - 1)))
-    }
 }
 
 #[cfg(test)]
@@ -3724,11 +3650,15 @@ mod tests {
                 reranker.set_privacy_locked(false);
                 assert_eq!(query_context(3)?, "\n");
 
-                // 4. Restricted focus also returns empty "\n".
+                // 4. Unlocking cleared prior session commits; new active text still works and restricted focus returns empty "\n".
                 reranker.update_active_text("排查命名管道");
-                assert!(query_context(4)?.contains("超时\t"));
+                let unlocked = query_context(4)?;
+                assert!(unlocked.contains("命名管道\t"));
+                assert!(!unlocked.contains("超时\t"));
+                reranker.record_commit("重新复现命名管道超时问题");
+                assert!(query_context(5)?.contains("超时\t"));
                 reranker.set_restricted(true);
-                assert_eq!(query_context(5)?, "\n");
+                assert_eq!(query_context(6)?, "\n");
 
                 // 5. Existing Enter duplex reply continues to work identically on the same pipe.
                 thread::scope(|scope| {

@@ -33,11 +33,11 @@ CREATE INDEX idx_focus_dwells_time ON focus_dwells(ended_at_ms, app);
 CREATE TABLE compilations (
   id INTEGER PRIMARY KEY, created_at_ms INTEGER NOT NULL,
   perspective TEXT NOT NULL, date_label TEXT NOT NULL, commit_count INTEGER NOT NULL,
-  report_json TEXT NOT NULL, report_markdown TEXT NOT NULL
+  report_json TEXT NOT NULL, report_markdown TEXT NOT NULL, edited_markdown TEXT
 );
 ```
 
-`superseded_by IS NULL` 表示有效提交。唯一约束和 `duplicate_commits` 支持幂等导入，`session_id` 保留原始 64 位位型。`compilations` 是已保存的报告快照。
+`superseded_by IS NULL` 表示有效提交。唯一约束和 `duplicate_commits` 支持幂等导入，`session_id` 保留原始 64 位位型。`compilations` 是已保存的报告快照，`edited_markdown` 为用户手动修订并持久化的 Markdown 副本（`NULL` 表示展示原始 `report_markdown`）；打开旧库时自动执行 `ALTER TABLE compilations ADD COLUMN edited_markdown TEXT` 迁移。
 
 打开旧库时自动补建 `focus_dwells` 表和索引，并给 `commits` 增加可空的 `dwell_ms` 列。Rime 提交、翻译条发送、UIA 清空提交都可附带从本次聚焦开始到发送时的毫秒数，最多 300000 ms。旧记录、无法匹配焦点或发送时不足 1000 ms 的记录使用 NULL。导出的 NDJSON 仅在有值时写入 `data.dwell_ms`，旧日志可直接导入。
 
@@ -84,18 +84,19 @@ CREATE TABLE jobs (
   id INTEGER PRIMARY KEY, payload TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('PENDING','RUNNING','DONE','RETRY_WAIT','FAILED')),
   attempts INTEGER NOT NULL DEFAULT 0, due_at INTEGER NOT NULL DEFAULT 0,
-  lease_until INTEGER, result TEXT, last_error TEXT
+  lease_until INTEGER, result TEXT, last_error TEXT,
+  created_at_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE queue_health (
   id INTEGER PRIMARY KEY CHECK (id = 1), offline INTEGER NOT NULL
 );
 ```
 
-`payload` 是经秘密检测与实体替换的编译请求 JSON。初始为 `PENDING`；领取时进入 `RUNNING` 并增加 `attempts`，租约 5 分钟。成功写入经保护的 `result` 并进入 `DONE`；临时错误转 `RETRY_WAIT`，在 `due_at` 后可再次领取（1 秒起指数退避，上限 5 分钟）；永久错误为 `FAILED`。过期运行租约允许重领，完成时核对尝试次数。`due_at` 与 `lease_until` 为 Unix 毫秒。健康表保存单行离线标记。读取结果时在本机还原已登记实体，`[SECRET]` 继续保留。见 [Queue](../../poc/privacy-gateway/src/queue.rs)。
+`payload` 是经秘密检测与实体替换的编译请求 JSON。初始为 `PENDING` 并记录 `created_at_ms`（Unix 毫秒，打开旧库时自动补列并默认 `0`）；领取时进入 `RUNNING` 并增加 `attempts`，租约 5 分钟。成功写入经保护的 `result` 并进入 `DONE`；临时错误转 `RETRY_WAIT`，在 `due_at` 后可再次领取（1 秒起指数退避，上限 5 分钟）；永久错误为 `FAILED`。过期运行租约允许重领，完成时核对尝试次数。`due_at` 与 `lease_until` 为 Unix 毫秒。`MemoryStore::purge_older_than` 会同步调用 `Queue::purge_older_than` 清理 `created_at_ms <= cutoff` 的 `DONE`/`FAILED`/`RETRY_WAIT` 历史任务；交互编译前也会通过 `cancel_retry_wait` 丢弃过期重试任务。健康表保存单行离线标记。读取结果时在本机还原已登记实体，`[SECRET]` 继续保留。见 [Queue](../../poc/privacy-gateway/src/queue.rs)。
 
 ## config.json、vault.key 与 privacy-lock-state.json
 
-Windows 保存配置时，对顶层 `api_key` 与 `translate.api_key` 使用当前用户 DPAPI（`CryptProtectData`）；JSON 表示为 `dpapi:` 加密文的十六进制，空值可为 `null`。读取用 `CryptUnprotectData`，旧版明文配置在下一次正常保存时受保护。`PublicConfig` 对两组凭据分别仅暴露 `has_api_key` 和 `api_key_hint`。
+Windows 保存配置时，对顶层 `api_key` 与 `translate.api_key` 使用当前用户 DPAPI（`CryptProtectData`）；JSON 表示为 `dpapi:` 加密文的十六进制，空值可为 `null`。读取用 `CryptUnprotectData`，旧版明文配置在下一次正常保存时受保护。`PublicConfig` 对两组凭据分别仅暴露 `has_api_key` 和 `api_key_hint`。界面与桌面壳状态持久化字段包含 `ui_theme`、`ui_color_mode`、`onboarding_dismissed`（布尔，是否已关闭开箱引导条）与可选 `window_bounds`（`{x, y, width, height, maximized}`，启动时自动钳位至当前有效显示器工作区）。
 
 开启记忆库隐私锁并发生密码校验失败时，桌面服务在数据目录原子写入 `privacy-lock-state.json`，记录 `failed_attempts` 与 `locked_until_unix_ms`，以便错密冷却跨进程重启生效；解锁、改密、关闭隐私锁成功或隐私锁关闭状态下启动服务时删除该状态文件。见 [桌面服务](../../mvp/src/gui_server.rs)。
 

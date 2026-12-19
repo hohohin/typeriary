@@ -149,14 +149,10 @@ pub fn detect_ollama_status(base_url: &str) -> OllamaStatus {
 }
 
 pub(crate) fn parse_base_url(value: &str) -> Result<Uri> {
-    let base: Uri = value.parse().context("invalid Ollama URL")?;
+    let base = typeriary_poc_privacy_gateway::gateway::parse_http_url(value)
+        .map_err(|_| anyhow::anyhow!("Ollama URL must be an HTTP(S) base URL without credentials, a query or a fragment"))?;
     ensure!(
-        matches!(base.scheme_str(), Some("http" | "https"))
-            && base
-                .authority()
-                .is_some_and(|authority| !authority.as_str().contains('@'))
-            && base.query().is_none()
-            && !value.contains('#'),
+        base.query().is_none() && !value.contains('#'),
         "Ollama URL must be an HTTP(S) base URL without credentials, a query or a fragment"
     );
     Ok(base)
@@ -568,11 +564,21 @@ impl SetupJob {
             processes.installer_files = Some(InstallerFiles(folder));
         }
         let result = (|| {
-            let config = Agent::config_builder()
+            let mut builder = Agent::config_builder()
                 .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_recv_response(Some(Duration::from_secs(60)))
+                .timeout_per_read(Some(Duration::from_secs(60)))
                 .timeout_global(Some(Duration::from_secs(30 * 60)))
-                .https_only(true)
-                .build();
+                .https_only(true);
+            if env::var_os("HTTPS_PROXY").is_none()
+                && env::var_os("https_proxy").is_none()
+                && let Some(raw) = windows_proxy_server()
+                && let (_, Some(https_proxy)) = parse_windows_proxy_server(&raw)
+                && let Ok(proxy) = ureq::Proxy::new(&https_proxy)
+            {
+                builder = builder.proxy(Some(proxy));
+            }
+            let config = builder.build();
             let response = Agent::new_with_config(config)
                 .get("https://ollama.com/download/OllamaSetup.exe")
                 .call()
@@ -596,7 +602,10 @@ impl SetupJob {
                 let count = bytes.len();
                 source.consume(count);
             }
+            file.sync_all()?;
             drop(file);
+            verify_authenticode_signature(&path)
+                .context("OllamaSetup.exe 数字签名校验失败，已中止安装")?;
             self.log("正在静默安装 Ollama");
             self.run_installer(quiet_command(&path).args([
                 "/VERYSILENT",
@@ -632,6 +641,7 @@ impl SetupJob {
         // If Ollama inherits an installer pipe, its reader can outlive the installer.
         self.log_process_output(stdout, "安装器");
         self.log_process_output(stderr, "安装器");
+        let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             let mut processes = self.processes.lock().unwrap();
             self.check_open()?;
@@ -640,6 +650,12 @@ impl SetupJob {
                 processes.installer.take();
                 ensure!(status.success(), "installer exited with {status}");
                 return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                processes.installer.take();
+                bail!("安装程序执行超时（超过 5 分钟）");
             }
             drop(processes);
             thread::sleep(Duration::from_millis(100));
@@ -905,7 +921,67 @@ pub(crate) fn windows_proxy_server() -> Option<String> {
     String::from_utf16(&text[..end]).ok()
 }
 
-fn quiet_command(exe: &Path) -> Command {
+#[cfg(windows)]
+fn verify_authenticode_signature(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{
+            Foundation::{HWND, INVALID_HANDLE_VALUE},
+            Security::WinTrust::{
+                WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+                WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+                WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe {
+        WinVerifyTrust(
+            HWND(INVALID_HANDLE_VALUE.0),
+            &mut action,
+            (&raw mut data).cast(),
+        )
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    let _ = unsafe {
+        WinVerifyTrust(
+            HWND(INVALID_HANDLE_VALUE.0),
+            &mut action,
+            (&raw mut data).cast(),
+        )
+    };
+    ensure!(
+        status == 0,
+        "WinVerifyTrust rejected installer (status=0x{:08X})",
+        status as u32
+    );
+    Ok(())
+}
+
+pub(crate) fn quiet_command(exe: &Path) -> Command {
     let mut command = Command::new(exe);
     command.stdin(Stdio::null());
     #[cfg(windows)]

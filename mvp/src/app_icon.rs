@@ -28,12 +28,15 @@ mod native {
     };
     use anyhow::Result;
     use tao::window::Icon;
-    use windows::Win32::UI::{
-        HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi},
-        WindowsAndMessaging::{
-            CreateIconFromResourceEx, DestroyIcon, GetSystemMetrics, HICON, LR_DEFAULTCOLOR,
-            SM_CXSMICON,
+    use windows::{
+        Win32::UI::{
+            HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
+            WindowsAndMessaging::{
+                CreateIconFromResourceEx, DestroyIcon, FindWindowW, GetSystemMetrics, HICON,
+                LR_DEFAULTCOLOR, SM_CXSMICON,
+            },
         },
+        core::{PCWSTR, w},
     };
 
     pub fn tao_icon(size: u32) -> Result<Icon> {
@@ -70,8 +73,23 @@ mod native {
         create_tray_icon_for(DEFAULT_ICON_PALETTE)
     }
 
+    fn live_taskbar_dpi() -> u32 {
+        unsafe {
+            let taskbar_dpi = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+                .ok()
+                .map(|hwnd| GetDpiForWindow(hwnd))
+                .unwrap_or(0);
+            if taskbar_dpi > 0 {
+                return taskbar_dpi;
+            }
+            let system_dpi = GetDpiForSystem();
+            if system_dpi > 0 { system_dpi } else { 96 }
+        }
+    }
+
     pub fn create_tray_icon_for(palette: IconPalette) -> Result<OwnedIcon> {
-        let mut size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
+        let dpi = live_taskbar_dpi();
+        let mut size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
         if size <= 0 {
             size = unsafe { GetSystemMetrics(SM_CXSMICON) };
         }

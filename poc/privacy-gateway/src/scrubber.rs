@@ -94,10 +94,25 @@ pub fn scrub(input: &str) -> Scrubbed {
 
 pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
+    let mut offset = 0;
+    let gaps = crate::vault::TOKEN
+        .find_iter(input)
+        .map(|token| (token.start(), token.end()));
+    for (end, next_offset) in gaps.chain(std::iter::once((input.len(), input.len()))) {
+        if offset < end {
+            collect_secret_hits(&input[offset..end], offset, &mut hits);
+        }
+        offset = next_offset;
+    }
+    hits
+}
+
+fn collect_secret_hits(input: &str, base: usize, hits: &mut Vec<Hit>) {
+    let shift = |range: Range<usize>| (range.start + base)..(range.end + base);
     for regex in CREDENTIALS.iter() {
         for found in regex.find_iter(input) {
             hits.push(Hit {
-                range: found.range(),
+                range: shift(found.range()),
                 token: SECRET.to_owned(),
                 rule: RuleSource::RegexSecret,
             });
@@ -106,7 +121,7 @@ pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
     for cap in PREFIXED_API_KEY.captures_iter(input) {
         if let Some(secret_match) = cap.get(1) {
             hits.push(Hit {
-                range: secret_match.range(),
+                range: shift(secret_match.range()),
                 token: SECRET.to_owned(),
                 rule: RuleSource::RegexSecret,
             });
@@ -126,7 +141,7 @@ pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
             }
             if !card || looks_like_card(found.as_str()) {
                 hits.push(Hit {
-                    range,
+                    range: shift(range),
                     token: SECRET.to_owned(),
                     rule: RuleSource::RegexSecret,
                 });
@@ -134,7 +149,7 @@ pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
         }
     }
     for found in ENTROPY_TOKEN.find_iter(input) {
-        let range = found.range();
+        let range = shift(found.range());
         let overlaps_regex_secret = hits.iter().any(|existing| {
             existing.rule == RuleSource::RegexSecret
                 && existing.range.start < range.end
@@ -149,7 +164,7 @@ pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
         }
     }
     for found in STRONG_PASSWORD_TOKEN.find_iter(input) {
-        let range = found.range();
+        let range = shift(found.range());
         let overlaps_regex_secret = hits.iter().any(|existing| {
             existing.rule == RuleSource::RegexSecret
                 && existing.range.start < range.end
@@ -163,7 +178,6 @@ pub(crate) fn secret_hits(input: &str) -> Vec<Hit> {
             });
         }
     }
-    hits
 }
 
 fn looks_like_card(candidate: &str) -> bool {
@@ -311,13 +325,28 @@ fn looks_like_url_path_or_structured(token: &str) -> bool {
             && segments.iter().all(|part| {
                 !part.is_empty()
                     && (part.bytes().all(|b| b.is_ascii_alphabetic())
-                        || part.bytes().all(|b| b.is_ascii_digit()))
+                        || part.bytes().all(|b| b.is_ascii_digit())
+                        || is_structured_alnum_tag(part))
             })
         {
             return true;
         }
     }
     false
+}
+
+fn is_structured_alnum_tag(part: &str) -> bool {
+    if part.len() > 10 {
+        return false;
+    }
+    // Common version/platform/release tags such as v0, rc1, x64, 24H2, Windows11.
+    let bytes = part.as_bytes();
+    let transitions = bytes
+        .windows(2)
+        .filter(|pair| pair[0].is_ascii_digit() != pair[1].is_ascii_digit())
+        .count();
+    (transitions == 1 && bytes[0].is_ascii_alphabetic())
+        || (transitions <= 2 && part.len() <= 6)
 }
 
 fn shannon_entropy(token: &str) -> f64 {
@@ -451,6 +480,11 @@ mod tests {
             "2026-12-10T02:13:41.123Z",
             "Vec::with_capacity(16)",
             "550e8400-e29b-41d4-a716-446655440000",
+            "Typeriary_v0.2.1-rc1.zip",
+            "Windows11_24H2_x64.iso",
+            "[PROJ_1]-hotfix2",
+            "[PROJ_1](phase2)",
+            "[P1]:release_2",
         ];
         for text in spared {
             let result = scrub(text);

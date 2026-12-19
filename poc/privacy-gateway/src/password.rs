@@ -33,7 +33,7 @@ fn derive(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; 32]> 
         Digest::reset(&mut inner_hasher);
 
         let mut outer_hasher = outer.clone();
-        outer_hasher.update(&digest);
+        outer_hasher.update(digest);
         let result = outer_hasher.finalize_reset();
         Digest::reset(&mut outer_hasher);
 

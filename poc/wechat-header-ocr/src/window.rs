@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
@@ -18,11 +17,11 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+    GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, Error, PWSTR};
+use windows::core::{Error, PWSTR};
 
 use crate::crop::{Rect, WindowRect};
 
@@ -42,7 +41,7 @@ impl PerMonitorDpi {
         }
         let previous = unsafe { SetThreadDpiAwarenessContext(target) };
         if previous.0.is_null() {
-            return Err(Error::from_win32());
+            return Err(Error::from_thread());
         }
         Ok(Self(Some(previous)))
     }
@@ -194,7 +193,8 @@ fn is_accessible_integrity(pid: u32) -> bool {
     let Ok(current) = integrity_level(unsafe { GetCurrentProcess() }) else {
         return false;
     };
-    target <= current
+    const HIGH_INTEGRITY: u32 = 0x3000;
+    target < HIGH_INTEGRITY && target <= current
 }
 
 fn process_name(pid: u32) -> Option<String> {
@@ -243,62 +243,24 @@ pub fn foreground_wechat(process: &str) -> Option<Window> {
     })
 }
 
-pub fn find_window(
-    process: &str,
-    require_wechat_class: bool,
-) -> windows::core::Result<Option<Window>> {
-    let mut windows = Vec::<HWND>::new();
-    unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> BOOL {
-        // EnumWindows calls back synchronously with the vector supplied below.
-        unsafe { (&mut *(context.0 as *mut Vec<HWND>)).push(hwnd) };
-        BOOL(1)
+/// Returns true if any visible, uncloaked top-level window above `self.hwnd` in Z-order intersects `rect`.
+pub(crate) fn is_rect_occluded_above(target: HWND, rect: Rect) -> bool {
+    let mut above = unsafe { GetWindow(target, GW_HWNDPREV) };
+    let mut visited = 0usize;
+    while let Ok(hwnd) = above {
+        if hwnd.0.is_null() || visited >= 256 {
+            break;
+        }
+        visited += 1;
+        if eligible(hwnd)
+            && let Some(other) = bounds(hwnd)
+            && other.intersect(rect).is_some()
+        {
+            return true;
+        }
+        above = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
     }
-    unsafe {
-        EnumWindows(
-            Some(collect),
-            LPARAM((&mut windows as *mut Vec<HWND>) as isize),
-        )?
-    };
-
-    let foreground = unsafe { GetForegroundWindow() };
-    let mut names = HashMap::new();
-    let best = windows
-        .into_iter()
-        .filter_map(|hwnd| {
-            if !eligible(hwnd) {
-                return None;
-            }
-            let class_name = class_name(hwnd);
-            let is_wechat = class_name == WECHAT_CLASS;
-            if require_wechat_class && !is_wechat {
-                return None;
-            }
-            if is_wechat && !is_main_wechat_title(&window_title(hwnd)) {
-                return None;
-            }
-            let pid = window_pid(hwnd);
-            let process_name = names
-                .entry(pid)
-                .or_insert_with(|| process_name(pid))
-                .as_ref()?;
-            if !process_name.eq_ignore_ascii_case(process) {
-                return None;
-            }
-            let rect = bounds(hwnd)?;
-            let area = i64::from(rect.width()?) * i64::from(rect.height()?);
-            let rank = (is_wechat, area, hwnd == foreground);
-            Some((
-                rank,
-                Window {
-                    hwnd,
-                    pid,
-                    process_name: process_name.clone(),
-                    class_name,
-                },
-            ))
-        })
-        .max_by_key(|(rank, _)| *rank);
-    Ok(best.map(|(_, window)| window))
+    false
 }
 
 #[cfg(test)]

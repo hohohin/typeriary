@@ -58,4 +58,5 @@
 
 1. 按可执行文件 basename 匹配 `process_names`，先在窗口标题尝试 `title_regex`。例如内置规则从 `Example Domain - Google Chrome` 提取 `Example Domain` 写入 `tab_title`。
 2. 正则未命中时，`title_bar_paths` 只在当前 HWND 的标题栏内按路径寻找终端标签。每条路径含 2–6 个节点；首节点为 `title_bar`，后续每个节点都需精确的、非空白的 `automation_id`。`TitleRole` 的六个值和可出现的位置见 schema。
-3. UIA 查询预算 50 ms，过期响应丢弃。结果按 HWND 缓存 500 ms，同时核对 PID 和窗口标题。清空输入时需要复核的联系人查询绕过缓存。已匹配规则却无法解析时使用 `[App-Session]` 会话标签，目标字段留空。没有进程规则时直接使用非空窗口标题，否则也用 `[App-Session]`。
+3. UIA 查询预算 50 ms，过期响应丢弃。结果按 HWND 缓存 500 ms，同时核对 PID 和窗口标题。清空输入时需要复核的联系人查询绕过缓存。已匹配规则却无法解析时使用 `[App-Session]` 会话标签，目标字段留空。没有进程规则时直接使用非空窗口标题（对 `notepad.exe` 额外剥离未保存文件前缀 `*`），否则回退为 `[App-Session]`。
+4. 钉钉（`DingTalk.exe` / `DingTalkLauncher.exe`）会话标题兜底：若窗口标题正则与 `title_bar_paths` 均未命中联系人，`win_sensor` 会通过独立隔离的 UIA 工作线程（`capture-win-dingtalk-uia`，单槽 `sync_channel`、50 ms 预算、按 `(window_id, process_id, control_id)` 缓存 500 ms）在聊天页顶部锚点区域内剪枝遍历（最大深度 6、最多 48 节点）提取对话/群聊标题，避免阻塞主采集线程。

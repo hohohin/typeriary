@@ -15,7 +15,7 @@ use typeriary_poc_privacy_gateway::{
 };
 
 use crate::{
-    compile::{CompileRange, CompileWindow, compile_memories_in_range},
+    compile::{CompileRange, CompileSettings, CompileWindow, compile_memories_in_range},
     config::{GuiConfig, open_vault},
     doctor::run_doctor,
     store::MemoryStore,
@@ -238,7 +238,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "compile_report",
-            "Compile a privacy-filtered report. Defaults to offline inference and peer masking. Explicit timestamps override the UTC window bounds.",
+            "Compile a privacy-filtered report. Defaults to offline inference and peer masking. Explicit timestamps override the local-time window bounds.",
             json!({
                 "perspective":{"type":"string","enum":["daily","weekly","handoff"]},
                 "range":{"type":"string","enum":["all","today","last_7_days"]},
@@ -275,8 +275,8 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "memory_purge",
-            "Delete commits older than the specified age in days.",
-            json!({"older_than_days":unsigned}),
+            "Delete commits older than the specified age in days (1 to 3650).",
+            json!({"older_than_days":{"type":"integer","minimum":1,"maximum":3650}}),
             &["older_than_days"],
         ),
     ]
@@ -351,19 +351,33 @@ impl Tool {
                 use_config,
             } => {
                 let range = CompileRange::resolve(range.unwrap_or_default(), since_ms, until_ms)?;
-                let backend: Box<dyn InferenceBackend> = if use_config.unwrap_or(false) {
-                    GuiConfig::load(dir)?.analysis_backend()?
+                let loaded_config = if use_config.unwrap_or(false) {
+                    Some(GuiConfig::load(dir)?)
                 } else {
-                    Box::new(MockBackend::default())
+                    None
                 };
+                let backend: Box<dyn InferenceBackend> = match &loaded_config {
+                    Some(cfg) => cfg.analysis_backend()?,
+                    None => Box::new(MockBackend::default()),
+                };
+                let custom_prompt = loaded_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.prompts.for_perspective(perspective));
+                let lease_ms = loaded_config
+                    .as_ref()
+                    .map(|cfg| cfg.timeout_secs.saturating_add(60).saturating_mul(1000) as i64);
                 serde_json::to_value(compile_memories_in_range(
                     &store()?,
                     &mut open_vault(dir)?,
                     &mut Queue::open(dir.join("queue.sqlite3"))?,
                     backend.as_ref(),
-                    perspective,
-                    range,
-                    register_peers.unwrap_or(true),
+                    CompileSettings {
+                        perspective,
+                        range,
+                        register_peers: register_peers.unwrap_or(false),
+                        custom_prompt,
+                        lease_ms,
+                    },
                     |_| Ok(()),
                 )?)?
             }
@@ -512,6 +526,30 @@ mod tests {
         assert_eq!(call("memory_delete", json!({"id":1})), true);
         assert_eq!(call("memory_purge", json!({"older_than_days":1})), 1);
         assert_eq!(call("get_stats", json!({}))["raw_commits"], 0);
+        // Default compile_report masks peers without mutating the vault.
+        let dir2 = ScratchDir::new()?;
+        let mut s2 = MemoryStore::open(dir2.path())?;
+        s2.insert_commit(&NewCommit {
+            timestamp_ms: 1000,
+            dwell_ms: None,
+            app: "Weixin.exe".into(),
+            window_title: "微信".into(),
+            peer_name: Some("隐秘联系人".into()),
+            session_id: 1,
+            origin: "Typing".into(),
+            reason: "SendClear".into(),
+            text: "同步排期".into(),
+        })?;
+        drop(s2);
+        let r2 = reply(
+            dir2.path(),
+            "tools/call",
+            json!({"name":"compile_report","arguments":{"perspective":"daily"}}),
+        );
+        assert_ne!(r2["result"]["isError"], true);
+        let text2 = r2["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text2.contains("隐秘联系人"));
+        assert!(open_vault(dir2.path())?.list_entities()?.is_empty());
         Ok(())
     }
 
@@ -538,6 +576,7 @@ mod tests {
             ("memory_delete", json!({"id":"secret-fixture"})),
             ("memory_delete", json!([1])),
             ("memory_purge", json!({"older_than_days":-1})),
+            ("memory_purge", json!({"older_than_days":0})),
             ("recall_memories", json!({})),
             ("vault_register", json!({"kind":"project","canonical":""})),
             ("compile_report", json!({"perspective":"daily"})),

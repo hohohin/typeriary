@@ -62,32 +62,55 @@ impl Queue {
 
     fn initialize(db: Connection) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch(
-            "PRAGMA journal_mode = DELETE;
-            PRAGMA secure_delete = ON;
-            CREATE TABLE IF NOT EXISTS jobs (
-                id INTEGER PRIMARY KEY,
-                payload TEXT NOT NULL,
-                state TEXT NOT NULL CHECK (state IN ('PENDING', 'RUNNING', 'DONE', 'RETRY_WAIT', 'FAILED')),
-                attempts INTEGER NOT NULL DEFAULT 0,
-                due_at INTEGER NOT NULL DEFAULT 0,
-                lease_until INTEGER,
-                result TEXT,
-                last_error TEXT
-            );
-            CREATE TABLE IF NOT EXISTS queue_health (
-                id INTEGER PRIMARY KEY CHECK (id = 1), offline INTEGER NOT NULL
-            );
-            INSERT OR IGNORE INTO queue_health VALUES (1, 0);",
+        let journal_mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            db.pragma_update(None, "journal_mode", "DELETE")?;
+        }
+        db.execute_batch("PRAGMA secure_delete = ON;")?;
+        let schema_ready: bool = db.query_row(
+            "SELECT COUNT(*) = 2 FROM sqlite_schema
+             WHERE type = 'table' AND name IN ('jobs', 'queue_health')",
+            [],
+            |row| row.get(0),
         )?;
+        if !schema_ready {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('PENDING', 'RUNNING', 'DONE', 'RETRY_WAIT', 'FAILED')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    due_at INTEGER NOT NULL DEFAULT 0,
+                    lease_until INTEGER,
+                    result TEXT,
+                    last_error TEXT,
+                    created_at_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS queue_health (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), offline INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO queue_health VALUES (1, 0);",
+            )?;
+        }
+        let has_created_at: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'created_at_ms')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_created_at {
+            db.execute(
+                "ALTER TABLE jobs ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self { db })
     }
 
     pub fn enqueue(&self, request: &PreparedCompilation) -> Result<i64> {
         let payload = serde_json::to_string(request)?;
         let id = self.db.query_row(
-            "INSERT INTO jobs (payload, state) VALUES (?1, 'PENDING') RETURNING id",
-            [payload],
+            "INSERT INTO jobs (payload, state, created_at_ms) VALUES (?1, 'PENDING', ?2) RETURNING id",
+            params![payload, unix_ms()],
             |row| row.get(0),
         )?;
         Ok(id)
@@ -140,14 +163,48 @@ impl Queue {
             .transpose()
     }
 
+    pub fn delete_job(&self, id: i64) -> Result<bool> {
+        Ok(self.db.execute("DELETE FROM jobs WHERE id = ?1", [id])? != 0)
+    }
+
+    /// Discards stale retry-waiting jobs before an interactive compilation so outages do not replay N duplicate LLM runs.
+    pub fn cancel_retry_wait(&self) -> Result<usize> {
+        Ok(self
+            .db
+            .execute("DELETE FROM jobs WHERE state = 'RETRY_WAIT'", [])?)
+    }
+
+    /// Purges completed, failed, and retry-waiting jobs created at or before `cutoff_ms` (including legacy 0 timestamps).
+    pub fn purge_older_than(&self, cutoff_ms: u64) -> Result<usize> {
+        let Some(last) = cutoff_ms.checked_sub(1) else {
+            return Ok(0);
+        };
+        let last = i64::try_from(last).unwrap_or(i64::MAX);
+        Ok(self.db.execute(
+            "DELETE FROM jobs WHERE state IN ('DONE', 'FAILED', 'RETRY_WAIT') AND created_at_ms <= ?1",
+            [last],
+        )?)
+    }
+
     pub fn drain(&mut self, vault: &Vault, backend: &dyn InferenceBackend) -> Result<DrainReport> {
-        self.drain_with_clock(vault, backend, unix_ms)
+        self.drain_with_lease(vault, backend, RUNNING_LEASE_MS)
+    }
+
+    pub fn drain_with_lease(
+        &mut self,
+        vault: &Vault,
+        backend: &dyn InferenceBackend,
+        lease_ms: i64,
+    ) -> Result<DrainReport> {
+        let lease_ms = lease_ms.max(RUNNING_LEASE_MS);
+        self.drain_with_clock(vault, backend, lease_ms, unix_ms)
     }
 
     fn drain_with_clock(
         &mut self,
         vault: &Vault,
         backend: &dyn InferenceBackend,
+        lease_ms: i64,
         now: impl Fn() -> i64,
     ) -> Result<DrainReport> {
         enum Outcome {
@@ -163,7 +220,7 @@ impl Queue {
             return Err(error.clone().into());
         }
         let cutoff = now();
-        self.record_health(health.as_ref().map(|()| ()), cutoff)?;
+        self.record_health(health.as_ref(), cutoff)?;
         let last_id: i64 =
             self.db
                 .query_row("SELECT COALESCE(MAX(id), 0) FROM jobs", [], |row| {
@@ -171,7 +228,7 @@ impl Queue {
                 })?;
         let mut report = DrainReport::default();
 
-        while let Some(claim) = self.claim(cutoff, last_id, now())? {
+        while let Some(claim) = self.claim(cutoff, last_id, now(), lease_ms)? {
             let (payload, outcome) = match &health {
                 Err(error) => (claim.payload.clone(), Outcome::Retryable(error.clone())),
                 Ok(()) => {
@@ -238,14 +295,14 @@ impl Queue {
 
     fn record_health(
         &mut self,
-        health: std::result::Result<(), &BackendError>,
+        health: std::result::Result<&(), &BackendError>,
         now: i64,
     ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         match health {
-            Ok(()) => {
+            Ok(&()) => {
                 if tx.execute(
                     "UPDATE queue_health SET offline = 0 WHERE id = 1 AND offline = 1",
                     [],
@@ -266,7 +323,7 @@ impl Queue {
         Ok(())
     }
 
-    fn claim(&self, cutoff: i64, last_id: i64, now: i64) -> Result<Option<Claim>> {
+    fn claim(&self, cutoff: i64, last_id: i64, now: i64, lease_ms: i64) -> Result<Option<Claim>> {
         // One UPDATE acts as a compare-and-set across processes. Expired leases are
         // reclaimed after a crash. The attempt counter fences late completions.
         let claim = self
@@ -280,7 +337,7 @@ impl Queue {
                  ) ORDER BY id LIMIT 1
              )
              RETURNING id, payload, attempts",
-                params![now + RUNNING_LEASE_MS, last_id, cutoff],
+                params![now.saturating_add(lease_ms), last_id, cutoff],
                 |row| {
                     Ok(Claim {
                         id: row.get(0)?,
@@ -295,19 +352,8 @@ impl Queue {
 }
 
 fn sanitize_error(error: &anyhow::Error) -> String {
-    let scrubbed = crate::scrubber::scrub(&error.to_string()).text;
-    let collapsed: String = scrubbed
-        .split(|ch: char| ch.is_control() || ch.is_whitespace())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let bounded: String = collapsed.chars().take(200).collect();
-    let bounded = bounded.trim_end();
-    if bounded.is_empty() {
-        "invalid queued compilation payload".to_owned()
-    } else {
-        bounded.to_owned()
-    }
+    crate::gateway::scrub_error_message(&error.to_string(), None)
+        .unwrap_or_else(|| "invalid queued compilation payload".to_owned())
 }
 
 fn backoff_ms(attempt: i64) -> i64 {
@@ -339,26 +385,26 @@ mod tests {
         let backend = MockBackend::new(false);
         assert_eq!(queue.job(id)?.unwrap().state, JobState::Pending);
         assert_eq!(
-            queue.drain_with_clock(&vault, &backend, || 100)?.retry_wait,
+            queue.drain_with_clock(&vault, &backend, RUNNING_LEASE_MS, || 100)?.retry_wait,
             [id]
         );
         assert_eq!(queue.job(id)?.unwrap().retry_at_ms, Some(1100));
         assert!(
             queue
-                .drain_with_clock(&vault, &backend, || 1099)?
+                .drain_with_clock(&vault, &backend, RUNNING_LEASE_MS, || 1099)?
                 .retry_wait
                 .is_empty()
         );
         assert_eq!(
             queue
-                .drain_with_clock(&vault, &backend, || 1100)?
+                .drain_with_clock(&vault, &backend, RUNNING_LEASE_MS, || 1100)?
                 .retry_wait,
             [id]
         );
         assert_eq!(queue.job(id)?.unwrap().retry_at_ms, Some(3100));
         assert_eq!(
             queue
-                .drain_with_clock(&vault, &backend, || 3100)?
+                .drain_with_clock(&vault, &backend, RUNNING_LEASE_MS, || 3100)?
                 .retry_wait,
             [id]
         );
@@ -366,7 +412,7 @@ mod tests {
         assert_eq!(backoff_ms(100), 300_000);
         backend.set_online(true);
         assert_eq!(
-            queue.drain_with_clock(&vault, &backend, || 3101)?.completed,
+            queue.drain_with_clock(&vault, &backend, RUNNING_LEASE_MS, || 3101)?.completed,
             [id]
         );
         assert_eq!(queue.job(id)?.unwrap().state, JobState::Done);
@@ -391,19 +437,19 @@ mod tests {
         let (request, _) =
             PreparedCompilation::prepare(&vault, Perspective::Handoff, &["work".into()])?;
         let id = queue.enqueue(&request)?;
-        let claim = queue.claim(200, id, 200)?.unwrap();
+        let claim = queue.claim(200, id, 200, RUNNING_LEASE_MS)?.unwrap();
         assert_eq!(claim.attempt, 1);
         assert_eq!(queue.job(id)?.unwrap().state, JobState::Running);
         assert!(
             queue
-                .drain_with_clock(&vault, &Unauthorized, || 201)?
+                .drain_with_clock(&vault, &Unauthorized, RUNNING_LEASE_MS, || 201)?
                 .failed
                 .is_empty()
         );
         let expired = 200 + RUNNING_LEASE_MS;
         assert_eq!(
             queue
-                .drain_with_clock(&vault, &Unauthorized, || expired)?
+                .drain_with_clock(&vault, &Unauthorized, RUNNING_LEASE_MS, || expired)?
                 .failed,
             [id]
         );
@@ -413,7 +459,7 @@ mod tests {
         assert_eq!(job.last_error.as_deref(), Some("backend HTTP 401"));
         assert!(
             queue
-                .drain_with_clock(&vault, &MockBackend::default(), || expired + 1)?
+                .drain_with_clock(&vault, &MockBackend::default(), RUNNING_LEASE_MS, || expired + 1)?
                 .completed
                 .is_empty()
         );
@@ -442,7 +488,7 @@ mod tests {
             PreparedCompilation::prepare(&vault, Perspective::Daily, &["valid work".into()])?;
         let good_id = queue.enqueue(&good_req)?;
 
-        let report = queue.drain_with_clock(&vault, &MockBackend::default(), || 100)?;
+        let report = queue.drain_with_clock(&vault, &MockBackend::default(), RUNNING_LEASE_MS, || 100)?;
         assert_eq!(report.failed, [bad_id]);
         assert_eq!(report.completed, [good_id]);
         let bad_job = queue.job(bad_id)?.unwrap();
@@ -476,11 +522,11 @@ mod tests {
             PreparedCompilation::prepare(&vault, Perspective::Daily, &["work".into()])?;
         let id = queue.enqueue(&req)?;
         let gate = AuthGate(std::sync::atomic::AtomicBool::new(false));
-        assert!(queue.drain_with_clock(&vault, &gate, || 100).is_err());
+        assert!(queue.drain_with_clock(&vault, &gate, RUNNING_LEASE_MS, || 100).is_err());
         assert_eq!(queue.job(id)?.unwrap().state, JobState::Pending);
 
         gate.0.store(true, Ordering::Relaxed);
-        let report = queue.drain_with_clock(&vault, &gate, || 101)?;
+        let report = queue.drain_with_clock(&vault, &gate, RUNNING_LEASE_MS, || 101)?;
         assert_eq!(report.completed, [id]);
         assert_eq!(queue.job(id)?.unwrap().state, JobState::Done);
         Ok(())
@@ -512,14 +558,14 @@ mod tests {
         let backend = FlakyCompile(std::sync::atomic::AtomicBool::new(false));
 
         assert_eq!(
-            queue.drain_with_clock(&vault, &backend, || 100)?.retry_wait,
+            queue.drain_with_clock(&vault, &backend, RUNNING_LEASE_MS, || 100)?.retry_wait,
             [id]
         );
         assert_eq!(queue.job(id)?.unwrap().retry_at_ms, Some(1100));
 
         backend.0.store(true, Ordering::Relaxed);
         assert_eq!(
-            queue.drain_with_clock(&vault, &backend, || 101)?.completed,
+            queue.drain_with_clock(&vault, &backend, RUNNING_LEASE_MS, || 101)?.completed,
             [id]
         );
         assert_eq!(queue.job(id)?.unwrap().state, JobState::Done);

@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use typeriary::{
-    compile::{CompileRange, compile_memories_in_range},
+    compile::{CompileRange, CompileSettings, compile_memories_in_range},
     config::{GuiConfig, open_vault},
     daemon,
     doctor::run_doctor,
@@ -244,6 +244,11 @@ fn run_gui(_: &Path, options: GuiOptions) -> Result<()> {
 fn run_compile(data_dir: &Path, options: &CompileOptions, output: &mut impl Write) -> Result<()> {
     let range = CompileRange::resolve(options.range, options.since_ms, options.until_ms)?;
     let remote = &options.remote;
+    let loaded_config = if options.use_config && remote.endpoint.is_none() {
+        Some(GuiConfig::load(data_dir)?)
+    } else {
+        None
+    };
     let backend: Box<dyn InferenceBackend> = match (&remote.endpoint, &remote.model) {
         (Some(endpoint), Some(model)) => Box::new(OpenAiCompatBackend::new(
             endpoint,
@@ -252,9 +257,17 @@ fn run_compile(data_dir: &Path, options: &CompileOptions, output: &mut impl Writ
             remote.timeout.unwrap_or(Duration::from_secs(30)),
             remote.health_url.as_deref(),
         )?),
-        _ if options.use_config => GuiConfig::load(data_dir)?.analysis_backend()?,
-        _ => Box::new(MockBackend::default()),
+        _ => match &loaded_config {
+            Some(cfg) => cfg.analysis_backend()?,
+            None => Box::new(MockBackend::default()),
+        },
     };
+    let custom_prompt = loaded_config
+        .as_ref()
+        .and_then(|cfg| cfg.prompts.for_perspective(options.perspective));
+    let lease_ms = loaded_config
+        .as_ref()
+        .map(|cfg| cfg.timeout_secs.saturating_add(60).saturating_mul(1000) as i64);
     let store = MemoryStore::open(data_dir)?;
     let mut vault = open_vault(data_dir)?;
     let mut queue =
@@ -264,9 +277,13 @@ fn run_compile(data_dir: &Path, options: &CompileOptions, output: &mut impl Writ
         &mut vault,
         &mut queue,
         backend.as_ref(),
-        options.perspective,
-        range,
-        options.register_peers,
+        CompileSettings {
+            perspective: options.perspective,
+            range,
+            register_peers: options.register_peers,
+            custom_prompt,
+            lease_ms,
+        },
         |diff| {
             if options.audit {
                 write_audit(&mut io::stderr().lock(), diff)?;

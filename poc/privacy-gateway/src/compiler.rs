@@ -41,6 +41,8 @@ impl fmt::Display for Perspective {
 struct RequestData {
     perspective: Perspective,
     sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_prompt: Option<String>,
 }
 
 /// Only the privacy pipeline can construct a backend request. The local diff is separate.
@@ -61,13 +63,22 @@ impl PreparedCompilation {
         perspective: Perspective,
         sessions: &[String],
     ) -> Result<(Self, Vec<SessionDiff>)> {
+        Self::prepare_with_prompt(vault, perspective, sessions, None)
+    }
+
+    pub fn prepare_with_prompt(
+        vault: &Vault,
+        perspective: Perspective,
+        sessions: &[String],
+        custom_prompt: Option<&str>,
+    ) -> Result<(Self, Vec<SessionDiff>)> {
         ensure!(
             sessions.iter().any(|text| !text.trim().is_empty()),
             "provide at least one nonempty session"
         );
         let redactor = vault.redactor()?;
         let mut diff = Vec::new();
-        let sessions = sessions
+        let sessions: Vec<String> = sessions
             .iter()
             .enumerate()
             .map(|(session_index, text)| {
@@ -81,10 +92,23 @@ impl PreparedCompilation {
                 scrubbed.text
             })
             .collect();
+        let prompt_index = sessions.len();
+        let custom_prompt = custom_prompt
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+            .map(|prompt| {
+                let scrubbed = redactor.protect(prompt);
+                diff.extend(scrubbed.diff.into_iter().map(|hit| SessionDiff {
+                    session_index: prompt_index,
+                    hit,
+                }));
+                scrubbed.text
+            });
         Ok((
             Self(RequestData {
                 perspective,
                 sessions,
+                custom_prompt,
             }),
             diff,
         ))
@@ -98,9 +122,30 @@ impl PreparedCompilation {
         &self.0.sessions
     }
 
+    pub fn custom_prompt(&self) -> Option<&str> {
+        self.0.custom_prompt.as_deref()
+    }
+
+    pub fn user_payload_json(&self) -> Result<String> {
+        #[derive(Serialize)]
+        struct UserPayload<'a> {
+            perspective: Perspective,
+            sessions: &'a [String],
+        }
+        Ok(serde_json::to_string(&UserPayload {
+            perspective: self.0.perspective,
+            sessions: &self.0.sessions,
+        })?)
+    }
+
     pub(crate) fn load(vault: &Vault, stored: &str) -> Result<Self> {
         let request: RequestData = serde_json::from_str(stored)?;
-        let (request, _) = Self::prepare(vault, request.perspective, &request.sessions)?;
+        let (request, _) = Self::prepare_with_prompt(
+            vault,
+            request.perspective,
+            &request.sessions,
+            request.custom_prompt.as_deref(),
+        )?;
         Ok(request)
     }
 }

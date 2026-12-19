@@ -100,11 +100,11 @@ impl OpenAiCompatBackend {
         ensure!(!model.trim().is_empty(), "a model name is required");
         ensure!(!timeout.is_zero(), "HTTP timeout must be positive");
         let base_url = base_url.trim_end_matches('/');
-        let base = parse_url(base_url)?;
+        let base = parse_http_url(base_url)?;
         ensure!(base.query().is_none(), "base URL cannot contain a query");
-        let completion_url = parse_url(&format!("{base_url}/chat/completions"))?;
+        let completion_url = parse_http_url(&format!("{base_url}/chat/completions"))?;
         let health_url =
-            health_url.map_or_else(|| parse_url(&format!("{base_url}/models")), parse_url)?;
+            health_url.map_or_else(|| parse_http_url(&format!("{base_url}/models")), parse_http_url)?;
         ensure!(
             base.scheme() == health_url.scheme() && base.authority() == health_url.authority(),
             "health URL must share the base URL origin"
@@ -167,9 +167,15 @@ impl InferenceBackend for OpenAiCompatBackend {
         if let Some(auth) = &self.authorization {
             post = post.header("Authorization", auth.clone());
         }
-        let content = serde_json::to_string(request).map_err(|_| BackendError::InvalidResponse)?;
+        let content = request
+            .user_payload_json()
+            .map_err(|_| BackendError::InvalidResponse)?;
         let perspective = request.perspective();
-        let system = instructions(perspective, self.prompts.for_perspective(perspective));
+        let prompt_override = request
+            .custom_prompt()
+            .or_else(|| self.prompts.for_perspective(perspective))
+            .map(|p| crate::scrubber::scrub(p).text);
+        let system = instructions(perspective, prompt_override.as_deref());
         let mut response = post
             .send_json(json!({
                 "model": self.model,
@@ -205,10 +211,10 @@ impl OllamaBackend {
         ensure!(!model.trim().is_empty(), "a model name is required");
         ensure!(!timeout.is_zero(), "HTTP timeout must be positive");
         let base_url = base_url.trim_end_matches('/');
-        let base = parse_url(base_url)?;
+        let base = parse_http_url(base_url)?;
         ensure!(base.query().is_none(), "base URL cannot contain a query");
-        let chat_url = parse_url(&format!("{base_url}/api/chat"))?;
-        let health_url = parse_url(&format!("{base_url}/api/tags"))?;
+        let chat_url = parse_http_url(&format!("{base_url}/api/chat"))?;
+        let health_url = parse_http_url(&format!("{base_url}/api/tags"))?;
         let config = Config::builder()
             .max_redirects(0)
             .proxy(None)
@@ -236,6 +242,7 @@ impl OllamaBackend {
         self
     }
 
+    #[cfg(test)]
     pub fn with_num_ctx(mut self, num_ctx: u32) -> Self {
         self.num_ctx = (num_ctx > 0).then_some(num_ctx);
         self
@@ -291,9 +298,15 @@ impl InferenceBackend for OllamaBackend {
     }
 
     fn compile(&self, request: &PreparedCompilation) -> BackendResult<Compilation> {
-        let content = serde_json::to_string(request).map_err(|_| BackendError::InvalidResponse)?;
+        let content = request
+            .user_payload_json()
+            .map_err(|_| BackendError::InvalidResponse)?;
         let perspective = request.perspective();
-        let system = instructions(perspective, self.prompts.for_perspective(perspective));
+        let prompt_override = request
+            .custom_prompt()
+            .or_else(|| self.prompts.for_perspective(perspective))
+            .map(|p| crate::scrubber::scrub(p).text);
+        let system = instructions(perspective, prompt_override.as_deref());
         let num_ctx = self
             .num_ctx
             .unwrap_or_else(|| choose_ollama_num_ctx(system.len() + content.len()));
@@ -592,10 +605,11 @@ fn extract_compilation_json(content: &str) -> BackendResult<&str> {
     outermost_json_object(content).ok_or(BackendError::InvalidResponse)
 }
 
-fn parse_url(value: &str) -> Result<Uri> {
+pub fn parse_http_url(value: &str) -> Result<Uri> {
     let url: Uri = value.parse().map_err(|_| anyhow!("invalid backend URL"))?;
     ensure!(
         matches!(url.scheme_str(), Some("http" | "https"))
+            && url.host().is_some_and(|host| !host.is_empty())
             && url
                 .authority()
                 .is_some_and(|authority| !authority.as_str().contains('@'))
@@ -633,26 +647,26 @@ fn extract_http_error_detail(body: &str) -> Option<String> {
     http_error_detail(body, None)
 }
 
+pub fn scrub_error_message(message: &str, token: Option<&str>) -> Option<String> {
+    let message = match token {
+        Some(token) if !token.is_empty() => Cow::Owned(message.replace(token, "[credential hidden]")),
+        _ => Cow::Borrowed(message),
+    };
+    let scrubbed = crate::scrubber::scrub(&message).text;
+    let words: Vec<_> = scrubbed
+        .split(|ch: char| ch.is_control() || ch.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let detail: String = words.join(" ").chars().take(200).collect();
+    let detail = detail.trim_end();
+    (!detail.is_empty()).then(|| detail.to_owned())
+}
+
 fn http_error_detail(body: &str, token: Option<&str>) -> Option<String> {
     let error: Value = serde_json::from_str(body).ok()?;
     ["/error/message", "/error", "/message"]
         .into_iter()
-        .find_map(|path| {
-            let message = error.pointer(path)?.as_str()?;
-            // Redact an echoed request credential and any embedded secrets before truncation.
-            let message = match token {
-                Some(token) => Cow::Owned(message.replace(token, "[credential hidden]")),
-                None => Cow::Borrowed(message),
-            };
-            let scrubbed = crate::scrubber::scrub(&message).text;
-            let words: Vec<_> = scrubbed
-                .split(|ch: char| ch.is_control() || ch.is_whitespace())
-                .filter(|word| !word.is_empty())
-                .collect();
-            let detail: String = words.join(" ").chars().take(200).collect();
-            let detail = detail.trim_end();
-            (!detail.is_empty()).then(|| detail.to_owned())
-        })
+        .find_map(|path| scrub_error_message(error.pointer(path)?.as_str()?, token))
 }
 
 fn request_error(error: ureq::Error) -> BackendError {

@@ -116,6 +116,12 @@ pub struct ThemeModeColors {
     pub danger_soft: String,
     pub danger_text: String,
     pub shadow_color: String,
+    #[serde(default)]
+    pub mark_fg: Option<String>,
+    #[serde(default)]
+    pub mark_bg: Option<String>,
+    #[serde(default)]
+    pub mark_border: Option<String>,
     pub dwm_caption: [u8; 3],
     pub dwm_border: [u8; 3],
 }
@@ -218,6 +224,9 @@ pub fn is_safe_css_color(value: &str) -> bool {
     if v.contains([';', '{', '}', '<', '>', '"', '\'', '\\', '\n', '\r']) {
         return false;
     }
+    if v == "transparent" {
+        return true;
+    }
     if let Some(hex) = v.strip_prefix('#') {
         return matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
@@ -282,8 +291,20 @@ fn system_prefers_dark() -> bool {
 }
 
 impl ThemeModeColors {
+    pub fn resolved_mark_fg(&self) -> &str {
+        self.mark_fg.as_deref().unwrap_or(&self.on_accent)
+    }
+
+    pub fn resolved_mark_bg(&self) -> &str {
+        self.mark_bg.as_deref().unwrap_or(&self.accent)
+    }
+
+    pub fn resolved_mark_border(&self) -> &str {
+        self.mark_border.as_deref().unwrap_or("transparent")
+    }
+
     fn validate(&self) -> bool {
-        [
+        let required_ok = [
             &self.bg_app,
             &self.bg_sidebar,
             &self.bg_surface,
@@ -322,7 +343,11 @@ impl ThemeModeColors {
             &self.shadow_color,
         ]
         .into_iter()
-        .all(|c| is_safe_css_color(c))
+        .all(|c| is_safe_css_color(c));
+        let optional_ok = [&self.mark_fg, &self.mark_bg, &self.mark_border]
+            .into_iter()
+            .all(|opt| opt.as_deref().is_none_or(is_safe_css_color));
+        required_ok && optional_ok
     }
 }
 
@@ -384,11 +409,22 @@ impl ThemeDefinition {
 
     pub fn render_css_rules(&self) -> Vec<String> {
         let mut rules = Vec::with_capacity(3);
-        let ld = |light: &str, dark: &str| format!("light-dark({light},{dark})");
+        let ld = |light: &str, dark: &str| {
+            if light == dark {
+                light.to_owned()
+            } else {
+                format!("light-dark({light},{dark})")
+            }
+        };
         let (l, d, r, p) = (&self.light, &self.dark, &self.radii, &self.preview);
+        let selector = if self.id == DEFAULT_UI_THEME {
+            format!(":root,html[data-ui-theme=\"{}\"]", self.id)
+        } else {
+            format!("html[data-ui-theme=\"{}\"]", self.id)
+        };
         let main_rule = format!(
             concat!(
-                "html[data-ui-theme=\"{id}\"]{{",
+                "{selector}{{",
                 "--bg-app:{bg_app};--bg-sidebar:{bg_sidebar};--bg-surface:{bg_surface};",
                 "--bg-elevated:{bg_elevated};--bg-field:{bg_field};",
                 "--border-subtle:{border_subtle};--border-strong:{border_strong};",
@@ -396,6 +432,7 @@ impl ThemeDefinition {
                 "--accent:{accent};--accent-hover:{accent_hover};--accent-active:{accent_active};",
                 "--on-accent:{on_accent};--accent-soft:{accent_soft};--accent-text:{accent_text};",
                 "--spark:{spark};--spark-on:{spark_on};",
+                "--mark-fg:{mark_fg};--mark-bg:{mark_bg};--mark-border:{mark_border};",
                 "--sidebar-text:{sidebar_text};--sidebar-muted:{sidebar_muted};--sidebar-border:{sidebar_border};",
                 "--sidebar-hover:{sidebar_hover};--sidebar-active-bg:{sidebar_active_bg};--sidebar-active-text:{sidebar_active_text};",
                 "--sidebar-card-bg:{sidebar_card_bg};--sidebar-card-border:{sidebar_card_border};",
@@ -406,7 +443,7 @@ impl ThemeDefinition {
                 "--r-panel:{rp}px;--r-control:{rc}px;--r-input:{ri}px;--r-card:{rk}px;--r-pill:{rl}px;--r-badge:{rb}px;",
                 "}}"
             ),
-            id = self.id,
+            selector = selector,
             bg_app = ld(&l.bg_app, &d.bg_app),
             bg_sidebar = ld(&l.bg_sidebar, &d.bg_sidebar),
             bg_surface = ld(&l.bg_surface, &d.bg_surface),
@@ -425,6 +462,9 @@ impl ThemeDefinition {
             accent_text = ld(&l.accent_text, &d.accent_text),
             spark = ld(&l.spark, &d.spark),
             spark_on = ld(&l.spark_on, &d.spark_on),
+            mark_fg = ld(l.resolved_mark_fg(), d.resolved_mark_fg()),
+            mark_bg = ld(l.resolved_mark_bg(), d.resolved_mark_bg()),
+            mark_border = ld(l.resolved_mark_border(), d.resolved_mark_border()),
             sidebar_text = ld(&l.sidebar_text, &d.sidebar_text),
             sidebar_muted = ld(&l.sidebar_muted, &d.sidebar_muted),
             sidebar_border = ld(&l.sidebar_border, &d.sidebar_border),
@@ -545,6 +585,17 @@ impl ThemeRegistry {
         self.themes_dir.as_deref()
     }
 
+    pub fn all_theme_rules(&self) -> Vec<String> {
+        self.themes
+            .iter()
+            .flat_map(ThemeDefinition::render_css_rules)
+            .collect()
+    }
+
+    pub fn render_all_themes_css(&self) -> String {
+        self.all_theme_rules().join("\n")
+    }
+
     pub fn custom_theme_rules(&self) -> Vec<String> {
         self.themes
             .iter()
@@ -603,8 +654,6 @@ impl ThemeRegistry {
         let on_accent = hud.on_accent;
         let selection_bg = if def.id == "classic_fluent" {
             accent
-        } else if dark {
-            hud.pod_bg
         } else {
             hud.pod_bg
         };
@@ -726,6 +775,9 @@ fn firefly_cockpit() -> ThemeDefinition {
             danger_soft: "rgba(200,30,61,0.11)".into(),
             danger_text: "#a81430".into(),
             shadow_color: "rgba(27,24,52,0.06)".into(),
+            mark_fg: Some("#d4f542".into()),
+            mark_bg: Some("#211f33".into()),
+            mark_border: Some("rgba(203,193,245,0.18)".into()),
             dwm_caption: [244, 241, 252],
             dwm_border: [203, 193, 245],
         },
@@ -766,6 +818,9 @@ fn firefly_cockpit() -> ThemeDefinition {
             danger_soft: "rgba(255,122,138,0.15)".into(),
             danger_text: "#ff8c9a".into(),
             shadow_color: "rgba(0,0,0,0.34)".into(),
+            mark_fg: Some("#d4f542".into()),
+            mark_bg: Some("#181826".into()),
+            mark_border: Some("#322e4f".into()),
             dwm_caption: [21, 22, 33],
             dwm_border: [70, 63, 112],
         },
@@ -909,6 +964,9 @@ fn firefly_aster() -> ThemeDefinition {
             danger_soft: "rgba(200,30,61,0.10)".into(),
             danger_text: "#a81430".into(),
             shadow_color: "rgba(44,34,94,0.06)".into(),
+            mark_fg: Some("#ffffff".into()),
+            mark_bg: Some("#5e4cd8".into()),
+            mark_border: Some("transparent".into()),
             dwm_caption: [246, 244, 253],
             dwm_border: [214, 205, 246],
         },
@@ -949,6 +1007,9 @@ fn firefly_aster() -> ThemeDefinition {
             danger_soft: "rgba(255,122,138,0.14)".into(),
             danger_text: "#ff8c9a".into(),
             shadow_color: "rgba(0,0,0,0.32)".into(),
+            mark_fg: Some("#ffffff".into()),
+            mark_bg: Some("#6452df".into()),
+            mark_border: Some("transparent".into()),
             dwm_caption: [19, 20, 31],
             dwm_border: [60, 55, 97],
         },
@@ -1112,6 +1173,9 @@ fn classic_fluent() -> ThemeDefinition {
             danger_soft: "rgba(220,38,38,0.10)".into(),
             danger_text: "#b91c1c".into(),
             shadow_color: "rgba(15,23,42,0.04)".into(),
+            mark_fg: Some("#ffffff".into()),
+            mark_bg: Some("#2563eb".into()),
+            mark_border: Some("transparent".into()),
             dwm_caption: [248, 250, 252],
             dwm_border: [203, 213, 225],
         },
@@ -1152,6 +1216,9 @@ fn classic_fluent() -> ThemeDefinition {
             danger_soft: "rgba(248,113,113,0.14)".into(),
             danger_text: "#f87171".into(),
             shadow_color: "rgba(0,0,0,0.18)".into(),
+            mark_fg: Some("#ffffff".into()),
+            mark_bg: Some("#2563eb".into()),
+            mark_border: Some("transparent".into()),
             dwm_caption: [18, 20, 26],
             dwm_border: [52, 58, 74],
         },
@@ -1280,6 +1347,9 @@ mod tests {
                 assert_contrast(&format!("{}:{mode}:sidebar_text/sidebar", def.id), sidebar_text, bg_sidebar);
                 assert_contrast(&format!("{}:{mode}:sidebar_muted/card", def.id), sidebar_muted, sidebar_card_bg);
                 assert_contrast(&format!("{}:{mode}:spark_on/spark", def.id), spark_on, spark);
+                let mark_fg = parse_hex_rgb(colors.resolved_mark_fg()).unwrap();
+                let mark_bg = parse_hex_rgb(colors.resolved_mark_bg()).unwrap();
+                assert_contrast(&format!("{}:{mode}:mark_fg/mark_bg", def.id), mark_fg, mark_bg);
                 if let Some(active_bg) = parse_hex_rgb(&colors.sidebar_active_bg) {
                     let active_fg = parse_hex_rgb(&colors.sidebar_active_text).unwrap();
                     assert_contrast(&format!("{}:{mode}:sidebar_active", def.id), active_fg, active_bg);
@@ -1346,6 +1416,73 @@ mod tests {
         let css = registry.render_custom_themes_css();
         assert!(css.contains(r#"html[data-ui-theme="mint_studio"]"#));
         assert!(!css.contains("evil"));
+
+        let all_css = registry.render_all_themes_css();
+        assert!(all_css.contains(r#":root,html[data-ui-theme="firefly_cockpit"]"#));
+        assert!(all_css.contains(r#"html[data-ui-theme="firefly_aster"]"#));
+        assert!(all_css.contains(r#"html[data-ui-theme="classic_fluent"]"#));
+        assert!(all_css.contains(r#"html[data-ui-theme="mint_studio"]"#));
+        assert!(all_css.contains("--mark-fg:"));
+        assert!(all_css.contains("--mark-bg:"));
+        assert!(all_css.contains("--mark-border:"));
+        assert!(all_css.contains(r#".theme-card[data-preview-theme="firefly_cockpit"]"#));
+        assert!(all_css.contains(r#".theme-swatch-dot[data-swatch-theme="classic_fluent"]"#));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn render_all_themes_css_emits_mark_tokens_and_handles_omitted_mark_fields() -> anyhow::Result<()> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typeriary-theme-mark-{nanos}"));
+        let themes_dir = dir.join("themes");
+        fs::create_dir_all(&themes_dir)?;
+
+        let mut custom = firefly_aster();
+        custom.id = "legacy_pack".into();
+        custom.name = "旧版主题包".into();
+        custom.light.mark_fg = None;
+        custom.light.mark_bg = None;
+        custom.light.mark_border = None;
+        custom.dark.mark_fg = None;
+        custom.dark.mark_bg = None;
+        custom.dark.mark_border = None;
+        fs::write(
+            themes_dir.join("legacy_pack.json"),
+            serde_json::to_vec_pretty(&custom)?,
+        )?;
+
+        let mut bad_mark = firefly_aster();
+        bad_mark.id = "bad_mark".into();
+        bad_mark.light.mark_fg = Some("#ffffff; } body { display:none".into());
+        fs::write(
+            themes_dir.join("bad_mark.json"),
+            serde_json::to_vec_pretty(&bad_mark)?,
+        )?;
+
+        let registry = ThemeRegistry::load(&dir);
+        assert!(registry.public_list().iter().any(|t| t.id == "legacy_pack"));
+        assert!(!registry.public_list().iter().any(|t| t.id == "bad_mark"));
+
+        let all_css = registry.render_all_themes_css();
+        let legacy_rule = all_css
+            .lines()
+            .find(|line| line.starts_with(r#"html[data-ui-theme="legacy_pack"]"#))
+            .expect("legacy_pack rule present");
+        assert!(legacy_rule.contains("--mark-fg:#ffffff;"));
+        assert!(legacy_rule.contains("--mark-bg:light-dark(#5e4cd8,#6452df);"));
+        assert!(legacy_rule.contains("--mark-border:transparent;"));
+
+        let cockpit_rule = all_css
+            .lines()
+            .find(|line| line.starts_with(r#":root,html[data-ui-theme="firefly_cockpit"]"#))
+            .expect("firefly_cockpit rule present");
+        assert!(cockpit_rule.contains("--mark-fg:#d4f542;"));
+        assert!(cockpit_rule.contains("--mark-bg:light-dark(#211f33,#181826);"));
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

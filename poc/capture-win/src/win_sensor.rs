@@ -93,13 +93,32 @@ impl WindowsSensor {
                 }
             })?;
 
+        let (dingtalk_tx, dingtalk_rx) = mpsc::sync_channel::<DingTalkRequest>(1);
+        thread::Builder::new()
+            .name("capture-win-dingtalk-uia".into())
+            .spawn(move || {
+                let Ok(_apartment) = Apartment::enter() else {
+                    return;
+                };
+                let Ok(client) = automation(CONTEXT_QUERY_BUDGET.as_millis() as u32) else {
+                    return;
+                };
+                let Ok(walker) = (unsafe { client.RawViewWalker() }) else {
+                    return;
+                };
+                for request in dingtalk_rx {
+                    let peer = read_dingtalk_header_isolated(&client, &walker, &request);
+                    let _ = request.reply.send(peer);
+                }
+            })?;
+
         let (ready, startup) = mpsc::sync_channel(1);
         let (deliver, events) = mpsc::sync_channel(4);
         thread::Builder::new()
             .name("capture-win-focus-uia".into())
             .spawn(move || {
                 let start = Apartment::enter().and_then(|apartment| {
-                    Worker::new(guard, resolver).map(|worker| (apartment, worker))
+                    Worker::new(guard, resolver, dingtalk_tx).map(|worker| (apartment, worker))
                 });
                 let (_apartment, mut worker) = match start {
                     Ok(worker) if ready.send(Ok(())).is_ok() => worker,
@@ -136,10 +155,10 @@ impl InputSensor for WindowsSensor {
     }
 }
 
-struct Apartment;
+pub struct Apartment;
 
 impl Apartment {
-    fn enter() -> WinResult<Self> {
+    pub fn enter() -> WinResult<Self> {
         // This worker owns the COM apartment and has no windows or message pump.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         Ok(Self)
@@ -214,7 +233,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn integrity_level(process: HANDLE) -> WinResult<u32> {
+pub fn integrity_level(process: HANDLE) -> WinResult<u32> {
     // The token API fills the aligned buffer and returns a SID pointer into it.
     unsafe {
         let mut token = HANDLE::default();
@@ -245,7 +264,7 @@ fn integrity_level(process: HANDLE) -> WinResult<u32> {
     }
 }
 
-fn process_identity(pid: u32) -> WinResult<(String, u32)> {
+pub fn process_identity(pid: u32) -> WinResult<(String, u32)> {
     unsafe {
         let process = OwnedHandle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?);
         let mut path = vec![0u16; 32_768];
@@ -271,11 +290,17 @@ fn error_access(error: &Error) -> Access {
     }
 }
 
+struct DingTalkRequest {
+    window_id: u64,
+    pid: u32,
+    deadline: Instant,
+    reply: mpsc::SyncSender<Option<String>>,
+}
+
 struct Worker {
     client: IUIAutomation,
     walker: IUIAutomationTreeWalker,
-    dingtalk_client: IUIAutomation,
-    dingtalk_walker: IUIAutomationTreeWalker,
+    dingtalk_requests: mpsc::SyncSender<DingTalkRequest>,
     guard: LocalPrivacyGuard,
     resolver: ContextResolver,
     dingtalk_peer: Option<CachedDingTalkPeer>,
@@ -285,7 +310,7 @@ struct Worker {
 }
 
 struct CachedDingTalkPeer {
-    key: (u64, u32),
+    key: (u64, u32, u64),
     expires: Instant,
     peer: Option<String>,
 }
@@ -315,17 +340,18 @@ fn should_refresh_peer(previous_nonempty: Option<bool>, current_nonempty: bool) 
 }
 
 impl Worker {
-    fn new(guard: LocalPrivacyGuard, resolver: ContextResolver) -> WinResult<Self> {
+    fn new(
+        guard: LocalPrivacyGuard,
+        resolver: ContextResolver,
+        dingtalk_requests: mpsc::SyncSender<DingTalkRequest>,
+    ) -> WinResult<Self> {
         let client = automation(150)?;
         let walker = unsafe { client.RawViewWalker()? };
-        let dingtalk_client = automation(CONTEXT_QUERY_BUDGET.as_millis() as u32)?;
-        let dingtalk_walker = unsafe { dingtalk_client.RawViewWalker()? };
         let integrity = integrity_level(unsafe { GetCurrentProcess() })?;
         Ok(Self {
             client,
             walker,
-            dingtalk_client,
-            dingtalk_walker,
+            dingtalk_requests,
             integrity,
             guard,
             resolver,
@@ -443,15 +469,13 @@ impl Worker {
                             .is_some_and(|line| line.len() < full.len())
                 });
             Some(scope)
-        } else if let Some(text) = &text {
-            Some(FocusTextScope {
+        } else {
+            text.as_ref().map(|text| FocusTextScope {
                 editable: true,
                 multiline: text.contains(['\n', '\r']),
                 current_line: extract_logical_fallback_line(text),
                 ..FocusTextScope::default()
             })
-        } else {
-            None
         };
 
         let previous = if let Some(focus) = self
@@ -503,7 +527,7 @@ impl Worker {
             self.next_id += 1;
             id
         });
-        self.resolve_context(&mut context, window, &element, &path, refresh_peer);
+        self.resolve_context(&mut context, window, id, refresh_peer);
         self.check_focus(window, &element)?;
         self.focus = Some(TrackedFocus {
             window,
@@ -662,7 +686,7 @@ impl Worker {
                     return Ok(Some(pattern));
                 }
                 if *role == UIA_DocumentControlTypeId
-                    || unsafe { ancestor.CurrentAutomationId()? }.to_string() == "RootWebArea"
+                    || unsafe { ancestor.CurrentAutomationId()? } == "RootWebArea"
                 {
                     break;
                 }
@@ -777,8 +801,7 @@ impl Worker {
         &mut self,
         context: &mut ContextSnapshot,
         window: Window,
-        focused: &IUIAutomationElement,
-        path: &FocusPath,
+        control_id: u64,
         refresh_peer: bool,
     ) {
         self.resolver.resolve(context, refresh_peer);
@@ -794,167 +817,209 @@ impl Worker {
             self.dingtalk_peer = None;
         }
 
-        let query = DingTalkHeaderQuery {
-            window,
-            deadline: Instant::now() + CONTEXT_QUERY_BUDGET,
+        let key = (context.window_id, context.process_id, control_id);
+        let peer = if let Some(cached) = self.dingtalk_peer.as_ref().filter(|cached| {
+            cached.key == key && Instant::now() < cached.expires && window.is_foreground()
+        }) {
+            cached.peer.clone()
+        } else {
+            let peer = self.query_dingtalk_header(window);
+            self.dingtalk_peer = Some(CachedDingTalkPeer {
+                key,
+                expires: Instant::now() + DINGTALK_PEER_TTL,
+                peer: peer.clone(),
+            });
+            peer
         };
-        if !query
-            .read(focused, |element| unsafe {
-                element.CurrentHasKeyboardFocus()
-            })
-            .is_some_and(|focused| focused.as_bool())
-        {
-            return;
-        }
-        // Focus outside the chat splitter cannot use even a fresh cached title.
-        let Some((root, splitter)) = query.anchors(path) else {
-            return;
-        };
-        let key = (context.window_id, context.process_id);
-        let peer =
-            if let Some(cached) = self.dingtalk_peer.as_ref().filter(|cached| {
-                cached.key == key && Instant::now() < cached.expires && query.active()
-            }) {
-                cached.peer.clone()
-            } else {
-                let peer = self.read_dingtalk_header(&query, root, splitter);
-                self.dingtalk_peer = Some(CachedDingTalkPeer {
-                    key,
-                    expires: Instant::now() + DINGTALK_PEER_TTL,
-                    peer: peer.clone(),
-                });
-                peer
-            };
         if let Some(peer) = peer {
             context.peer_name = Some(peer.clone());
             context.session_label = peer;
         }
     }
 
-    fn read_dingtalk_header(
-        &self,
-        query: &DingTalkHeaderQuery,
-        root: &IUIAutomationElement,
-        splitter: &IUIAutomationElement,
-    ) -> Option<String> {
-        if query
-            .read(root, |element| unsafe {
-                self.dingtalk_client.CompareElements(element, splitter)
-            })?
-            .as_bool()
-        {
+    fn query_dingtalk_header(&self, window: Window) -> Option<String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let request = DingTalkRequest {
+            window_id: window.id(),
+            pid: window.pid,
+            deadline: Instant::now() + CONTEXT_QUERY_BUDGET,
+            reply: reply_tx,
+        };
+        if self.dingtalk_requests.try_send(request).is_err() {
             return None;
         }
-        let rows = query.header_rows(root, splitter)?;
-        let mut candidates = Vec::new();
-        let mut parents = VecDeque::from([(root.clone(), 0)]);
-        let mut visited = 1; // Include the chat module root in the node budget.
-        'walk: while let Some((parent, depth)) = parents.pop_front() {
-            let mut next = query.read(&parent, |element| unsafe {
-                self.dingtalk_walker.GetFirstChildElement(element)
-            });
-            while let Some(node) = next {
-                visited += 1;
-                if let Some((control_type, automation_id, class_name, rect)) =
-                    self.dingtalk_header_node(query, &node, splitter, &rows)
-                {
-                    let height = rect.bottom.saturating_sub(rect.top);
-                    if is_dingtalk_header_label(control_type)
-                        && (1..=120).contains(&height)
-                        && rect.left < rect.right
-                        && rows.contains(&rect.top)
-                        && rows.contains(&rect.bottom)
-                        && query.read(&node, is_password) == Some(false)
-                        && let Some(name) =
-                            query.read(&node, |element| unsafe { element.CurrentName() })
-                    {
-                        candidates.push(HeaderCandidate {
-                            control_type,
-                            automation_id,
-                            class_name,
-                            name: name.to_string(),
-                            left: rect.left,
-                            top: rect.top,
-                        });
-                    }
-                    if depth + 1 < DINGTALK_HEADER_MAX_DEPTH {
-                        parents.push_back((node.clone(), depth + 1));
-                    }
-                }
-                if visited >= DINGTALK_HEADER_MAX_NODES || !query.active() {
-                    break 'walk;
-                }
-                next = within(query.deadline, || unsafe {
-                    self.dingtalk_walker.GetNextSiblingElement(&node)
-                });
-            }
-        }
-        if !query.window.is_foreground() {
-            return None;
-        }
-        select_dingtalk_header_peer(&candidates)
-    }
-
-    fn dingtalk_header_node(
-        &self,
-        query: &DingTalkHeaderQuery,
-        node: &IUIAutomationElement,
-        splitter: &IUIAutomationElement,
-        rows: &RangeInclusive<i32>,
-    ) -> Option<(UIA_CONTROLTYPE_ID, String, String, RECT)> {
-        if query
-            .read(node, |element| unsafe {
-                self.dingtalk_client.CompareElements(element, splitter)
-            })?
-            .as_bool()
-        {
-            return None;
-        }
-        let role = query.read(node, |element| unsafe { element.CurrentControlType() })?;
-        if dingtalk_blocked_role(role) {
-            return None;
-        }
-        let (automation_id, class_name) = query.identifiers(node)?;
-        if dingtalk_blocked_identifiers(&automation_id, &class_name) {
-            return None;
-        }
-        let rect = query.read(node, |element| unsafe {
-            element.CurrentBoundingRectangle()
-        })?;
-        // Empty rectangles can belong to layout wrappers. Only labels need positive area.
-        if rect.top < rect.bottom && (rect.top >= *rows.end() || rect.bottom <= *rows.start()) {
-            return None;
-        }
-        Some((role, automation_id, class_name, rect))
+        reply_rx.recv_timeout(CONTEXT_QUERY_BUDGET).ok().flatten()
     }
 
     fn focus_path(&self, window: Window, element: &IUIAutomationElement) -> WinResult<FocusPath> {
-        unsafe {
-            let root = self.client.ElementFromHandle(window.hwnd)?;
-            let control_type = element.CurrentControlType()?;
-            let mut path = FocusPath {
-                control_type,
-                ancestors: Vec::new(),
-                in_window: self.client.CompareElements(element, &root)?.as_bool(),
-                in_collection: collection_role(control_type),
-                is_password: false,
-            };
-            let mut current = element.clone();
-            while !path.in_window && path.ancestors.len() < MAX_ANCESTORS {
-                let parent = self.walker.GetParentElement(&current)?;
-                let role = parent.CurrentControlType()?;
-                path.in_collection |= collection_role(role);
-                if is_password(&parent)? {
-                    path.is_password = true;
-                    return Ok(path);
-                }
-                path.in_window = self.client.CompareElements(&parent, &root)?.as_bool();
-                path.ancestors.push((parent.clone(), role));
-                current = parent;
+        focus_path_with(&self.client, &self.walker, window, element)
+    }
+}
+
+fn focus_path_with(
+    client: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    window: Window,
+    element: &IUIAutomationElement,
+) -> WinResult<FocusPath> {
+    unsafe {
+        let root = client.ElementFromHandle(window.hwnd)?;
+        let control_type = element.CurrentControlType()?;
+        let mut path = FocusPath {
+            control_type,
+            ancestors: Vec::new(),
+            in_window: client.CompareElements(element, &root)?.as_bool(),
+            in_collection: collection_role(control_type),
+            is_password: false,
+        };
+        let mut current = element.clone();
+        while !path.in_window && path.ancestors.len() < MAX_ANCESTORS {
+            let parent = walker.GetParentElement(&current)?;
+            let role = parent.CurrentControlType()?;
+            path.in_collection |= collection_role(role);
+            if is_password(&parent)? {
+                path.is_password = true;
+                return Ok(path);
             }
-            Ok(path)
+            path.in_window = client.CompareElements(&parent, &root)?.as_bool();
+            path.ancestors.push((parent.clone(), role));
+            current = parent;
+        }
+        Ok(path)
+    }
+}
+
+fn read_dingtalk_header_isolated(
+    client: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    request: &DingTalkRequest,
+) -> Option<String> {
+    let window = Window {
+        hwnd: HWND(request.window_id as usize as _),
+        pid: request.pid,
+    };
+    let query = DingTalkHeaderQuery {
+        window,
+        deadline: request.deadline,
+    };
+    if !query.active() {
+        return None;
+    }
+    let focused = within(query.deadline, || unsafe { client.GetFocusedElement() })?;
+    if !query
+        .read(&focused, |element| unsafe {
+            element.CurrentHasKeyboardFocus()
+        })
+        .is_some_and(|focused| focused.as_bool())
+    {
+        return None;
+    }
+    let path = within(query.deadline, || {
+        focus_path_with(client, walker, window, &focused)
+    })?;
+    if path.is_password || !path.in_window {
+        return None;
+    }
+    let (root, splitter) = query.anchors(&path)?;
+    read_dingtalk_header(client, walker, &query, root, splitter)
+}
+
+fn read_dingtalk_header(
+    client: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    query: &DingTalkHeaderQuery,
+    root: &IUIAutomationElement,
+    splitter: &IUIAutomationElement,
+) -> Option<String> {
+    if query
+        .read(root, |element| unsafe {
+            client.CompareElements(element, splitter)
+        })?
+        .as_bool()
+    {
+        return None;
+    }
+    let rows = query.header_rows(root, splitter)?;
+    let mut candidates = Vec::new();
+    let mut parents = VecDeque::from([(root.clone(), 0)]);
+    let mut visited = 1; // Include the chat module root in the node budget.
+    'walk: while let Some((parent, depth)) = parents.pop_front() {
+        let mut next = query.read(&parent, |element| unsafe {
+            walker.GetFirstChildElement(element)
+        });
+        while let Some(node) = next {
+            visited += 1;
+            if let Some((control_type, automation_id, class_name, rect)) =
+                dingtalk_header_node(client, query, &node, splitter, &rows)
+            {
+                let height = rect.bottom.saturating_sub(rect.top);
+                if is_dingtalk_header_label(control_type)
+                    && (1..=120).contains(&height)
+                    && rect.left < rect.right
+                    && rows.contains(&rect.top)
+                    && rows.contains(&rect.bottom)
+                    && query.read(&node, is_password) == Some(false)
+                    && let Some(name) =
+                        query.read(&node, |element| unsafe { element.CurrentName() })
+                {
+                    candidates.push(HeaderCandidate {
+                        control_type,
+                        automation_id,
+                        class_name,
+                        name: name.to_string(),
+                        left: rect.left,
+                        top: rect.top,
+                    });
+                }
+                if depth + 1 < DINGTALK_HEADER_MAX_DEPTH {
+                    parents.push_back((node.clone(), depth + 1));
+                }
+            }
+            if visited >= DINGTALK_HEADER_MAX_NODES || !query.active() {
+                break 'walk;
+            }
+            next = within(query.deadline, || unsafe {
+                walker.GetNextSiblingElement(&node)
+            });
         }
     }
+    if !query.window.is_foreground() {
+        return None;
+    }
+    select_dingtalk_header_peer(&candidates)
+}
+
+fn dingtalk_header_node(
+    client: &IUIAutomation,
+    query: &DingTalkHeaderQuery,
+    node: &IUIAutomationElement,
+    splitter: &IUIAutomationElement,
+    rows: &RangeInclusive<i32>,
+) -> Option<(UIA_CONTROLTYPE_ID, String, String, RECT)> {
+    if query
+        .read(node, |element| unsafe {
+            client.CompareElements(element, splitter)
+        })?
+        .as_bool()
+    {
+        return None;
+    }
+    let role = query.read(node, |element| unsafe { element.CurrentControlType() })?;
+    if dingtalk_blocked_role(role) {
+        return None;
+    }
+    let (automation_id, class_name) = query.identifiers(node)?;
+    if dingtalk_blocked_identifiers(&automation_id, &class_name) {
+        return None;
+    }
+    let rect = query.read(node, |element| unsafe {
+        element.CurrentBoundingRectangle()
+    })?;
+    // Empty rectangles can belong to layout wrappers. Only labels need positive area.
+    if rect.top < rect.bottom && (rect.top >= *rows.end() || rect.bottom <= *rows.start()) {
+        return None;
+    }
+    Some((role, automation_id, class_name, rect))
 }
 
 struct DingTalkHeaderQuery {

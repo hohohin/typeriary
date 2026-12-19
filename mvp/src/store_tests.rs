@@ -559,7 +559,7 @@ fn purge_preserves_boundary_and_reactivates_newer_referencing_rows() -> Result<(
     )?;
     for ts in [5i64, 10i64] {
         store.db.execute(
-            "INSERT INTO compilations VALUES(NULL,?1,'daily','date',1,'{}','report')",
+            "INSERT INTO compilations(created_at_ms,perspective,date_label,commit_count,report_json,report_markdown) VALUES(?1,'daily','date',1,'{}','report')",
             [ts],
         )?;
     }
@@ -637,7 +637,7 @@ fn lists_compilations_by_time_then_id_with_perspective_filter() -> Result<()> {
     let store = MemoryStore::open(dir.path())?;
     for (ts, p) in [(2, "daily"), (3, "weekly"), (2, "daily"), (1, "handoff")] {
         store.db.execute(
-            "INSERT INTO compilations VALUES(NULL,?1,?2,'date',1,'{}','report')",
+            "INSERT INTO compilations(created_at_ms,perspective,date_label,commit_count,report_json,report_markdown) VALUES(?1,?2,'date',1,'{}','report')",
             params![ts, p],
         )?;
     }
@@ -651,5 +651,33 @@ fn lists_compilations_by_time_then_id_with_perspective_filter() -> Result<()> {
     assert_eq!(ids(None, 3)?, [2, 3, 1]);
     assert_eq!(ids(Some(Perspective::Daily), 2)?, [3, 1]);
     assert!(ids(None, 0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn compilation_edited_markdown_persists_and_can_reset_to_original() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    let saved = store.save_compilation(
+        1_700_000_000_000,
+        2,
+        &Compilation::Daily {
+            main_work: vec!["完成接口联调".into()],
+            problems: vec![],
+            side_tracks: vec![],
+        },
+    )?;
+    assert_eq!(saved.edited_markdown, None);
+    let updated = store
+        .update_compilation_edited_markdown(saved.id, Some("# 定制版日报"))?
+        .expect("saved compilation exists");
+    assert_eq!(updated.edited_markdown.as_deref(), Some("# 定制版日报"));
+    assert!(updated.report_markdown.contains("完成接口联调"));
+    let reset = store
+        .update_compilation_edited_markdown(saved.id, None)?
+        .expect("saved compilation exists");
+    assert_eq!(reset.edited_markdown, None);
+    assert!(store.purge_older_than_days(0).is_err());
+    assert!(store.purge_older_than_days(3651).is_err());
     Ok(())
 }

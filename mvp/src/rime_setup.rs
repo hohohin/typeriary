@@ -14,17 +14,18 @@ use crate::config::RimeThemeMode;
 use crate::{
     config::{RimeFuzzyConfig, atomic_write},
     rime::{
-        CANTONESE_DICT_FILE, PROCESSOR, RIME_CANTONESE_DICT, RIME_CONTEXT_LUA_SCRIPT,
-        RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, WANXIANG_GRAMMAR_FILE, insert_schema_patch,
-        patch_default_ascii_yaml, patch_schema_cantonese_yaml, patch_schema_context_yaml,
-        patch_schema_corrector_yaml, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
-        patch_schema_grammar_yaml, patch_schema_punct_yaml, patch_value_offset,
-        patch_weasel_custom_yaml_with_theme, unpatch_default_ascii_yaml,
+        CANTONESE_DICT_FILE, PROCESSOR, RIME_ASCII_LUA_SCRIPT, RIME_CANTONESE_DICT,
+        RIME_CONTEXT_LUA_SCRIPT, RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, WANXIANG_GRAMMAR_FILE,
+        insert_schema_patch, patch_default_ascii_yaml, patch_schema_cantonese_yaml,
+        patch_schema_context_yaml, patch_schema_corrector_yaml, patch_schema_custom_yaml,
+        patch_schema_fuzzy_yaml, patch_schema_grammar_yaml, patch_schema_punct_yaml,
+        patch_value_offset, patch_weasel_custom_yaml_with_theme, unpatch_default_ascii_yaml,
         unpatch_schema_custom_yaml, unpatch_weasel_custom_yaml, yaml_entry,
     },
 };
 
 const PLUGIN: &str = "lua/typeriary_capture.lua";
+const ASCII_PLUGIN: &str = "lua/typeriary_capture_ascii.lua";
 const CORRECTOR_PLUGIN: &str = "lua/typeriary_corrector.lua";
 const CONTEXT_PLUGIN: &str = "lua/typeriary_context.lua";
 const LEGACY_PREDICT_GUARD_PLUGIN: &str = "lua/typeriary_predict_guard.lua";
@@ -664,6 +665,7 @@ pub fn deploy_plugin_with_fuzzy_to(
     let mut lua_changed = false;
     for (name, script) in [
         (PLUGIN, RIME_LUA_SCRIPT),
+        (ASCII_PLUGIN, RIME_ASCII_LUA_SCRIPT),
         (CORRECTOR_PLUGIN, RIME_CORRECTOR_LUA_SCRIPT),
         (CONTEXT_PLUGIN, RIME_CONTEXT_LUA_SCRIPT),
     ] {
@@ -774,6 +776,7 @@ pub fn uninstall_plugin_from(user_dir: &Path, deployer: Option<&Path>) -> Result
     let mut lua_changed = false;
     for name in [
         PLUGIN,
+        ASCII_PLUGIN,
         CORRECTOR_PLUGIN,
         CONTEXT_PLUGIN,
         LEGACY_PREDICT_GUARD_PLUGIN,
@@ -827,27 +830,24 @@ pub use windows_setup::{RimeInstallManager, RimeSetupAction, deploy_plugin, unin
 mod windows_setup {
     use super::*;
     use crate::ollama::{
-        apply_windows_proxy, is_loopback, parse_windows_proxy_server, windows_proxy_server,
+        apply_windows_proxy, is_loopback, parse_windows_proxy_server, quiet_command,
+        windows_proxy_server,
     };
     use std::{
         env,
         io::{Read, Write},
-        os::windows::{ffi::OsStringExt, process::CommandExt},
-        process::{Command, Stdio},
+        os::windows::ffi::OsStringExt,
+        process::Stdio,
         sync::{Arc, Mutex},
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use typeriary_poc_privacy_gateway::vault::Vault;
     use windows::{
-        Win32::System::{
-            Registry::{
-                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS,
-                RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY,
-                RegGetValueW,
-            },
-            Threading::CREATE_NO_WINDOW,
+        Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_EXPAND_SZ,
+            RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
         },
         core::{PCWSTR, w},
     };
@@ -919,23 +919,32 @@ mod windows_setup {
         (user_dir, deployer)
     }
 
-    fn quiet_command(exe: &Path) -> Command {
-        let mut command = Command::new(exe);
-        command
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .stdin(Stdio::null());
-        command
-    }
-
     pub(super) fn redeploy(deployer: &Path) -> Result<()> {
         let mut command = quiet_command(deployer);
         if let Some(dir) = deployer.parent() {
             command.current_dir(dir);
         }
-        let status = command
+        let mut child = command
             .arg("/deploy")
-            .status()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
             .with_context(|| format!("execute {} /deploy", deployer.display()))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .with_context(|| format!("wait for {} /deploy", deployer.display()))?
+            {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("WeaselDeployer /deploy timed out after 30s");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
         ensure!(
             status.success(),
             "WeaselDeployer /deploy exited with {status}"
@@ -1068,7 +1077,9 @@ mod windows_setup {
             let mut stdout = files.open("stdout")?;
             let mut stderr = files.open("stderr")?;
             // Keep the installer independent of GUI and daemon lifetime.
-            let mut child = quiet_command(Path::new("winget.exe"))
+            let mut command = quiet_command(Path::new("winget.exe"));
+            apply_windows_proxy(&mut command);
+            let mut child = command
                 .args(args)
                 .stdout(files.writer("stdout")?)
                 .stderr(files.writer("stderr")?)
@@ -1080,12 +1091,18 @@ mod windows_setup {
                         manual_install(format!("无法启动 winget.exe（{err}）"))
                     }
                 })?;
+            let deadline = Instant::now() + Duration::from_secs(300);
             let status = loop {
                 let status = child.try_wait().context("wait for winget.exe")?;
                 stdout.drain(status.is_some(), log)?;
                 stderr.drain(status.is_some(), log)?;
                 if let Some(status) = status {
                     break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(manual_install("winget 安装小狼毫超时（超过 5 分钟）".into()));
                 }
                 thread::sleep(Duration::from_millis(150));
             };

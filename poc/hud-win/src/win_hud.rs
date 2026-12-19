@@ -1,42 +1,52 @@
 use std::{
+    cell::RefCell,
     error::Error as StdError,
+    mem::{size_of, size_of_val},
+    ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows::{
     Win32::{
-        Foundation::{
-            ERROR_ACCESS_DENIED, FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        Foundation::{COLORREF, ERROR_ACCESS_DENIED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_ROUND, DwmSetWindowAttribute,
+            },
+            Gdi::{self, HBRUSH, HFONT, HGDIOBJ, HPEN},
         },
-        Graphics::Gdi::{self, HBRUSH, HFONT, HGDIOBJ, HPEN},
         System::{
             Console::*,
-            LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            LibraryLoader::GetModuleHandleW,
             SystemServices::SS_LEFTNOWORDWRAP,
             Threading::GetCurrentThreadId,
         },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT, MEASUREITEMSTRUCT, ODS_SELECTED},
+            Controls::{
+                DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, MEASUREITEMSTRUCT,
+                ODS_SELECTED, WM_MOUSELEAVE,
+            },
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, Error, PCWSTR, s, w},
+    core::{BOOL, Error, PCWSTR, w},
 };
 
 use crate::{
     inject::{
         ClipboardInjector, TextInjector,
-        win::{Clipboard, PasteTarget},
+        win::{Clipboard, PasteTarget, flush_pending_restore},
     },
-    layout::{self, Rect},
+    layout::{self, LOCKED_BANNER_SIZE_DIP, RECALL_SIZE_DIP, Rect},
     recall_store::{Memory, RecallStore},
     win_anchor::{AnchorProbe, FocusTarget, work_area},
 };
@@ -44,9 +54,14 @@ use crate::{
 type RunResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 const HOTKEY_ID: i32 = 1;
-const STOP_TIMER_ID: usize = 1;
+const FOCUS_TIMER_ID: usize = 1;
 const RECOVERY_TIMER_ID: usize = 2;
-const STOP_CHECK_MS: u32 = 100;
+const FADE_TIMER_ID: usize = 3;
+const FOCUS_CHECK_MS: u32 = 100;
+const FADE_TICK_MS: u32 = 16;
+const FADE_DURATION_MS: f32 = 120.0;
+const FADE_START_ALPHA: u8 = 20;
+const ITEM_HEIGHT_DIP: i32 = 48;
 const EDIT_ID: u16 = 100;
 const LIST_ID: u16 = 101;
 const FILTER_EVENT: u32 = WM_APP + 2;
@@ -54,7 +69,11 @@ const ACCEPT_EVENT: u32 = WM_APP + 3;
 const CANCEL_EVENT: u32 = WM_APP + 4;
 const RELAYOUT_EVENT: u32 = WM_APP + 5;
 const LOST_FOCUS_EVENT: u32 = WM_APP + 6;
+const SHUTDOWN_EVENT: u32 = WM_APP + 7;
+const LOCK_CHANGED_EVENT: u32 = WM_APP + 8;
+const THEME_CHANGED_EVENT: u32 = WM_APP + 9;
 const PANEL_CLASS: PCWSTR = w!("TyperiaryRecallPanel");
+const LOCKED_BANNER_TEXT: &str = "记忆库已锁定 · 按 Enter 打开控制台解锁 · Esc 取消";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudTheme {
@@ -89,46 +108,136 @@ impl Default for HudTheme {
     }
 }
 
-/// Runs the Windows HUD message loop with the caller's memories until the daemon exits.
+/// Thread-safe wake handle that notifies a hosted Recall HUD message loop via `PostMessageW`
+/// without any idle polling timer.
+#[derive(Clone, Default)]
+pub struct HudWakeHandle {
+    stop: Arc<AtomicBool>,
+    hwnd: Arc<AtomicUsize>,
+}
+
+impl HudWakeHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_stop(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            hwnd: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.post(SHUTDOWN_EVENT);
+    }
+
+    pub fn notify_lock_changed(&self) {
+        self.post(LOCK_CHANGED_EVENT);
+    }
+
+    pub fn notify_theme_changed(&self) {
+        self.post(THEME_CHANGED_EVENT);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn attach(&self, hwnd: HWND) {
+        self.hwnd.store(hwnd.0 as usize, Ordering::Release);
+        if self.stop.load(Ordering::Acquire) {
+            self.post(SHUTDOWN_EVENT);
+        }
+    }
+
+    fn detach(&self) {
+        self.hwnd.store(0, Ordering::Release);
+    }
+
+    fn post(&self, message: u32) {
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let _ =
+                unsafe { PostMessageW(Some(HWND(raw as *mut _)), message, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+/// Callback that queries memories for the Recall HUD.
+pub type HudSearchFn = Arc<dyn Fn(&str) -> Vec<Memory> + Send + Sync>;
+
+/// Host callbacks for running the Recall HUD inside the desktop daemon.
+pub struct HudHost {
+    pub wake: HudWakeHandle,
+    pub search: HudSearchFn,
+    pub is_locked: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub on_clear_cache: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub theme: Arc<dyn Fn() -> HudTheme + Send + Sync>,
+    pub on_open_console: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Runs the Windows HUD message loop with the caller's static memories until the daemon exits.
 pub fn run_daemon_with_store(hotkey_chord: &str, store: RecallStore) -> RunResult {
     let hotkey = parse_hotkey(hotkey_chord)?;
     set_process_dpi_awareness()?;
-    daemon(hotkey, store, None)
-}
-
-/// Runs on the calling thread until the host requests shutdown.
-pub fn run_daemon_with_provider(
-    hotkey_chord: &str,
-    stop: Arc<AtomicBool>,
-    loader: Arc<dyn Fn() -> RecallStore + Send + Sync>,
-) -> RunResult {
-    run_daemon_with_provider_and_theme(hotkey_chord, stop, loader, Arc::new(HudTheme::default))
-}
-
-/// Runs on the calling thread until the host requests shutdown, reloading theme on each open.
-pub fn run_daemon_with_provider_and_theme(
-    hotkey_chord: &str,
-    stop: Arc<AtomicBool>,
-    loader: Arc<dyn Fn() -> RecallStore + Send + Sync>,
-    theme_loader: Arc<dyn Fn() -> HudTheme + Send + Sync>,
-) -> RunResult {
-    let hotkey = parse_hotkey(hotkey_chord)?;
-    set_process_dpi_awareness()?;
+    let store = Arc::new(store);
     daemon(
         hotkey,
-        loader(),
-        Some(Provider {
-            stop: &stop,
-            load: loader.as_ref(),
-            theme: theme_loader.as_ref(),
-        }),
+        None,
+        Arc::new(move |query| store.search(query).into_iter().cloned().collect()),
     )
 }
 
-struct Provider<'a> {
-    stop: &'a AtomicBool,
-    load: &'a dyn Fn() -> RecallStore,
-    theme: &'a dyn Fn() -> HudTheme,
+/// Runs on the calling thread until `wake.request_stop()` is called.
+pub fn run_daemon_with_provider(
+    hotkey_chord: &str,
+    wake: HudWakeHandle,
+    loader: Arc<dyn Fn() -> RecallStore + Send + Sync>,
+) -> RunResult {
+    run_daemon_with_provider_and_theme(hotkey_chord, wake, loader, Arc::new(HudTheme::default))
+}
+
+/// Runs on the calling thread until `wake.request_stop()` is called, reloading store & theme on open.
+pub fn run_daemon_with_provider_and_theme(
+    hotkey_chord: &str,
+    wake: HudWakeHandle,
+    loader: Arc<dyn Fn() -> RecallStore + Send + Sync>,
+    theme_loader: Arc<dyn Fn() -> HudTheme + Send + Sync>,
+) -> RunResult {
+    let cache: Arc<std::sync::Mutex<Option<RecallStore>>> = Arc::new(std::sync::Mutex::new(None));
+    let search_cache = Arc::clone(&cache);
+    let clear_cache = Arc::clone(&cache);
+    let load_store = Arc::clone(&loader);
+    let search: HudSearchFn = Arc::new(move |query| {
+        let mut slot = search_cache.lock().unwrap();
+        let store = slot.get_or_insert_with(|| load_store());
+        store.search(query).into_iter().cloned().collect()
+    });
+    let on_clear: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        *clear_cache.lock().unwrap() = None;
+    });
+    run_daemon_with_host(
+        hotkey_chord,
+        HudHost {
+            wake,
+            search,
+            is_locked: Arc::new(|| false),
+            on_clear_cache: Some(on_clear),
+            theme: theme_loader,
+            on_open_console: None,
+        },
+    )
+}
+
+/// Runs on the calling thread with direct search, privacy-lock awareness, theme lookup, and
+/// `PostMessageW`-based shutdown wakeup (zero idle polling).
+pub fn run_daemon_with_host(hotkey_chord: &str, host: HudHost) -> RunResult {
+    let hotkey = parse_hotkey(hotkey_chord)?;
+    set_process_dpi_awareness()?;
+    let search = Arc::clone(&host.search);
+    daemon(hotkey, Some(host), search)
 }
 
 fn set_process_dpi_awareness() -> windows::core::Result<()> {
@@ -194,99 +303,171 @@ fn parse_hotkey(chord: &str) -> RunResult<Hotkey> {
     Ok(Hotkey { modifiers, key })
 }
 
-fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) -> RunResult {
+struct WakeGuard<'a>(&'a HudWakeHandle);
+
+impl Drop for WakeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.detach();
+    }
+}
+
+fn daemon(hotkey: Hotkey, host: Option<HudHost>, search: HudSearchFn) -> RunResult {
     let instance = instance()?;
-    register_class(instance, PANEL_CLASS, panel_proc, provider.is_some())?;
-    let initial_theme = provider
+    register_class(instance, PANEL_CLASS, panel_proc, host.is_some())?;
+    let initial_theme = host
         .as_ref()
-        .map_or_else(HudTheme::default, |p| (p.theme)());
-    let mut panel = Box::new(Panel::new(instance, store, initial_theme)?);
-    unsafe { SetWindowLongPtrW(panel.window.0, GWLP_USERDATA, (&*panel as *const Panel) as isize) };
-    apply_dwm_style(panel.window.0, &panel.theme);
+        .map_or_else(HudTheme::default, |h| (h.theme)());
+    let panel = Box::new(Panel::new(instance, initial_theme)?);
+    // SAFETY: `panel` lives on the heap for the entire function scope, is never mutably
+    // aliased (all interior mutation goes through `RefCell<PanelState>` with guards dropped
+    // before any Win32 callback), and `Panel::drop` clears GWLP_USERDATA before DestroyWindow.
+    unsafe {
+        SetWindowLongPtrW(
+            panel.window.0,
+            GWLP_USERDATA,
+            (&*panel as *const Panel) as isize,
+        );
+    }
+    panel.apply_theme(initial_theme);
     let _hotkey = RegisteredHotkey::new(panel.window.0, hotkey)?;
-    let _stop_timer = provider
-        .is_some()
-        .then(|| Timer::new(panel.window.0, STOP_TIMER_ID, STOP_CHECK_MS))
-        .transpose()?;
-    let _console = provider.is_none().then(ConsoleExit::new).transpose()?;
+    let _wake_guard = host.as_ref().map(|h| {
+        h.wake.attach(panel.window.0);
+        WakeGuard(&h.wake)
+    });
+    let _console = host.is_none().then(ConsoleExit::new).transpose()?;
     let probe = AnchorProbe::new()?;
     let mut injector = ClipboardInjector::new(Clipboard::new(panel.window.0));
     let mut msg = MSG::default();
-    if provider.is_none() {
+    if host.is_none() {
         println!(
-            "Typeriary HUD ready. Press the registered hotkey to open /recall. Exit with Ctrl+C."
+            "Typeriary HUD ready. Press the registered hotkey to open Recall HUD. Exit with Ctrl+C."
         );
     }
     let message_loop_result = loop {
+        if host.as_ref().is_some_and(|h| h.wake.is_stopped()) {
+            break Ok(());
+        }
         match next_message(&mut msg) {
             Ok(true) => {}
             Ok(false) => break Ok(()),
             Err(error) => break Err(error),
         }
-        if provider
-            .as_ref()
-            .is_some_and(|p| p.stop.load(Ordering::Relaxed))
-        {
+        if host.as_ref().is_some_and(|h| h.wake.is_stopped()) {
             break Ok(());
         }
         match msg.message {
+            SHUTDOWN_EVENT if msg.hwnd == panel.window.0 => {
+                break Ok(());
+            }
+            LOCK_CHANGED_EVENT if msg.hwnd == panel.window.0 => {
+                let locked = host.as_ref().is_some_and(|h| (h.is_locked)());
+                if locked {
+                    if let Some(clear) = host.as_ref().and_then(|h| h.on_clear_cache.as_ref()) {
+                        clear();
+                    }
+                    if let Some(target) = panel.active_target()
+                        && unsafe { GetForegroundWindow() } == panel.window.0
+                    {
+                        target.restore_from(panel.window.0);
+                    }
+                    panel.hide();
+                    panel.clear_controls();
+                }
+            }
+            THEME_CHANGED_EVENT if msg.hwnd == panel.window.0 => {
+                if let Some(host) = &host {
+                    panel.apply_theme((host.theme)());
+                }
+            }
             WM_HOTKEY if msg.hwnd == panel.window.0 && msg.wParam.0 == HOTKEY_ID as usize => {
-                if panel.session.is_none() {
+                if !panel.is_open() {
                     let target = FocusTarget::capture();
-                    if let Some(provider) = &provider {
-                        panel.store = (provider.load)();
-                        panel.apply_theme((provider.theme)());
-                        if provider.stop.load(Ordering::Relaxed) {
+                    if let Some(host) = &host {
+                        panel.apply_theme((host.theme)());
+                        if host.wake.is_stopped() {
                             break Ok(());
                         }
+                        if (host.is_locked)() {
+                            if let Some(clear) = &host.on_clear_cache {
+                                clear();
+                            }
+                            if let Err(err) = panel.show_locked(&probe, target) {
+                                eprintln!("Recall HUD locked banner: {err}");
+                            }
+                            continue;
+                        }
+                        if let Some(clear) = &host.on_clear_cache {
+                            clear();
+                        }
                     }
-                    if let Err(err) = panel.show(&probe, target) {
-                        eprintln!("/recall: {err}");
+                    if let Err(err) = panel.show(&probe, target, search.as_ref()) {
+                        eprintln!("Recall HUD: {err}");
                     }
                 }
             }
-            WM_TIMER if msg.hwnd == panel.window.0 => {
-                if panel.session.is_some() && unsafe { GetForegroundWindow() } != panel.window.0 {
-                    panel.hide();
+            WM_TIMER if msg.hwnd == panel.window.0 => match msg.wParam.0 {
+                FOCUS_TIMER_ID => {
+                    if panel.is_open() && unsafe { GetForegroundWindow() } != panel.window.0 {
+                        panel.hide();
+                    }
                 }
-                if injector.recover().is_ok() && msg.wParam.0 == RECOVERY_TIMER_ID {
-                    let _ = unsafe { KillTimer(Some(panel.window.0), RECOVERY_TIMER_ID) };
+                FADE_TIMER_ID => {
+                    panel.step_fade();
                 }
-            }
+                RECOVERY_TIMER_ID => {
+                    if injector.recover().is_ok() {
+                        let _ = unsafe { KillTimer(Some(panel.window.0), RECOVERY_TIMER_ID) };
+                    }
+                }
+                _ => {}
+            },
             LOST_FOCUS_EVENT if msg.hwnd == panel.window.0 => {
-                if panel.session.is_some() && unsafe { GetForegroundWindow() } != panel.window.0 {
+                if panel.is_open() && unsafe { GetForegroundWindow() } != panel.window.0 {
                     panel.hide();
                 }
             }
-            FILTER_EVENT if msg.hwnd == panel.window.0 => panel.refresh(),
+            FILTER_EVENT if msg.hwnd == panel.window.0 => {
+                if host.as_ref().is_some_and(|h| (h.is_locked)()) {
+                    panel.hide();
+                    panel.clear_controls();
+                } else {
+                    panel.refresh(search.as_ref());
+                }
+            }
             ACCEPT_EVENT | CANCEL_EVENT if msg.hwnd == panel.window.0 => {
                 finish_panel(
-                    &mut panel,
+                    &panel,
                     &mut injector,
                     msg.message == ACCEPT_EVENT,
-                    provider.is_none(),
+                    search.as_ref(),
+                    host.as_ref().and_then(|h| h.on_open_console.as_deref()),
+                    host.is_none(),
                 );
             }
             RELAYOUT_EVENT if msg.hwnd == panel.window.0 => {
-                if let Some(anchor) = panel.session.as_ref().map(|session| session.anchor)
-                    && let Err(err) = panel.place(anchor)
+                if let Some((anchor, locked)) = panel.active_layout()
+                    && let Err(err) = panel.place(anchor, locked)
                 {
-                    eprintln!("/recall layout: {err}");
+                    eprintln!("Recall HUD layout: {err}");
                 }
             }
             WM_KEYDOWN | WM_KEYUP if panel.owns_key(&msg) => {
-                if !panel.key_message(&msg) {
+                if !panel.key_message(&msg, search.as_ref()) {
                     dispatch(&msg);
                 }
+            }
+            WM_CHAR if panel.should_forward_list_char(&msg) => {
+                panel.forward_char_to_edit(&msg);
             }
             _ => dispatch(&msg),
         }
     };
-    if let Some(session) = &panel.session {
-        session.target.restore_from(panel.window.0);
+    if let Some(target) = panel.active_target() {
+        target.restore_from(panel.window.0);
     }
     panel.hide();
-    // Finish a pending restore before destroying the HWND that owns temporary data.
+    // Flush any pending delayed restore before destroying the HWND that owns temporary data.
+    flush_pending_restore(panel.window.0);
     for attempt in 0..8 {
         match injector.recover() {
             Ok(()) => break,
@@ -302,20 +483,34 @@ fn daemon(hotkey: Hotkey, store: RecallStore, provider: Option<Provider<'_>>) ->
 }
 
 fn finish_panel(
-    panel: &mut Panel,
+    panel: &Panel,
     injector: &mut ClipboardInjector<Clipboard>,
     accept: bool,
+    search: &dyn Fn(&str) -> Vec<Memory>,
+    on_open_console: Option<&(dyn Fn() + Send + Sync)>,
     start_recovery_timer: bool,
 ) {
     if unsafe { GetForegroundWindow() } != panel.window.0 {
         panel.hide();
         return;
     }
-    panel.refresh();
-    let Some(session) = &panel.session else {
+    let Some((original, locked)) = panel.active_session_info() else {
         return;
     };
-    let original = session.target;
+    if locked {
+        panel.hide();
+        if accept && let Some(open_console) = on_open_console {
+            open_console();
+            return;
+        }
+        if !original.restore_from(panel.window.0)
+            && unsafe { GetForegroundWindow() } == panel.window.0
+        {
+            eprintln!("Recall HUD: could not return focus to the original window");
+        }
+        return;
+    }
+    panel.refresh(search);
     if accept {
         let Some(memory) = panel.selected() else {
             return;
@@ -325,7 +520,7 @@ fn finish_panel(
             panel: panel.window.0,
         };
         if let Err(err) = injector.inject(target, &memory.text) {
-            eprintln!("/recall paste: {err}");
+            eprintln!("Recall HUD paste: {err}");
             if start_recovery_timer {
                 let _ = unsafe { SetTimer(Some(panel.window.0), RECOVERY_TIMER_ID, 250, None) };
             }
@@ -333,7 +528,7 @@ fn finish_panel(
     }
     if !original.restore_from(panel.window.0) && unsafe { GetForegroundWindow() } == panel.window.0
     {
-        eprintln!("/recall: could not return focus to the original window");
+        eprintln!("Recall HUD: could not return focus to the original window");
     }
     panel.hide();
 }
@@ -341,17 +536,13 @@ fn finish_panel(
 struct Session {
     target: FocusTarget,
     anchor: Rect,
+    locked: bool,
     query: Option<String>,
+    query_terms: Vec<String>,
     results: Vec<Memory>,
 }
 
-struct Panel {
-    store: RecallStore,
-    window: Window,
-    heading: HWND,
-    edit: HWND,
-    list: HWND,
-    help: HWND,
+struct PanelState {
     fonts: Option<Fonts>,
     dpi: u32,
     theme: HudTheme,
@@ -359,29 +550,45 @@ struct Panel {
     native_border: bool,
     session: Option<Session>,
     action_key: Option<VIRTUAL_KEY>,
+    hover_index: Option<usize>,
+    fade_start: Option<Instant>,
+}
+
+struct Panel {
+    window: Window,
+    heading: HWND,
+    edit: HWND,
+    list: HWND,
+    help: HWND,
+    list_orig_proc: WNDPROC,
+    state: RefCell<PanelState>,
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
         unsafe {
+            if let Some(orig) = self.list_orig_proc {
+                SetWindowLongPtrW(self.list, GWLP_WNDPROC, orig as usize as isize);
+            }
             SetWindowLongPtrW(self.window.0, GWLP_USERDATA, 0);
         }
     }
 }
 
 impl Panel {
-    fn new(instance: HINSTANCE, store: RecallStore, theme: HudTheme) -> RunResult<Self> {
+    fn new(instance: HINSTANCE, theme: HudTheme) -> RunResult<Self> {
         let window = Window::new(
             instance,
             PANEL_CLASS,
-            w!("Typeriary /recall"),
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("Typeriary 记忆检索浮窗"),
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             WS_POPUP | WS_CLIPCHILDREN,
         )?;
+        let _ = unsafe { SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA) };
         let heading = child(
             &window,
             w!("STATIC"),
-            w!("/recall · 查找工作记忆"),
+            w!("记忆检索浮窗"),
             WINDOW_STYLE(SS_LEFTNOWORDWRAP.0),
             0,
         )?;
@@ -409,61 +616,181 @@ impl Panel {
         let help = child(
             &window,
             w!("STATIC"),
-            w!("↑ ↓ 选择    ·    Enter 粘贴    ·    Esc 取消"),
+            w!("↑ ↓ / PgUp PgDn 选择  ·  Enter 粘贴  ·  Esc 取消"),
             WINDOW_STYLE(SS_LEFTNOWORDWRAP.0),
             0,
         )?;
         send(edit, EM_SETLIMITTEXT, 256, 0);
+        let hint = wide("搜索工作记忆，支持 peer: / app: 筛选…");
+        send(edit, EM_SETCUEBANNER, 1, hint.as_ptr() as isize);
+        let prev_proc = unsafe {
+            SetWindowLongPtrW(
+                list,
+                GWLP_WNDPROC,
+                list_subclass_proc as *const () as usize as isize,
+            )
+        };
+        let list_orig_proc: WNDPROC = if prev_proc != 0 {
+            // SAFETY: Win32 returns the previous window procedure pointer for the standard LISTBOX class.
+            Some(unsafe {
+                std::mem::transmute::<
+                    usize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(prev_proc as usize)
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            store,
             window,
             heading,
             edit,
             list,
             help,
-            fonts: None,
-            dpi: 96,
-            brushes: GdiBrushes::new(&theme),
-            theme,
-            native_border: false,
-            session: None,
-            action_key: None,
+            list_orig_proc,
+            state: RefCell::new(PanelState {
+                fonts: None,
+                dpi: 96,
+                brushes: GdiBrushes::new(&theme),
+                theme,
+                native_border: false,
+                session: None,
+                action_key: None,
+                hover_index: None,
+                fade_start: None,
+            }),
         })
     }
 
-    fn apply_theme(&mut self, theme: HudTheme) {
-        if self.theme != theme {
-            self.theme = theme;
-            self.brushes = GdiBrushes::new(&theme);
+    fn is_open(&self) -> bool {
+        self.state.borrow().session.is_some()
+    }
+
+    fn active_target(&self) -> Option<FocusTarget> {
+        self.state.borrow().session.as_ref().map(|s| s.target)
+    }
+
+    fn active_session_info(&self) -> Option<(FocusTarget, bool)> {
+        self.state
+            .borrow()
+            .session
+            .as_ref()
+            .map(|s| (s.target, s.locked))
+    }
+
+    fn active_layout(&self) -> Option<(Rect, bool)> {
+        self.state
+            .borrow()
+            .session
+            .as_ref()
+            .map(|s| (s.anchor, s.locked))
+    }
+
+    fn apply_theme(&self, theme: HudTheme) {
+        let native_border = apply_dwm_style(self.window.0, &theme);
+        {
+            let mut state = self.state.borrow_mut();
+            if state.theme != theme {
+                state.theme = theme;
+                state.brushes = GdiBrushes::new(&theme);
+            }
+            state.native_border = native_border;
         }
-        self.native_border = apply_dwm_style(self.window.0, &self.theme);
         let _ = unsafe { Gdi::InvalidateRect(Some(self.window.0), None, true) };
         for control in [self.heading, self.edit, self.list, self.help] {
             let _ = unsafe { Gdi::InvalidateRect(Some(control), None, true) };
         }
     }
 
-    fn show(&mut self, probe: &AnchorProbe, target: Option<FocusTarget>) -> RunResult {
+    fn show(
+        &self,
+        probe: &AnchorProbe,
+        target: Option<FocusTarget>,
+        search: &dyn Fn(&str) -> Vec<Memory>,
+    ) -> RunResult {
         let target = target.ok_or("No active window to return to")?;
         let (source, anchor) = probe
             .read(target)
             .preferred()
-            .ok_or("No position for /recall")?;
+            .ok_or("No position for Recall HUD")?;
         if !target.has_focus() {
-            return Err("Foreground focus changed while opening /recall".into());
+            return Err("Foreground focus changed while opening Recall HUD".into());
         }
-        self.place(anchor)?;
+        self.place(anchor, false)?;
+        set_text(self.heading, "记忆检索浮窗")?;
         set_text(self.edit, "")?;
-        self.session = Some(Session {
-            target,
-            anchor,
-            query: None,
-            results: Vec::new(),
-        });
-        self.refresh();
+        let _ = unsafe { ShowWindow(self.edit, SW_SHOW) };
+        let _ = unsafe { ShowWindow(self.list, SW_SHOW) };
+        {
+            let mut state = self.state.borrow_mut();
+            state.hover_index = None;
+            state.action_key = None;
+            state.session = Some(Session {
+                target,
+                anchor,
+                locked: false,
+                query: None,
+                query_terms: Vec::new(),
+                results: Vec::new(),
+            });
+        }
+        self.refresh(search);
         if unsafe { GetForegroundWindow() } != target.window {
             self.hide();
-            return Err("Foreground changed before /recall opened".into());
+            return Err("Foreground changed before Recall HUD opened".into());
+        }
+        self.begin_fade_and_show(source, self.edit)
+    }
+
+    fn show_locked(&self, probe: &AnchorProbe, target: Option<FocusTarget>) -> RunResult {
+        let target = target.ok_or("No active window to return to")?;
+        let (source, anchor) = probe
+            .read(target)
+            .preferred()
+            .ok_or("No position for Recall HUD")?;
+        if !target.has_focus() {
+            return Err("Foreground focus changed while opening Recall HUD".into());
+        }
+        self.clear_controls();
+        let _ = unsafe { ShowWindow(self.edit, SW_HIDE) };
+        let _ = unsafe { ShowWindow(self.list, SW_HIDE) };
+        set_text(self.heading, "记忆检索浮窗")?;
+        set_text(self.help, LOCKED_BANNER_TEXT)?;
+        self.place(anchor, true)?;
+        {
+            let mut state = self.state.borrow_mut();
+            state.hover_index = None;
+            state.action_key = None;
+            state.session = Some(Session {
+                target,
+                anchor,
+                locked: true,
+                query: None,
+                query_terms: Vec::new(),
+                results: Vec::new(),
+            });
+        }
+        if unsafe { GetForegroundWindow() } != target.window {
+            self.hide();
+            return Err("Foreground changed before Recall HUD opened".into());
+        }
+        self.begin_fade_and_show(source, self.window.0)
+    }
+
+    fn begin_fade_and_show(
+        &self,
+        source: layout::AnchorSource,
+        focus_hwnd: HWND,
+    ) -> RunResult {
+        let animate = animations_enabled();
+        if animate {
+            let _ = unsafe {
+                SetLayeredWindowAttributes(self.window.0, COLORREF(0), FADE_START_ALPHA, LWA_ALPHA)
+            };
+            self.state.borrow_mut().fade_start = Some(Instant::now());
+        } else {
+            let _ = unsafe { SetLayeredWindowAttributes(self.window.0, COLORREF(0), 255, LWA_ALPHA) };
+            self.state.borrow_mut().fade_start = None;
         }
         if let Err(err) = show_without_activation(self.window.0) {
             self.hide();
@@ -472,134 +799,285 @@ impl Panel {
         let _ = unsafe { SetForegroundWindow(self.window.0) };
         if unsafe { GetForegroundWindow() } != self.window.0 {
             self.hide();
-            return Err(format!("Windows declined to activate /recall at {source:?}").into());
+            return Err(format!("Windows declined to activate Recall HUD at {source:?}").into());
         }
-        let _ = unsafe { SetFocus(Some(self.edit)) };
+        let _ = unsafe { SetFocus(Some(focus_hwnd)) };
+        let _ = unsafe { SetTimer(Some(self.window.0), FOCUS_TIMER_ID, FOCUS_CHECK_MS, None) };
+        if animate {
+            let _ = unsafe { SetTimer(Some(self.window.0), FADE_TIMER_ID, FADE_TICK_MS, None) };
+        }
         Ok(())
     }
 
-    fn place(&mut self, anchor: Rect) -> RunResult {
+    fn step_fade(&self) {
+        let started = self.state.borrow().fade_start;
+        let Some(started) = started else {
+            let _ = unsafe { KillTimer(Some(self.window.0), FADE_TIMER_ID) };
+            return;
+        };
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let (alpha, done) = fade_alpha(elapsed_ms);
+        let _ = unsafe { SetLayeredWindowAttributes(self.window.0, COLORREF(0), alpha, LWA_ALPHA) };
+        if done {
+            self.state.borrow_mut().fade_start = None;
+            let _ = unsafe { KillTimer(Some(self.window.0), FADE_TIMER_ID) };
+        }
+    }
+
+    fn place(&self, anchor: Rect, locked: bool) -> RunResult {
         let work = work_area(anchor)?;
-        let placement = layout::place_recall(anchor, work).ok_or("Monitor work area is empty")?;
+        let size_dip = if locked {
+            LOCKED_BANNER_SIZE_DIP
+        } else {
+            RECALL_SIZE_DIP
+        };
+        let placement =
+            layout::place_recall_sized(anchor, work, size_dip).ok_or("Monitor work area is empty")?;
         position(self.window.0, placement.rect)?;
         let dpi = work.dpi;
-        self.dpi = dpi;
-        apply_fonts(
-            &mut self.fonts,
-            dpi,
-            self.heading,
-            &[self.edit, self.list, self.help],
+        let (heading_font, body_font, meta_font, theme) = {
+            let mut state = self.state.borrow_mut();
+            state.dpi = dpi;
+            let need_fonts = state.fonts.as_ref().is_none_or(|fonts| fonts.dpi != dpi);
+            if need_fonts {
+                state.fonts = Some(Fonts::new(dpi));
+            }
+            let fonts = state.fonts.as_ref().unwrap();
+            (fonts.heading, fonts.body, fonts.meta, state.theme)
+        };
+        send(self.heading, WM_SETFONT, heading_font.0 as usize, 1);
+        send(self.edit, WM_SETFONT, body_font.0 as usize, 1);
+        send(self.list, WM_SETFONT, body_font.0 as usize, 1);
+        send(
+            self.help,
+            WM_SETFONT,
+            if locked { body_font.0 } else { meta_font.0 } as usize,
+            1,
         );
-        send(self.list, LB_SETITEMHEIGHT, 0, layout::scale(34, dpi) as isize);
+        send(
+            self.list,
+            LB_SETITEMHEIGHT,
+            0,
+            layout::scale(ITEM_HEIGHT_DIP, dpi).max(32) as isize,
+        );
         let (width, height) = client_size(self.window.0)?;
         let pad = layout::scale(14, dpi);
         let content = (width - 2 * pad).max(0);
         let heading_inset = layout::scale(10, dpi);
-        let heading_height = layout::scale(24, dpi);
-        let edit_box_height = layout::scale(34, dpi);
-        let edit_inset_x = layout::scale(8, dpi);
-        let edit_inset_y = layout::scale(7, dpi);
-        let list_inset = layout::scale(2, dpi);
-        let gap = layout::scale(10, dpi);
-        let help_height = layout::scale(19, dpi);
-        let edit_y = pad + heading_height + gap;
-        let list_y = edit_y + edit_box_height + gap;
-        let help_y = height - pad - help_height;
-        child_pos(
-            self.heading,
-            width,
-            height,
-            pad + heading_inset,
-            pad,
-            (content - heading_inset).max(0),
-            heading_height,
-        )?;
-        child_pos(
-            self.edit,
-            width,
-            height,
-            pad + edit_inset_x,
-            edit_y + edit_inset_y,
-            (content - 2 * edit_inset_x).max(0),
-            (edit_box_height - 2 * edit_inset_y).max(12),
-        )?;
-        child_pos(
-            self.list,
-            width,
-            height,
-            pad + list_inset,
-            list_y + list_inset,
-            (content - 2 * list_inset).max(0),
-            (help_y - gap - list_y - 2 * list_inset).max(0),
-        )?;
-        child_pos(
-            self.help,
-            width,
-            height,
-            pad,
-            help_y.max(list_y),
-            content,
-            help_height,
-        )?;
-        self.native_border = apply_dwm_style(self.window.0, &self.theme);
+        let heading_height = layout::scale(22, dpi);
+        if locked {
+            let gap = layout::scale(8, dpi);
+            let banner_y = pad + heading_height + gap;
+            let banner_h = (height - banner_y - pad).max(layout::scale(22, dpi));
+            child_pos(
+                self.heading,
+                width,
+                height,
+                pad + heading_inset,
+                pad,
+                (content - heading_inset).max(0),
+                heading_height,
+            )?;
+            child_pos(self.help, width, height, pad, banner_y, content, banner_h)?;
+        } else {
+            let edit_box_height = layout::scale(34, dpi);
+            let edit_inset_x = layout::scale(10, dpi);
+            let edit_inset_y = layout::scale(7, dpi);
+            let list_inset = layout::scale(3, dpi);
+            let gap = layout::scale(10, dpi);
+            let help_height = layout::scale(18, dpi);
+            let edit_y = pad + heading_height + gap;
+            let list_y = edit_y + edit_box_height + gap;
+            let help_y = height - pad - help_height;
+            child_pos(
+                self.heading,
+                width,
+                height,
+                pad + heading_inset,
+                pad,
+                (content - heading_inset).max(0),
+                heading_height,
+            )?;
+            child_pos(
+                self.edit,
+                width,
+                height,
+                pad + edit_inset_x,
+                edit_y + edit_inset_y,
+                (content - 2 * edit_inset_x).max(0),
+                (edit_box_height - 2 * edit_inset_y).max(12),
+            )?;
+            child_pos(
+                self.list,
+                width,
+                height,
+                pad + list_inset,
+                list_y + list_inset,
+                (content - 2 * list_inset).max(0),
+                (help_y - gap - list_y - 2 * list_inset).max(0),
+            )?;
+            child_pos(
+                self.help,
+                width,
+                height,
+                pad,
+                help_y.max(list_y),
+                content,
+                help_height,
+            )?;
+        }
+        let native_border = apply_dwm_style(self.window.0, &theme);
+        self.state.borrow_mut().native_border = native_border;
+        let _ = unsafe { Gdi::InvalidateRect(Some(self.window.0), None, true) };
         Ok(())
     }
 
-    fn hide(&mut self) {
-        self.session = None;
-        self.action_key = None;
+    fn clear_controls(&self) {
+        let _ = set_text(self.edit, "");
+        send(self.list, LB_RESETCONTENT, 0, 0);
+    }
+
+    fn hide(&self) {
+        let _ = unsafe { KillTimer(Some(self.window.0), FOCUS_TIMER_ID) };
+        let _ = unsafe { KillTimer(Some(self.window.0), FADE_TIMER_ID) };
+        {
+            let mut state = self.state.borrow_mut();
+            state.session = None;
+            state.action_key = None;
+            state.hover_index = None;
+            state.fade_start = None;
+        }
         let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
     }
 
-    fn refresh(&mut self) {
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        let query = get_text(self.edit, 257);
-        if session.query.as_ref() == Some(&query) {
-            return;
+    fn refresh(&self, search: &dyn Fn(&str) -> Vec<Memory>) {
+        {
+            let state = self.state.borrow();
+            let Some(session) = &state.session else {
+                return;
+            };
+            if session.locked {
+                return;
+            }
         }
-        session.results = self.store.search(&query).into_iter().cloned().collect();
-        session.query = Some(query);
+        let query = get_text(self.edit, 257);
+        {
+            let state = self.state.borrow();
+            let Some(session) = &state.session else {
+                return;
+            };
+            if session.query.as_ref() == Some(&query) {
+                return;
+            }
+        }
+        let results = search(&query);
+        let terms = query_highlight_terms(&query);
+        let labels: Vec<Vec<u16>> = results
+            .iter()
+            .map(|entry| {
+                let primary = primary_row_text(entry);
+                wide(&primary)
+            })
+            .collect();
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(session) = &mut state.session else {
+                return;
+            };
+            if session.locked {
+                return;
+            }
+            session.results = results;
+            session.query = Some(query);
+            session.query_terms = terms;
+            state.hover_index = None;
+        }
         send(self.list, WM_SETREDRAW, 0, 0);
         send(self.list, LB_RESETCONTENT, 0, 0);
-        session.results.retain(|entry| {
-            let status = entry.status.label();
-            let label = if status.is_empty() {
-                format!("{}  ·  {}", entry.title, entry.peer)
+        let mut kept = Vec::with_capacity(labels.len());
+        for wide_label in &labels {
+            kept.push(send(self.list, LB_ADDSTRING, 0, wide_label.as_ptr() as isize) >= 0);
+        }
+        let result_count = {
+            let mut state = self.state.borrow_mut();
+            if let Some(session) = &mut state.session {
+                let mut iter = kept.into_iter();
+                session.results.retain(|_| iter.next().unwrap_or(false));
+                session.results.len()
             } else {
-                format!("{}  ·  {}  ·  {status}", entry.title, entry.peer)
-            };
-            let wide = wide(&label);
-            send(self.list, LB_ADDSTRING, 0, wide.as_ptr() as isize) >= 0
-        });
-        if !session.results.is_empty() {
+                0
+            }
+        };
+        if result_count > 0 {
             send(self.list, LB_SETCURSEL, 0, 0);
         }
         send(self.list, WM_SETREDRAW, 1, 0);
         let _ = unsafe { Gdi::InvalidateRect(Some(self.list), None, true) };
-        let help = if session.results.is_empty() {
-            "没有匹配的记忆    ·    Esc 取消"
+        let help = if result_count == 0 {
+            "没有匹配的记忆  ·  Esc 取消"
         } else {
-            "↑ ↓ 选择    ·    Enter 粘贴    ·    Esc 取消"
+            "↑ ↓ / PgUp PgDn 选择  ·  Enter 粘贴  ·  Esc 取消"
         };
         let _ = set_text(self.help, help);
     }
 
-    fn selected(&self) -> Option<&Memory> {
+    fn selected(&self) -> Option<Memory> {
         let index = usize::try_from(send(self.list, LB_GETCURSEL, 0, 0)).ok()?;
-        self.session.as_ref()?.results.get(index)
+        self.state
+            .borrow()
+            .session
+            .as_ref()?
+            .results
+            .get(index)
+            .cloned()
     }
 
     fn owns_key(&self, msg: &MSG) -> bool {
-        self.session.is_some() && [self.edit, self.list, self.window.0].contains(&msg.hwnd)
+        self.state.borrow().session.is_some()
+            && [self.edit, self.list, self.window.0].contains(&msg.hwnd)
     }
 
-    fn key_message(&mut self, msg: &MSG) -> bool {
+    fn should_forward_list_char(&self, msg: &MSG) -> bool {
+        if msg.hwnd != self.list {
+            return false;
+        }
+        let state = self.state.borrow();
+        let Some(session) = &state.session else {
+            return false;
+        };
+        if session.locked {
+            return false;
+        }
+        let code = msg.wParam.0 as u32;
+        code >= 0x20 && code != 0x7f
+    }
+
+    fn forward_char_to_edit(&self, msg: &MSG) {
+        let _ = unsafe { SetFocus(Some(self.edit)) };
+        let len = get_text(self.edit, 257).encode_utf16().count();
+        send(self.edit, EM_SETSEL, len, len as isize);
+        send(self.edit, msg.message, msg.wParam.0, msg.lParam.0);
+    }
+
+    fn page_step(&self) -> isize {
+        let dpi = self.state.borrow().dpi;
+        let item_h = layout::scale(ITEM_HEIGHT_DIP, dpi).max(32);
+        let list_h = client_size(self.list).map_or(item_h * 4, |(_, h)| h);
+        (list_h / item_h).max(1) as isize
+    }
+
+    fn key_message(&self, msg: &MSG, search: &dyn Fn(&str) -> Vec<Memory>) -> bool {
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+        let (action_key, locked) = {
+            let state = self.state.borrow();
+            (
+                state.action_key,
+                state.session.as_ref().is_some_and(|s| s.locked),
+            )
+        };
         match (msg.message, key) {
-            (WM_KEYUP, VK_RETURN | VK_ESCAPE) if self.action_key == Some(key) => {
-                self.action_key = None;
+            (WM_KEYUP, VK_RETURN | VK_ESCAPE) if action_key == Some(key) => {
+                self.state.borrow_mut().action_key = None;
                 post(
                     self.window.0,
                     if key == VK_RETURN {
@@ -610,31 +1088,45 @@ impl Panel {
                 );
                 true
             }
-            (WM_KEYDOWN, VK_RETURN | VK_ESCAPE) if self.action_key == Some(key) => true,
-            (WM_KEYDOWN, VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN) if !ime_composing(self.edit) => {
-                if key == VK_RETURN || key == VK_ESCAPE {
-                    // On key-up the originating app cannot receive an auto-repeated Enter.
-                    self.action_key = Some(key);
-                } else {
-                    self.refresh();
-                    let count = self
-                        .session
-                        .as_ref()
-                        .map_or(0, |session| session.results.len());
-                    if count > 0 {
-                        let index = send(self.list, LB_GETCURSEL, 0, 0);
-                        let step = if key == VK_UP { -1 } else { 1 };
-                        send(
-                            self.list,
-                            LB_SETCURSEL,
-                            (index + step).clamp(0, count as isize - 1) as usize,
-                            0,
-                        );
-                    }
+            (WM_KEYDOWN, VK_RETURN | VK_ESCAPE) if action_key == Some(key) => true,
+            (WM_KEYDOWN, VK_RETURN | VK_ESCAPE) if locked || !ime_composing(self.edit) => {
+                // On key-up the originating app cannot receive an auto-repeated Enter.
+                self.state.borrow_mut().action_key = Some(key);
+                true
+            }
+            (WM_KEYDOWN, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT)
+                if !locked && !ime_composing(self.edit) =>
+            {
+                self.refresh(search);
+                let count = self
+                    .state
+                    .borrow()
+                    .session
+                    .as_ref()
+                    .map_or(0, |session| session.results.len());
+                if count > 0 {
+                    let index = send(self.list, LB_GETCURSEL, 0, 0).max(0);
+                    let step = match key {
+                        VK_UP => -1,
+                        VK_DOWN => 1,
+                        VK_PRIOR => -self.page_step(),
+                        VK_NEXT => self.page_step(),
+                        _ => 0,
+                    };
+                    send(
+                        self.list,
+                        LB_SETCURSEL,
+                        (index + step).clamp(0, count as isize - 1) as usize,
+                        0,
+                    );
                 }
                 true
             }
-            (WM_KEYDOWN, VK_TAB) => {
+            (WM_KEYDOWN, VK_BACK) if !locked && msg.hwnd == self.list => {
+                self.forward_char_to_edit(msg);
+                true
+            }
+            (WM_KEYDOWN, VK_TAB) if !locked => {
                 let next = if msg.hwnd == self.edit {
                     self.list
                 } else {
@@ -658,6 +1150,100 @@ fn ime_composing(edit: HWND) -> bool {
     composing
 }
 
+unsafe extern "system" fn list_subclass_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let parent = unsafe { GetParent(hwnd) }.ok();
+    let panel = parent.and_then(|p| unsafe {
+        (GetWindowLongPtrW(p, GWLP_USERDATA) as *const Panel).as_ref()
+    });
+    let orig = panel.and_then(|p| p.list_orig_proc);
+    if let Some(panel) = panel {
+        match message {
+            WM_MOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+                let hit = if let Some(orig_fn) = orig {
+                    unsafe { CallWindowProcW(Some(orig_fn), hwnd, LB_ITEMFROMPOINT, WPARAM(0), lparam) }.0
+                } else {
+                    -1
+                };
+                let new_hover = if hit >= 0 && ((hit >> 16) & 0xffff) == 0 {
+                    let idx = (hit & 0xffff) as usize;
+                    panel
+                        .state
+                        .try_borrow()
+                        .ok()
+                        .and_then(|s| s.session.as_ref().map(|sess| idx < sess.results.len()))
+                        .filter(|&valid| valid)
+                        .map(|_| idx)
+                } else {
+                    None
+                };
+                let changed = panel.state.try_borrow_mut().ok().and_then(|mut s| {
+                    if s.hover_index != new_hover {
+                        let old = s.hover_index;
+                        s.hover_index = new_hover;
+                        Some((old, new_hover))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((old, new)) = changed {
+                    invalidate_list_item(hwnd, orig, old);
+                    invalidate_list_item(hwnd, orig, new);
+                }
+            }
+            WM_MOUSELEAVE => {
+                let old = panel
+                    .state
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut s| s.hover_index.take());
+                invalidate_list_item(hwnd, orig, old);
+            }
+            _ => {}
+        }
+    }
+    if let Some(orig_fn) = orig {
+        unsafe { CallWindowProcW(Some(orig_fn), hwnd, message, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+}
+
+fn invalidate_list_item(hwnd: HWND, orig: WNDPROC, index: Option<usize>) {
+    let Some(index) = index else {
+        return;
+    };
+    let mut rect = RECT::default();
+    let ok = if let Some(orig_fn) = orig {
+        unsafe {
+            CallWindowProcW(
+                Some(orig_fn),
+                hwnd,
+                LB_GETITEMRECT,
+                WPARAM(index),
+                LPARAM((&raw mut rect) as isize),
+            )
+        }
+        .0 >= 0
+    } else {
+        false
+    };
+    if ok {
+        let _ = unsafe { Gdi::InvalidateRect(Some(hwnd), Some(&rect), false) };
+    }
+}
+
 unsafe extern "system" fn panel_proc(
     hwnd: HWND,
     message: u32,
@@ -669,12 +1255,13 @@ unsafe extern "system" fn panel_proc(
         WM_ERASEBKGND => {
             if let Some(panel) = panel
                 && !high_contrast_active()
+                && let Ok(state) = panel.state.try_borrow()
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 let mut rect = RECT::default();
                 if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
                     unsafe {
-                        let _ = Gdi::FillRect(dc, &rect, panel.brushes.bg);
+                        let _ = Gdi::FillRect(dc, &rect, state.brushes.bg);
                     }
                     return LRESULT(1);
                 }
@@ -684,10 +1271,11 @@ unsafe extern "system" fn panel_proc(
         WM_PAINT => {
             if let Some(panel) = panel
                 && !high_contrast_active()
+                && let Ok(state) = panel.state.try_borrow()
             {
                 let mut ps = Gdi::PAINTSTRUCT::default();
                 let dc = unsafe { Gdi::BeginPaint(hwnd, &mut ps) };
-                paint_panel_chrome(dc, panel);
+                paint_panel_chrome(dc, panel.window.0, &state);
                 let _ = unsafe { Gdi::EndPaint(hwnd, &ps) };
                 return LRESULT(0);
             }
@@ -696,59 +1284,67 @@ unsafe extern "system" fn panel_proc(
         WM_CTLCOLORSTATIC => {
             if let Some(panel) = panel
                 && !high_contrast_active()
+                && let Ok(state) = panel.state.try_borrow()
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 let control = HWND(lparam.0 as *mut _);
+                let locked = state.session.as_ref().is_some_and(|s| s.locked);
                 unsafe {
-                    Gdi::SetBkColor(dc, colorref(panel.theme.bg));
-                    let text = if control == panel.help {
-                        panel.theme.text_muted
+                    Gdi::SetBkColor(dc, colorref(state.theme.bg));
+                    let text = if control == panel.help && !locked {
+                        state.theme.text_muted
                     } else {
-                        panel.theme.text
+                        state.theme.text
                     };
                     Gdi::SetTextColor(dc, colorref(text));
                 }
-                return LRESULT(panel.brushes.bg.0 as isize);
+                return LRESULT(state.brushes.bg.0 as isize);
             }
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_CTLCOLOREDIT => {
             if let Some(panel) = panel
                 && !high_contrast_active()
+                && let Ok(state) = panel.state.try_borrow()
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 unsafe {
-                    Gdi::SetBkColor(dc, colorref(panel.theme.input_bg));
-                    Gdi::SetTextColor(dc, colorref(panel.theme.text));
+                    Gdi::SetBkColor(dc, colorref(state.theme.input_bg));
+                    Gdi::SetTextColor(dc, colorref(state.theme.text));
                 }
-                return LRESULT(panel.brushes.input_bg.0 as isize);
+                return LRESULT(state.brushes.input_bg.0 as isize);
             }
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_CTLCOLORLISTBOX => {
             if let Some(panel) = panel
                 && !high_contrast_active()
+                && let Ok(state) = panel.state.try_borrow()
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 unsafe {
-                    Gdi::SetBkColor(dc, colorref(panel.theme.list_bg));
-                    Gdi::SetTextColor(dc, colorref(panel.theme.text));
+                    Gdi::SetBkColor(dc, colorref(state.theme.list_bg));
+                    Gdi::SetTextColor(dc, colorref(state.theme.text));
                 }
-                return LRESULT(panel.brushes.list_bg.0 as isize);
+                return LRESULT(state.brushes.list_bg.0 as isize);
             }
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_MEASUREITEM => {
             let measure = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
-            let dpi = panel.map_or(96, |p| p.dpi);
-            measure.itemHeight = layout::scale(34, dpi).max(20) as u32;
+            let dpi = panel
+                .and_then(|p| p.state.try_borrow().ok().map(|s| s.dpi))
+                .unwrap_or(96);
+            measure.itemHeight = layout::scale(ITEM_HEIGHT_DIP, dpi).max(32) as u32;
             return LRESULT(1);
         }
         WM_DRAWITEM => {
-            if let Some(panel) = panel {
+            if let Some(panel) = panel
+                && let Ok(state) = panel.state.try_borrow()
+            {
                 let draw = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
                 if draw.CtlID == u32::from(LIST_ID) {
-                    draw_list_item(draw, panel);
+                    draw_list_item(draw, &state);
                     return LRESULT(1);
                 }
             }
@@ -767,10 +1363,28 @@ unsafe extern "system" fn panel_proc(
     LRESULT(0)
 }
 
-const fn colorref(rgb: [u8; 3]) -> windows::Win32::Foundation::COLORREF {
-    windows::Win32::Foundation::COLORREF(
-        (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16),
-    )
+const fn colorref(rgb: [u8; 3]) -> COLORREF {
+    COLORREF((rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16))
+}
+
+fn blend_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        ((x as f32) * (1.0 - t) + (y as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
+}
+
+fn fade_alpha(elapsed_ms: f32) -> (u8, bool) {
+    let t = (elapsed_ms / FADE_DURATION_MS).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let start = f32::from(FADE_START_ALPHA);
+    let alpha = (start + (255.0 - start) * eased)
+        .round()
+        .clamp(start, 255.0) as u8;
+    (alpha, t >= 1.0)
 }
 
 struct GdiBrushes {
@@ -824,79 +1438,103 @@ fn high_contrast_active() -> bool {
         && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
 }
 
+fn animations_enabled() -> bool {
+    if high_contrast_active() {
+        return false;
+    }
+    let mut enabled = BOOL(1);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            Default::default(),
+        )
+    }
+    .is_ok()
+        && enabled.as_bool()
+}
+
 fn apply_dwm_style(window: HWND, theme: &HudTheme) -> bool {
     if high_contrast_active() {
         return false;
     }
+    let dark = BOOL::from(theme.dark_mode);
+    let corner = DWMWCP_ROUND;
+    let border = colorref(theme.border).0;
     unsafe {
-        let Ok(dwm) = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
-            return false;
-        };
-        let applied = GetProcAddress(dwm, s!("DwmSetWindowAttribute")).is_some_and(|proc| {
-            type SetAttribute = unsafe extern "system" fn(HWND, u32, *const u32, u32) -> i32;
-            let set: SetAttribute = std::mem::transmute(proc);
-            const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-            const DWMWA_BORDER_COLOR: u32 = 34;
-            const DWMWCP_ROUND: u32 = 2;
-            let dark: u32 = u32::from(theme.dark_mode);
-            let border = colorref(theme.border).0;
-            let _ = set(
-                window,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark,
-                size_of::<u32>() as u32,
-            );
-            let _ = set(
-                window,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &DWMWCP_ROUND,
-                size_of::<u32>() as u32,
-            );
-            set(window, DWMWA_BORDER_COLOR, &border, size_of::<u32>() as u32) >= 0
-        });
-        let _ = FreeLibrary(dwm);
-        applied
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of_val(&dark) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of_val(&corner) as u32,
+        );
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR,
+            (&raw const border).cast(),
+            size_of_val(&border) as u32,
+        )
+        .is_ok()
     }
 }
 
-fn paint_panel_chrome(dc: Gdi::HDC, panel: &Panel) {
-    let Ok((width, height)) = client_size(panel.window.0) else {
+fn paint_panel_chrome(dc: Gdi::HDC, window: HWND, state: &PanelState) {
+    let Ok((width, height)) = client_size(window) else {
         return;
     };
-    let dpi = panel.dpi;
+    let dpi = state.dpi;
     let pad = layout::scale(14, dpi);
     let content = (width - 2 * pad).max(0);
-    let heading_height = layout::scale(24, dpi);
-    let edit_box_height = layout::scale(34, dpi);
-    let gap = layout::scale(10, dpi);
-    let help_height = layout::scale(19, dpi);
-    let edit_y = pad + heading_height + gap;
-    let list_y = edit_y + edit_box_height + gap;
-    let help_y = height - pad - help_height;
+    let heading_height = layout::scale(22, dpi);
+    let locked = state.session.as_ref().is_some_and(|s| s.locked);
 
     unsafe {
-        let old_pen = Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.border.0));
-        let old_brush = Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.input_bg.0));
-        let edit_r = layout::scale(10, dpi);
-        let _ = Gdi::RoundRect(dc, pad, edit_y, pad + content, edit_y + edit_box_height, edit_r, edit_r);
+        let old_pen = Gdi::SelectObject(dc, HGDIOBJ(state.brushes.border.0));
+        let old_brush = Gdi::SelectObject(dc, HGDIOBJ(state.brushes.input_bg.0));
 
-        Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.list_bg.0));
-        let list_bottom = (help_y - gap).max(list_y);
-        let list_r = layout::scale(12, dpi);
-        let _ = Gdi::RoundRect(dc, pad, list_y, pad + content, list_bottom, list_r, list_r);
+        if !locked {
+            let edit_box_height = layout::scale(34, dpi);
+            let gap = layout::scale(10, dpi);
+            let help_height = layout::scale(18, dpi);
+            let edit_y = pad + heading_height + gap;
+            let list_y = edit_y + edit_box_height + gap;
+            let help_y = height - pad - help_height;
 
-        // Left accent pill beside the /recall heading.
+            let edit_r = layout::scale(10, dpi);
+            let _ = Gdi::RoundRect(
+                dc,
+                pad,
+                edit_y,
+                pad + content,
+                edit_y + edit_box_height,
+                edit_r,
+                edit_r,
+            );
+
+            Gdi::SelectObject(dc, HGDIOBJ(state.brushes.list_bg.0));
+            let list_bottom = (help_y - gap).max(list_y);
+            let list_r = layout::scale(12, dpi);
+            let _ = Gdi::RoundRect(dc, pad, list_y, pad + content, list_bottom, list_r, list_r);
+        }
+
+        // Left accent pill beside the Recall HUD heading.
         let pill_w = layout::scale(4, dpi).max(2);
-        let pill_top = pad + layout::scale(4, dpi);
-        let pill_bottom = (pad + heading_height - layout::scale(4, dpi)).max(pill_top + 4);
+        let pill_top = pad + layout::scale(3, dpi);
+        let pill_bottom = (pad + heading_height - layout::scale(3, dpi)).max(pill_top + 4);
         let null_pen = Gdi::GetStockObject(Gdi::NULL_PEN);
         Gdi::SelectObject(dc, null_pen);
-        Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.accent.0));
+        Gdi::SelectObject(dc, HGDIOBJ(state.brushes.accent.0));
         let _ = Gdi::RoundRect(dc, pad, pill_top, pad + pill_w, pill_bottom, pill_w, pill_w);
 
-        if !panel.native_border {
-            Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.border.0));
+        if !state.native_border {
+            Gdi::SelectObject(dc, HGDIOBJ(state.brushes.border.0));
             Gdi::SelectObject(dc, Gdi::GetStockObject(Gdi::NULL_BRUSH));
             let _ = Gdi::Rectangle(dc, 0, 0, width, height);
         }
@@ -906,14 +1544,314 @@ fn paint_panel_chrome(dc: Gdi::HDC, panel: &Panel) {
     }
 }
 
-fn draw_list_item(draw: &DRAWITEMSTRUCT, panel: &Panel) {
+fn collapse_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(256));
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn primary_row_text(entry: &Memory) -> String {
+    let collapsed = collapse_text(&entry.text);
+    if !collapsed.is_empty() {
+        collapsed
+    } else {
+        collapse_text(&entry.title)
+    }
+}
+
+fn format_row_meta(entry: &Memory) -> String {
+    let peer = entry.peer.trim();
+    let title = entry.title.trim();
+    let app = entry.tags.trim();
+    let secondary = if !title.is_empty() { title } else { app };
+    let status = entry.status.label();
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !peer.is_empty() {
+        parts.push(peer);
+    }
+    if !secondary.is_empty()
+        && !parts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(secondary))
+    {
+        parts.push(secondary);
+    }
+    if !status.is_empty() {
+        parts.push(status);
+    }
+    parts.join(" · ")
+}
+
+fn query_highlight_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw in query.split_whitespace() {
+        if let Some((prefix, _)) = raw.split_once(':')
+            && ["peer", "app", "tag", "status"]
+                .iter()
+                .any(|field| prefix.eq_ignore_ascii_case(field))
+        {
+            continue;
+        }
+        let lowered = raw.to_lowercase();
+        if !lowered.is_empty() && !terms.contains(&lowered) {
+            terms.push(lowered);
+        }
+    }
+    terms
+}
+
+fn find_match_spans(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    if text.is_empty() || terms.is_empty() {
+        return Vec::new();
+    }
+    // Map each lowered UTF-8 byte index back to its original UTF-8 byte span in `text`.
+    let mut lowered = String::with_capacity(text.len());
+    let mut orig_start: Vec<usize> = Vec::with_capacity(text.len());
+    let mut orig_end: Vec<usize> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_end = byte_idx + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let encoded = lower_ch.encode_utf8(&mut buf);
+            for _ in encoded.as_bytes() {
+                orig_start.push(byte_idx);
+                orig_end.push(ch_end);
+            }
+            lowered.push_str(encoded);
+        }
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        let mut search_from = 0;
+        while let Some(pos) = lowered[search_from..].find(term.as_str()) {
+            let match_start = search_from + pos;
+            let match_end = match_start + term.len();
+            if match_end <= orig_end.len() && match_start < match_end {
+                let start_byte = orig_start[match_start];
+                let end_byte = orig_end[match_end - 1];
+                if start_byte < end_byte {
+                    spans.push((start_byte, end_byte));
+                }
+            }
+            search_from = match_end;
+        }
+    }
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+#[derive(Clone, Copy)]
+struct RectF {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+struct PixelCanvas<'a> {
+    pixels: &'a mut [u8],
+    width: usize,
+    height: usize,
+}
+
+struct HighlightStyle {
+    body_font: HFONT,
+    bold_font: HFONT,
+    fg: [u8; 3],
+    hl_bg: [u8; 3],
+    hl_fg: [u8; 3],
+    dpi: u32,
+}
+
+/// Signed distance from point `(px, py)` to a rounded rectangle.
+fn sdf_rounded_rect(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let hx = ((rect.right - rect.left) * 0.5).max(0.0);
+    let hy = ((rect.bottom - rect.top) * 0.5).max(0.0);
+    let r = radius.min(hx).min(hy).max(0.0);
+    let dx = (px - cx).abs() - (hx - r);
+    let dy = (py - cy).abs() - (hy - r);
+    let outside = dx.max(0.0).hypot(dy.max(0.0));
+    let inside = dx.max(dy).min(0.0);
+    outside + inside - r
+}
+
+fn paint_aa_rounded_rect(canvas: &mut PixelCanvas<'_>, rect: RectF, radius: f32, fill: [u8; 3]) {
+    let x0 = (rect.left.floor() as isize - 1).clamp(0, canvas.width as isize) as usize;
+    let x1 = (rect.right.ceil() as isize + 1).clamp(0, canvas.width as isize) as usize;
+    let y0 = (rect.top.floor() as isize - 1).clamp(0, canvas.height as isize) as usize;
+    let y1 = (rect.bottom.ceil() as isize + 1).clamp(0, canvas.height as isize) as usize;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let dist = sdf_rounded_rect(px, py, rect, radius);
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let idx = (y * canvas.width + x) * 4;
+            if cov >= 1.0 {
+                canvas.pixels[idx] = fill[2];
+                canvas.pixels[idx + 1] = fill[1];
+                canvas.pixels[idx + 2] = fill[0];
+                canvas.pixels[idx + 3] = 255;
+            } else {
+                let inv = 1.0 - cov;
+                canvas.pixels[idx] =
+                    (canvas.pixels[idx] as f32 * inv + fill[2] as f32 * cov).round() as u8;
+                canvas.pixels[idx + 1] =
+                    (canvas.pixels[idx + 1] as f32 * inv + fill[1] as f32 * cov).round() as u8;
+                canvas.pixels[idx + 2] =
+                    (canvas.pixels[idx + 2] as f32 * inv + fill[0] as f32 * cov).round() as u8;
+                canvas.pixels[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+fn draw_highlighted_line(
+    dc: Gdi::HDC,
+    text: &str,
+    spans: &[(usize, usize)],
+    rect: RECT,
+    style: &HighlightStyle,
+) {
+    if spans.is_empty() {
+        let mut w = wide(text);
+        w.pop();
+        let mut r = rect;
+        unsafe {
+            Gdi::SelectObject(dc, HGDIOBJ(style.body_font.0));
+            Gdi::SetTextColor(dc, colorref(style.fg));
+            Gdi::DrawTextW(
+                dc,
+                &mut w,
+                &mut r,
+                Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_END_ELLIPSIS | Gdi::DT_NOPREFIX,
+            );
+        }
+        return;
+    }
+
+    let mut segments: Vec<(&str, bool)> = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut cursor = 0;
+    for &(start, end) in spans {
+        if start > cursor {
+            segments.push((&text[cursor..start], false));
+        }
+        segments.push((&text[start..end], true));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        segments.push((&text[cursor..], false));
+    }
+
+    let mut x = rect.left;
+    let max_x = rect.right;
+    let pad_hl = layout::scale(2, style.dpi).max(1);
+    let hl_r = layout::scale(4, style.dpi).max(2);
+    let hl_brush = unsafe { Gdi::CreateSolidBrush(colorref(style.hl_bg)) };
+    let null_pen = unsafe { Gdi::GetStockObject(Gdi::NULL_PEN) };
+
+    for (seg, matched) in segments {
+        if x >= max_x {
+            break;
+        }
+        let mut w = wide(seg);
+        w.pop();
+        if w.is_empty() {
+            continue;
+        }
+        let font = if matched {
+            style.bold_font
+        } else {
+            style.body_font
+        };
+        unsafe { Gdi::SelectObject(dc, HGDIOBJ(font.0)) };
+        let mut size = windows::Win32::Foundation::SIZE::default();
+        let _ = unsafe { Gdi::GetTextExtentPoint32W(dc, &w, &mut size) };
+        let remaining = max_x - x;
+        let seg_w = size.cx;
+        let draw_w = seg_w.min(remaining);
+        if matched && draw_w > 0 {
+            let pill_left = (x - pad_hl).max(rect.left);
+            let pill_right = (x + draw_w + pad_hl).min(max_x);
+            let pill_top = rect.top + layout::scale(1, style.dpi);
+            let pill_bottom = (rect.bottom - layout::scale(1, style.dpi)).max(pill_top + 4);
+            unsafe {
+                let old_pen = Gdi::SelectObject(dc, null_pen);
+                let old_brush = Gdi::SelectObject(dc, HGDIOBJ(hl_brush.0));
+                let _ = Gdi::RoundRect(dc, pill_left, pill_top, pill_right, pill_bottom, hl_r, hl_r);
+                Gdi::SelectObject(dc, old_brush);
+                Gdi::SelectObject(dc, old_pen);
+            }
+        }
+        let mut seg_rect = RECT {
+            left: x,
+            top: rect.top,
+            right: (x + seg_w).min(max_x),
+            bottom: rect.bottom,
+        };
+        let flags = if seg_w > remaining {
+            Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_END_ELLIPSIS | Gdi::DT_NOPREFIX
+        } else {
+            Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_NOPREFIX
+        };
+        unsafe {
+            Gdi::SetTextColor(
+                dc,
+                colorref(if matched { style.hl_fg } else { style.fg }),
+            );
+            Gdi::DrawTextW(dc, &mut w, &mut seg_rect, flags);
+        }
+        x += seg_w;
+    }
+
+    unsafe {
+        let _ = Gdi::DeleteObject(HGDIOBJ(hl_brush.0));
+    }
+}
+
+fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
     if draw.itemID == u32::MAX {
         return;
     }
+    let item_idx = draw.itemID as usize;
     let hc = high_contrast_active();
     let selected = (draw.itemState.0 & ODS_SELECTED.0) != 0;
+    let hovered = !selected && state.hover_index == Some(item_idx);
     let rect = draw.rcItem;
     let dc = draw.hDC;
+    let dpi = state.dpi;
+
+    let entry_and_terms = state
+        .session
+        .as_ref()
+        .and_then(|s| s.results.get(item_idx).map(|e| (e, s.query_terms.as_slice())));
+
     if hc {
         let bg = unsafe {
             Gdi::GetSysColorBrush(if selected {
@@ -932,108 +1870,227 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, panel: &Panel) {
         unsafe {
             let _ = Gdi::FillRect(dc, &rect, bg);
             Gdi::SetBkMode(dc, Gdi::TRANSPARENT);
-            Gdi::SetTextColor(dc, windows::Win32::Foundation::COLORREF(fg));
+            Gdi::SetTextColor(dc, COLORREF(fg));
         }
-        if let Some(entry) = panel
-            .session
-            .as_ref()
-            .and_then(|s| s.results.get(draw.itemID as usize))
-        {
-            let status = entry.status.label();
-            let label = if status.is_empty() {
-                format!("{}  ·  {}", entry.title, entry.peer)
-            } else {
-                format!("{}  ·  {}  ·  {status}", entry.title, entry.peer)
+        if let Some((entry, _)) = entry_and_terms {
+            let pad_x = layout::scale(10, dpi);
+            let top_pad = layout::scale(5, dpi);
+            let line1_h = layout::scale(20, dpi);
+            let mut r1 = RECT {
+                left: rect.left + pad_x,
+                top: rect.top + top_pad,
+                right: rect.right - pad_x,
+                bottom: (rect.top + top_pad + line1_h).min(rect.bottom),
             };
-            let mut text_rect = rect;
-            text_rect.left += layout::scale(8, panel.dpi);
-            text_rect.right -= layout::scale(8, panel.dpi);
-            let mut w = wide(&label);
-            w.pop();
+            let mut r2 = RECT {
+                left: rect.left + pad_x,
+                top: r1.bottom,
+                right: rect.right - pad_x,
+                bottom: (rect.bottom - layout::scale(4, dpi)).max(r1.bottom),
+            };
+            let primary = primary_row_text(entry);
+            let meta = format_row_meta(entry);
+            let mut w1 = wide(&primary);
+            w1.pop();
+            let mut w2 = wide(&meta);
+            w2.pop();
+            let old_font = state
+                .fonts
+                .as_ref()
+                .map(|f| unsafe { Gdi::SelectObject(dc, HGDIOBJ(f.body.0)) });
             unsafe {
                 Gdi::DrawTextW(
                     dc,
-                    &mut w,
-                    &mut text_rect,
+                    &mut w1,
+                    &mut r1,
+                    Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_END_ELLIPSIS | Gdi::DT_NOPREFIX,
+                );
+                if let Some(fonts) = &state.fonts {
+                    Gdi::SelectObject(dc, HGDIOBJ(fonts.meta.0));
+                }
+                if !w2.is_empty() {
+                    Gdi::DrawTextW(
+                        dc,
+                        &mut w2,
+                        &mut r2,
+                        Gdi::DT_SINGLELINE
+                            | Gdi::DT_VCENTER
+                            | Gdi::DT_END_ELLIPSIS
+                            | Gdi::DT_NOPREFIX,
+                    );
+                }
+                if let Some(old) = old_font {
+                    Gdi::SelectObject(dc, old);
+                }
+            }
+        }
+        return;
+    }
+
+    let w = (rect.right - rect.left).max(0);
+    let h = (rect.bottom - rect.top).max(0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let bmi = Gdi::BITMAPINFO {
+        bmiHeader: Gdi::BITMAPINFOHEADER {
+            biSize: size_of::<Gdi::BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: Gdi::BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+    let mem_dc = unsafe { Gdi::CreateCompatibleDC(Some(dc)) };
+    if mem_dc.is_invalid() {
+        return;
+    }
+    let dib = unsafe {
+        Gdi::CreateDIBSection(Some(mem_dc), &bmi, Gdi::DIB_RGB_COLORS, &mut bits, None, 0)
+    };
+    let Ok(dib) = dib else {
+        unsafe {
+            let _ = Gdi::DeleteDC(mem_dc);
+        }
+        return;
+    };
+    if bits.is_null() {
+        unsafe {
+            let _ = Gdi::DeleteObject(HGDIOBJ(dib.0));
+            let _ = Gdi::DeleteDC(mem_dc);
+        }
+        return;
+    }
+    let old_bmp = unsafe { Gdi::SelectObject(mem_dc, HGDIOBJ(dib.0)) };
+    let buf_w = w as usize;
+    let buf_h = h as usize;
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), buf_w * buf_h * 4) };
+    let list_bg = state.theme.list_bg;
+    for px in pixels.chunks_exact_mut(4) {
+        px[0] = list_bg[2];
+        px[1] = list_bg[1];
+        px[2] = list_bg[0];
+        px[3] = 255;
+    }
+
+    let pad_x = layout::scale(4, dpi) as f32;
+    let pad_y = layout::scale(2, dpi) as f32;
+    let pill = RectF {
+        left: pad_x,
+        top: pad_y,
+        right: (w as f32 - pad_x).max(pad_x),
+        bottom: (h as f32 - pad_y).max(pad_y),
+    };
+    let radius = layout::scale(10, dpi) as f32;
+    let mut canvas = PixelCanvas {
+        pixels,
+        width: buf_w,
+        height: buf_h,
+    };
+
+    if selected {
+        paint_aa_rounded_rect(&mut canvas, pill, radius, state.theme.selection_bg);
+        if state.theme.selection_bg != state.theme.accent {
+            let bar_w = layout::scale(3, dpi).max(2) as f32;
+            let bar_x = pill.left + layout::scale(6, dpi) as f32;
+            let bar_pad = layout::scale(9, dpi) as f32;
+            let bar = RectF {
+                left: bar_x,
+                top: pill.top + bar_pad,
+                right: bar_x + bar_w,
+                bottom: (pill.bottom - bar_pad).max(pill.top + bar_pad + 4.0),
+            };
+            paint_aa_rounded_rect(&mut canvas, bar, bar_w * 0.5, state.theme.accent);
+        }
+    } else if hovered {
+        let hover_bg = blend_rgb(
+            state.theme.list_bg,
+            state.theme.text,
+            if state.theme.dark_mode { 0.11 } else { 0.065 },
+        );
+        paint_aa_rounded_rect(&mut canvas, pill, radius, hover_bg);
+    }
+
+    if let Some((entry, terms)) = entry_and_terms
+        && let Some(fonts) = &state.fonts
+    {
+        let text_left = pill.left as i32 + layout::scale(if selected { 15 } else { 11 }, dpi);
+        let text_right = (pill.right as i32 - layout::scale(10, dpi)).max(text_left);
+        let line1_top = pill.top as i32 + layout::scale(5, dpi);
+        let line1_h = layout::scale(20, dpi);
+        let line1_rect = RECT {
+            left: text_left,
+            top: line1_top,
+            right: text_right,
+            bottom: (line1_top + line1_h).min(pill.bottom as i32),
+        };
+        let line2_rect = RECT {
+            left: text_left,
+            top: line1_rect.bottom + layout::scale(1, dpi),
+            right: text_right,
+            bottom: (pill.bottom as i32 - layout::scale(4, dpi)).max(line1_rect.bottom),
+        };
+
+        let primary = primary_row_text(entry);
+        let meta = format_row_meta(entry);
+        let spans = find_match_spans(&primary, terms);
+        let fg = if selected {
+            state.theme.selection_text
+        } else {
+            state.theme.text
+        };
+        let (hl_bg, hl_fg) = if selected && state.theme.selection_bg == state.theme.accent {
+            (
+                blend_rgb(state.theme.selection_bg, state.theme.selection_text, 0.24),
+                state.theme.selection_text,
+            )
+        } else {
+            (state.theme.accent, state.theme.on_accent)
+        };
+        let meta_fg = if selected {
+            blend_rgb(state.theme.selection_text, state.theme.selection_bg, 0.30)
+        } else {
+            state.theme.text_muted
+        };
+        let hl_style = HighlightStyle {
+            body_font: fonts.body,
+            bold_font: fonts.body_bold,
+            fg,
+            hl_bg,
+            hl_fg,
+            dpi,
+        };
+
+        unsafe {
+            Gdi::SetBkMode(mem_dc, Gdi::TRANSPARENT);
+            let old_font = Gdi::SelectObject(mem_dc, HGDIOBJ(fonts.body.0));
+            draw_highlighted_line(mem_dc, &primary, &spans, line1_rect, &hl_style);
+            if !meta.is_empty() {
+                Gdi::SelectObject(mem_dc, HGDIOBJ(fonts.meta.0));
+                Gdi::SetTextColor(mem_dc, colorref(meta_fg));
+                let mut w_meta = wide(&meta);
+                w_meta.pop();
+                let mut r2 = line2_rect;
+                Gdi::DrawTextW(
+                    mem_dc,
+                    &mut w_meta,
+                    &mut r2,
                     Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_END_ELLIPSIS | Gdi::DT_NOPREFIX,
                 );
             }
-        }
-        return;
-    }
-
-    unsafe {
-        let _ = Gdi::FillRect(dc, &rect, panel.brushes.list_bg);
-        Gdi::SetBkMode(dc, Gdi::TRANSPARENT);
-    }
-    let pad_x = layout::scale(4, panel.dpi);
-    let pad_y = layout::scale(2, panel.dpi);
-    let pill = RECT {
-        left: rect.left + pad_x,
-        top: rect.top + pad_y,
-        right: (rect.right - pad_x).max(rect.left + pad_x),
-        bottom: (rect.bottom - pad_y).max(rect.top + pad_y),
-    };
-    if selected {
-        let r = layout::scale(10, panel.dpi);
-        unsafe {
-            let sel_brush = Gdi::CreateSolidBrush(colorref(panel.theme.selection_bg));
-            let null_pen = Gdi::GetStockObject(Gdi::NULL_PEN);
-            let old_pen = Gdi::SelectObject(dc, null_pen);
-            let old_brush = Gdi::SelectObject(dc, HGDIOBJ(sel_brush.0));
-            let _ = Gdi::RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, r, r);
-            if panel.theme.selection_bg != panel.theme.accent {
-                let bar_w = layout::scale(3, panel.dpi).max(2);
-                let bar_x = pill.left + layout::scale(6, panel.dpi);
-                let bar_pad = layout::scale(7, panel.dpi);
-                Gdi::SelectObject(dc, HGDIOBJ(panel.brushes.accent.0));
-                let _ = Gdi::RoundRect(
-                    dc,
-                    bar_x,
-                    pill.top + bar_pad,
-                    bar_x + bar_w,
-                    (pill.bottom - bar_pad).max(pill.top + bar_pad + 4),
-                    bar_w,
-                    bar_w,
-                );
-            }
-            Gdi::SelectObject(dc, old_brush);
-            Gdi::SelectObject(dc, old_pen);
-            let _ = Gdi::DeleteObject(HGDIOBJ(sel_brush.0));
+            Gdi::SelectObject(mem_dc, old_font);
         }
     }
 
-    let Some(entry) = panel
-        .session
-        .as_ref()
-        .and_then(|s| s.results.get(draw.itemID as usize))
-    else {
-        return;
-    };
-    let status = entry.status.label();
-    let label = if status.is_empty() {
-        format!("{}  ·  {}", entry.title, entry.peer)
-    } else {
-        format!("{}  ·  {}  ·  {status}", entry.title, entry.peer)
-    };
-    let mut text_rect = pill;
-    text_rect.left += layout::scale(if selected { 15 } else { 10 }, panel.dpi);
-    text_rect.right -= layout::scale(10, panel.dpi);
-    let fg = if selected {
-        panel.theme.selection_text
-    } else {
-        panel.theme.text
-    };
-    let mut w = wide(&label);
-    w.pop();
     unsafe {
-        Gdi::SetTextColor(dc, colorref(fg));
-        Gdi::DrawTextW(
-            dc,
-            &mut w,
-            &mut text_rect,
-            Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_END_ELLIPSIS | Gdi::DT_NOPREFIX,
-        );
+        let _ = Gdi::BitBlt(dc, rect.left, rect.top, w, h, Some(mem_dc), 0, 0, Gdi::SRCCOPY);
+        Gdi::SelectObject(mem_dc, old_bmp);
+        let _ = Gdi::DeleteObject(HGDIOBJ(dib.0));
+        let _ = Gdi::DeleteDC(mem_dc);
     }
 }
 
@@ -1214,6 +2271,38 @@ struct Fonts {
     dpi: u32,
     heading: HFONT,
     body: HFONT,
+    body_bold: HFONT,
+    meta: HFONT,
+}
+
+impl Fonts {
+    fn new(dpi: u32) -> Self {
+        let create = |dip, weight| unsafe {
+            Gdi::CreateFontW(
+                -layout::scale(dip, dpi),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                Gdi::DEFAULT_CHARSET,
+                Gdi::OUT_DEFAULT_PRECIS,
+                Gdi::CLIP_DEFAULT_PRECIS,
+                Gdi::CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        Self {
+            dpi,
+            heading: create(16, 600),
+            body: create(14, 400),
+            body_bold: create(14, 600),
+            meta: create(12, 400),
+        }
+    }
 }
 
 impl Drop for Fonts {
@@ -1221,42 +2310,10 @@ impl Drop for Fonts {
         unsafe {
             let _ = Gdi::DeleteObject(HGDIOBJ(self.heading.0));
             let _ = Gdi::DeleteObject(HGDIOBJ(self.body.0));
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.body_bold.0));
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.meta.0));
         }
     }
-}
-
-fn apply_fonts(fonts: &mut Option<Fonts>, dpi: u32, heading: HWND, body: &[HWND]) {
-    if fonts.as_ref().is_some_and(|fonts| fonts.dpi == dpi) {
-        return;
-    }
-    let create = |dip, weight| unsafe {
-        Gdi::CreateFontW(
-            -layout::scale(dip, dpi),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            Gdi::DEFAULT_CHARSET,
-            Gdi::OUT_DEFAULT_PRECIS,
-            Gdi::CLIP_DEFAULT_PRECIS,
-            Gdi::CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        )
-    };
-    let next = Fonts {
-        dpi,
-        heading: create(18, 600),
-        body: create(15, 400),
-    };
-    send(heading, WM_SETFONT, next.heading.0 as usize, 1);
-    for &control in body {
-        send(control, WM_SETFONT, next.body.0 as usize, 1);
-    }
-    *fonts = Some(next);
 }
 
 fn next_message(msg: &mut MSG) -> windows::core::Result<bool> {
@@ -1278,8 +2335,9 @@ struct RegisteredHotkey(HWND);
 
 impl RegisteredHotkey {
     fn new(hwnd: HWND, hotkey: Hotkey) -> RunResult<Self> {
-        unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID, hotkey.modifiers, hotkey.key) }
-            .map_err(|err| format!("Could not register the global hotkey. Choose another chord ({err})"))?;
+        unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID, hotkey.modifiers, hotkey.key) }.map_err(
+            |err| format!("Could not register the global hotkey. Choose another chord ({err})"),
+        )?;
         Ok(Self(hwnd))
     }
 }
@@ -1287,25 +2345,6 @@ impl RegisteredHotkey {
 impl Drop for RegisteredHotkey {
     fn drop(&mut self) {
         let _ = unsafe { UnregisterHotKey(Some(self.0), HOTKEY_ID) };
-    }
-}
-
-struct Timer(HWND, usize);
-
-impl Timer {
-    fn new(hwnd: HWND, id: usize, interval_ms: u32) -> windows::core::Result<Self> {
-        let timer = unsafe { SetTimer(Some(hwnd), id, interval_ms, None) };
-        if timer == 0 {
-            Err(Error::from_thread())
-        } else {
-            Ok(Self(hwnd, timer))
-        }
-    }
-}
-
-impl Drop for Timer {
-    fn drop(&mut self) {
-        let _ = unsafe { KillTimer(Some(self.0), self.1) };
     }
 }
 
@@ -1341,7 +2380,7 @@ unsafe extern "system" fn exit_console(event: u32) -> BOOL {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use crate::recall_store::Status;
 
     #[test]
     fn accepts_preconfigured_process_dpi_awareness() {
@@ -1361,9 +2400,44 @@ mod tests {
     }
 
     #[test]
-    fn hosted_hud_reloads_on_hotkey_and_releases_the_chord_on_stop() {
+    fn row_formatting_collapses_newlines_and_omits_dangling_separator() {
+        let no_peer = Memory::new("", "Notes", "editor.exe", Status::Memory, "第一行\r\n  第二行\t内容");
+        assert_eq!(primary_row_text(&no_peer), "第一行 第二行 内容");
+        assert_eq!(format_row_meta(&no_peer), "Notes");
+
+        let with_peer = Memory::new("张三", "微信", "Weixin.exe", Status::Memory, "周四灰度发布");
+        assert_eq!(format_row_meta(&with_peer), "张三 · 微信");
+
+        let app_fallback = Memory::new("", "", "Weixin.exe", Status::Open, "正文");
+        assert_eq!(format_row_meta(&app_fallback), "Weixin.exe · OPEN");
+    }
+
+    #[test]
+    fn match_spans_highlight_bilingual_and_overlapping_terms_safely() {
+        let terms = query_highlight_terms("peer:张三 灰度 release");
+        assert_eq!(terms, ["灰度", "release"]);
+        let text = "安排灰度发布 Release 清单";
+        let spans = find_match_spans(text, &terms);
+        let slices: Vec<&str> = spans.into_iter().map(|(s, e)| &text[s..e]).collect();
+        assert_eq!(slices, ["灰度", "Release"]);
+    }
+
+    #[test]
+    fn fade_curve_starts_low_and_finishes_opaque_at_120ms() {
+        let (a0, done0) = fade_alpha(0.0);
+        let (amid, done_mid) = fade_alpha(60.0);
+        let (aend, done_end) = fade_alpha(120.0);
+        assert_eq!(a0, FADE_START_ALPHA);
+        assert!(!done0);
+        assert!(amid > 200 && !done_mid);
+        assert_eq!(aend, 255);
+        assert!(done_end);
+    }
+
+    #[test]
+    fn hosted_hud_reloads_on_hotkey_and_wakes_immediately_on_stop() {
         use std::sync::mpsc;
-        // Target only our worker's hidden window. No input goes to the foreground application.
+
         fn post_hotkey(thread_id: u32) -> bool {
             let mut after = None;
             while let Ok(hwnd) = unsafe { FindWindowExW(None, after, PANEL_CLASS, PCWSTR::null()) }
@@ -1383,24 +2457,36 @@ mod tests {
         for refresh in [true, false] {
             let (ready, started) = mpsc::channel();
             let (finished, done) = mpsc::channel();
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = stop.clone();
+            let wake = HudWakeHandle::new();
+            let worker_wake = wake.clone();
             let worker = thread::spawn(move || {
                 let calls = Arc::new(AtomicU32::new(0));
                 let count = calls.clone();
-                let on_reload = worker_stop.clone();
-                let loader = Arc::new(move || {
-                    if count.fetch_add(1, Ordering::Relaxed) == 0 {
-                        ready.send(unsafe { GetCurrentThreadId() }).unwrap();
-                    } else {
-                        on_reload.store(true, Ordering::Relaxed);
-                    }
-                    RecallStore::from_memories(vec![])
-                });
-                let result = run_daemon_with_provider("Alt+Ctrl+Shift+F23", worker_stop, loader)
+                let on_hotkey = worker_wake.clone();
+                let theme_calls = Arc::new(AtomicU32::new(0));
+                let theme_count = theme_calls.clone();
+                let host = HudHost {
+                    wake: worker_wake,
+                    search: Arc::new(move |_| {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        Vec::new()
+                    }),
+                    is_locked: Arc::new(|| false),
+                    on_clear_cache: None,
+                    theme: Arc::new(move || {
+                        if theme_count.fetch_add(1, Ordering::Relaxed) == 0 {
+                            ready.send(unsafe { GetCurrentThreadId() }).unwrap();
+                        } else {
+                            on_hotkey.request_stop();
+                        }
+                        HudTheme::default()
+                    }),
+                    on_open_console: None,
+                };
+                let result = run_daemon_with_host("Alt+Ctrl+Shift+F23", host)
                     .map_err(|error| error.to_string());
                 finished
-                    .send((result, calls.load(Ordering::Relaxed)))
+                    .send((result, theme_calls.load(Ordering::Relaxed)))
                     .unwrap();
             });
             let thread_id = started.recv_timeout(timeout).unwrap();
@@ -1410,14 +2496,66 @@ mod tests {
                     thread::sleep(Duration::from_millis(10));
                 }
             } else {
-                stop.store(true, Ordering::Relaxed);
+                // Wait briefly until HWND is attached, then wake immediately via PostMessageW.
+                let start = Instant::now();
+                while wake.hwnd.load(Ordering::Acquire) == 0 && start.elapsed() < timeout {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                wake.request_stop();
             }
             let result = done.recv_timeout(timeout);
-            stop.store(true, Ordering::Relaxed);
-            let (result, calls) = result.expect("hosted HUD did not stop");
+            wake.request_stop();
+            let (result, theme_loads) = result.expect("hosted HUD did not stop");
             worker.join().unwrap();
             result.unwrap();
-            assert_eq!(calls, if refresh { 2 } else { 1 });
+            assert_eq!(theme_loads, if refresh { 2 } else { 1 });
         }
+    }
+
+    #[test]
+    fn lock_change_clears_cache_without_stopping_hotkey_loop() {
+        use std::sync::mpsc;
+
+        let timeout = Duration::from_secs(5);
+        let (cleared_tx, cleared_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let wake = HudWakeHandle::new();
+        let worker_wake = wake.clone();
+        let locked = Arc::new(AtomicBool::new(false));
+        let worker_locked = Arc::clone(&locked);
+        let worker = thread::spawn(move || {
+            let host = HudHost {
+                wake: worker_wake,
+                search: Arc::new(|_| Vec::new()),
+                is_locked: Arc::new(move || worker_locked.load(Ordering::Acquire)),
+                on_clear_cache: Some(Arc::new(move || {
+                    let _ = cleared_tx.send(());
+                })),
+                theme: Arc::new(HudTheme::default),
+                on_open_console: None,
+            };
+            let result = run_daemon_with_host("Alt+Ctrl+Shift+F22", host)
+                .map_err(|error| error.to_string());
+            let _ = finished_tx.send(result);
+        });
+
+        let start = Instant::now();
+        while wake.hwnd.load(Ordering::Acquire) == 0 && start.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(5));
+        }
+        locked.store(true, Ordering::Release);
+        wake.notify_lock_changed();
+        cleared_rx
+            .recv_timeout(timeout)
+            .expect("lock change did not clear cache");
+        // The hotkey loop must remain alive after privacy lock engages.
+        assert!(finished_rx.try_recv().is_err());
+
+        wake.request_stop();
+        let result = finished_rx
+            .recv_timeout(timeout)
+            .expect("HUD did not stop after request_stop");
+        worker.join().unwrap();
+        result.unwrap();
     }
 }

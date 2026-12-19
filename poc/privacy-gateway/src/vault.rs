@@ -14,8 +14,23 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::scrubber::{self, Hit, RuleSource, Scrubbed};
 
-static TOKEN: LazyLock<Regex> =
+pub(crate) static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[(?:P[1-9][0-9]*|PROJ_[1-9][0-9]*|SECRET)\]").unwrap());
+
+pub fn contains_reserved_token(text: &str) -> bool {
+    TOKEN.is_match(text)
+}
+
+pub(crate) fn ascii_word_boundary_blocked(bytes: &[u8], start: usize, end: usize) -> bool {
+    let matched = &bytes[start..end];
+    let blocked_left = matched.first().is_some_and(u8::is_ascii_alphanumeric)
+        && start
+            .checked_sub(1)
+            .is_some_and(|i| bytes[i].is_ascii_alphanumeric());
+    let blocked_right = matched.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.get(end).is_some_and(u8::is_ascii_alphanumeric);
+    blocked_left || blocked_right
+}
 const KEY_CHECK: &[u8] = b"typeriary privacy vault v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -128,6 +143,7 @@ impl Vault {
     /// Checks an existing vault's key without initializing or repairing its database.
     pub fn verify_key(path: impl AsRef<Path>, key: &[u8; 32]) -> Result<()> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_secs(5))?;
         ensure!(
             Self::authenticate(&db, &Self::cipher(key))?,
             "missing vault key check"
@@ -138,7 +154,20 @@ impl Vault {
     fn initialize(mut db: Connection, key: &[u8; 32]) -> Result<Self> {
         let cipher = Self::cipher(key);
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
+        let journal_mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            db.pragma_update(None, "journal_mode", "DELETE")?;
+        }
+        db.execute_batch("PRAGMA secure_delete = ON;")?;
+        let schema_ready: bool = db.query_row(
+            "SELECT COUNT(*) = 3 FROM sqlite_schema
+             WHERE type = 'table' AND name IN ('vault_key_check', 'entity_counters', 'entities')",
+            [],
+            |row| row.get(0),
+        )?;
+        if schema_ready && Self::authenticate(&db, &cipher)? {
+            return Ok(Self { db, cipher });
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS vault_key_check (
@@ -337,14 +366,7 @@ impl Redactor {
             for found in self.matcher.find_iter(&input[offset..end]) {
                 let start = offset + found.start();
                 let end = offset + found.end();
-                let matched = &bytes[start..end];
-                let blocked_left = matched.first().is_some_and(u8::is_ascii_alphanumeric)
-                    && start
-                        .checked_sub(1)
-                        .is_some_and(|i| bytes[i].is_ascii_alphanumeric());
-                let blocked_right = matched.last().is_some_and(u8::is_ascii_alphanumeric)
-                    && bytes.get(end).is_some_and(u8::is_ascii_alphanumeric);
-                if blocked_left || blocked_right {
+                if ascii_word_boundary_blocked(bytes, start, end) {
                     continue;
                 }
                 let (token, rule) = &self.replacements[found.pattern().as_usize()];

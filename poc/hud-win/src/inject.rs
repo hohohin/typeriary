@@ -79,8 +79,7 @@ impl<B: ClipboardBackend> TextInjector for ClipboardInjector<B> {
 }
 
 #[cfg(windows)]
-#[path = "win_clipboard.rs"]
-pub(crate) mod win;
+pub(crate) use crate::win_clipboard as win;
 
 #[cfg(test)]
 mod tests {

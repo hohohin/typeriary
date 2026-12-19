@@ -151,6 +151,7 @@ impl ContextReranker {
         }
     }
 
+    #[cfg(test)]
     pub fn update_active_text(&self, text: &str) {
         self.update_active_inner(None, text);
     }
@@ -278,10 +279,12 @@ impl ContextReranker {
         guard.privacy_locked = locked;
         if locked {
             clear_active_locked(&mut guard);
+            guard.session_commits.clear();
         }
         self.state.notify.notify_all();
     }
 
+    #[cfg(test)]
     pub fn format_reply(&self) -> String {
         let guard = self.state.inner.lock().unwrap();
         if guard.privacy_locked || guard.restricted || guard.active_terms.is_empty() {
@@ -434,9 +437,7 @@ fn query_sqlite_cooccurrences(store_path: &Path, query_terms: &[String]) -> Vec<
                 .unwrap_or(usize::MAX);
             let adjacency = 20u32.saturating_sub(min_dist.min(10) as u32 * 2);
             let intact_bonus = if item.is_intact { 10 } else { 0 };
-            let len_bonus = if item.is_ascii || item.char_len == 2 {
-                6
-            } else if item.char_len == 4 && item.is_intact {
+            let len_bonus = if item.is_ascii || item.char_len == 2 || (item.char_len == 4 && item.is_intact) {
                 6
             } else {
                 0
@@ -718,10 +719,8 @@ fn pick_salient_queries(extracted: &[ExtractedTerm], max_queries: usize) -> Vec<
 fn span_distance(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> usize {
     if a_end <= b_start {
         b_start - a_end
-    } else if b_end <= a_start {
-        a_start - b_end
     } else {
-        0
+        a_start.saturating_sub(b_end)
     }
 }
 
