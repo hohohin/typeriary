@@ -140,7 +140,7 @@ pub struct FocusTextScope {
 
 pub struct SensorEvent {
     pub text_scope: Option<FocusTextScope>,
-    /// UIA identity for a scope whose input may be OtherFocus.
+    /// UIA identity of the focused element (even when input is OtherFocus and text_scope is None).
     pub scope_control_id: Option<u64>,
     pub observed_at: Instant,
     pub context: ContextSnapshot,

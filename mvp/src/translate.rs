@@ -11,11 +11,97 @@ use ureq::{Agent, http::Uri};
 
 use crate::config::{BackendMode, GuiConfig, TranslateProviderMode, TranslateTarget};
 
+fn is_han(ch: char) -> bool {
+    matches!(ch,
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' |
+        '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2a6df}' |
+        '\u{2a700}'..='\u{2ee5f}' | '\u{2f800}'..='\u{2fa1f}' |
+        '\u{30000}'..='\u{3347f}'
+    )
+}
+
+fn is_kana(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{309f}'
+            | '\u{30a0}'..='\u{30ff}'
+            | '\u{31f0}'..='\u{31ff}'
+            | '\u{ff66}'..='\u{ff9f}'
+    )
+}
+
+fn is_hangul(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11ff}'
+            | '\u{3130}'..='\u{318f}'
+            | '\u{a960}'..='\u{a97f}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{d7b0}'..='\u{d7ff}'
+    )
+}
+
+fn is_translatable_letter(ch: char) -> bool {
+    ch.is_alphabetic() && !ch.is_numeric()
+}
+
 pub fn should_translate_draft(draft: &str) -> bool {
-    draft
-        .chars()
-        .find(|&ch| crate::rime::effective_char(ch))
-        .is_some_and(char::is_alphanumeric)
+    let mut chars = draft.chars().filter(|&ch| crate::rime::effective_char(ch));
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_alphanumeric()
+        && (is_translatable_letter(first) || chars.any(is_translatable_letter))
+}
+
+pub fn is_already_target_language(text: &str, target: TranslateTarget) -> bool {
+    let mut has_alpha = false;
+    let mut has_kana = false;
+    let mut has_non_ascii_alpha = false;
+    let mut has_non_han_alpha = false;
+    let mut has_non_jp_alpha = false;
+    let mut has_non_hangul_alpha = false;
+    for ch in text.chars() {
+        if !is_translatable_letter(ch) {
+            continue;
+        }
+        has_alpha = true;
+        let han = is_han(ch);
+        let kana = is_kana(ch);
+        has_kana |= kana;
+        has_non_ascii_alpha |= !ch.is_ascii_alphabetic();
+        has_non_han_alpha |= !han;
+        has_non_jp_alpha |= !(kana || han || matches!(ch, '\u{3005}' | '\u{3006}'));
+        has_non_hangul_alpha |= !is_hangul(ch);
+    }
+    if !has_alpha {
+        return true;
+    }
+    match target {
+        TranslateTarget::AutoZhEn => false,
+        TranslateTarget::English => !has_non_ascii_alpha,
+        TranslateTarget::Chinese => !has_non_han_alpha,
+        TranslateTarget::Japanese => has_kana && !has_non_jp_alpha,
+        TranslateTarget::Korean => !has_non_hangul_alpha,
+    }
+}
+
+pub fn should_translate_for_target(draft: &str, target: TranslateTarget) -> bool {
+    should_translate_draft(draft) && !is_already_target_language(draft, target)
+}
+
+pub fn is_pure_digits(text: &str) -> bool {
+    let mut has_digit = false;
+    for ch in text.chars() {
+        if !crate::rime::effective_char(ch) {
+            continue;
+        }
+        if !ch.is_numeric() {
+            return false;
+        }
+        has_digit = true;
+    }
+    has_digit
 }
 
 pub fn resolve_target_language(
@@ -25,17 +111,7 @@ pub fn resolve_target_language(
     match target {
         TranslateTarget::AutoZhEn => {
             let english = text.bytes().filter(u8::is_ascii_alphabetic).count();
-            let han = text
-                .chars()
-                .filter(|ch| {
-                    matches!(ch,
-                        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' |
-                        '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2a6df}' |
-                        '\u{2a700}'..='\u{2ee5f}' | '\u{2f800}'..='\u{2fa1f}' |
-                        '\u{30000}'..='\u{3347f}'
-                    )
-                })
-                .count();
+            let han = text.chars().filter(|&ch| is_han(ch)).count();
             if han >= english {
                 ("English", "中→英")
             } else {
@@ -835,7 +911,7 @@ pub(crate) fn resolve_cached_full_translation(
     full_text
         .split('\n')
         .map(|line| {
-            if should_translate_draft(line) {
+            if should_translate_for_target(line, language) {
                 lookup(line)
             } else {
                 Some(line)
@@ -901,10 +977,30 @@ mod tests {
             "：备注",
             "🙂hello",
             "\u{200b} /cmd",
+            "0",
+            "12345",
+            "3.14",
+            "1,000.50",
+            "2026-12-19",
+            "12:30:00",
+            "100%",
+            "1+2=3",
+            "123、456。",
+            "１２３，４５６！",
+            "①②③",
+            "Ⅰ、Ⅱ",
+            "123\n456",
         ] {
             assert!(!should_translate_draft(draft), "{draft:?}");
         }
-        for draft in ["你好，世界", "Hello!", "3点开会", " \u{200b}\u{feff}你好"] {
+        for draft in [
+            "你好，世界",
+            "Hello!",
+            "3点开会",
+            "2nd floor",
+            "二〇二六年",
+            " \u{200b}\u{feff}你好",
+        ] {
             assert!(should_translate_draft(draft), "{draft:?}");
         }
     }
@@ -938,6 +1034,135 @@ mod tests {
         assert_eq!(
             resolve_target_language("你好", TranslateTarget::Chinese).0,
             "Simplified Chinese"
+        );
+    }
+
+    #[test]
+    fn already_target_language_skips_matching_language_and_keeps_needed_translations() {
+        for (target, skip, translate) in [
+            (
+                TranslateTarget::English,
+                &[
+                    "Hello, world!",
+                    "API v2.0 — ok?",
+                    "“Hi!” (2026)",
+                    "12345",
+                    "3.14!",
+                    "1,000.50",
+                    "１２３，４５６！",
+                    "12:30",
+                    "100%",
+                    "2026-12-19",
+                    "...?!",
+                ][..],
+                &[
+                    "你好",
+                    "Hello 世界",
+                    "ça va?",
+                    "こんにちは",
+                    "안녕하세요",
+                    "3点开会",
+                    "二〇二六年",
+                ][..],
+            ),
+            (
+                TranslateTarget::Chinese,
+                &["你好，世界！", "第3章：开始。", "二〇二六年", "12345"][..],
+                &["Hello", "你好 world", "こんにちは", "안녕하세요"][..],
+            ),
+            (
+                TranslateTarget::Japanese,
+                &["こんにちは、世界！", "東京タワー", "時々、雨が降る。", "テスト123！"][..],
+                &["你好，明天开会", "Hello", "こんにちは Hello", "안녕하세요"][..],
+            ),
+            (
+                TranslateTarget::Korean,
+                &["안녕하세요!", "2026년 12월.", "12345"][..],
+                &["Hello", "你好", "안녕 world", "こんにちは"][..],
+            ),
+            (
+                TranslateTarget::AutoZhEn,
+                &[
+                    "12345",
+                    "3.14!",
+                    "1,000.50",
+                    "１２３，４５６！",
+                    "12:30",
+                    "100%",
+                    "2026-12-19",
+                    "...",
+                ][..],
+                &["Hello", "你好", "Hello 世界", "3点开会"][..],
+            ),
+        ] {
+            for text in skip {
+                assert!(
+                    is_already_target_language(text, target),
+                    "expected skip for {text:?} -> {target:?}"
+                );
+                assert!(
+                    !should_translate_for_target(text, target),
+                    "expected !should_translate_for_target for {text:?} -> {target:?}"
+                );
+            }
+            for text in translate {
+                assert!(
+                    !is_already_target_language(text, target),
+                    "expected translate for {text:?} -> {target:?}"
+                );
+                assert!(
+                    should_translate_for_target(text, target),
+                    "expected should_translate_for_target for {text:?} -> {target:?}"
+                );
+            }
+        }
+        assert!(!should_translate_for_target("/cmd 你好", TranslateTarget::English));
+        assert!(!should_translate_for_target("@张三 你好", TranslateTarget::English));
+        assert!(!should_translate_for_target("", TranslateTarget::AutoZhEn));
+    }
+
+    #[test]
+    fn pure_digits_detects_digits_only_outputs_and_preserves_mixed_translations() {
+        for digits in [
+            "0",
+            "12345",
+            " 123 456 ",
+            "123\n456",
+            "\u{200b}789\u{feff}",
+            "１２３",
+            "①②③",
+            "〇ⅠⅡ",
+        ] {
+            assert!(is_pure_digits(digits), "expected pure digits for {digits:?}");
+        }
+        for mixed in [
+            "",
+            "   ",
+            "\u{200b}\u{feff}",
+            "...",
+            "123.45",
+            "$100",
+            "50%",
+            "3:30",
+            "2026-12-19",
+            "3 PM",
+            "100元",
+            "Hello 123",
+        ] {
+            assert!(!is_pure_digits(mixed), "expected not pure digits for {mixed:?}");
+        }
+    }
+
+    #[test]
+    fn cached_full_text_preserves_lines_already_in_target_language() {
+        let mut cache = TranslationCache::default();
+        let full = "你好\nHello!\n再见";
+        cache.insert(TranslateTarget::English, 1, "你好".into(), "Hi".into());
+        cache.insert(TranslateTarget::English, 1, "再见".into(), "Bye".into());
+        assert_eq!(
+            resolve_cached_full_translation(&cache, TranslateTarget::English, &[1], full)
+                .as_deref(),
+            Some("Hi\nHello!\nBye")
         );
     }
 
