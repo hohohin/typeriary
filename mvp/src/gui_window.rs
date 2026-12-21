@@ -417,7 +417,8 @@ fn capture_bounds(window: &Window, last_normal: &mut Option<WindowBounds>) -> Op
     Some(bounds)
 }
 
-fn show_and_focus_window(window: &Window, main_hwnd: HWND) {
+fn show_and_focus_window(window: &Window, view: &wry::WebView, main_hwnd: HWND) {
+    let _ = view.set_visible(true);
     window.set_visible(true);
     window.set_minimized(false);
     unsafe {
@@ -428,6 +429,7 @@ fn show_and_focus_window(window: &Window, main_hwnd: HWND) {
         }
         let _ = SetForegroundWindow(main_hwnd);
     }
+    let _ = view.evaluate_script("window.dispatchEvent(new Event('typeriary-tray-shown'))");
 }
 
 fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) -> Result<()> {
@@ -546,6 +548,7 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
                     let _ = view.evaluate_script(
                         "window.dispatchEvent(new Event('typeriary-tray-hidden'))",
                     );
+                    let _ = view.set_visible(false);
                     window.set_visible(false);
                     unsafe {
                         let _ = ShowWindow(main_hwnd, SW_HIDE);
@@ -555,7 +558,7 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
                 }
             }
             Event::UserEvent(TrayAction::Open) => {
-                show_and_focus_window(&window, main_hwnd);
+                show_and_focus_window(&window, &view, main_hwnd);
             }
             Event::UserEvent(TrayAction::Toggle) => {
                 let foregrounded = unsafe { GetForegroundWindow() } == main_hwnd
@@ -572,19 +575,20 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
                     let _ = view.evaluate_script(
                         "window.dispatchEvent(new Event('typeriary-tray-hidden'))",
                     );
+                    let _ = view.set_visible(false);
                     window.set_visible(false);
                     unsafe {
                         let _ = ShowWindow(main_hwnd, SW_HIDE);
                     }
                     focused_lost_to_tray_at = None;
                 } else {
-                    show_and_focus_window(&window, main_hwnd);
+                    show_and_focus_window(&window, &view, main_hwnd);
                 }
             }
             Event::UserEvent(TrayAction::LockPrivacy) => {
                 server.lock_privacy();
                 let _ = view.evaluate_script(
-                    "window.dispatchEvent(new Event('typeriary-tray-hidden'))",
+                    "window.dispatchEvent(new Event('typeriary-privacy-locked'))",
                 );
             }
             Event::UserEvent(TrayAction::ToggleTranslatePause) => {
@@ -593,7 +597,7 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
             Event::UserEvent(TrayAction::TaskbarCreated) => {
                 tray.reinstall();
                 if !tray.registered.get() {
-                    show_and_focus_window(&window, main_hwnd);
+                    show_and_focus_window(&window, &view, main_hwnd);
                 }
             }
             Event::UserEvent(TrayAction::Exit) => {

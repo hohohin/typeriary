@@ -2,7 +2,7 @@ use std::{
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -47,7 +47,11 @@ use crate::{
 const TOKEN_HEADER: &str = "X-Typeriary-Token";
 const PRIVACY_LOCK_STATE_FILE: &str = "privacy-lock-state.json";
 const HTML: &str = include_str!("gui.html");
-const OLLAMA_STATUS_CACHE_TTL: Duration = Duration::from_secs(3);
+const OLLAMA_STATUS_CACHE_TTL: Duration = Duration::from_secs(20);
+const RIME_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+const VOICE_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+const FAST_POOL_WORKERS: usize = 8;
+const SLOW_POOL_WORKERS: usize = 4;
 const MAX_SLOW_REQUESTS: usize = 8;
 const MAX_FAST_REQUESTS: usize = 32;
 const LOCKED_CONFIG_ALLOWLIST: &[&str] = &[
@@ -110,11 +114,17 @@ impl GuiServer {
             token: hex::encode(Vault::generate_key().as_ref()),
             closing: AtomicBool::new(false),
             controls: Mutex::new(controls),
-            privacy_lock: Mutex::new(privacy_lock),
+            privacy_lock: RwLock::new(privacy_lock),
+            read_store: Mutex::new(None),
             themes: Mutex::new(themes),
             theme_observer: Mutex::new(None),
             open_console: Mutex::new(None),
             ollama_cache: Mutex::new(None),
+            ollama_fetch_lock: Mutex::new(()),
+            #[cfg(windows)]
+            rime_status_cache: Mutex::new(None),
+            #[cfg(windows)]
+            voice_status_cache: Mutex::new(None),
             enter_mode_change: Mutex::new(None),
             think_change: Mutex::new(None),
             enabled_change: Mutex::new(None),
@@ -197,7 +207,7 @@ impl GuiServer {
     }
 
     pub fn toggle_translate_pause(&self) {
-        let runtime = self.state.privacy_lock.lock().unwrap();
+        let runtime = self.state.privacy_lock.read().unwrap();
         let mut controls = self.state.controls.lock().unwrap();
         let privacy_locked = controls.config.privacy_lock.enabled && !runtime.unlocked;
         let translate_enabled = controls.daemon.lock_translate_config().translate.enabled;
@@ -255,11 +265,17 @@ struct AppState {
     closing: AtomicBool,
     controls: Mutex<Controls>,
     // Acquire privacy_lock before controls whenever both are needed.
-    privacy_lock: Mutex<PrivacyLockRuntime>,
+    privacy_lock: RwLock<PrivacyLockRuntime>,
+    read_store: Mutex<Option<MemoryStore>>,
     themes: Mutex<ThemeRegistry>,
     theme_observer: Mutex<Option<ThemeObserver>>,
     open_console: Mutex<Option<OpenConsoleCallback>>,
     ollama_cache: Mutex<Option<CachedOllamaStatus>>,
+    ollama_fetch_lock: Mutex<()>,
+    #[cfg(windows)]
+    rime_status_cache: Mutex<Option<(Instant, Value)>>,
+    #[cfg(windows)]
+    voice_status_cache: Mutex<Option<(Instant, Value)>>,
     enter_mode_change: Mutex<Option<crate::config::TranslateEnterMode>>,
     think_change: Mutex<Option<bool>>,
     enabled_change: Mutex<Option<bool>>,
@@ -434,8 +450,20 @@ impl Controls {
 }
 
 impl AppState {
+    fn with_read_store<T>(&self, f: impl FnOnce(&MemoryStore) -> Result<T>) -> Result<T> {
+        let mut slot = self.read_store.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(MemoryStore::open(&self.data_dir)?);
+        }
+        let result = f(slot.as_ref().unwrap());
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
     fn tray_menu_state(&self) -> TrayMenuState {
-        let runtime = self.privacy_lock.lock().unwrap();
+        let runtime = self.privacy_lock.read().unwrap();
         let controls = self.controls.lock().unwrap();
         let privacy_lock_enabled = controls.config.privacy_lock.enabled;
         let privacy_locked = privacy_lock_enabled && !runtime.unlocked;
@@ -455,19 +483,20 @@ impl AppState {
     }
 
     fn lock_privacy(&self) -> Value {
-        let mut runtime = self.privacy_lock.lock().unwrap();
+        let mut runtime = self.privacy_lock.write().unwrap();
         let controls = self.controls.lock().unwrap();
         let enabled = controls.config.privacy_lock.enabled;
         if enabled {
             runtime.unlocked = false;
             controls.daemon.set_privacy_locked(true);
+            *self.read_store.lock().unwrap() = None;
         }
         runtime.status(enabled)
     }
 
     fn privacy_action(&self, action: PrivacyAction) -> ApiResult<Value> {
         self.check_open()?;
-        let mut runtime = self.privacy_lock.lock().unwrap();
+        let mut runtime = self.privacy_lock.write().unwrap();
         let mut controls = self.controls.lock().unwrap();
         let current = &controls.config.privacy_lock;
         let updated = match action {
@@ -705,6 +734,13 @@ impl AppState {
 
     #[cfg(windows)]
     fn rime_status(&self) -> Value {
+        let job_running = self.rime_setup.state().running;
+        if !job_running
+            && let Some((at, value)) = self.rime_status_cache.lock().unwrap().as_ref()
+            && at.elapsed() < RIME_STATUS_CACHE_TTL
+        {
+            return value.clone();
+        }
         let telemetry = self.controls.lock().unwrap().daemon.rime_telemetry();
         #[cfg(not(test))]
         let status = crate::rime_setup::detect_rime_status(&telemetry);
@@ -727,10 +763,41 @@ impl AppState {
                 last_event_ms: telemetry.last_event_ms,
             }
         };
-        json!(status)
+        let value = json!(status);
+        if !job_running {
+            *self.rime_status_cache.lock().unwrap() = Some((Instant::now(), value.clone()));
+        }
+        value
+    }
+
+    #[cfg(windows)]
+    fn cached_voice_status(&self) -> Value {
+        let job_running = self.voice_setup.state().running;
+        if !job_running
+            && let Some((at, value)) = self.voice_status_cache.lock().unwrap().as_ref()
+            && at.elapsed() < VOICE_STATUS_CACHE_TTL
+        {
+            return value.clone();
+        }
+        let value = json!(detect_voice_status(&self.data_dir));
+        if !job_running {
+            *self.voice_status_cache.lock().unwrap() = Some((Instant::now(), value.clone()));
+        }
+        value
     }
 
     fn cached_ollama_status(&self, base_url: &str) -> Value {
+        {
+            let cache = self.ollama_cache.lock().unwrap();
+            if let Some(entry) = cache.as_ref()
+                && entry.base_url == base_url
+                && entry.fetched_at.elapsed() < OLLAMA_STATUS_CACHE_TTL
+            {
+                return entry.value.clone();
+            }
+        }
+        // Singleflight guard prevents concurrent cache misses from stampeding Ollama/TCP connect.
+        let _inflight = self.ollama_fetch_lock.lock().unwrap();
         {
             let cache = self.ollama_cache.lock().unwrap();
             if let Some(entry) = cache.as_ref()
@@ -759,8 +826,8 @@ impl AppState {
         {
             return "memory";
         }
-        if MemoryStore::open(&self.data_dir)
-            .and_then(|store| store.active_commits(Some(1)))
+        if self
+            .with_read_store(|store| store.active_commits(Some(1)))
             .is_ok_and(|commits| !commits.is_empty())
         {
             return "memory";
@@ -799,7 +866,7 @@ impl AppState {
             )
         };
         let ollama = self.cached_ollama_status(&ollama_url);
-        let privacy = self.privacy_lock.lock().unwrap();
+        let privacy = self.privacy_lock.read().unwrap();
         let config = self.config();
         let (stats, latest, job) = if config.privacy_lock.enabled && !privacy.unlocked {
             let running = self.compile.lock().unwrap().running;
@@ -810,10 +877,12 @@ impl AppState {
             };
             (Value::Null, Value::Null, json!(summary))
         } else {
-            let store = MemoryStore::open(&self.data_dir)?;
+            let (stats, latest) = self.with_read_store(|store| {
+                Ok((store.stats()?, store.latest_compilation(None)?))
+            })?;
             (
-                json!(store.stats()?),
-                json!(store.latest_compilation(None)?),
+                json!(stats),
+                json!(latest),
                 json!(&*self.compile.lock().unwrap()),
             )
         };
@@ -841,7 +910,7 @@ impl AppState {
             let mut state = state;
             state["rime"] = self.rime_status();
             state["rime_setup_job"] = json!(self.rime_setup.state());
-            state["voice"] = json!(detect_voice_status(&self.data_dir));
+            state["voice"] = self.cached_voice_status();
             state["voice_setup_job"] = json!(self.voice_setup.state());
             Ok(state)
         }
@@ -995,9 +1064,45 @@ fn is_slow_endpoint(request: &Request) -> bool {
         )
 }
 
+fn spawn_http_pool(
+    name: &'static str,
+    workers: usize,
+    capacity: usize,
+    state: &Arc<AppState>,
+) -> (mpsc::SyncSender<Request>, Vec<JoinHandle<()>>) {
+    let (tx, rx) = mpsc::sync_channel::<Request>(capacity);
+    let rx = Arc::new(Mutex::new(rx));
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let rx = Arc::clone(&rx);
+        let state = Arc::clone(state);
+        if let Ok(handle) = thread::Builder::new().name(name.into()).spawn(move || {
+            loop {
+                let req = {
+                    let guard = rx.lock().unwrap();
+                    guard.recv()
+                };
+                match req {
+                    Ok(request) => handle_http_request(request, &state),
+                    Err(_) => break,
+                }
+            }
+        }) {
+            handles.push(handle);
+        }
+    }
+    (tx, handles)
+}
+
+fn handle_http_request(request: Request, state: &Arc<AppState>) {
+    handle(request, state);
+}
+
 fn serve(server: Server, state: Arc<AppState>) {
-    let mut slow_requests: Vec<JoinHandle<()>> = Vec::new();
-    let mut fast_requests: Vec<JoinHandle<()>> = Vec::new();
+    let (fast_tx, fast_workers) =
+        spawn_http_pool("GUI HTTP fast", FAST_POOL_WORKERS, MAX_FAST_REQUESTS, &state);
+    let (slow_tx, slow_workers) =
+        spawn_http_pool("GUI HTTP slow", SLOW_POOL_WORKERS, MAX_SLOW_REQUESTS, &state);
     while !state.closing.load(Ordering::Relaxed) {
         state.persist_enter_mode();
         state.persist_think_change();
@@ -1016,25 +1121,21 @@ fn serve(server: Server, state: Arc<AppState>) {
             send_json(request, 401, json!({"error": "invalid session token"}));
             continue;
         }
-        slow_requests.retain(|worker| !worker.is_finished());
-        fast_requests.retain(|worker| !worker.is_finished());
-        let slow = is_slow_endpoint(&request);
-        let (pool, cap) = if slow {
-            (&mut slow_requests, MAX_SLOW_REQUESTS)
+        let tx = if is_slow_endpoint(&request) {
+            &slow_tx
         } else {
-            (&mut fast_requests, MAX_FAST_REQUESTS)
+            &fast_tx
         };
-        if pool.len() >= cap {
-            send_json(request, 503, json!({"error": "GUI server is busy"}));
-            continue;
-        }
-        let state = Arc::clone(&state);
-        if let Ok(worker) = thread::Builder::new()
-            .name("GUI HTTP request".into())
-            .spawn(move || handle(request, &state))
+        if let Err(mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request)) =
+            tx.try_send(request)
         {
-            pool.push(worker);
+            send_json(request, 503, json!({"error": "GUI server is busy"}));
         }
+    }
+    drop(fast_tx);
+    drop(slow_tx);
+    for worker in fast_workers.into_iter().chain(slow_workers) {
+        let _ = worker.join();
     }
 }
 
@@ -1163,7 +1264,7 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
     }
     let result = if path == "/api/translate/test/stream" && request.method() == &Method::Post {
         let locked = {
-            let runtime = state.privacy_lock.lock().unwrap();
+            let runtime = state.privacy_lock.read().unwrap();
             state.is_privacy_locked(&runtime)
         };
         if locked {
@@ -1451,8 +1552,16 @@ fn route(
     path: &str,
     query: &str,
 ) -> ApiResult<Value> {
-    // Keep authorization and the protected operation on the same side of a tray lock.
+    // Keep authorization and the protected operation on the same side of a tray lock,
+    // except for slow network tests where holding a lock across HTTP I/O would freeze tray lock.
     let _access = match (request.method(), path) {
+        (&Method::Post, "/api/test-connection" | "/api/translate/test") => {
+            let runtime = state.privacy_lock.read().unwrap();
+            if state.is_privacy_locked(&runtime) {
+                return Err(ApiError::locked());
+            }
+            None
+        }
         (&Method::Get, "/api/recall" | "/api/compilations" | "/api/compile" | "/api/vault")
         | (
             &Method::Post,
@@ -1464,20 +1573,18 @@ fn route(
             | "/api/vault/register"
             | "/api/vault/forget"
             | "/api/daemon"
-            | "/api/test-connection"
-            | "/api/translate/test"
             | "/api/translate/resume"
             | "/api/ollama/setup"
             | "/api/voice/install",
         ) => {
-            let runtime = state.privacy_lock.lock().unwrap();
+            let runtime = state.privacy_lock.read().unwrap();
             if state.is_privacy_locked(&runtime) {
                 return Err(ApiError::locked());
             }
             Some(runtime)
         }
         (&Method::Post, p) if p.starts_with("/api/rime/") => {
-            let runtime = state.privacy_lock.lock().unwrap();
+            let runtime = state.privacy_lock.read().unwrap();
             if state.is_privacy_locked(&runtime) {
                 return Err(ApiError::locked());
             }
@@ -1487,7 +1594,7 @@ fn route(
     };
     match (request.method(), path) {
         (&Method::Get, "/api/privacy-lock") => {
-            let runtime = state.privacy_lock.lock().unwrap();
+            let runtime = state.privacy_lock.read().unwrap();
             let controls = state.controls.lock().unwrap();
             Ok(runtime.status(controls.config.privacy_lock.enabled))
         }
@@ -1556,12 +1663,13 @@ fn route(
         #[cfg(windows)]
         (&Method::Get, "/api/voice/setup") => {
             let mut job = json!(state.voice_setup.state());
-            job["voice"] = json!(detect_voice_status(&state.data_dir));
+            job["voice"] = state.cached_voice_status();
             Ok(job)
         }
         #[cfg(windows)]
         (&Method::Post, "/api/voice/install") => {
             state.check_open()?;
+            *state.voice_status_cache.lock().unwrap() = None;
             let unload_state = Arc::clone(state);
             let reload_state = Arc::clone(state);
             state
@@ -1609,6 +1717,7 @@ fn route(
                 extra_schemas: Vec<String>,
             }
             state.check_open()?;
+            *state.rime_status_cache.lock().unwrap() = None;
             let (action, schemas) = match path {
                 "/api/rime/install" => (RimeSetupAction::Install, Vec::new()),
                 "/api/rime/install-ice" => (RimeSetupAction::InstallRimeIce, Vec::new()),
@@ -1632,12 +1741,12 @@ fn route(
             Ok(json!({ "translate_pause": controls.daemon.translate_pause_snapshot() }))
         }
         (&Method::Get, "/api/config") => {
-            let privacy = state.privacy_lock.lock().unwrap();
+            let privacy = state.privacy_lock.read().unwrap();
             Ok(json!(privacy.public_config(&state.config())))
         }
         (&Method::Post, "/api/config") => {
             let fields: Value = read_json(request)?;
-            let privacy = state.privacy_lock.lock().unwrap();
+            let privacy = state.privacy_lock.read().unwrap();
             if state.is_privacy_locked(&privacy) {
                 let Some(map) = fields.as_object() else {
                     return Err(ApiError::bad_request(anyhow!("invalid JSON request")));
@@ -1714,7 +1823,7 @@ fn route(
             state
                 .setup
                 .start_one_click_setup(model, base_url, move || {
-                    let privacy = callback_state.privacy_lock.lock().unwrap();
+                    let privacy = callback_state.privacy_lock.read().unwrap();
                     if callback_state.is_privacy_locked(&privacy) {
                         anyhow::bail!("记忆库已锁定，已取消自动写入模型配置");
                     }
@@ -1854,14 +1963,15 @@ fn route(
             let limit = query_limit(query)?;
             let paginated = query_value(query, "paginated")?
                 .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-            let store = MemoryStore::open(&state.data_dir)?;
             if paginated {
                 let offset = query_offset(query)?;
-                let (items, total) = if term.trim().is_empty() && peer.is_none() && app.is_none() {
-                    store.active_commits_page(limit, offset)?
-                } else {
-                    store.recall_page(&term, peer.as_deref(), app.as_deref(), limit, offset)?
-                };
+                let (items, total) = state.with_read_store(|store| {
+                    if term.trim().is_empty() && peer.is_none() && app.is_none() {
+                        store.active_commits_page(limit, offset)
+                    } else {
+                        store.recall_page(&term, peer.as_deref(), app.as_deref(), limit, offset)
+                    }
+                })?;
                 Ok(json!({
                     "items": items,
                     "total": total,
@@ -1869,13 +1979,15 @@ fn route(
                     "limit": limit,
                 }))
             } else {
-                let commits = if term.trim().is_empty() && peer.is_none() && app.is_none() {
-                    let mut commits = store.active_commits(Some(limit))?;
-                    commits.reverse();
-                    commits
-                } else {
-                    store.recall(&term, peer.as_deref(), app.as_deref(), limit)?
-                };
+                let commits = state.with_read_store(|store| {
+                    if term.trim().is_empty() && peer.is_none() && app.is_none() {
+                        let mut commits = store.active_commits(Some(limit))?;
+                        commits.reverse();
+                        Ok(commits)
+                    } else {
+                        store.recall(&term, peer.as_deref(), app.as_deref(), limit)
+                    }
+                })?;
                 Ok(json!(commits))
             }
         }

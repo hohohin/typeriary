@@ -57,6 +57,8 @@ const HOTKEY_ID: i32 = 1;
 const FOCUS_TIMER_ID: usize = 1;
 const RECOVERY_TIMER_ID: usize = 2;
 const FADE_TIMER_ID: usize = 3;
+const FILTER_TIMER_ID: usize = 4;
+const FILTER_DEBOUNCE_MS: u32 = 40;
 const FOCUS_CHECK_MS: u32 = 100;
 const FADE_TICK_MS: u32 = 16;
 const FADE_DURATION_MS: f32 = 120.0;
@@ -414,6 +416,10 @@ fn daemon(hotkey: Hotkey, host: Option<HudHost>, search: HudSearchFn) -> RunResu
                 FADE_TIMER_ID => {
                     panel.step_fade();
                 }
+                FILTER_TIMER_ID => {
+                    let _ = unsafe { KillTimer(Some(panel.window.0), FILTER_TIMER_ID) };
+                    post(panel.window.0, FILTER_EVENT);
+                }
                 RECOVERY_TIMER_ID => {
                     if injector.recover().is_ok() {
                         let _ = unsafe { KillTimer(Some(panel.window.0), RECOVERY_TIMER_ID) };
@@ -542,11 +548,78 @@ struct Session {
     results: Vec<Memory>,
 }
 
+struct RowDib {
+    width: i32,
+    height: i32,
+    mem_dc: Gdi::HDC,
+    dib: Gdi::HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut core::ffi::c_void,
+}
+
+impl RowDib {
+    fn acquire(reference_dc: Gdi::HDC, width: i32, height: i32) -> Option<Self> {
+        let bmi = Gdi::BITMAPINFO {
+            bmiHeader: Gdi::BITMAPINFOHEADER {
+                biSize: size_of::<Gdi::BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: Gdi::BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+        let mem_dc = unsafe { Gdi::CreateCompatibleDC(Some(reference_dc)) };
+        if mem_dc.is_invalid() {
+            return None;
+        }
+        let Ok(dib) = (unsafe {
+            Gdi::CreateDIBSection(Some(mem_dc), &bmi, Gdi::DIB_RGB_COLORS, &mut bits, None, 0)
+        }) else {
+            unsafe {
+                let _ = Gdi::DeleteDC(mem_dc);
+            }
+            return None;
+        };
+        if bits.is_null() {
+            unsafe {
+                let _ = Gdi::DeleteObject(HGDIOBJ(dib.0));
+                let _ = Gdi::DeleteDC(mem_dc);
+            }
+            return None;
+        }
+        let old_bmp = unsafe { Gdi::SelectObject(mem_dc, HGDIOBJ(dib.0)) };
+        Some(Self {
+            width,
+            height,
+            mem_dc,
+            dib,
+            old_bmp,
+            bits,
+        })
+    }
+}
+
+impl Drop for RowDib {
+    fn drop(&mut self) {
+        unsafe {
+            Gdi::SelectObject(self.mem_dc, self.old_bmp);
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.dib.0));
+            let _ = Gdi::DeleteDC(self.mem_dc);
+        }
+    }
+}
+
 struct PanelState {
     fonts: Option<Fonts>,
     dpi: u32,
     theme: HudTheme,
     brushes: GdiBrushes,
+    high_contrast: bool,
+    row_dib: RefCell<Option<RowDib>>,
     native_border: bool,
     session: Option<Session>,
     action_key: Option<VIRTUAL_KEY>,
@@ -652,6 +725,8 @@ impl Panel {
                 fonts: None,
                 dpi: 96,
                 brushes: GdiBrushes::new(&theme),
+                high_contrast: high_contrast_active(),
+                row_dib: RefCell::new(None),
                 theme,
                 native_border: false,
                 session: None,
@@ -694,6 +769,7 @@ impl Panel {
                 state.theme = theme;
                 state.brushes = GdiBrushes::new(&theme);
             }
+            state.high_contrast = high_contrast_active();
             state.native_border = native_border;
         }
         let _ = unsafe { Gdi::InvalidateRect(Some(self.window.0), None, true) };
@@ -835,15 +911,18 @@ impl Panel {
             layout::place_recall_sized(anchor, work, size_dip).ok_or("Monitor work area is empty")?;
         position(self.window.0, placement.rect)?;
         let dpi = work.dpi;
-        let (heading_font, body_font, meta_font, theme) = {
+        let (heading_font, body_font, meta_font, theme, old_fonts) = {
             let mut state = self.state.borrow_mut();
             state.dpi = dpi;
+            state.high_contrast = high_contrast_active();
             let need_fonts = state.fonts.as_ref().is_none_or(|fonts| fonts.dpi != dpi);
-            if need_fonts {
-                state.fonts = Some(Fonts::new(dpi));
-            }
+            let old = if need_fonts {
+                state.fonts.replace(Fonts::new(dpi))
+            } else {
+                None
+            };
             let fonts = state.fonts.as_ref().unwrap();
-            (fonts.heading, fonts.body, fonts.meta, state.theme)
+            (fonts.heading, fonts.body, fonts.meta, state.theme, old)
         };
         send(self.heading, WM_SETFONT, heading_font.0 as usize, 1);
         send(self.edit, WM_SETFONT, body_font.0 as usize, 1);
@@ -854,6 +933,8 @@ impl Panel {
             if locked { body_font.0 } else { meta_font.0 } as usize,
             1,
         );
+        // Drop previous HFONTs only after all child controls switch to the new handles.
+        drop(old_fonts);
         send(
             self.list,
             LB_SETITEMHEIGHT,
@@ -940,6 +1021,7 @@ impl Panel {
     fn hide(&self) {
         let _ = unsafe { KillTimer(Some(self.window.0), FOCUS_TIMER_ID) };
         let _ = unsafe { KillTimer(Some(self.window.0), FADE_TIMER_ID) };
+        let _ = unsafe { KillTimer(Some(self.window.0), FILTER_TIMER_ID) };
         {
             let mut state = self.state.borrow_mut();
             state.session = None;
@@ -1254,8 +1336,8 @@ unsafe extern "system" fn panel_proc(
     match message {
         WM_ERASEBKGND => {
             if let Some(panel) = panel
-                && !high_contrast_active()
                 && let Ok(state) = panel.state.try_borrow()
+                && !state.high_contrast
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 let mut rect = RECT::default();
@@ -1270,8 +1352,8 @@ unsafe extern "system" fn panel_proc(
         }
         WM_PAINT => {
             if let Some(panel) = panel
-                && !high_contrast_active()
                 && let Ok(state) = panel.state.try_borrow()
+                && !state.high_contrast
             {
                 let mut ps = Gdi::PAINTSTRUCT::default();
                 let dc = unsafe { Gdi::BeginPaint(hwnd, &mut ps) };
@@ -1283,8 +1365,8 @@ unsafe extern "system" fn panel_proc(
         }
         WM_CTLCOLORSTATIC => {
             if let Some(panel) = panel
-                && !high_contrast_active()
                 && let Ok(state) = panel.state.try_borrow()
+                && !state.high_contrast
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 let control = HWND(lparam.0 as *mut _);
@@ -1304,8 +1386,8 @@ unsafe extern "system" fn panel_proc(
         }
         WM_CTLCOLOREDIT => {
             if let Some(panel) = panel
-                && !high_contrast_active()
                 && let Ok(state) = panel.state.try_borrow()
+                && !state.high_contrast
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 unsafe {
@@ -1318,8 +1400,8 @@ unsafe extern "system" fn panel_proc(
         }
         WM_CTLCOLORLISTBOX => {
             if let Some(panel) = panel
-                && !high_contrast_active()
                 && let Ok(state) = panel.state.try_borrow()
+                && !state.high_contrast
             {
                 let dc = Gdi::HDC(wparam.0 as *mut _);
                 unsafe {
@@ -1351,7 +1433,9 @@ unsafe extern "system" fn panel_proc(
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_COMMAND => match (wparam.0 as u16, (wparam.0 >> 16) as u32) {
-            (EDIT_ID, EN_CHANGE) => post(hwnd, FILTER_EVENT),
+            (EDIT_ID, EN_CHANGE) => {
+                let _ = unsafe { SetTimer(Some(hwnd), FILTER_TIMER_ID, FILTER_DEBOUNCE_MS, None) };
+            }
             (LIST_ID, LBN_DBLCLK) => post(hwnd, ACCEPT_EVENT),
             _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         },
@@ -1392,17 +1476,24 @@ struct GdiBrushes {
     input_bg: HBRUSH,
     list_bg: HBRUSH,
     accent: HBRUSH,
+    hl_selected: HBRUSH,
     border: HPEN,
 }
 
 impl GdiBrushes {
     fn new(theme: &HudTheme) -> Self {
+        let sel_hl = if theme.selection_bg == theme.accent {
+            blend_rgb(theme.selection_bg, theme.selection_text, 0.24)
+        } else {
+            theme.accent
+        };
         unsafe {
             Self {
                 bg: Gdi::CreateSolidBrush(colorref(theme.bg)),
                 input_bg: Gdi::CreateSolidBrush(colorref(theme.input_bg)),
                 list_bg: Gdi::CreateSolidBrush(colorref(theme.list_bg)),
                 accent: Gdi::CreateSolidBrush(colorref(theme.accent)),
+                hl_selected: Gdi::CreateSolidBrush(colorref(sel_hl)),
                 border: Gdi::CreatePen(Gdi::PS_SOLID, 1, colorref(theme.border)),
             }
         }
@@ -1416,6 +1507,7 @@ impl Drop for GdiBrushes {
             let _ = Gdi::DeleteObject(HGDIOBJ(self.input_bg.0));
             let _ = Gdi::DeleteObject(HGDIOBJ(self.list_bg.0));
             let _ = Gdi::DeleteObject(HGDIOBJ(self.accent.0));
+            let _ = Gdi::DeleteObject(HGDIOBJ(self.hl_selected.0));
             let _ = Gdi::DeleteObject(HGDIOBJ(self.border.0));
         }
     }
@@ -1679,7 +1771,7 @@ struct HighlightStyle {
     body_font: HFONT,
     bold_font: HFONT,
     fg: [u8; 3],
-    hl_bg: [u8; 3],
+    hl_brush: HBRUSH,
     hl_fg: [u8; 3],
     dpi: u32,
 }
@@ -1773,7 +1865,7 @@ fn draw_highlighted_line(
     let max_x = rect.right;
     let pad_hl = layout::scale(2, style.dpi).max(1);
     let hl_r = layout::scale(4, style.dpi).max(2);
-    let hl_brush = unsafe { Gdi::CreateSolidBrush(colorref(style.hl_bg)) };
+    let hl_brush = style.hl_brush;
     let null_pen = unsafe { Gdi::GetStockObject(Gdi::NULL_PEN) };
 
     for (seg, matched) in segments {
@@ -1829,10 +1921,6 @@ fn draw_highlighted_line(
         }
         x += seg_w;
     }
-
-    unsafe {
-        let _ = Gdi::DeleteObject(HGDIOBJ(hl_brush.0));
-    }
 }
 
 fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
@@ -1840,7 +1928,7 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
         return;
     }
     let item_idx = draw.itemID as usize;
-    let hc = high_contrast_active();
+    let hc = state.high_contrast;
     let selected = (draw.itemState.0 & ODS_SELECTED.0) != 0;
     let hovered = !selected && state.hover_index == Some(item_idx);
     let rect = draw.rcItem;
@@ -1932,43 +2020,21 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
     if w == 0 || h == 0 {
         return;
     }
-    let bmi = Gdi::BITMAPINFO {
-        bmiHeader: Gdi::BITMAPINFOHEADER {
-            biSize: size_of::<Gdi::BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // top-down DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: Gdi::BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-    let mem_dc = unsafe { Gdi::CreateCompatibleDC(Some(dc)) };
-    if mem_dc.is_invalid() {
-        return;
+    let mut cached = state.row_dib.borrow_mut();
+    let need_alloc = cached
+        .as_ref()
+        .is_none_or(|d| d.width != w || d.height != h);
+    if need_alloc {
+        *cached = RowDib::acquire(dc, w, h);
     }
-    let dib = unsafe {
-        Gdi::CreateDIBSection(Some(mem_dc), &bmi, Gdi::DIB_RGB_COLORS, &mut bits, None, 0)
-    };
-    let Ok(dib) = dib else {
-        unsafe {
-            let _ = Gdi::DeleteDC(mem_dc);
-        }
+    let Some(row_dib) = cached.as_ref() else {
         return;
     };
-    if bits.is_null() {
-        unsafe {
-            let _ = Gdi::DeleteObject(HGDIOBJ(dib.0));
-            let _ = Gdi::DeleteDC(mem_dc);
-        }
-        return;
-    }
-    let old_bmp = unsafe { Gdi::SelectObject(mem_dc, HGDIOBJ(dib.0)) };
+    let mem_dc = row_dib.mem_dc;
     let buf_w = w as usize;
     let buf_h = h as usize;
-    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), buf_w * buf_h * 4) };
+    let pixels =
+        unsafe { std::slice::from_raw_parts_mut(row_dib.bits.cast::<u8>(), buf_w * buf_h * 4) };
     let list_bg = state.theme.list_bg;
     for px in pixels.chunks_exact_mut(4) {
         px[0] = list_bg[2];
@@ -2043,13 +2109,10 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
         } else {
             state.theme.text
         };
-        let (hl_bg, hl_fg) = if selected && state.theme.selection_bg == state.theme.accent {
-            (
-                blend_rgb(state.theme.selection_bg, state.theme.selection_text, 0.24),
-                state.theme.selection_text,
-            )
+        let (hl_brush, hl_fg) = if selected {
+            (state.brushes.hl_selected, state.theme.selection_text)
         } else {
-            (state.theme.accent, state.theme.on_accent)
+            (state.brushes.accent, state.theme.on_accent)
         };
         let meta_fg = if selected {
             blend_rgb(state.theme.selection_text, state.theme.selection_bg, 0.30)
@@ -2060,7 +2123,7 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
             body_font: fonts.body,
             bold_font: fonts.body_bold,
             fg,
-            hl_bg,
+            hl_brush,
             hl_fg,
             dpi,
         };
@@ -2088,9 +2151,6 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
 
     unsafe {
         let _ = Gdi::BitBlt(dc, rect.left, rect.top, w, h, Some(mem_dc), 0, 0, Gdi::SRCCOPY);
-        Gdi::SelectObject(mem_dc, old_bmp);
-        let _ = Gdi::DeleteObject(HGDIOBJ(dib.0));
-        let _ = Gdi::DeleteDC(mem_dc);
     }
 }
 

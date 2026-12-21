@@ -18,11 +18,19 @@ CREATE TABLE commits (
 CREATE INDEX idx_commits_session ON commits(app, session_id, timestamp_ms);
 CREATE INDEX idx_commits_repeat ON commits(app, peer_name, text, timestamp_ms)
   WHERE superseded_by IS NULL;
+CREATE INDEX idx_commits_active_time ON commits(timestamp_ms DESC, id DESC)
+  WHERE superseded_by IS NULL;
+CREATE INDEX idx_commits_superseded_by ON commits(superseded_by)
+  WHERE superseded_by IS NOT NULL;
+CREATE INDEX idx_commits_app_active ON commits(app, superseded_by);
+CREATE INDEX idx_commits_active_peer ON commits(peer_name)
+  WHERE superseded_by IS NULL AND peer_name IS NOT NULL;
 CREATE TABLE duplicate_commits (
   timestamp_ms INTEGER NOT NULL, session_id INTEGER NOT NULL,
   commit_id INTEGER NOT NULL REFERENCES commits(id),
   PRIMARY KEY (timestamp_ms, session_id, commit_id)
 );
+CREATE INDEX idx_duplicate_commits_commit_id ON duplicate_commits(commit_id);
 CREATE TABLE focus_dwells (
   id INTEGER PRIMARY KEY,
   started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
@@ -30,11 +38,13 @@ CREATE TABLE focus_dwells (
   control_id INTEGER NOT NULL DEFAULT 0, commit_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_focus_dwells_time ON focus_dwells(ended_at_ms, app);
+CREATE INDEX idx_focus_dwells_app_dur ON focus_dwells(app, duration_ms);
 CREATE TABLE compilations (
   id INTEGER PRIMARY KEY, created_at_ms INTEGER NOT NULL,
   perspective TEXT NOT NULL, date_label TEXT NOT NULL, commit_count INTEGER NOT NULL,
   report_json TEXT NOT NULL, report_markdown TEXT NOT NULL, edited_markdown TEXT
 );
+CREATE INDEX idx_compilations_created ON compilations(created_at_ms DESC, id DESC);
 ```
 
 `superseded_by IS NULL` 表示有效提交。唯一约束和 `duplicate_commits` 支持幂等导入，`session_id` 保留原始 64 位位型。`compilations` 是已保存的报告快照，`edited_markdown` 为用户手动修订并持久化的 Markdown 副本（`NULL` 表示展示原始 `report_markdown`）；打开旧库时自动执行 `ALTER TABLE compilations ADD COLUMN edited_markdown TEXT` 迁移。
@@ -47,7 +57,7 @@ CREATE TABLE compilations (
 
 复盘按应用与联系人汇总选定区间内的停留时长、次数与发送数。联系人缺失时依次采用窗口标题和应用名。原始语境留在本机，汇总与提交共同经过隐私网关后入队。启用联系人登记时，两种记录中的联系人均参与假名替换。停留复盘关闭自动登记时，已识别且未登记的联系人使用不可还原的 `[SECRET]` 掩码。
 
-连接启用 `PRAGMA secure_delete = ON`，并维护以下全文索引。FTS5 可用时按 `rowid = commits.id` 写入并启用 `secure-delete` 配置；每个查询词都至少三个字符时可用 trigram 筛出候选，短词或缺少 FTS5/trigram 时回退到有效记录匹配。`delete_commit` 通过递归 CTE 级联删除目标提交及其所有经 `superseded_by` 指向的被取代草稿，同步清理 `duplicate_commits` 与 `commits_fts`；`purge_older_than` 删除过期提交时解除剩余提交对已删行 `superseded_by` 的引用，并修剪 `commits_fts` 中已无对应 `commits` 行的孤立索引项。`CompileRange` 使用毫秒时间边界选择有效提交。
+连接启用 `PRAGMA secure_delete = ON`、`PRAGMA journal_size_limit = 16777216`（16 MiB）与 `PRAGMA temp_store = MEMORY`，后台定期执行非阻塞 `PRAGMA wal_checkpoint(PASSIVE)`，并维护以下全文索引。FTS5 可用时按 `rowid = commits.id` 写入并启用 `secure-delete` 配置；每个查询词都至少三个字符时可用 trigram 筛出候选，短词或缺少 FTS5/trigram 时回退到有效记录匹配。`recall_for_context` 与 `search_hud_memories` 会按 `ORDER BY timestamp_ms DESC, id DESC` 限制候选扫描规模。`delete_commit` 通过递归 CTE 级联删除目标提交及其所有经 `superseded_by` 指向的被取代草稿，同步清理 `duplicate_commits` 与 `commits_fts`；`purge_older_than` 删除过期提交时解除剩余提交对已删行 `superseded_by` 的引用，并修剪 `commits_fts` 中已无对应 `commits` 行的孤立索引项。`CompileRange` 使用毫秒时间边界选择有效提交。
 
 ```sql
 CREATE VIRTUAL TABLE commits_fts USING fts5(

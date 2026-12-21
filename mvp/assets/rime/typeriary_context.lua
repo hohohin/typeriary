@@ -61,11 +61,12 @@ end
 function M.init(env)
   env.cache = nil
   env.last_input = ""
-  env.last_fetch = -1
+  env.last_fetch = 0
+  env.has_fetched = false
   pcall(function()
     env.commit_connection = env.engine.context.commit_notifier:connect(function()
       env.last_input = ""
-      env.last_fetch = -1
+      env.has_fetched = false
     end)
   end)
 end
@@ -82,14 +83,15 @@ function M.func(input, env)
     end
     local now = os.clock()
     local last_input = env.last_input or ""
-    local last_fetch = env.last_fetch or -1
+    local last_fetch = env.last_fetch or 0
     local is_new = (#cur <= 1 and cur ~= last_input)
         or #last_input == 0
         or cur:sub(1, #last_input) ~= last_input
-    local expired = last_fetch < 0 or now < last_fetch or (now - last_fetch) > 0.4
+    local expired = (not env.has_fetched) or now < last_fetch or (now - last_fetch) > 0.4
     if is_new or expired then
       env.cache = fetch_context()
       env.last_fetch = now
+      env.has_fetched = true
     end
     env.last_input = cur
     cache = env.cache

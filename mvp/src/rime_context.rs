@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, RwLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -46,10 +46,48 @@ pub struct ContextReranker {
     _worker: Option<Arc<WorkerGuard>>,
 }
 
+struct ReplySnapshot {
+    window: Option<(u64, u32)>,
+    reply: Arc<String>,
+}
+
+impl Default for ReplySnapshot {
+    fn default() -> Self {
+        Self {
+            window: None,
+            reply: Arc::new("\n".to_owned()),
+        }
+    }
+}
+
 struct RerankerState {
     inner: Mutex<Inner>,
+    reply_snapshot: RwLock<ReplySnapshot>,
     notify: Condvar,
     debounce: Duration,
+}
+
+impl RerankerState {
+    fn publish_snapshot_locked(&self, guard: &Inner) {
+        let (window, reply) = if guard.privacy_locked
+            || guard.restricted
+            || guard.active_terms.is_empty()
+        {
+            (None, "\n".to_owned())
+        } else {
+            (
+                guard.active_window,
+                format_merged_reply(
+                    &guard.active_terms,
+                    &guard.session_cooc_terms,
+                    &guard.bg_terms,
+                ),
+            )
+        };
+        let mut snap = self.reply_snapshot.write().unwrap();
+        snap.window = window;
+        snap.reply = Arc::new(reply);
+    }
 }
 
 struct WorkerGuard {
@@ -129,6 +167,7 @@ impl ContextReranker {
     pub fn with_debounce(store_path: Option<PathBuf>, debounce: Duration) -> Self {
         let state = Arc::new(RerankerState {
             inner: Mutex::new(Inner::default()),
+            reply_snapshot: RwLock::new(ReplySnapshot::default()),
             notify: Condvar::new(),
             debounce,
         });
@@ -162,13 +201,33 @@ impl ContextReranker {
     }
 
     fn update_active_inner(&self, window: Option<(u64, u32)>, text: &str) {
-        let mut guard = self.state.inner.lock().unwrap();
-        if guard.privacy_locked || guard.restricted {
-            return;
-        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            let mut guard = self.state.inner.lock().unwrap();
+            if guard.privacy_locked || guard.restricted {
+                return;
+            }
             clear_active_locked(&mut guard);
+            self.state.publish_snapshot_locked(&guard);
+            return;
+        }
+        {
+            let guard = self.state.inner.lock().unwrap();
+            if guard.privacy_locked
+                || guard.restricted
+                || (guard.active_window == window && guard.active_text == trimmed)
+            {
+                return;
+            }
+        }
+        // Perform CPU-heavy n-gram extraction outside the mutex.
+        let tail = tail_chars(trimmed, MAX_ACTIVE_SCAN_CHARS);
+        let extracted = extract_terms(tail, 6);
+        let active_terms = score_active_terms(&extracted, tail.chars().count().max(1));
+        let salient_queries = pick_salient_queries(&extracted, 2);
+
+        let mut guard = self.state.inner.lock().unwrap();
+        if guard.privacy_locked || guard.restricted {
             return;
         }
         if guard.active_window == window && guard.active_text == trimmed {
@@ -179,10 +238,6 @@ impl ContextReranker {
             guard.bg_terms.clear();
             guard.last_queried_terms.clear();
         }
-        let tail = tail_chars(trimmed, MAX_ACTIVE_SCAN_CHARS);
-        let extracted = extract_terms(tail, 6);
-        let active_terms = score_active_terms(&extracted, tail.chars().count().max(1));
-        let salient_queries = pick_salient_queries(&extracted, 2);
 
         guard.active_text.clear();
         guard.active_text.push_str(trimmed);
@@ -197,6 +252,7 @@ impl ContextReranker {
             guard.last_queried_terms.clear();
             guard.bg_pending_generation = None;
             guard.bg_debounce_until = None;
+            self.state.publish_snapshot_locked(&guard);
             return;
         }
 
@@ -205,28 +261,34 @@ impl ContextReranker {
             .any(|q| guard.last_queried_terms.iter().any(|prev| prev == q));
         if !shares_prev {
             guard.bg_terms.clear();
-            guard.last_queried_terms.clear();
         }
         let queries_changed = guard.active_salient_queries != salient_queries;
+        if queries_changed {
+            guard.last_queried_terms.clear();
+        }
         guard.active_salient_queries = salient_queries;
-        if queries_changed || guard.bg_terms.is_empty() {
+        if queries_changed || guard.last_queried_terms != guard.active_salient_queries {
             guard.bg_generation = guard.bg_generation.wrapping_add(1);
             let generation = guard.bg_generation;
             guard.bg_pending_generation = Some(generation);
             guard.bg_debounce_until = Some(Instant::now() + self.state.debounce);
             self.state.notify.notify_one();
         }
+        self.state.publish_snapshot_locked(&guard);
     }
 
     pub fn record_commit(&self, text: &str) {
-        let mut guard = self.state.inner.lock().unwrap();
-        if guard.privacy_locked || guard.restricted {
-            return;
-        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
+        {
+            let guard = self.state.inner.lock().unwrap();
+            if guard.privacy_locked || guard.restricted {
+                return;
+            }
+        }
+        // Extract commit n-grams outside the lock to minimize contention.
         let scanned = head_chars(trimmed, MAX_COMMIT_SCAN_CHARS);
         let extracted = extract_terms(scanned, 4);
         if extracted.is_empty() {
@@ -247,6 +309,10 @@ impl ContextReranker {
                 },
             );
         }
+        let mut guard = self.state.inner.lock().unwrap();
+        if guard.privacy_locked || guard.restricted {
+            return;
+        }
         if guard.session_commits.len() >= MAX_SESSION_COMMITS {
             guard.session_commits.pop_front();
         }
@@ -254,12 +320,14 @@ impl ContextReranker {
         if !guard.active_terms.is_empty() {
             guard.session_cooc_terms =
                 compute_session_cooccurrences(&guard.active_terms, &guard.session_commits);
+            self.state.publish_snapshot_locked(&guard);
         }
     }
 
     pub fn clear_active(&self) {
         let mut guard = self.state.inner.lock().unwrap();
         clear_active_locked(&mut guard);
+        self.state.publish_snapshot_locked(&guard);
         self.state.notify.notify_all();
     }
 
@@ -268,9 +336,11 @@ impl ContextReranker {
         if restricted {
             guard.restricted = true;
             clear_active_locked(&mut guard);
+            self.state.publish_snapshot_locked(&guard);
             self.state.notify.notify_all();
         } else {
             guard.restricted = false;
+            self.state.publish_snapshot_locked(&guard);
         }
     }
 
@@ -281,30 +351,25 @@ impl ContextReranker {
             clear_active_locked(&mut guard);
             guard.session_commits.clear();
         }
+        self.state.publish_snapshot_locked(&guard);
         self.state.notify.notify_all();
     }
 
     #[cfg(test)]
     pub fn format_reply(&self) -> String {
-        let guard = self.state.inner.lock().unwrap();
-        if guard.privacy_locked || guard.restricted || guard.active_terms.is_empty() {
-            return "\n".to_owned();
-        }
-        format_merged_reply(&guard.active_terms, &guard.session_cooc_terms, &guard.bg_terms)
+        let snap = self.state.reply_snapshot.read().unwrap();
+        (*snap.reply).clone()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn format_reply_for_window(&self, window: (u64, u32)) -> String {
-        let guard = self.state.inner.lock().unwrap();
-        if guard.privacy_locked || guard.restricted || guard.active_terms.is_empty() {
-            return "\n".to_owned();
-        }
-        if let Some(active_window) = guard.active_window
+        let snap = self.state.reply_snapshot.read().unwrap();
+        if let Some(active_window) = snap.window
             && active_window != window
         {
             return "\n".to_owned();
         }
-        format_merged_reply(&guard.active_terms, &guard.session_cooc_terms, &guard.bg_terms)
+        (*snap.reply).clone()
     }
 }
 
@@ -323,12 +388,16 @@ fn clear_active_locked(guard: &mut Inner) {
 }
 
 fn background_worker(state: Arc<RerankerState>, store_path: PathBuf) {
+    let mut cached_store: Option<MemoryStore> = None;
     loop {
         let (scope, query_terms) = {
             let mut guard = state.inner.lock().unwrap();
             loop {
                 if guard.stop {
                     return;
+                }
+                if guard.privacy_locked {
+                    cached_store = None;
                 }
                 if guard.privacy_locked || guard.restricted {
                     guard.bg_pending_generation = None;
@@ -352,18 +421,17 @@ fn background_worker(state: Arc<RerankerState>, store_path: PathBuf) {
                 guard.bg_debounce_until = None;
                 if guard.active_salient_queries.is_empty() {
                     guard.bg_terms.clear();
+                    state.publish_snapshot_locked(&guard);
                     continue;
                 }
-                if guard.last_queried_terms == guard.active_salient_queries
-                    && !guard.bg_terms.is_empty()
-                {
+                if guard.last_queried_terms == guard.active_salient_queries {
                     continue;
                 }
                 break (guard.bg_scope, guard.active_salient_queries.clone());
             }
         };
 
-        let terms = query_sqlite_cooccurrences(&store_path, &query_terms);
+        let terms = query_sqlite_cooccurrences(&mut cached_store, &store_path, &query_terms);
 
         let mut guard = state.inner.lock().unwrap();
         if !guard.stop
@@ -374,25 +442,38 @@ fn background_worker(state: Arc<RerankerState>, store_path: PathBuf) {
         {
             guard.bg_terms = terms;
             guard.last_queried_terms = query_terms;
+            state.publish_snapshot_locked(&guard);
         }
     }
 }
 
-fn query_sqlite_cooccurrences(store_path: &Path, query_terms: &[String]) -> Vec<(String, u32)> {
+fn query_sqlite_cooccurrences(
+    cached_store: &mut Option<MemoryStore>,
+    store_path: &Path,
+    query_terms: &[String],
+) -> Vec<(String, u32)> {
     if query_terms.is_empty() || !store_path.join("memory.sqlite3").exists() {
         return Vec::new();
     }
-    let Ok(store) = MemoryStore::open(store_path) else {
+    if cached_store.is_none() {
+        match MemoryStore::open(store_path) {
+            Ok(store) => *cached_store = Some(store),
+            Err(_) => return Vec::new(),
+        }
+    }
+    let Some(store) = cached_store.as_ref() else {
         return Vec::new();
     };
 
     let mut seen_ids = HashSet::new();
     let mut matched_texts: Vec<(String, Vec<String>)> = Vec::new();
+    let mut had_error = false;
     for query in query_terms {
         if query.trim().is_empty() {
             continue;
         }
-        let Ok(commits) = store.recall(query, None, None, BG_RECALL_LIMIT) else {
+        let Ok(commits) = store.recall_for_context(query, BG_RECALL_LIMIT) else {
+            had_error = true;
             continue;
         };
         for commit in commits {
@@ -400,6 +481,9 @@ fn query_sqlite_cooccurrences(store_path: &Path, query_terms: &[String]) -> Vec<
                 matched_texts.push((commit.text, vec![query.to_lowercase()]));
             }
         }
+    }
+    if had_error {
+        *cached_store = None;
     }
     if matched_texts.is_empty() {
         return Vec::new();
@@ -1106,5 +1190,35 @@ mod tests {
         assert!(huge_line.ends_with('\n'));
         assert!(huge_line.len() <= MAX_REPLY_BYTES);
         assert!(!parse_reply(&huge_line).is_empty());
+    }
+
+    #[test]
+    fn empty_sqlite_match_does_not_retrigger_worker_for_same_queries() {
+        let dir = crate::test_support::ScratchDir::new().unwrap();
+        let _store = MemoryStore::open(dir.path()).unwrap();
+        let reranker = ContextReranker::with_debounce(
+            Some(dir.path().to_owned()),
+            Duration::from_millis(5),
+        );
+        reranker.update_active_for_window((1, 10), "准备讨论量子计算");
+        thread::sleep(Duration::from_millis(60));
+        let first_gen = reranker.state.inner.lock().unwrap().bg_generation;
+        assert!(reranker.state.inner.lock().unwrap().bg_terms.is_empty());
+        assert!(
+            !reranker
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .last_queried_terms
+                .is_empty()
+        );
+        // Same salient queries with additional trailing text must NOT bump bg_generation.
+        reranker.update_active_for_window((1, 10), "准备讨论量子计算!");
+        let second_gen = reranker.state.inner.lock().unwrap().bg_generation;
+        assert_eq!(first_gen, second_gen);
+        // Snapshot reflects active window and clears on mismatched window.
+        assert!(!reranker.format_reply_for_window((1, 10)).trim().is_empty());
+        assert_eq!(reranker.format_reply_for_window((2, 20)), "\n");
     }
 }

@@ -803,7 +803,7 @@ impl Drop for OwnedFont {
     }
 }
 
-pub(super) struct BorrowedFont {
+pub(crate) struct BorrowedFont {
     dc: HDC,
     previous: HGDIOBJ,
 }
@@ -816,13 +816,13 @@ impl Drop for BorrowedFont {
     }
 }
 
-pub(super) enum FontSelection {
+pub(crate) enum FontSelection {
     Owned(#[allow(dead_code)] Font),
     Borrowed(#[allow(dead_code)] BorrowedFont),
 }
 
 #[derive(Default)]
-pub(super) struct FontCache {
+pub(crate) struct FontCache {
     fonts: HashMap<(i32, u32), OwnedFont>,
 }
 
@@ -836,14 +836,14 @@ impl FontCache {
         entry.0
     }
 
-    pub(super) fn select(&mut self, dc: HDC, dip: i32, dpi: u32) -> BorrowedFont {
+    pub(crate) fn select(&mut self, dc: HDC, dip: i32, dpi: u32) -> BorrowedFont {
         let handle = self.get_handle(dip, dpi);
         let previous = unsafe { SelectObject(dc, handle.into()) };
         BorrowedFont { dc, previous }
     }
 }
 
-pub(super) fn select_font(
+pub(crate) fn select_font(
     dc: HDC,
     dip: i32,
     dpi: u32,
@@ -857,13 +857,13 @@ pub(super) fn select_font(
 }
 
 #[derive(Default)]
-pub(super) struct SurfaceCache {
+pub(crate) struct SurfaceCache {
     key: Option<(i32, i32, u32)>,
     surface: Option<DibSurface>,
 }
 
 impl SurfaceCache {
-    pub(super) fn acquire(
+    pub(crate) fn acquire(
         &mut self,
         reference: HDC,
         width: i32,
@@ -882,7 +882,7 @@ impl SurfaceCache {
         self.surface.as_mut()
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.surface = None;
         self.key = None;
     }
@@ -1475,6 +1475,10 @@ impl ThemePalette {
             let cfg = shared.config.lock().unwrap();
             (cfg.ui_theme.clone(), cfg.ui_color_mode)
         };
+        if let Some(registry_arc) = shared.theme_registry.lock().unwrap().clone() {
+            let registry = registry_arc.lock().unwrap();
+            return Self::from_hud_rgb(registry.hud_rgb_for(&theme_id, color_mode));
+        }
         let data_dir = shared.theme_data_dir.lock().unwrap().clone();
         let registry = match data_dir.as_deref() {
             Some(dir) => crate::theme::ThemeRegistry::load(dir),
@@ -1483,18 +1487,15 @@ impl ThemePalette {
         Self::from_hud_rgb(registry.hud_rgb_for(&theme_id, color_mode))
     }
 
-    pub(crate) fn for_config(
-        cfg: &crate::config::GuiConfig,
-        data_dir: Option<&std::path::Path>,
+    pub(crate) fn for_registry(
+        registry: &crate::theme::ThemeRegistry,
+        theme_id: &str,
+        color_mode: crate::theme::UiColorMode,
     ) -> Self {
         if let Some(hc) = Self::high_contrast_system() {
             return hc;
         }
-        let registry = match data_dir {
-            Some(dir) => crate::theme::ThemeRegistry::load(dir),
-            None => crate::theme::ThemeRegistry::builtins_only(),
-        };
-        Self::from_hud_rgb(registry.hud_rgb_for(&cfg.ui_theme, cfg.ui_color_mode))
+        Self::from_hud_rgb(registry.hud_rgb_for(theme_id, color_mode))
     }
 }
 

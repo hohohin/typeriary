@@ -321,12 +321,25 @@ impl MemoryStore {
         db.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;",
+             PRAGMA secure_delete = ON;
+             PRAGMA journal_size_limit = 16777216;
+             PRAGMA temp_store = MEMORY;",
         )?;
         let schema_ready: bool = db.query_row(
-            "SELECT COUNT(*) = 7 FROM sqlite_schema
+            "SELECT COUNT(*) = 14 FROM sqlite_schema
              WHERE (type = 'table' AND name IN ('commits', 'focus_dwells', 'duplicate_commits', 'compilations'))
-                OR (type = 'index' AND name IN ('idx_commits_session', 'idx_focus_dwells_time', 'idx_commits_repeat'))",
+                OR (type = 'index' AND name IN (
+                    'idx_commits_session',
+                    'idx_focus_dwells_time',
+                    'idx_commits_repeat',
+                    'idx_commits_active_time',
+                    'idx_commits_superseded_by',
+                    'idx_commits_app_active',
+                    'idx_commits_active_peer',
+                    'idx_focus_dwells_app_dur',
+                    'idx_compilations_created',
+                    'idx_duplicate_commits_commit_id'
+                ))",
             [],
             |row| row.get(0),
         )?;
@@ -361,12 +374,24 @@ impl MemoryStore {
                  CREATE INDEX IF NOT EXISTS idx_focus_dwells_time ON focus_dwells(ended_at_ms, app);
                  CREATE INDEX IF NOT EXISTS idx_commits_repeat
                      ON commits(app, peer_name, text, timestamp_ms) WHERE superseded_by IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_commits_active_time
+                     ON commits(timestamp_ms DESC, id DESC) WHERE superseded_by IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_commits_superseded_by
+                     ON commits(superseded_by) WHERE superseded_by IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_commits_app_active
+                     ON commits(app, superseded_by);
+                 CREATE INDEX IF NOT EXISTS idx_commits_active_peer
+                     ON commits(peer_name) WHERE superseded_by IS NULL AND peer_name IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_focus_dwells_app_dur
+                     ON focus_dwells(app, duration_ms);
                  CREATE TABLE IF NOT EXISTS duplicate_commits (
                      timestamp_ms INTEGER NOT NULL,
                      session_id INTEGER NOT NULL,
                      commit_id INTEGER NOT NULL REFERENCES commits(id),
                      PRIMARY KEY (timestamp_ms, session_id, commit_id)
                  );
+                 CREATE INDEX IF NOT EXISTS idx_duplicate_commits_commit_id
+                     ON duplicate_commits(commit_id);
                  CREATE TABLE IF NOT EXISTS compilations (
                      id INTEGER PRIMARY KEY,
                      created_at_ms INTEGER NOT NULL,
@@ -376,7 +401,9 @@ impl MemoryStore {
                      report_json TEXT NOT NULL,
                      report_markdown TEXT NOT NULL,
                      edited_markdown TEXT
-                 );",
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_compilations_created
+                     ON compilations(created_at_ms DESC, id DESC);",
             )?;
         }
         let has_dwell_ms: bool = db.query_row(
@@ -830,6 +857,11 @@ impl MemoryStore {
         })
     }
 
+    pub fn checkpoint_passive(&self) -> Result<()> {
+        self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
+    }
+
     pub fn recall(
         &self,
         query: &str,
@@ -840,6 +872,15 @@ impl MemoryStore {
         Ok(self.recall_page(query, peer, app, limit, 0)?.0)
     }
 
+    /// Bounded recall optimized for low-latency live typing context reranking.
+    /// Caps SQLite candidate inspection to the most recent matching rows so
+    /// keystroke background queries remain O(1) as history grows.
+    pub fn recall_for_context(&self, query: &str, limit: usize) -> Result<Vec<StoredCommit>> {
+        Ok(self
+            .recall_bounded(query, None, None, limit, 0, Some(limit.saturating_mul(20).max(200)))?
+            .0)
+    }
+
     pub fn recall_page(
         &self,
         query: &str,
@@ -847,6 +888,18 @@ impl MemoryStore {
         app: Option<&str>,
         limit: usize,
         offset: usize,
+    ) -> Result<(Vec<StoredCommit>, usize)> {
+        self.recall_bounded(query, peer, app, limit, offset, None)
+    }
+
+    fn recall_bounded(
+        &self,
+        query: &str,
+        peer: Option<&str>,
+        app: Option<&str>,
+        limit: usize,
+        offset: usize,
+        max_candidates: Option<usize>,
     ) -> Result<(Vec<StoredCommit>, usize)> {
         let terms: BTreeSet<_> = query.split_whitespace().map(str::to_lowercase).collect();
         let peer = peer.map(|value| value.trim().to_lowercase());
@@ -899,10 +952,13 @@ impl MemoryStore {
                 "(INSTR(LOWER(text), ?{idx}) > 0 OR INSTR(LOWER(COALESCE(peer_name, '')), ?{idx}) > 0 OR INSTR(LOWER(window_title), ?{idx}) > 0 OR INSTR(LOWER(app), ?{idx}) > 0)"
             ));
         }
-        let sql = format!(
-            "SELECT {COMMIT_COLUMNS} FROM commits WHERE {}",
+        let mut sql = format!(
+            "SELECT {COMMIT_COLUMNS} FROM commits WHERE {} ORDER BY timestamp_ms DESC, id DESC",
             clauses.join(" AND ")
         );
+        if let Some(cap) = max_candidates {
+            sql.push_str(&format!(" LIMIT {}", cap.max(1)));
+        }
         let mut stmt = self.db.prepare(&sql)?;
         let candidates = stmt
             .query_map(params_from_iter(bind_values.iter()), StoredCommit::from_row)?
@@ -1012,12 +1068,15 @@ impl MemoryStore {
                 recent.reverse();
                 recent
             } else {
-                self.recall(
+                self.recall_bounded(
                     &joined,
                     peer_filter.as_deref(),
                     app_filter.as_deref(),
                     limit,
+                    0,
+                    Some(limit.saturating_mul(8).max(200)),
                 )?
+                .0
             }
         };
         Ok(commits.into_iter().map(commit_to_hud_memory).collect())

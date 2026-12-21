@@ -9,7 +9,7 @@ use crate::{
 };
 use regex::Regex;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
     mem::{size_of, size_of_val},
     ops::RangeInclusive,
@@ -53,6 +53,11 @@ use windows::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const POLL_IDLE_MEDIUM: Duration = Duration::from_millis(300);
+const POLL_IDLE_LONG: Duration = Duration::from_millis(1000);
+const POLL_MIN_SLEEP: Duration = Duration::from_millis(25);
+const PID_IDENTITY_TTL: Duration = Duration::from_secs(2);
+const PID_CACHE_MAX: usize = 64;
 const HIGH_INTEGRITY: u32 = 0x3000;
 const MAX_ANCESTORS: usize = 48;
 const FOCUS_BECAME_PASSWORD: windows::core::HRESULT = windows::core::HRESULT(0x8004_F001u32 as i32);
@@ -128,12 +133,32 @@ impl WindowsSensor {
                         return;
                     }
                 };
+                let mut last_hwnd = HWND::default();
+                let mut last_input_tick = system_input_tick();
                 loop {
                     let start = Instant::now();
                     if deliver.send(worker.sample()).is_err() {
                         break;
                     }
-                    thread::sleep(POLL_INTERVAL.saturating_sub(start.elapsed()));
+                    let fg = unsafe { GetForegroundWindow() };
+                    let tick = system_input_tick();
+                    let changed = fg != last_hwnd || tick != last_input_tick;
+                    last_hwnd = fg;
+                    last_input_tick = tick;
+                    let target_interval = if changed {
+                        POLL_INTERVAL
+                    } else {
+                        match system_idle_ms() {
+                            Some(ms) if ms >= 10_000 => POLL_IDLE_LONG,
+                            Some(ms) if ms >= 2_000 => POLL_IDLE_MEDIUM,
+                            _ => POLL_INTERVAL,
+                        }
+                    };
+                    // Always yield at least POLL_MIN_SLEEP so a slow app never causes a tight RPC flood.
+                    let sleep = target_interval
+                        .saturating_sub(start.elapsed())
+                        .max(POLL_MIN_SLEEP);
+                    thread::sleep(sleep);
                 }
             })?;
         startup.recv_timeout(Duration::from_secs(3))??;
@@ -264,18 +289,62 @@ pub fn integrity_level(process: HANDLE) -> WinResult<u32> {
     }
 }
 
+fn system_input_tick() -> u32 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        info.dwTime
+    } else {
+        0
+    }
+}
+
+fn system_idle_ms() -> Option<u32> {
+    use windows::Win32::{
+        System::SystemInformation::GetTickCount,
+        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+    };
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        Some(unsafe { GetTickCount() }.wrapping_sub(info.dwTime))
+    } else {
+        None
+    }
+}
+
 pub fn process_identity(pid: u32) -> WinResult<(String, u32)> {
     unsafe {
         let process = OwnedHandle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?);
-        let mut path = vec![0u16; 32_768];
-        let mut length = path.len() as u32;
-        QueryFullProcessImageNameW(
+        // Fast stack buffer covers almost all Windows executable paths without a 64 KiB heap alloc.
+        let mut stack = [0u16; 512];
+        let mut length = stack.len() as u32;
+        let path_str = if QueryFullProcessImageNameW(
             process.0,
             PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
+            PWSTR(stack.as_mut_ptr()),
             &mut length,
-        )?;
-        let process_name = process_basename(&String::from_utf16_lossy(&path[..length as usize]));
+        )
+        .is_ok()
+        {
+            String::from_utf16_lossy(&stack[..length as usize])
+        } else {
+            let mut heap = vec![0u16; 32_768];
+            let mut heap_len = heap.len() as u32;
+            QueryFullProcessImageNameW(
+                process.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(heap.as_mut_ptr()),
+                &mut heap_len,
+            )?;
+            String::from_utf16_lossy(&heap[..heap_len as usize])
+        };
+        let process_name = process_basename(&path_str);
         Ok((process_name, integrity_level(process.0)?))
     }
 }
@@ -304,6 +373,7 @@ struct Worker {
     guard: LocalPrivacyGuard,
     resolver: ContextResolver,
     dingtalk_peer: Option<CachedDingTalkPeer>,
+    pid_cache: HashMap<u32, (Instant, String, u32)>,
     integrity: u32,
     focus: Option<TrackedFocus>,
     next_id: u64,
@@ -319,6 +389,10 @@ struct TrackedFocus {
     window: Window,
     element: IUIAutomationElement,
     id: u64,
+    control_type: UIA_CONTROLTYPE_ID,
+    in_collection: bool,
+    scope_pattern: Option<IUIAutomationTextPattern>,
+    placeholders: Vec<String>,
     text_nonempty: bool,
     initial_name: String,
     name_mirrors_value: bool,
@@ -356,9 +430,35 @@ impl Worker {
             guard,
             resolver,
             dingtalk_peer: None,
+            pid_cache: HashMap::new(),
             focus: None,
             next_id: 1,
         })
+    }
+
+    fn cached_process_identity(&mut self, pid: u32) -> WinResult<(String, u32)> {
+        let now = Instant::now();
+        if let Some((at, name, level)) = self.pid_cache.get(&pid)
+            && now.saturating_duration_since(*at) < PID_IDENTITY_TTL
+        {
+            return Ok((name.clone(), *level));
+        }
+        let (name, level) = match process_identity(pid) {
+            Ok(id) => id,
+            Err(error) => {
+                self.pid_cache.remove(&pid);
+                return Err(error);
+            }
+        };
+        if self.pid_cache.len() >= PID_CACHE_MAX {
+            self.pid_cache
+                .retain(|_, (at, _, _)| now.saturating_duration_since(*at) < PID_IDENTITY_TTL);
+            if self.pid_cache.len() >= PID_CACHE_MAX {
+                self.pid_cache.clear();
+            }
+        }
+        self.pid_cache.insert(pid, (now, name.clone(), level));
+        Ok((name, level))
     }
 
     fn clear_focus(&mut self) {
@@ -387,7 +487,7 @@ impl Worker {
             self.clear_focus();
             return window.restricted(Access::BlockedProcess);
         }
-        let (process, integrity) = match process_identity(window.pid) {
+        let (process, integrity) = match self.cached_process_identity(window.pid) {
             Ok(identity) => identity,
             Err(error) => {
                 self.clear_focus();
@@ -426,19 +526,36 @@ impl Worker {
             self.clear_focus_for_access(window, Access::Unavailable);
             return Ok(window.restricted(Access::Unavailable));
         }
-        let path = self.focus_path(window, &element)?;
-        if path.is_password {
-            self.clear_focus();
-            return Ok(window.restricted(Access::BlockedPassword));
-        }
-        if !path.in_window {
-            self.clear_focus_for_access(window, Access::Unavailable);
-            return Ok(window.restricted(Access::Unavailable));
-        }
-        let source = if path.in_collection {
+        // Check same-focus identity BEFORE walking up to 48 UIA ancestors or running placeholder BFS.
+        let same_focus = if let Some(focus) = self
+            .focus
+            .as_ref()
+            .filter(|focus| focus.window.hwnd == window.hwnd && focus.window.pid == window.pid)
+        {
+            optional_pattern_call(unsafe { self.client.CompareElements(&focus.element, &element) })?
+                .is_some_and(|equal| equal.as_bool())
+        } else {
+            false
+        };
+        let (control_type, in_collection, full_path) = if same_focus {
+            let focus = self.focus.as_ref().unwrap();
+            (focus.control_type, focus.in_collection, None)
+        } else {
+            let path = self.focus_path(window, &element)?;
+            if path.is_password {
+                self.clear_focus();
+                return Ok(window.restricted(Access::BlockedPassword));
+            }
+            if !path.in_window {
+                self.clear_focus_for_access(window, Access::Unavailable);
+                return Ok(window.restricted(Access::Unavailable));
+            }
+            (path.control_type, path.in_collection, Some(path))
+        };
+        let source = if in_collection {
             None
         } else {
-            writable_source(&element, path.control_type)?
+            writable_source(&element, control_type)?
         };
         if let Err(access) = still_focused(&self.client, window, &element)? {
             self.clear_focus_for_access(window, access);
@@ -458,9 +575,13 @@ impl Worker {
         let empty_value = text
             .as_ref()
             .is_some_and(|text| !text.chars().any(is_meaningful));
-        let pattern = self.scope_pattern(window, &element, &path, editable)?;
-        let mut text_scope = if let Some(pattern) = pattern {
-            let mut scope = self.read_text_scope(window, &element, &pattern, editable)?;
+        let pattern = if let Some(path) = full_path.as_ref() {
+            self.scope_pattern(window, &element, path, editable)?
+        } else {
+            self.focus.as_ref().unwrap().scope_pattern.clone()
+        };
+        let mut text_scope = if let Some(ref pattern) = pattern {
+            let mut scope = self.read_text_scope(window, &element, pattern, editable)?;
             scope.multiline = editable
                 && text.as_ref().is_none_or(|full| {
                     full.contains(['\n', '\r'])
@@ -479,35 +600,42 @@ impl Worker {
             })
         };
 
-        let previous = if let Some(focus) = self
-            .focus
-            .as_ref()
-            .filter(|focus| focus.window.hwnd == window.hwnd && focus.window.pid == window.pid)
-        {
-            optional_pattern_call(unsafe { self.client.CompareElements(&focus.element, &element) })?
-                .filter(|equal| equal.as_bool())
-                .map(|_| focus)
-        } else {
-            None
-        };
+        let previous = same_focus.then(|| self.focus.as_ref().unwrap());
         let current_name = if editable
-            && (path.control_type == UIA_EditControlTypeId
-                || path.control_type == UIA_DocumentControlTypeId)
+            && !same_focus
+            && (control_type == UIA_EditControlTypeId
+                || control_type == UIA_DocumentControlTypeId)
         {
             self.read_placeholder_data(window, &element, || unsafe { element.CurrentName() })?
                 .map(|name| name.to_string())
         } else {
             None
         };
-        let (initial_name, name_mirrors_value, name_candidate) = track_focus_name(
-            previous.map(|focus| (focus.initial_name.as_str(), focus.name_mirrors_value)),
-            current_name,
-        );
-        if editable {
-            let mut candidates = self.placeholder_candidates(window, &element)?;
-            candidates.extend(name_candidate);
-            clear_placeholder_text(&mut text, text_scope.as_mut(), empty_value, &candidates);
-        }
+        let (initial_name, name_mirrors_value, name_candidate) = if same_focus {
+            let focus = self.focus.as_ref().unwrap();
+            let candidate = (!focus.name_mirrors_value && !focus.initial_name.trim().is_empty())
+                .then(|| focus.initial_name.clone());
+            (
+                focus.initial_name.clone(),
+                focus.name_mirrors_value,
+                candidate,
+            )
+        } else {
+            track_focus_name(None, current_name)
+        };
+        let cached_placeholders = if editable {
+            let placeholders = if same_focus {
+                self.focus.as_ref().unwrap().placeholders.clone()
+            } else {
+                let mut candidates = self.placeholder_candidates(window, &element)?;
+                candidates.extend(name_candidate);
+                candidates
+            };
+            clear_placeholder_text(&mut text, text_scope.as_mut(), empty_value, &placeholders);
+            placeholders
+        } else {
+            Vec::new()
+        };
         if editable
             && text.is_none()
             && !text_scope
@@ -534,6 +662,10 @@ impl Worker {
             window,
             element,
             id,
+            control_type,
+            in_collection,
+            scope_pattern: pattern,
+            placeholders: cached_placeholders,
             text_nonempty,
             initial_name,
             name_mirrors_value,
@@ -560,14 +692,11 @@ impl Worker {
 
     fn read_placeholder_data<T>(
         &self,
-        window: Window,
-        focused: &IUIAutomationElement,
+        _window: Window,
+        _focused: &IUIAutomationElement,
         read: impl FnOnce() -> WinResult<T>,
     ) -> WinResult<Option<T>> {
-        self.check_focus(window, focused)?;
-        let value = optional_pattern_call(read())?;
-        self.check_focus(window, focused)?;
-        Ok(value)
+        optional_pattern_call(read())
     }
 
     fn placeholder_candidates(
@@ -575,6 +704,8 @@ impl Worker {
         window: Window,
         element: &IUIAutomationElement,
     ) -> WinResult<Vec<String>> {
+        // Verify focus stability once at entry and once at exit rather than twice per property RPC.
+        self.check_focus(window, element)?;
         let property = |id| {
             self.read_placeholder_data(window, element, || unsafe {
                 element.GetCurrentPropertyValue(id)
@@ -607,6 +738,7 @@ impl Worker {
                     parents.push_back((node.clone(), depth + 1));
                 }
                 if visited == PLACEHOLDER_MAX_NODES {
+                    self.check_focus(window, element)?;
                     return Ok(candidates);
                 }
                 next = self.read_placeholder_data(window, element, || unsafe {
@@ -614,6 +746,7 @@ impl Worker {
                 })?;
             }
         }
+        self.check_focus(window, element)?;
         Ok(candidates)
     }
 

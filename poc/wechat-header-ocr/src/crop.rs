@@ -314,10 +314,15 @@ struct SplitterScan<'a> {
 }
 
 impl<'a> SplitterScan<'a> {
-    fn new(pixels: &'a [u8], rect: Rect, bounds: Rect, dpi: u32) -> Option<Self> {
+    fn new_with_top(
+        pixels: &'a [u8],
+        rect: Rect,
+        bounds: Rect,
+        dpi: u32,
+        content_top: i32,
+    ) -> Option<Self> {
         let (width, height) = (rect.width()?, rect.height()?);
         let image = BgraView::new(pixels, width, height)?;
-        let content_top = detect_header_content_top_y(pixels, width, height, dpi);
         if dpi == 0 || height - content_top < 20 {
             return None;
         }
@@ -327,6 +332,12 @@ impl<'a> SplitterScan<'a> {
             scan_left: i64::from(rect.left) - i64::from(bounds.left),
             window_width: i64::from(bounds.width()?),
         })
+    }
+
+    fn new(pixels: &'a [u8], rect: Rect, bounds: Rect, dpi: u32) -> Option<Self> {
+        let (width, height) = (rect.width()?, rect.height()?);
+        let content_top = detect_header_content_top_y(pixels, width, height, dpi);
+        Self::new_with_top(pixels, rect, bounds, dpi, content_top)
     }
 
     fn columns(&self, start: i64, end: i64) -> Option<(usize, usize)> {
@@ -387,6 +398,21 @@ pub fn detect_sidebar_splitter_x(
     dpi: u32,
 ) -> Option<i32> {
     let scan = SplitterScan::new(scan_pixels, scan_rect, window_bounds, dpi)?;
+    detect_sidebar_splitter_x_with_scan(&scan, dpi)
+}
+
+pub(crate) fn detect_sidebar_splitter_x_with_top(
+    scan_pixels: &[u8],
+    scan_rect: Rect,
+    window_bounds: Rect,
+    dpi: u32,
+    content_top: i32,
+) -> Option<i32> {
+    let scan = SplitterScan::new_with_top(scan_pixels, scan_rect, window_bounds, dpi, content_top)?;
+    detect_sidebar_splitter_x_with_scan(&scan, dpi)
+}
+
+fn detect_sidebar_splitter_x_with_scan(scan: &SplitterScan<'_>, dpi: u32) -> Option<i32> {
     let (start, end) = scan.columns(
         dip_to_px(180, dpi) as i64,
         (dip_to_px(520, dpi) as i64)
@@ -476,6 +502,26 @@ pub fn detect_right_pane_splitter_x(
     left_offset_px: i32,
 ) -> Option<i32> {
     let scan = SplitterScan::new(scan_pixels, scan_rect, window_bounds, dpi)?;
+    detect_right_pane_splitter_x_with_scan(&scan, dpi, left_offset_px)
+}
+
+pub(crate) fn detect_right_pane_splitter_x_with_top(
+    scan_pixels: &[u8],
+    scan_rect: Rect,
+    window_bounds: Rect,
+    dpi: u32,
+    left_offset_px: i32,
+    content_top: i32,
+) -> Option<i32> {
+    let scan = SplitterScan::new_with_top(scan_pixels, scan_rect, window_bounds, dpi, content_top)?;
+    detect_right_pane_splitter_x_with_scan(&scan, dpi, left_offset_px)
+}
+
+fn detect_right_pane_splitter_x_with_scan(
+    scan: &SplitterScan<'_>,
+    dpi: u32,
+    left_offset_px: i32,
+) -> Option<i32> {
     let (start, end) = scan.columns(
         i64::from(left_offset_px) + i64::from(dip_to_px_i32(200, dpi)),
         scan.window_width - i64::from(dip_to_px_i32(120, dpi)),
@@ -523,6 +569,24 @@ pub fn detect_narrow_header_anchor(
     dpi: u32,
 ) -> Option<NarrowHeaderAnchor> {
     let scan = SplitterScan::new(scan_pixels, scan_rect, window_bounds, dpi)?;
+    detect_narrow_header_anchor_with_scan(&scan, dpi)
+}
+
+pub(crate) fn detect_narrow_header_anchor_with_top(
+    scan_pixels: &[u8],
+    scan_rect: Rect,
+    window_bounds: Rect,
+    dpi: u32,
+    content_top: i32,
+) -> Option<NarrowHeaderAnchor> {
+    let scan = SplitterScan::new_with_top(scan_pixels, scan_rect, window_bounds, dpi, content_top)?;
+    detect_narrow_header_anchor_with_scan(&scan, dpi)
+}
+
+fn detect_narrow_header_anchor_with_scan(
+    scan: &SplitterScan<'_>,
+    dpi: u32,
+) -> Option<NarrowHeaderAnchor> {
     let px = |dip| dip_to_px_i32(dip, dpi) as i64;
     let scan_col = |x: i64| (x - scan.scan_left).clamp(0, scan.image.width as i64) as usize;
     let bg_cols = scan_col(px(100))..scan_col(px(180).min(scan.window_width - px(20)));

@@ -181,6 +181,54 @@ fn integrity_level(process: HANDLE) -> windows::core::Result<u32> {
     }
 }
 
+fn self_integrity_level() -> Option<u32> {
+    static LEVEL: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }).ok())
+}
+
+fn process_accessible_name(pid: u32) -> Option<String> {
+    let process =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let target = integrity_level(process.0).ok()?;
+    let current = self_integrity_level()?;
+    const HIGH_INTEGRITY: u32 = 0x3000;
+    if target >= HIGH_INTEGRITY || target > current {
+        return None;
+    }
+    let mut stack = [0u16; 512];
+    let mut len = stack.len() as u32;
+    let path = if unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(stack.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok()
+    {
+        String::from_utf16_lossy(&stack[..len as usize])
+    } else {
+        let mut heap = vec![0u16; 32_768];
+        let mut heap_len = heap.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                process.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(heap.as_mut_ptr()),
+                &mut heap_len,
+            )
+        }
+        .ok()?;
+        String::from_utf16_lossy(&heap[..heap_len as usize])
+    };
+    Path::new(&path)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
 fn is_accessible_integrity(pid: u32) -> bool {
     let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
     else {
@@ -190,32 +238,11 @@ fn is_accessible_integrity(pid: u32) -> bool {
     let Ok(target) = integrity_level(process.0) else {
         return false;
     };
-    let Ok(current) = integrity_level(unsafe { GetCurrentProcess() }) else {
+    let Some(current) = self_integrity_level() else {
         return false;
     };
     const HIGH_INTEGRITY: u32 = 0x3000;
     target < HIGH_INTEGRITY && target <= current
-}
-
-fn process_name(pid: u32) -> Option<String> {
-    let process =
-        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
-    let mut path = vec![0u16; 32_768];
-    let mut len = path.len() as u32;
-    unsafe {
-        QueryFullProcessImageNameW(
-            process.0,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .ok()?;
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    Path::new(&path)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .map(str::to_owned)
 }
 
 pub fn foreground_wechat(process: &str) -> Option<Window> {
@@ -228,10 +255,7 @@ pub fn foreground_wechat(process: &str) -> Option<Window> {
         return None;
     }
     let pid = window_pid(hwnd);
-    if !is_accessible_integrity(pid) {
-        return None;
-    }
-    let process_name = process_name(pid)?;
+    let process_name = process_accessible_name(pid)?;
     if !process_name.eq_ignore_ascii_case(process) {
         return None;
     }

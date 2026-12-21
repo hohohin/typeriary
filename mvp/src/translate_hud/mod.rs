@@ -26,7 +26,10 @@ pub(crate) use placement::{
     weasel_candidate_windows, work_area,
 };
 pub use state::{TranslateCoordinator, TranslatePauseScope, TranslatePauseState};
-pub(crate) use surface::{DibSurface, Font, ThemePalette, draw_text, readable_text, text_width};
+pub(crate) use surface::{
+    DibSurface, FontCache, SurfaceCache, ThemePalette, draw_text, readable_text, select_font,
+    text_width,
+};
 #[cfg(test)]
 pub(crate) use surface::rgb;
 pub(crate) use typeriary_poc_hud_win::win_clipboard::OpenClipboardGuard;

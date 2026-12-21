@@ -2,7 +2,7 @@ use std::{mem::size_of, time::Instant};
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
+        Foundation::{HWND, POINT, RECT},
         Graphics::Gdi::{
             ClientToScreen, GetDC, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
             MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PtInRect, ReleaseDC,
@@ -14,13 +14,13 @@ use windows::{
                 SetThreadDpiAwarenessContext,
             },
             WindowsAndMessaging::{
-                EnumWindows, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetSystemMetrics,
+                FindWindowExW, GA_ROOT, GUITHREADINFO, GetAncestor, GetSystemMetrics,
                 GetWindowRect, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
                 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
             },
         },
     },
-    core::{BOOL, w},
+    core::w,
 };
 
 use crate::rime_pipe::{AnchorRect, WindowKey, gui_thread_info};
@@ -230,38 +230,33 @@ pub(crate) struct WeaselWindow {
 }
 
 pub(crate) fn weasel_candidate_windows(work: RECT) -> Vec<WeaselWindow> {
-    struct Search {
-        work: RECT,
-        windows: Vec<WeaselWindow>,
-    }
-    unsafe extern "system" fn visit(window: HWND, param: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(param.0 as *mut Search) };
-        let mut name = [0; 32];
+    let mut windows = Vec::new();
+    let mut prev: Option<HWND> = None;
+    // Direct class lookup avoids enumerating hundreds/thousands of unrelated desktop windows.
+    for _ in 0..32 {
+        let Ok(window) = (unsafe { FindWindowExW(None, prev, w!("Weasel"), None) }) else {
+            break;
+        };
+        if window.0.is_null() {
+            break;
+        }
+        prev = Some(window);
         let mut bounds = RECT::default();
         unsafe {
-            if IsWindowVisible(window).as_bool() {
-                let length = GetClassNameW(window, &mut name);
-                if &name[..length as usize] == w!("Weasel").as_wide()
-                    && GetWindowRect(window, &mut bounds).is_ok()
-                    && bounds.right - bounds.left >= 20
-                    && bounds.bottom - bounds.top >= 16
-                    && overlap_area(bounds, search.work) > 0
-                {
-                    search.windows.push(WeaselWindow {
-                        hwnd: window,
-                        rect: bounds,
-                    });
-                }
+            if IsWindowVisible(window).as_bool()
+                && GetWindowRect(window, &mut bounds).is_ok()
+                && bounds.right - bounds.left >= 20
+                && bounds.bottom - bounds.top >= 16
+                && overlap_area(bounds, work) > 0
+            {
+                windows.push(WeaselWindow {
+                    hwnd: window,
+                    rect: bounds,
+                });
             }
         }
-        BOOL(1)
     }
-    let mut search = Search {
-        work,
-        windows: Vec::new(),
-    };
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut search) as isize)) };
-    search.windows
+    windows
 }
 
 fn virtual_screen_rect() -> RECT {

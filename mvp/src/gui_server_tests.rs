@@ -624,9 +624,9 @@ fn memory_lock_protects_routes_and_survives_restart_and_password_changes() -> Re
     assert!(PrivacyLockRuntime::state_path(dir.path()).is_file());
     client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
     client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 429)?;
-    server.state.privacy_lock.lock().unwrap().locked_until = Some(Instant::now());
+    server.state.privacy_lock.write().unwrap().locked_until = Some(Instant::now());
     assert_eq!(client.post("/api/privacy-lock/unlock", pass.clone())?, open);
-    assert_eq!(server.state.privacy_lock.lock().unwrap().failed_attempts, 0);
+    assert_eq!(server.state.privacy_lock.read().unwrap().failed_attempts, 0);
     assert!(!PrivacyLockRuntime::state_path(dir.path()).exists());
     let state = client.get("/api/state")?;
     assert_eq!(state["stats"]["active_commits"], 3);
@@ -1576,7 +1576,7 @@ fn privacy_lock_cooldown_persists_across_server_restart() -> Result<()> {
     let client = Client::new(&restarted);
     client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
     client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 429)?;
-    restarted.state.privacy_lock.lock().unwrap().locked_until = Some(Instant::now());
+    restarted.state.privacy_lock.write().unwrap().locked_until = Some(Instant::now());
     client.post("/api/privacy-lock/disable", pass)?;
     assert!(!PrivacyLockRuntime::state_path(dir.path()).exists());
     Ok(())
@@ -1847,4 +1847,54 @@ fn voice_setup_endpoint_state_and_privacy_lock_gate() -> Result<()> {
         423,
     )?;
     Ok(())
+}
+
+#[test]
+fn gui_html_binds_voice_listeners_once_and_pauses_polling_in_tray() {
+    let html = include_str!("gui.html");
+    let count = html.matches("listen('voice-input-enabled'").count();
+    assert_eq!(count, 1, "expected single voice-input-enabled listener binding");
+    let start = html
+        .find("function setRimeThemeMode(")
+        .expect("setRimeThemeMode exists");
+    let body = &html[start..html[start..].find("function renderFuzzyConfig(").unwrap() + start];
+    assert!(
+        !body.contains("listen('voice-input-enabled'"),
+        "setRimeThemeMode must not bind event listeners"
+    );
+    assert!(html.contains("trayHidden = true;"));
+    assert!(html.contains("!document.hidden && !trayHidden"));
+    assert!(html.contains("window.addEventListener('typeriary-tray-shown'"));
+}
+
+#[test]
+fn concurrent_state_reads_succeed_under_rwlock_and_privacy_lock() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let url = server.base_url.clone();
+    let token = server.state.token.clone();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let url = url.clone();
+                let token = token.clone();
+                scope.spawn(move || -> Result<()> {
+                    let agent: ureq::Agent = ureq::Agent::config_builder()
+                        .proxy(None)
+                        .build()
+                        .into();
+                    let resp = agent
+                        .get(format!("{url}/api/state"))
+                        .header(TOKEN_HEADER, &token)
+                        .call()?;
+                    assert_eq!(resp.status(), 200);
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread panicked")?;
+        }
+        Ok(())
+    })
 }

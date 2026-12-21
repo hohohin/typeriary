@@ -563,8 +563,12 @@ mod windows {
             search_hud_memories_guarded(&data_dir, &search_gate, &search_slot, query)
         });
         let clear_slot = Arc::clone(&store_slot);
+        let clear_gate = Arc::clone(&privacy_locked);
         let on_clear_cache: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            *clear_slot.lock().unwrap() = None;
+            // WAL readers automatically see new commits without reopening; only drop when locked.
+            if clear_gate.load(Ordering::Acquire) {
+                *clear_slot.lock().unwrap() = None;
+            }
         });
         let is_locked: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || privacy_locked.load(Ordering::Acquire));
@@ -689,6 +693,7 @@ mod windows {
             append_self_exclusions(&mut rime_blocked, gui);
             let voice_coordinator = match crate::voice_input::VoiceCoordinator::start(
                 Arc::clone(&health.translate_config),
+                Arc::clone(&health.theme_registry),
                 data_dir.to_owned(),
                 voice.sources.clone(),
                 rime_blocked.clone(),
@@ -736,6 +741,7 @@ mod windows {
                         options.on_pin_change,
                         options.on_enabled_change,
                     )?);
+                    translate.set_theme_registry(Arc::clone(&health.theme_registry));
                     translate.set_theme_data_dir(rime_data_dir);
                     if let Some(slot) = &rime_coordinator_slot {
                         *slot.lock().unwrap() = Some(Arc::downgrade(&translate));
@@ -791,7 +797,15 @@ mod windows {
                 )?)
             };
             drop(send);
-            let writes = write_commits(&mut store, log, receive, dwell_rx, &stop, console_stop);
+            let writes = write_commits(
+                &mut store,
+                log,
+                receive,
+                dwell_rx,
+                &stop,
+                console_stop,
+                options.retention_days,
+            );
             stop.store(true, Ordering::Relaxed);
             health.recall_hud_wake.request_stop();
             let uia_result = join_capture(uia, "Windows UIA");
@@ -1248,6 +1262,10 @@ mod windows {
         .map_err(|error| anyhow!("{error}"))
     }
 
+    const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
+    const WAL_CHECKPOINT_WRITES: usize = 500;
+    const RETENTION_PURGE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
     fn write_commits(
         store: &mut MemoryStore,
         mut log: Option<&mut File>,
@@ -1255,7 +1273,11 @@ mod windows {
         dwell_rx: Receiver<NewFocusDwell>,
         stop: &AtomicBool,
         console_stop: Option<&AtomicBool>,
+        retention_days: Option<u32>,
     ) -> Result<()> {
+        let mut writes_since_checkpoint: usize = 0;
+        let mut last_checkpoint = Instant::now();
+        let mut last_purge = Instant::now();
         loop {
             if console_stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 stop.store(true, Ordering::Relaxed);
@@ -1265,6 +1287,9 @@ mod windows {
                     let inserted = store
                         .insert_commit(&commit)
                         .context("write captured commit")?;
+                    if inserted != InsertOutcome::Noise {
+                        writes_since_checkpoint += 1;
+                    }
                     if let Some(file) = log.as_deref_mut()
                         && inserted != InsertOutcome::Noise
                     {
@@ -1278,6 +1303,21 @@ mod windows {
                 store
                     .insert_focus_dwell(&dwell)
                     .context("write focus dwell")?;
+                writes_since_checkpoint += 1;
+            }
+            if writes_since_checkpoint >= WAL_CHECKPOINT_WRITES
+                || (writes_since_checkpoint > 0
+                    && last_checkpoint.elapsed() >= WAL_CHECKPOINT_INTERVAL)
+            {
+                let _ = store.checkpoint_passive();
+                writes_since_checkpoint = 0;
+                last_checkpoint = Instant::now();
+            }
+            if let Some(days) = retention_days.filter(|&d| d > 0)
+                && last_purge.elapsed() >= RETENTION_PURGE_INTERVAL
+            {
+                let _ = store.purge_older_than_days(u64::from(days));
+                last_purge = Instant::now();
             }
         }
         for dwell in dwell_rx {
@@ -1285,6 +1325,7 @@ mod windows {
                 .insert_focus_dwell(&dwell)
                 .context("write final focus dwell")?;
         }
+        let _ = store.checkpoint_passive();
         Ok(())
     }
 
@@ -1764,6 +1805,7 @@ mod windows {
                 dwell_rx,
                 &stop,
                 Some(&CONSOLE_STOP),
+                None,
             );
             CONSOLE_STOP.store(false, Ordering::Relaxed);
             result?;

@@ -1,8 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
     mem::size_of,
-    sync::{Arc, mpsc::SyncSender},
-    time::Instant,
+    sync::{Arc, atomic::Ordering, mpsc::SyncSender},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -83,6 +83,7 @@ pub(super) struct Hud {
     pub render_cache: RefCell<RenderCache>,
     pub timer_mode: Cell<TimerMode>,
     pub animations_enabled: Cell<bool>,
+    pub last_pulse_paint: Cell<Option<Instant>>,
 }
 
 pub(super) fn hud_loop(shared: Arc<Shared>, ready: SyncSender<Result<usize>>) {
@@ -230,6 +231,7 @@ pub(super) unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_DRAFT_CHANGED => {
+            hud.shared.hud_dirty.store(false, Ordering::Release);
             hud.update(window);
             LRESULT(0)
         }
@@ -344,7 +346,6 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             hud.update(window);
             hud.hover_at(window, message_point(lp));
-            hud.repaint_bar(window);
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
@@ -401,6 +402,7 @@ impl Hud {
             render_cache: Default::default(),
             timer_mode: Cell::new(TimerMode::Stopped),
             animations_enabled: Cell::new(client_area_animations_enabled()),
+            last_pulse_paint: Cell::new(None),
         }
     }
 
@@ -606,11 +608,21 @@ impl Hud {
                 .as_ref()
                 .is_some_and(|old| old.main_button != view.main_button);
         let pulsing = view.status_kind == StatusKind::Thinking && animations_enabled;
-        let repaint = panel.view.as_ref() != Some(&view)
+        let other_dirty = panel.view.as_ref() != Some(&view)
             || primary_changed
             || moved
-            || panel.dpi != dpi
-            || pulsing;
+            || panel.dpi != dpi;
+        let pulse_due = pulsing
+            && self
+                .last_pulse_paint
+                .get()
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(90));
+        let repaint = other_dirty || pulse_due;
+        if pulsing && repaint {
+            self.last_pulse_paint.set(Some(Instant::now()));
+        } else if !pulsing {
+            self.last_pulse_paint.set(None);
+        }
         let close_menu = panel
             .menu
             .is_some_and(|menu| menu.generation != view.generation);
@@ -633,7 +645,10 @@ impl Hud {
         if repaint {
             self.repaint_bar(window);
         }
-        if (moved || reorder) && position_window(window, bounds, weasel, show).is_err() {
+        // commit_layered already moved/resized via UpdateLayeredWindow when repaint && moved.
+        if (show || reorder || (!repaint && moved))
+            && position_window(window, bounds, weasel, show).is_err()
+        {
             self.hide(window);
             return;
         }
@@ -808,6 +823,9 @@ impl Hud {
     }
 
     fn check_menu_dismiss(&self, _bar: HWND) {
+        if self.panel.borrow().menu.is_none() {
+            return;
+        }
         let esc_down = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0;
         let l_down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
         let r_down = unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) } < 0;
@@ -1109,6 +1127,7 @@ impl PauseMenu {
                     .map(|(_, label)| text_width(dc, label))
                     .max()
                     .unwrap_or(0);
+                drop(_font);
                 unsafe { ReleaseDC(Some(bar), dc) };
                 max_w
             }

@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     fmt,
     io::{BufRead, BufReader, Read},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -381,22 +382,30 @@ fn query_ollama_loaded_num_ctx_with_refresh(
     result
 }
 
+fn ps_agent(direct: bool) -> &'static Agent {
+    static DIRECT: OnceLock<Agent> = OnceLock::new();
+    static PROXIED: OnceLock<Agent> = OnceLock::new();
+    let slot = if direct { &DIRECT } else { &PROXIED };
+    slot.get_or_init(|| {
+        let timeout = Some(Duration::from_millis(300));
+        let builder = Agent::config_builder()
+            .max_redirects(0)
+            .timeout_connect(timeout)
+            .timeout_recv_response(timeout)
+            .timeout_recv_body(timeout);
+        (if direct { builder.proxy(None) } else { builder })
+            .build()
+            .into()
+    })
+}
+
 fn fetch_ollama_loaded_num_ctx(base: &str, model: &str) -> Option<u32> {
-    let timeout = Some(Duration::from_millis(300));
-    let mut builder = Agent::config_builder()
-        .max_redirects(0)
-        .timeout_connect(timeout)
-        .timeout_recv_response(timeout)
-        .timeout_recv_body(timeout);
-    if base
+    let direct = base
         .parse::<Uri>()
         .ok()
         .and_then(|uri| uri.host().map(crate::ollama::is_loopback))
-        .unwrap_or(false)
-    {
-        builder = builder.proxy(None);
-    }
-    let agent: Agent = builder.build().into();
+        .unwrap_or(false);
+    let agent = ps_agent(direct);
     let mut response = agent.get(format!("{base}/api/ps")).call().ok()?;
     if !response.status().is_success() {
         return None;

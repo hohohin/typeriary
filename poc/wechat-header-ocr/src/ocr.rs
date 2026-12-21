@@ -18,8 +18,8 @@ use windows::core::{Error, HSTRING};
 use crate::Result;
 use crate::crop::{
     HeaderCropConfig, LeftAnchor, MIN_HEADER_WIDTH_DIP, Rect, WindowRect, bgra_len,
-    crop_bgra_rect, detect_header_content_top_y, detect_narrow_header_anchor,
-    detect_right_pane_splitter_x, detect_sidebar_splitter_x, dip_to_px_i32,
+    crop_bgra_rect, detect_header_content_top_y, detect_narrow_header_anchor_with_top,
+    detect_right_pane_splitter_x_with_top, detect_sidebar_splitter_x_with_top, dip_to_px_i32,
     fallback_left_offset_px, median_bgr,
 };
 use crate::window::Window;
@@ -158,9 +158,12 @@ impl Ocr {
         let writer = DataWriter::new()?;
         writer.WriteBytes(pixels)?;
         let buffer = writer.DetachBuffer()?;
+        let _ = writer.Close();
         let bitmap =
             SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, width, height)?;
-        Ok(self.engine.RecognizeAsync(&bitmap)?.join()?)
+        let result = self.engine.RecognizeAsync(&bitmap)?.join();
+        let _ = bitmap.Close();
+        Ok(result?)
     }
 }
 
@@ -220,17 +223,26 @@ fn auto_header_geometry(
     let px = |dip| dip_to_px_i32(dip, dpi);
     let content_top =
         detect_header_content_top_y(&scan.pixels, scan.rect.width()?, scan.rect.height()?, dpi);
-    let (layout, title_left_px, splitter_x) =
-        if let Some(anchor) = detect_narrow_header_anchor(&scan.pixels, scan.rect, bounds, dpi) {
-            (AutoHeaderLayout::Narrow, anchor.title_left_px, None)
-        } else if let Some(x) = detect_sidebar_splitter_x(&scan.pixels, scan.rect, bounds, dpi) {
-            (AutoHeaderLayout::Wide, x.checked_add(px(10))?, Some(x))
-        } else {
-            let left = fallback_left_offset_px(width, dpi, fallback_dip);
-            (AutoHeaderLayout::Fallback, left, None)
-        };
-    let right_splitter_x =
-        detect_right_pane_splitter_x(&scan.pixels, scan.rect, bounds, dpi, title_left_px);
+    let (layout, title_left_px, splitter_x) = if let Some(anchor) =
+        detect_narrow_header_anchor_with_top(&scan.pixels, scan.rect, bounds, dpi, content_top)
+    {
+        (AutoHeaderLayout::Narrow, anchor.title_left_px, None)
+    } else if let Some(x) =
+        detect_sidebar_splitter_x_with_top(&scan.pixels, scan.rect, bounds, dpi, content_top)
+    {
+        (AutoHeaderLayout::Wide, x.checked_add(px(10))?, Some(x))
+    } else {
+        let left = fallback_left_offset_px(width, dpi, fallback_dip);
+        (AutoHeaderLayout::Fallback, left, None)
+    };
+    let right_splitter_x = detect_right_pane_splitter_x_with_top(
+        &scan.pixels,
+        scan.rect,
+        bounds,
+        dpi,
+        title_left_px,
+        content_top,
+    );
     let mut right = (width - px(config.right_inset_dip.unwrap_or(0)))
         .min(right_crop_limit(right_splitter_x, dpi).unwrap_or(width));
     if config.max_width_dip > 0 {
@@ -585,6 +597,7 @@ pub fn normalize_peer_name(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crop::detect_sidebar_splitter_x;
     use windows::Win32::Graphics::Gdi::{BLACKNESS, PatBlt, WHITENESS};
 
     #[test]

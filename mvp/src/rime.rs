@@ -1594,19 +1594,22 @@ mod tests {
     #[test]
     fn lua_notifies_paste_after_clearing_any_select_all() {
         let script = RIME_LUA_SCRIPT.replace("\r\n", "\n");
-        let processor = script.split_once("function M.handle_key(key, env)").unwrap().1;
+        let processor = script
+            .split_once("local function handle_key_inner(key, env)")
+            .unwrap()
+            .1;
         assert!(
-            processor.contains("if code == 0x61 or code == 0x41 then\n        select_all = true")
+            processor.contains("if code == 0x61 or code == 0x41 then\n      select_all = true")
         );
         assert!(processor.contains(
             r#"if (key:ctrl() and (code == 0x76 or code == 0x56))
-        or (key:shift() and code == 0xff63) then
-      if select_all then
-        select_all = false
-        send("clear")
-      end
-      send("paste")
-      return"#
+      or (key:shift() and code == 0xff63) then
+    if select_all then
+      select_all = false
+      send("clear")
+    end
+    send("paste")
+    return 2"#
         ));
         let ascii_script = RIME_ASCII_LUA_SCRIPT.replace("\r\n", "\n");
         assert!(ascii_script.contains("get_option(\"ascii_mode\")"));

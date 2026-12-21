@@ -172,11 +172,14 @@ pub(super) struct Shared {
     pub blocked_processes: Vec<String>,
     pub adapters_path: Option<PathBuf>,
     pub theme_data_dir: Mutex<Option<PathBuf>>,
+    pub theme_registry: Mutex<Option<Arc<Mutex<crate::theme::ThemeRegistry>>>>,
     pub privacy_locked: Arc<AtomicBool>,
     pub hud_window: AtomicUsize,
+    pub hud_dirty: AtomicBool,
     pub state: Mutex<State>,
     pub wake: Condvar,
     pub actions: Sender<Action>,
+    pub action_agent: Mutex<Option<ureq::Agent>>,
     pub stopped: AtomicBool,
     pub injecting: AtomicBool,
     pub reset_composer: Mutex<Option<(RimeContext, Option<usize>)>>,
@@ -418,6 +421,10 @@ pub(super) enum Action {
 }
 
 impl TranslateCoordinator {
+    pub fn set_theme_registry(&self, registry: Arc<Mutex<crate::theme::ThemeRegistry>>) {
+        *self.shared.theme_registry.lock().unwrap() = Some(registry);
+    }
+
     pub fn set_theme_data_dir(&self, data_dir: PathBuf) {
         *self.shared.theme_data_dir.lock().unwrap() = Some(data_dir);
         self.refresh_theme();
@@ -503,11 +510,14 @@ impl TranslateCoordinator {
             blocked_processes,
             adapters_path,
             theme_data_dir: Mutex::new(None),
+            theme_registry: Mutex::new(None),
             privacy_locked,
             hud_window: AtomicUsize::new(0),
+            hud_dirty: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             actions,
+            action_agent: Mutex::new(None),
             stopped: AtomicBool::new(false),
             injecting: AtomicBool::new(false),
             reset_composer: Mutex::default(),
@@ -582,6 +592,10 @@ impl Drop for TranslateCoordinator {
             self.shared.wake.notify_all();
         }
         let _ = self.shared.actions.send(Action::Stop);
+        // Cancel any in-flight synchronous full-text send translation before joining action_loop.
+        if let Some(agent) = self.shared.action_agent.lock().unwrap().take() {
+            agent.shutdown();
+        }
         // Keep the clipboard owner alive through any in-flight restoration.
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -811,7 +825,7 @@ impl State {
 impl Shared {
     pub(super) fn notify_hud(&self) {
         let window = self.hud_window.load(Ordering::Acquire);
-        if window != 0 {
+        if window != 0 && !self.hud_dirty.swap(true, Ordering::AcqRel) {
             let _ = unsafe {
                 PostMessageW(Some(hwnd(window)), WM_DRAFT_CHANGED, WPARAM(0), LPARAM(0))
             };
@@ -1348,6 +1362,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
 }
 
 pub(super) fn translation_loop(shared: &Arc<Shared>) {
+    let mut prev_worker_done: Option<Arc<(Mutex<bool>, Condvar)>> = None;
     loop {
         let mut config = shared.config.lock().unwrap();
         let mut state = shared.state.lock().unwrap();
@@ -1392,7 +1407,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             drop(shared.wake.wait_timeout(state, wait).unwrap());
             continue;
         }
-        if draft.pending_auto_send.is_none() && (composing || weasel_candidate_visible()) {
+        if draft.pending_auto_send.is_none() && composing {
             drop(config);
             drop(
                 shared
@@ -1402,9 +1417,36 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             );
             continue;
         }
+        let check_weasel = draft.pending_auto_send.is_none();
+        let draft_gen = draft.generation;
+        if check_weasel {
+            drop(state);
+            drop(config);
+            let weasel_open = weasel_candidate_visible();
+            config = shared.config.lock().unwrap();
+            state = shared.state.lock().unwrap();
+            if shared.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            state.refresh_with_lock(&config, shared.privacy_locked.load(Ordering::Acquire));
+            if weasel_open {
+                drop(config);
+                drop(
+                    shared
+                        .wake
+                        .wait_timeout(state, Duration::from_millis(80))
+                        .unwrap(),
+                );
+                continue;
+            }
+            if state.draft.as_ref().map(|d| d.generation) != Some(draft_gen) {
+                continue;
+            }
+        }
+        let draft = state.draft.as_ref().unwrap();
         let now = Instant::now();
         if !shared.draft_focus_valid(draft, now)
-            || !shared.draft_still_nonempty(draft, composing, now)
+            || !shared.draft_still_nonempty(draft, state.composing, now)
         {
             state.clear_draft();
             drop(state);
@@ -1462,6 +1504,24 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             drop(state);
             drop(config);
             shared.notify_hud();
+            let is_ollama = matches!(
+                request_config.translate.provider_mode,
+                crate::config::TranslateProviderMode::LocalOllama
+            ) || (matches!(
+                request_config.translate.provider_mode,
+                crate::config::TranslateProviderMode::FollowMain
+            ) && request_config.mode == crate::config::BackendMode::LocalOllama);
+            if is_ollama && let Some(prev) = prev_worker_done.take() {
+                // Briefly wait for a cancelled local Ollama stream to unwind so rapid typing
+                // does not pile up queued generations on OLLAMA_NUM_PARALLEL=1.
+                let (lock, cv) = &*prev;
+                let guard = lock.lock().unwrap();
+                if !*guard {
+                    let _ = cv.wait_timeout_while(guard, Duration::from_millis(150), |done| !*done);
+                }
+            }
+            let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let worker_done = Arc::clone(&done_signal);
             let worker_shared = Arc::downgrade(shared);
             let source = original.clone();
             let worker = thread::Builder::new()
@@ -1480,11 +1540,20 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                         },
                     );
                     let _ = request.finished.send(result);
+                    let (lock, cv) = &*worker_done;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
                 });
             let result = match worker {
                 Ok(_) => receive.recv().unwrap_or(Err(StreamError::Cancelled)),
-                Err(error) => Err(StreamError::Failed(error.into())),
+                Err(error) => {
+                    *done_signal.0.lock().unwrap() = true;
+                    Err(StreamError::Failed(error.into()))
+                }
             };
+            if is_ollama && matches!(result, Err(StreamError::Cancelled)) {
+                prev_worker_done = Some(done_signal);
+            }
             config = shared.config.lock().unwrap();
             state = shared.state.lock().unwrap();
             state.refresh_with_lock(&config, shared.privacy_locked.load(Ordering::Acquire));
@@ -1727,16 +1796,35 @@ fn send_draft(
         }
         if kind != SendKind::Original {
             translated = Some(if translate_full {
-                resolve_send_translation(cached, &config_for_send, original, |output| {
+                if let Some(cached) = cached {
+                    cached
+                } else {
+                    let agent = crate::translate::translation_agent(&config_for_send);
+                    *shared.action_agent.lock().unwrap() = Some(agent.clone());
+                    let res = crate::translate::translate_with_agent(
+                        &agent,
+                        &config_for_send,
+                        original,
+                        |_| {
+                            if shared.stopped.load(Ordering::Acquire) {
+                                crate::translate::StreamControl::Cancel
+                            } else {
+                                crate::translate::StreamControl::Continue
+                            }
+                        },
+                    );
+                    *shared.action_agent.lock().unwrap() = None;
+                    let stream = res.map_err(|err| anyhow!("{err}"))?;
+                    let output = stream.translated;
                     still_current()?;
                     shared.state.lock().unwrap().cache.insert(
                         settings.language,
                         provider_tag(&config_for_send, settings.think),
                         original.to_owned(),
-                        output.to_owned(),
+                        output.clone(),
                     );
-                    Ok(())
-                })?
+                    output
+                }
             } else {
                 preview.context("译文尚未就绪")?.to_owned()
             });
@@ -1925,6 +2013,7 @@ fn keystroke(key: VIRTUAL_KEY, ctrl: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn resolve_send_translation(
     cached: Option<String>,
     config: &GuiConfig,

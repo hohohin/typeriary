@@ -54,6 +54,7 @@ fn new_meaningful_len(chars: &[char], origins: &[Option<InputOrigin>]) -> usize 
 struct Draft {
     control_id: u64,
     context: ContextSnapshot,
+    raw_text: String,
     buffer: Vec<char>,
     origins: Vec<Option<InputOrigin>>,
     deleted_chars: usize,
@@ -69,12 +70,14 @@ impl Draft {
     fn baseline(
         control_id: u64,
         context: ContextSnapshot,
+        raw_text: String,
         buffer: Vec<char>,
         now: Instant,
     ) -> Self {
         Self {
             control_id,
             context,
+            raw_text,
             origins: vec![None; buffer.len()],
             buffer,
             deleted_chars: 0,
@@ -87,7 +90,7 @@ impl Draft {
         }
     }
 
-    fn apply(&mut self, next: Vec<char>, now: Instant) {
+    fn apply(&mut self, raw_text: String, next: Vec<char>, now: Instant) {
         let edit = diff(&self.buffer, &next);
         let removed = edit.removed.len();
         let inserted = edit.inserted.len();
@@ -102,6 +105,7 @@ impl Draft {
         };
         self.origins
             .splice(edit.removed, std::iter::repeat_n(Some(origin), inserted));
+        self.raw_text = raw_text;
         self.buffer = next;
         self.last_input = now;
         self.dirty = true;
@@ -190,7 +194,6 @@ impl CommitEngine {
             InputSample::OtherFocus => return self.flush_focus(),
             InputSample::Unavailable => return None,
         };
-        let next: Vec<char> = text.chars().collect();
         let switched = self.draft.as_ref().is_some_and(|draft| {
             draft.control_id != control_id
                 || !draft.context.same_window(&context)
@@ -198,13 +201,23 @@ impl CommitEngine {
         });
         let commit = if switched { self.flush_focus() } else { None };
         let Some(draft) = &mut self.draft else {
-            self.draft = Some(Draft::baseline(control_id, context, next, now));
+            let next: Vec<char> = text.chars().collect();
+            self.draft = Some(Draft::baseline(control_id, context, text, next, now));
             return commit;
         };
 
         draft.context = context;
+        // Fast path: unchanged text avoids allocating Vec<char> on every poll tick.
+        if !draft.interrupted && draft.raw_text == text {
+            return if now.saturating_duration_since(draft.last_input) >= self.idle_timeout {
+                draft.flush(FlushReason::IdleTimeout)
+            } else {
+                None
+            };
+        }
+        let next: Vec<char> = text.chars().collect();
         if std::mem::take(&mut draft.interrupted) && next != draft.buffer {
-            *draft = Draft::baseline(control_id, draft.context.clone(), next, now);
+            *draft = Draft::baseline(control_id, draft.context.clone(), text, next, now);
             return None;
         }
         if next == draft.buffer {
@@ -221,10 +234,10 @@ impl CommitEngine {
             } else {
                 None
             };
-            *draft = Draft::baseline(control_id, draft.context.clone(), next, now);
+            *draft = Draft::baseline(control_id, draft.context.clone(), text, next, now);
             return commit;
         }
-        draft.apply(next, now);
+        draft.apply(text, next, now);
         draft.session_id = Some(self.sessions.record_input(&draft.context, now));
         None
     }
@@ -433,5 +446,17 @@ mod tests {
         line.sample(400, 1, "draft");
         assert!(line.event(500, InputSample::Unavailable).is_none());
         assert!(line.sample(600, 1, "").is_none());
+    }
+
+    #[test]
+    fn unchanged_poll_text_short_circuits_and_still_flushes_on_idle_timeout() {
+        let mut line = Timeline::new();
+        assert!(line.sample(0, 1, "").is_none());
+        assert!(line.sample(100, 1, "hello").is_none());
+        assert!(line.sample(200, 1, "hello").is_none());
+        assert!(line.sample(500, 1, "hello").is_none());
+        let commit = line.sample(2_500, 1, "hello").unwrap();
+        assert_eq!(commit.reason, FlushReason::IdleTimeout);
+        assert_eq!(commit.text, "hello");
     }
 }

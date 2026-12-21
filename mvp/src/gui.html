@@ -1758,11 +1758,25 @@
       el(privacyLock.locked ? 'memory-unlock-password' : 'memory-privacy-switch').focus();
     });
     window.addEventListener('typeriary-tray-hidden', () => {
+      trayHidden = true;
       ++privacyVersion;
       if (privacyLock.enabled) applyPrivacy({ enabled: true, locked: true, unlocked: false });
       if (lockDialog.open) lockDialog.close();
       resetPasswords(el('memory-unlock-form'));
-      refreshState();
+    });
+    window.addEventListener('typeriary-privacy-locked', () => {
+      ++privacyVersion;
+      if (privacyLock.enabled) applyPrivacy({ enabled: true, locked: true, unlocked: false });
+      if (lockDialog.open) lockDialog.close();
+      resetPasswords(el('memory-unlock-form'));
+      refreshState(true);
+    });
+    window.addEventListener('typeriary-tray-shown', () => {
+      trayHidden = false;
+      refreshState(true);
+      pollJobs();
+      if (currentTab === 'capture' || rimeJob?.running) refreshRime();
+      if (currentTab === 'capture' || voiceJob?.running) refreshVoice();
     });
 
     let currentModelMode = 'local_ollama';
@@ -2160,102 +2174,7 @@
       const normalized = rimeThemeModes.includes(mode) ? mode : 'firefly_inline';
       rimeThemeMode = normalized;
       el('rime-theme-segmented').dataset.active = String(rimeThemeModes.indexOf(normalized));
-      listen('voice-input-enabled', 'change', () => saveVoiceInputConfig());
-    listen('voice-hold-ms', 'change', () => saveVoiceInputConfig());
-    listen('voice-install-model', 'click', () => startVoiceInstall());
-    function renderVoice(status, job) {
-      if (status) voiceStatus = status;
-      if (job) {
-        const logDetails = el('voice-log-details');
-        if (job.running !== voiceJob?.running || job.error !== voiceJob?.error || job.logs?.length) {
-          logDetails.hidden = false;
-          if (job.running || job.error) logDetails.open = true;
-        }
-        voiceJob = job;
-      }
-      if (!voiceStatus) return;
-      const modelEl = el('voice-model-status');
-      const totalMb = Math.round(((voiceStatus.runtime_size_bytes || 0) + (voiceStatus.model_size_bytes || 0)) / (1024 * 1024));
-      if (voiceStatus.ready) {
-        modelEl.textContent = totalMb >= 1 ? `已就绪（${totalMb} MB）` : '已就绪';
-        modelEl.classList.add('good');
-      } else if (voiceStatus.runtime_installed || voiceStatus.model_installed) {
-        modelEl.textContent = '部分安装（点击下方补全）';
-        modelEl.classList.remove('good');
-      } else {
-        modelEl.textContent = '未安装（~175 MB）';
-        modelEl.classList.remove('good');
-      }
-      const busy = voiceStarting || Boolean(voiceJob?.running);
-      const installBtn = el('voice-install-model');
-      installBtn.disabled = busy || voiceStatus.ready;
-      installBtn.textContent = busy ? '正在安装离线语音模型…' : (voiceStatus.ready ? '离线语音模型已就绪' : '一键安装离线语音模型');
-      if (voiceJob) {
-        const feedback = voiceJob.error || (voiceJob.running ? '正在下载并安装 sherpa-onnx 与 SenseVoice 模型…' : (voiceJob.completed ? '离线语音模型已安装完成，可直接长按 Alt 试用。' : ''));
-        if (feedback) message('voice-message', feedback, Boolean(voiceJob.error));
-        const logs = el('voice-logs');
-        const body = (voiceJob.logs || []).join('\n') || (busy ? '正在启动…' : '等待操作。');
-        if (logs.textContent !== body) {
-          const follow = logs.scrollHeight - logs.scrollTop <= logs.clientHeight + 8;
-          logs.textContent = body;
-          if (follow) logs.scrollTop = logs.scrollHeight;
-        }
-      }
-    }
-    async function refreshVoice() {
-      if (checkingVoice || voiceStarting) return;
-      checkingVoice = true;
-      const version = voiceVersion;
-      try {
-        const job = await api('/api/voice/setup');
-        if (version === voiceVersion) renderVoice(job.voice, job);
-      } catch (error) {
-        if (version === voiceVersion) message('voice-message', error.message, true);
-      } finally {
-        checkingVoice = false;
-      }
-    }
-    async function startVoiceInstall() {
-      if (voiceStarting || voiceJob?.running) return;
-      voiceStarting = true;
-      voiceVersion++;
-      renderVoice();
-      try {
-        const job = await api('/api/voice/install', {});
-        voiceStarting = false;
-        renderVoice(null, job);
-        refreshVoice();
-      } catch (error) {
-        voiceStarting = false;
-        renderVoice();
-        message('voice-message', error.message, true);
-      }
-    }
-    async function saveVoiceInputConfig() {
-      const enabled = el('voice-input-enabled').checked;
-      const rawHold = el('voice-hold-ms').value.trim();
-      const holdMs = Number(rawHold);
-      el('voice-hold-wrap').hidden = !enabled;
-      if (!Number.isInteger(holdMs) || holdMs < 150 || holdMs > 1500) {
-        message('voice-message', '长按触发阈值须为 150–1500 之间的整数毫秒。', true);
-        return;
-      }
-      el('voice-input-enabled').disabled = true;
-      el('voice-hold-ms').disabled = true;
-      try {
-        const saved = await api('/api/config', { voice_input: { enabled, hold_ms: holdMs } });
-        stateRequest++;
-        renderConfig(saved);
-        message('voice-message', enabled ? `已开启（长按 ${saved.voice_input.hold_ms} ms 触发，实时生效）。` : '已关闭语音输入。');
-      } catch (error) {
-        if (config?.voice_input) renderConfig(config);
-        message('voice-message', error.message, true);
-      } finally {
-        el('voice-input-enabled').disabled = false;
-        el('voice-hold-ms').disabled = false;
-      }
-    }
-    for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
+      for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
         btn.setAttribute('aria-pressed', String(btn.dataset.mode === normalized));
       }
       el('rime-theme-preview').dataset.mode = normalized;
@@ -3517,7 +3436,11 @@
       });
     });
 
-    async function refreshState() {
+    let trayHidden = false;
+    let refreshingState = false;
+    async function refreshState(force = false) {
+      if (!force && refreshingState) return;
+      refreshingState = true;
       const request = ++stateRequest;
       const version = headerVersion;
       const rimeVer = rimeVersion;
@@ -3580,6 +3503,7 @@
           renderSetup(data.setup_job);
         }
       } catch (error) { if (request === stateRequest) message('global-message', error.message, true); }
+      finally { refreshingState = false; }
     }
     async function pollJobs() {
       if (!config || checkingJobs || (!isSetupRunning() && !compileRunning)) return;
@@ -3592,20 +3516,20 @@
       } catch (error) { message('global-message', error.message, true); }
       finally { checkingJobs = false; }
     }
-    refreshState();
+    refreshState(true);
     setInterval(() => {
-      if (!document.hidden) refreshState();
+      if (!document.hidden && !trayHidden) refreshState();
     }, 4500);
     setInterval(() => {
-      if (!document.hidden) pollJobs();
+      if (!document.hidden && !trayHidden) pollJobs();
     }, 750);
     setInterval(() => {
-      if (!document.hidden && (currentTab === 'capture' || rimeJob?.running)) refreshRime();
-      if (!document.hidden && (currentTab === 'capture' || voiceJob?.running)) refreshVoice();
+      if (!document.hidden && !trayHidden && (currentTab === 'capture' || rimeJob?.running)) refreshRime();
+      if (!document.hidden && !trayHidden && (currentTab === 'capture' || voiceJob?.running)) refreshVoice();
     }, 750);
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) return;
-      refreshState();
+      if (document.hidden || trayHidden) return;
+      refreshState(true);
       pollJobs();
       if (currentTab === 'capture' || rimeJob?.running) refreshRime();
       if (currentTab === 'capture' || voiceJob?.running) refreshVoice();

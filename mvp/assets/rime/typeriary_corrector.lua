@@ -2,6 +2,7 @@ local M = {}
 
 -- Keyboard spellings of complete toneless syllables (including syllabic nasals).
 local syllables = {}
+local prefixes = {}
 for syllable in ([[
 a ai an ang ao e ei en eng er o ou m n ng hm hng
 ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
@@ -29,6 +30,9 @@ ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun
 wa wai wan wang wei wen weng wo wu
 ]]):gmatch("%S+") do
   syllables[syllable] = true
+  for k = 1, #syllable - 1 do
+    prefixes[syllable:sub(1, k)] = true
+  end
 end
 
 local function segment_full(s)
@@ -164,8 +168,12 @@ local function correct(input, seg, env, output)
   end
   local full_ok, _, bad_pos = segment_full(input)
   if full_ok and probe(env.translator, input, seg, 2, function(c)
-    return c._end == seg._end and is_phrase(c)
+    return c._end == seg._end and (is_phrase(c) or (#input >= 7 and c.type == "sentence"))
   end) then return end
+  -- Skip expensive correction while the user is mid-syllable at the tail of valid input.
+  if not full_ok and bad_pos <= #input and prefixes[input:sub(bad_pos)] then
+    return
+  end
 
   local seen, seconds, sentences = {}, {}, {}
   local function emit(cand, fixed)
@@ -177,7 +185,7 @@ local function correct(input, seg, env, output)
     output[#output+1] = c
   end
   local fixes = repairs(input, full_ok, bad_pos)
-  for i = 1, math.min(6, #fixes) do
+  for i = 1, math.min(4, #fixes) do
     local fixed = fixes[i].fixed
     local phrases, sentence = {}, nil
     probe(env.translator, fixed, seg, 8, function(c)
@@ -208,19 +216,41 @@ local function correct(input, seg, env, output)
   end
 end
 
+local MAX_CACHE_ENTRIES = 32
+
 function M.func(input, seg, env)
   if env.busy then return end
   if not env.translator or #input < 3 or #input > 20 or not input:match("^[a-z]+$") then return end
+  local cache_key = tostring(seg.start) .. ":" .. tostring(seg._end) .. ":" .. input
+  local cache = env.memo
+  if cache and cache[cache_key] then
+    for _, c in ipairs(cache[cache_key]) do yield(c) end
+    return
+  end
   env.busy = true
   local output = {}
   local ok = pcall(correct, input, seg, env, output)
   -- A translation coroutine may be discarded after its first yield.
   env.busy = false
-  if ok then for _, c in ipairs(output) do yield(c) end end
+  if ok then
+    if not cache then
+      cache = {}
+      env.memo = cache
+      env.memo_count = 0
+    end
+    if (env.memo_count or 0) >= MAX_CACHE_ENTRIES then
+      cache = {}
+      env.memo = cache
+      env.memo_count = 0
+    end
+    cache[cache_key] = output
+    env.memo_count = (env.memo_count or 0) + 1
+    for _, c in ipairs(output) do yield(c) end
+  end
 end
 
 function M.fini(env)
-  env.translator, env.eng_translator, env.busy = nil, nil, false
+  env.translator, env.eng_translator, env.busy, env.memo, env.memo_count = nil, nil, false, nil, 0
 end
 
 return M

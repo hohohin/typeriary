@@ -86,7 +86,7 @@ use crate::{
     unix_time_ms,
 };
 
-const WORKERS: usize = 4;
+const WORKERS: usize = 8;
 const POLL: Duration = Duration::from_millis(100);
 const ORDERING_WINDOW: Duration = Duration::from_millis(12);
 const PEER_TTL: Duration = Duration::from_secs(5);
@@ -1968,9 +1968,19 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 let composing = state.is_composing(window)
                                     || crate::translate_hud::weasel_candidate_visible();
                                 state.clear_composing(window, &sources, now, bridge);
-                                // A waiting IME can hold the host UI thread. Only reuse the
-                                // approval for this active draft and the same focused control
-                                // without invoking blocking UIA COM inspect() before reply.send().
+                                // A waiting IME can hold the host UI thread. When there is no
+                                // active draft, Enter cannot be intercepted — release the IME
+                                // immediately before any blocking UIA COM inspect().
+                                let mut reply = reply;
+                                if wire.event.op == RimeOp::Enter
+                                    && state.composer.context().is_none()
+                                    && let Some(tx) = reply.take()
+                                {
+                                    let _ = tx.send(false);
+                                }
+                                // Only reuse the approval for this active draft and the same
+                                // focused control without invoking blocking UIA COM inspect()
+                                // before reply.send().
                                 let cached_approval =
                                     reply.is_some() && state.composer.context().is_some();
                                 let cached_inspected = if cached_approval {
@@ -2201,19 +2211,36 @@ fn receive_ordered(
 ) -> Vec<Received> {
     telemetry.received();
     let ordered = first.wire.order.is_some();
+    let has_sync_reply = first.reply.is_some();
     let mut events = vec![first];
     if !ordered {
         return events;
     }
-    let deadline = Instant::now() + ORDERING_WINDOW;
-    // Reads from four connections can complete out of order even when Lua opens them serially.
-    while events.len() < 16 && Instant::now() < deadline {
-        let Ok(next) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        else {
-            break;
-        };
-        telemetry.received();
-        events.push(next);
+    if has_sync_reply {
+        // Never stall a synchronous Enter query waiting for future pipe events.
+        while events.len() < 16 {
+            let Ok(next) = receive.try_recv() else {
+                break;
+            };
+            telemetry.received();
+            events.push(next);
+        }
+    } else {
+        let deadline = Instant::now() + ORDERING_WINDOW;
+        // Reads from separate connections can complete out of order even when Lua opens them serially.
+        while events.len() < 16 && Instant::now() < deadline {
+            let Ok(next) =
+                receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            let urgent = next.reply.is_some();
+            telemetry.received();
+            events.push(next);
+            if urgent {
+                break;
+            }
+        }
     }
     let mut pending = events.as_mut_slice();
     while let Some(first) = pending.first() {
@@ -2488,7 +2515,7 @@ fn write_pipe_reply(pipe: HANDLE, ready: HANDLE, shutdown: HANDLE, response: &[u
     }
     // Give the client time to read the buffered response and close.
     let mut eof = [0];
-    let _ = transfer(pipe, ready, shutdown, 35, |count, io| unsafe {
+    let _ = transfer(pipe, ready, shutdown, 10, |count, io| unsafe {
         ReadFile(pipe, Some(&mut eof), Some(count), Some(io))
     });
 }
@@ -2664,7 +2691,20 @@ pub(crate) struct ForegroundInspector {
     automation: IUIAutomation,
     integrity: u32,
     guard: LocalPrivacyGuard,
+    pid_cache: std::cell::RefCell<std::collections::HashMap<u32, (Instant, Option<String>)>>,
+    focus_cache: std::cell::RefCell<Option<CachedFocusInspection>>,
 }
+
+struct CachedFocusInspection {
+    window: WindowKey,
+    element: IUIAutomationElement,
+    inspected: InspectedWindow,
+    at: Instant,
+}
+
+const INSPECTOR_PID_TTL: Duration = Duration::from_secs(2);
+const INSPECTOR_FOCUS_TTL: Duration = Duration::from_millis(500);
+const INSPECTOR_PID_CACHE_MAX: usize = 32;
 
 impl ForegroundInspector {
     #[cfg(test)]
@@ -2692,6 +2732,8 @@ impl ForegroundInspector {
                 automation,
                 integrity: integrity_level(GetCurrentProcess()).context("integrity_level")?,
                 guard: LocalPrivacyGuard::new(blocked),
+                pid_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+                focus_cache: std::cell::RefCell::new(None),
             })
         }
     }
@@ -2700,20 +2742,75 @@ impl ForegroundInspector {
         if window.1 == 0 || window.1 == std::process::id() {
             return Ok(None);
         }
-        let (process, integrity) = process_identity_for_pid(window.1)?;
-        if integrity >= HIGH_INTEGRITY
-            || window_access(self.integrity, integrity, false) != Access::Normal
-            || self.guard.check(&process, false) != Access::Normal
+        let now = Instant::now();
+        if let Some((at, allowed)) = self.pid_cache.borrow().get(&window.1)
+            && now.saturating_duration_since(*at) < INSPECTOR_PID_TTL
         {
-            return Ok(None);
+            return Ok(allowed.clone());
         }
-        Ok(Some(process))
+        let (process, integrity) = process_identity_for_pid(window.1)?;
+        let allowed = (integrity < HIGH_INTEGRITY
+            && window_access(self.integrity, integrity, false) == Access::Normal
+            && self.guard.check(&process, false) == Access::Normal)
+            .then_some(process);
+        let mut cache = self.pid_cache.borrow_mut();
+        if cache.len() >= INSPECTOR_PID_CACHE_MAX {
+            cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < INSPECTOR_PID_TTL);
+            if cache.len() >= INSPECTOR_PID_CACHE_MAX {
+                cache.clear();
+            }
+        }
+        cache.insert(window.1, (now, allowed.clone()));
+        Ok(allowed)
+    }
+
+    fn element_is_password(&self, element: &IUIAutomationElement) -> WinResult<bool> {
+        let value = unsafe { element.GetCurrentPropertyValue(UIA_IsPasswordPropertyId)? };
+        let value = unsafe { &value.Anonymous.Anonymous };
+        Ok(value.vt != VT_BOOL || unsafe { value.Anonymous.boolVal.as_bool() })
     }
 
     pub(crate) fn inspect(&self, window: WindowKey) -> WinResult<Option<InspectedWindow>> {
         let Some(process) = self.allowed_process(window)? else {
+            self.focus_cache.borrow_mut().take();
             return Ok(None);
         };
+        let now = Instant::now();
+        // Fast path: verify password status and CompareElements against the recently approved element
+        // before walking up to 48 UIA ancestors.
+        let mut became_password = false;
+        if let Some(cached) = self.focus_cache.borrow().as_ref()
+            && cached.window == window
+            && now.saturating_duration_since(cached.at) < INSPECTOR_FOCUS_TTL
+            && let Ok(current) = unsafe { self.automation.GetFocusedElement() }
+        {
+            if unsafe { current.CurrentProcessId() }
+                .ok()
+                .is_some_and(|pid| pid as u32 == window.1)
+                && foreground_window() == window
+                && self.element_is_password(&current).unwrap_or(true)
+            {
+                became_password = true;
+            } else if foreground_window() == window
+                && unsafe { current.CurrentProcessId() }
+                    .ok()
+                    .is_some_and(|pid| pid as u32 == window.1)
+                && unsafe { self.automation.CompareElements(&cached.element, &current) }
+                    .ok()
+                    .is_some_and(|same| same.as_bool())
+                && unsafe { current.CurrentHasKeyboardFocus() }
+                    .ok()
+                    .is_some_and(|focused| focused.as_bool())
+            {
+                let mut result = cached.inspected.clone();
+                result.title = window_title(window);
+                return Ok(Some(result));
+            }
+        }
+        if became_password {
+            self.focus_cache.borrow_mut().take();
+            return Err(Error::from(E_FAIL));
+        }
         let focused = match self.approved_element_checked(window) {
             Ok(element) => element,
             Err(ApprovalError::Transient(_)) if foreground_window() == window => {
@@ -2721,6 +2818,7 @@ impl ForegroundInspector {
                 self.approved_element(window)?
             }
             Err(ApprovalError::Denied | ApprovalError::Transient(_)) => {
+                self.focus_cache.borrow_mut().take();
                 return Err(Error::from(E_FAIL));
             }
         };
@@ -2736,13 +2834,21 @@ impl ForegroundInspector {
                 })
                 .unwrap_or(false);
         if foreground_window() != window || !has_focus {
+            self.focus_cache.borrow_mut().take();
             return Err(Error::from(E_FAIL));
         }
-        Ok(Some(InspectedWindow {
+        let inspected = InspectedWindow {
             app: process,
             title,
             anchor,
-        }))
+        };
+        *self.focus_cache.borrow_mut() = Some(CachedFocusInspection {
+            window,
+            element: focused,
+            inspected: inspected.clone(),
+            at: now,
+        });
+        Ok(Some(inspected))
     }
 
     pub(crate) fn validate_send(
@@ -4813,5 +4919,27 @@ mod tests {
         state.poll_translation(target, &sources, t3, Some(&bridge), inspected);
         assert!(state.translation.active.is_none());
         assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn receive_ordered_does_not_stall_sync_reply_events() {
+        let (_tx, rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+        let telemetry = RimeTelemetry::default();
+        let first = Received {
+            wire: parse_wire_event(r#"{"v":1,"op":"enter","reply":true,"source":"s","sequence":1}"#)
+                .unwrap(),
+            window: (1, 1),
+            received_at: Instant::now(),
+            reply: Some(reply_tx),
+        };
+        let start = Instant::now();
+        let batch = receive_ordered(first, &rx, &telemetry);
+        let elapsed = start.elapsed();
+        assert_eq!(batch.len(), 1);
+        assert!(
+            elapsed < ORDERING_WINDOW,
+            "sync reply waited {elapsed:?} >= {ORDERING_WINDOW:?}"
+        );
     }
 }

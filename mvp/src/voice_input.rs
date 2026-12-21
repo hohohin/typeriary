@@ -348,8 +348,8 @@ mod win {
         path::PathBuf,
         sync::{
             Arc, Mutex, OnceLock,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-            mpsc::{self, Receiver, Sender, SyncSender},
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+            mpsc::{self, Receiver, SyncSender},
         },
         thread::{self, JoinHandle},
         time::{Duration, Instant},
@@ -374,6 +374,7 @@ mod win {
                     CoInitializeEx, CoUninitialize,
                 },
                 LibraryLoader::GetModuleHandleW,
+                Threading::GetCurrentThreadId,
             },
             UI::{
                 HiDpi::{
@@ -397,14 +398,15 @@ mod win {
                     DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
                     GetWindowRect, GetWindowThreadProcessId, HHOOK, HTCLIENT, IDC_ARROW, IsWindow,
                     IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LoadCursorW,
-                    MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-                    RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETTHREADLOCALINPUTSETTINGS,
-                    SW_HIDE, SetTimer, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow,
-                    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-                    WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-                    WM_KEYDOWN, WM_KEYUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE,
-                    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
-                    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                    MA_NOACTIVATE, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
+                    PostQuitMessage, PostThreadMessageW, RegisterClassW,
+                    SPI_GETCLIENTAREAANIMATION, SPI_GETTHREADLOCALINPUTSETTINGS, SW_HIDE, SetTimer,
+                    SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+                    TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+                    WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+                    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+                    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSW,
+                    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
                     WS_EX_TRANSPARENT, WS_POPUP,
                 },
             },
@@ -424,10 +426,12 @@ mod win {
             process_identity_for_pid,
         },
         translate_hud::{
-            CLASS as TRANSLATE_BAR_CLASS, DibSurface, Font, ThemePalette, avoid_obstacles,
-            caret_rect, clamp_position, default_placement, draw_text, position_window, rect,
-            scaled, text_width, weasel_candidate_windows, work_area,
+            CLASS as TRANSLATE_BAR_CLASS, DibSurface, FontCache, SurfaceCache, ThemePalette,
+            avoid_obstacles, caret_rect, clamp_position, default_placement, draw_text,
+            position_window, rect, scaled, select_font, text_width, weasel_candidate_windows,
+            work_area,
         },
+        theme::ThemeRegistry,
         voice_asr::{LocalAsrEngine, MicRecorder, audio_has_speech, detect_voice_status},
     };
 
@@ -438,11 +442,18 @@ mod win {
 
     const TIMER_HOLD: usize = 1;
     const TIMER_TICK: usize = 2;
+    const TIMER_TOAST: usize = 3;
     const TICK_MS: u32 = 33;
+    const WORKER_QUEUE_CAP: usize = 64;
 
     const WM_VOICE_PRECHECK_RESULT: u32 = WM_APP + 10;
     const WM_VOICE_HUD_STATE: u32 = WM_APP + 11;
     const WM_VOICE_THEME_REFRESH: u32 = WM_APP + 12;
+    const WM_VOICE_SYNC_HOOK: u32 = WM_APP + 13;
+    const WM_VOICE_ARM_HOLD: u32 = WM_APP + 14;
+    const WM_VOICE_CANCEL_HOLD: u32 = WM_APP + 15;
+    const WM_VOICE_HOLD_FIRED: u32 = WM_APP + 16;
+    const WM_VOICE_SESSION_ENDED: u32 = WM_APP + 17;
 
     const HUD_HEIGHT_DIP: i32 = 38;
     const HUD_MIN_WIDTH_DIP: i32 = 184;
@@ -492,17 +503,31 @@ mod win {
 
     struct Shared {
         config: Arc<Mutex<GuiConfig>>,
+        theme_registry: Arc<Mutex<ThemeRegistry>>,
         data_dir: PathBuf,
         sources: RimeContextSources,
         guard: LocalPrivacyGuard,
-        asr: Arc<Mutex<LocalAsrEngine>>,
+        asr_tx: Mutex<Option<SyncSender<AsrJob>>>,
         enabled: AtomicBool,
+        hold_ms: AtomicU64,
         stopped: AtomicBool,
         stop_requested_seq: AtomicU64,
         latest_peak_bits: Arc<AtomicU64>,
         hud_state: Mutex<HudSnapshot>,
-        worker_tx: Mutex<Option<Sender<WorkerMsg>>>,
+        worker_tx: Mutex<Option<SyncSender<WorkerMsg>>>,
         hud_hwnd: AtomicU64,
+        hook_tid: AtomicU32,
+        hook_active: AtomicBool,
+    }
+
+    enum AsrJob {
+        Warm,
+        Unload,
+        Transcribe {
+            samples: zeroize::Zeroizing<Vec<f32>>,
+            reply: SyncSender<Result<String>>,
+        },
+        Shutdown,
     }
 
     #[derive(Clone, Debug)]
@@ -549,36 +574,52 @@ mod win {
 
     pub struct VoiceCoordinator {
         shared: Arc<Shared>,
+        hook_thread: Option<JoinHandle<()>>,
         ui_thread: Option<JoinHandle<()>>,
         worker_thread: Option<JoinHandle<()>>,
+        asr_thread: Option<JoinHandle<()>>,
     }
 
     impl VoiceCoordinator {
         pub fn start(
             config: Arc<Mutex<GuiConfig>>,
+            theme_registry: Arc<Mutex<ThemeRegistry>>,
             data_dir: PathBuf,
             sources: RimeContextSources,
             blocked_processes: Vec<String>,
         ) -> Result<Self> {
             let mut blocked = blocked_processes;
             blocked.extend(EXCLUDED_PROCESSES.map(str::to_owned));
-            let initial_enabled = config.lock().unwrap().voice_input.enabled;
-            let asr = Arc::new(Mutex::new(LocalAsrEngine::new(data_dir.clone())));
-            let (worker_tx, worker_rx) = mpsc::channel();
+            let (initial_enabled, initial_hold_ms) = {
+                let cfg = config.lock().unwrap();
+                (cfg.voice_input.enabled, cfg.voice_input.hold_ms)
+            };
+            let (asr_tx, asr_rx) = mpsc::sync_channel::<AsrJob>(8);
+            let (worker_tx, worker_rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
             let shared = Arc::new(Shared {
                 config,
+                theme_registry,
                 data_dir: data_dir.clone(),
                 sources,
                 guard: LocalPrivacyGuard::new(blocked),
-                asr,
+                asr_tx: Mutex::new(Some(asr_tx)),
                 enabled: AtomicBool::new(initial_enabled),
+                hold_ms: AtomicU64::new(initial_hold_ms),
                 stopped: AtomicBool::new(false),
                 stop_requested_seq: AtomicU64::new(0),
                 latest_peak_bits: Arc::new(AtomicU64::new(0f32.to_bits() as u64)),
                 hud_state: Mutex::new(HudSnapshot::default()),
                 worker_tx: Mutex::new(Some(worker_tx)),
                 hud_hwnd: AtomicU64::new(0),
+                hook_tid: AtomicU32::new(0),
+                hook_active: AtomicBool::new(false),
             });
+
+            let asr_data_dir = data_dir.clone();
+            let asr_thread = thread::Builder::new()
+                .name("Voice ASR".into())
+                .spawn(move || asr_loop(asr_data_dir, asr_rx))
+                .context("start voice ASR thread")?;
 
             let worker_shared = Arc::clone(&shared);
             let worker_thread = thread::Builder::new()
@@ -586,51 +627,66 @@ mod win {
                 .spawn(move || worker_loop(worker_shared, worker_rx))
                 .context("start voice worker thread")?;
 
-            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let (hud_ready_tx, hud_ready_rx) = mpsc::sync_channel(1);
             let ui_shared = Arc::clone(&shared);
             let ui_thread = thread::Builder::new()
                 .name("Voice HUD".into())
-                .spawn(move || ui_hook_loop(ui_shared, ready_tx))
-                .context("start voice HUD hook thread")?;
+                .spawn(move || ui_hud_loop(ui_shared, hud_ready_tx))
+                .context("start voice HUD thread")?;
 
-            match ready_rx.recv() {
-                Ok(Ok(hwnd_raw)) => {
-                    shared.hud_hwnd.store(hwnd_raw as u64, Ordering::Release);
+            let hud_hwnd = match hud_ready_rx.recv() {
+                Ok(Ok(hwnd_raw)) => hwnd_raw,
+                Ok(Err(error)) => {
+                    shutdown_threads(&shared, None, Some(ui_thread), Some(worker_thread), Some(asr_thread));
+                    return Err(error);
+                }
+                Err(_) => {
+                    shutdown_threads(&shared, None, Some(ui_thread), Some(worker_thread), Some(asr_thread));
+                    return Err(anyhow!("voice HUD thread exited before initialization"));
+                }
+            };
+            shared.hud_hwnd.store(hud_hwnd as u64, Ordering::Release);
+
+            let (hook_ready_tx, hook_ready_rx) = mpsc::sync_channel(1);
+            let hook_shared = Arc::clone(&shared);
+            let hook_thread = thread::Builder::new()
+                .name("Voice key hook".into())
+                .spawn(move || key_hook_loop(hook_shared, hook_ready_tx))
+                .context("start voice key hook thread")?;
+
+            match hook_ready_rx.recv() {
+                Ok(Ok(tid)) => {
+                    shared.hook_tid.store(tid, Ordering::Release);
                     if initial_enabled && detect_voice_status(&data_dir).ready {
-                        let warm_shared = Arc::clone(&shared);
-                        let _ = thread::Builder::new()
-                            .name("Voice ASR warmup".into())
-                            .spawn(move || {
-                                if !warm_shared.stopped.load(Ordering::Acquire)
-                                    && warm_shared.enabled.load(Ordering::Acquire)
-                                {
-                                    let _ = warm_shared.asr.lock().unwrap().ensure_loaded();
-                                }
-                            });
+                        shared.send_asr(AsrJob::Warm);
                     }
                     Ok(Self {
                         shared,
+                        hook_thread: Some(hook_thread),
                         ui_thread: Some(ui_thread),
                         worker_thread: Some(worker_thread),
+                        asr_thread: Some(asr_thread),
                     })
                 }
                 Ok(Err(error)) => {
-                    shared.stopped.store(true, Ordering::Release);
-                    if let Some(tx) = shared.worker_tx.lock().unwrap().take() {
-                        let _ = tx.send(WorkerMsg::Shutdown);
-                    }
-                    let _ = worker_thread.join();
-                    let _ = ui_thread.join();
+                    shutdown_threads(
+                        &shared,
+                        Some(hook_thread),
+                        Some(ui_thread),
+                        Some(worker_thread),
+                        Some(asr_thread),
+                    );
                     Err(error)
                 }
                 Err(_) => {
-                    shared.stopped.store(true, Ordering::Release);
-                    if let Some(tx) = shared.worker_tx.lock().unwrap().take() {
-                        let _ = tx.send(WorkerMsg::Shutdown);
-                    }
-                    let _ = worker_thread.join();
-                    let _ = ui_thread.join();
-                    Err(anyhow!("voice HUD hook thread exited before initialization"))
+                    shutdown_threads(
+                        &shared,
+                        Some(hook_thread),
+                        Some(ui_thread),
+                        Some(worker_thread),
+                        Some(asr_thread),
+                    );
+                    Err(anyhow!("voice key hook thread exited before initialization"))
                 }
             }
         }
@@ -638,6 +694,7 @@ mod win {
         pub fn set_enabled(&self, enabled: bool) {
             let prev = self.shared.enabled.swap(enabled, Ordering::AcqRel);
             if prev != enabled {
+                self.shared.post_hook(WM_VOICE_SYNC_HOOK, 0, 0);
                 if enabled {
                     self.shared.send_worker(WorkerMsg::WarmEngine);
                 } else {
@@ -647,7 +704,7 @@ mod win {
         }
 
         pub fn unload_engine(&self) {
-            self.shared.asr.lock().unwrap().unload();
+            self.shared.send_asr(AsrJob::Unload);
         }
 
         pub fn reload_engine(&self) {
@@ -657,7 +714,11 @@ mod win {
         }
 
         pub fn refresh_theme(&self) {
-            let enabled = self.shared.config.lock().unwrap().voice_input.enabled;
+            let (enabled, hold_ms) = {
+                let cfg = self.shared.config.lock().unwrap();
+                (cfg.voice_input.enabled, cfg.voice_input.hold_ms)
+            };
+            self.shared.hold_ms.store(hold_ms, Ordering::Release);
             self.set_enabled(enabled);
             let raw = self.shared.hud_hwnd.load(Ordering::Acquire);
             if raw != 0 {
@@ -673,54 +734,94 @@ mod win {
         }
     }
 
+    fn shutdown_threads(
+        shared: &Shared,
+        hook_thread: Option<JoinHandle<()>>,
+        ui_thread: Option<JoinHandle<()>>,
+        worker_thread: Option<JoinHandle<()>>,
+        asr_thread: Option<JoinHandle<()>>,
+    ) {
+        shared.stopped.store(true, Ordering::Release);
+        let hook_tid = shared.hook_tid.swap(0, Ordering::AcqRel);
+        if hook_tid != 0 {
+            let _ = unsafe { PostThreadMessageW(hook_tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+        let raw = shared.hud_hwnd.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(raw as usize as _)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+        if let Some(tx) = shared.worker_tx.lock().unwrap().take() {
+            let _ = tx.try_send(WorkerMsg::Shutdown);
+        }
+        if let Some(handle) = hook_thread {
+            let _ = handle.join();
+        }
+        if let Some(handle) = ui_thread {
+            let _ = handle.join();
+        }
+        if let Some(handle) = worker_thread {
+            let _ = handle.join();
+        }
+        if let Some(tx) = shared.asr_tx.lock().unwrap().take() {
+            let _ = tx.send(AsrJob::Shutdown);
+        }
+        if let Some(handle) = asr_thread {
+            let _ = handle.join();
+        }
+        set_active_voice_hud_rect(None);
+    }
+
     impl Drop for VoiceCoordinator {
         fn drop(&mut self) {
-            self.shared.stopped.store(true, Ordering::Release);
-            let raw = self.shared.hud_hwnd.swap(0, Ordering::AcqRel);
-            if raw != 0 {
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(raw as usize as _)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            }
-            if let Some(tx) = self.shared.worker_tx.lock().unwrap().take() {
-                let _ = tx.send(WorkerMsg::Shutdown);
-            }
-            if let Some(handle) = self.ui_thread.take() {
-                let _ = handle.join();
-            }
-            if let Some(handle) = self.worker_thread.take() {
-                let _ = handle.join();
-            }
-            self.shared.asr.lock().unwrap().unload();
-            set_active_voice_hud_rect(None);
+            shutdown_threads(
+                &self.shared,
+                self.hook_thread.take(),
+                self.ui_thread.take(),
+                self.worker_thread.take(),
+                self.asr_thread.take(),
+            );
         }
     }
 
     impl Shared {
         fn send_worker(&self, msg: WorkerMsg) {
             if let Some(tx) = self.worker_tx.lock().unwrap().as_ref() {
-                let _ = tx.send(msg);
+                let _ = tx.try_send(msg);
+            }
+        }
+
+        fn send_asr(&self, job: AsrJob) {
+            if let Some(tx) = self.asr_tx.lock().unwrap().as_ref() {
+                let _ = tx.try_send(job);
+            }
+        }
+
+        fn post_hud(&self, msg: u32, wp: usize, lp: isize) {
+            let raw = self.hud_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                let _ = unsafe {
+                    PostMessageW(Some(HWND(raw as usize as _)), msg, WPARAM(wp), LPARAM(lp))
+                };
+            }
+        }
+
+        fn post_hook(&self, msg: u32, wp: usize, lp: isize) {
+            let tid = self.hook_tid.load(Ordering::Acquire);
+            if tid != 0 {
+                let _ = unsafe { PostThreadMessageW(tid, msg, WPARAM(wp), LPARAM(lp)) };
             }
         }
 
         fn set_hud(&self, snapshot: HudSnapshot) {
             *self.hud_state.lock().unwrap() = snapshot;
-            let raw = self.hud_hwnd.load(Ordering::Acquire);
-            if raw != 0 {
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(raw as usize as _)),
-                        WM_VOICE_HUD_STATE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            }
+            self.post_hud(WM_VOICE_HUD_STATE, 0, 0);
         }
 
         fn show_toast(
@@ -760,19 +861,45 @@ mod win {
         }
 
         fn hold_ms(&self) -> u64 {
-            self.config.lock().unwrap().voice_input.hold_ms
+            self.hold_ms.load(Ordering::Acquire)
+        }
+
+        fn current_palette(&self) -> ThemePalette {
+            let (theme_id, color_mode) = {
+                let cfg = self.config.lock().unwrap();
+                (cfg.ui_theme.clone(), cfg.ui_color_mode)
+            };
+            let registry = self.theme_registry.lock().unwrap();
+            ThemePalette::for_registry(&registry, &theme_id, color_mode)
         }
     }
 
     struct HookContext {
         shared: Arc<Shared>,
-        hwnd: HWND,
         machine: AltHoldMachine,
-        hook: HHOOK,
+        pending_seq: u64,
+        hook: Option<HHOOK>,
     }
 
     thread_local! {
         static HOOK_CTX: RefCell<Option<*mut HookContext>> = const { RefCell::new(None) };
+    }
+
+    fn sync_hook_install(ctx: &mut HookContext) {
+        let should_install =
+            ctx.shared.enabled.load(Ordering::Acquire) && !ctx.shared.stopped.load(Ordering::Acquire);
+        if should_install && ctx.hook.is_none() {
+            if let Ok(hook) = unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
+            } {
+                ctx.hook = Some(hook);
+            }
+        } else if !should_install
+            && !ctx.machine.is_active()
+            && let Some(hook) = ctx.hook.take()
+        {
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
     }
 
     fn key_down(vk: VIRTUAL_KEY) -> bool {
@@ -788,6 +915,9 @@ mod win {
     }
 
     fn dispatch_hold_action(ctx: &mut HookContext, action: HoldAction) {
+        ctx.shared
+            .hook_active
+            .store(ctx.machine.is_active(), Ordering::Release);
         match action {
             HoldAction::None => {}
             HoldAction::Precheck {
@@ -806,16 +936,16 @@ mod win {
                     fg_window: (fg_hwnd, pid),
                 });
             }
-            HoldAction::ArmTimer { seq: _, delay_ms } => {
-                let _ = unsafe { KillTimer(Some(ctx.hwnd), TIMER_HOLD) };
-                let _ =
-                    unsafe { SetTimer(Some(ctx.hwnd), TIMER_HOLD, delay_ms.max(1) as u32, None) };
+            HoldAction::ArmTimer { seq, delay_ms } => {
+                ctx.pending_seq = seq;
+                ctx.shared
+                    .post_hud(WM_VOICE_ARM_HOLD, seq as usize, delay_ms.max(1) as isize);
             }
             HoldAction::CancelTimer => {
-                let _ = unsafe { KillTimer(Some(ctx.hwnd), TIMER_HOLD) };
+                ctx.shared.post_hud(WM_VOICE_CANCEL_HOLD, 0, 0);
             }
             HoldAction::ActivateVoice { seq, vk, fg_hwnd } => {
-                let _ = unsafe { KillTimer(Some(ctx.hwnd), TIMER_HOLD) };
+                ctx.shared.post_hud(WM_VOICE_CANCEL_HOLD, 0, 0);
                 let mut pid = 0u32;
                 if fg_hwnd != 0 {
                     unsafe {
@@ -829,9 +959,10 @@ mod win {
                 });
             }
             HoldAction::StopVoice { seq, cancel } => {
-                let _ = unsafe { KillTimer(Some(ctx.hwnd), TIMER_HOLD) };
+                ctx.shared.post_hud(WM_VOICE_CANCEL_HOLD, 0, 0);
                 ctx.shared.stop_requested_seq.store(seq, Ordering::Release);
                 ctx.shared.send_worker(WorkerMsg::Stop { seq, cancel });
+                sync_hook_install(ctx);
             }
         }
     }
@@ -848,23 +979,29 @@ mod win {
                 let msg = wparam.0 as u32;
                 let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+                let is_alt = vk == VK_LMENU_CODE || vk == VK_RMENU_CODE;
                 let swallow = HOOK_CTX.with(|slot| {
                     let Some(ptr) = *slot.borrow() else {
                         return false;
                     };
                     let ctx = unsafe { &mut *ptr };
+                    if !is_alt && !ctx.shared.hook_active.load(Ordering::Relaxed) {
+                        // Fast path: skip all state work on normal typing keys when idle.
+                        if is_down {
+                            let (_, action) = ctx.machine.on_other_key_down(vk);
+                            dispatch_hold_action(ctx, action);
+                        }
+                        return false;
+                    }
                     if !ctx.shared.enabled.load(Ordering::Acquire) {
-                        if ctx.machine.is_active()
-                            && (vk == VK_LMENU_CODE || vk == VK_RMENU_CODE)
-                            && is_up
-                        {
+                        if ctx.machine.is_active() && is_alt && is_up {
                             let (disp, action) = ctx.machine.on_alt_up(vk);
                             dispatch_hold_action(ctx, action);
                             return disp == KeyDisposition::Swallow;
                         }
                         return false;
                     }
-                    let (disp, action) = if vk == VK_LMENU_CODE || vk == VK_RMENU_CODE {
+                    let (disp, action) = if is_alt {
                         if is_down {
                             let fg = foreground_window().0;
                             ctx.machine.on_alt_down(
@@ -895,17 +1032,93 @@ mod win {
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
+    fn key_hook_loop(shared: Arc<Shared>, ready: SyncSender<Result<u32>>) {
+        // Force creation of the thread message queue before reporting readiness.
+        let mut msg = MSG::default();
+        unsafe {
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        }
+        let tid = unsafe { GetCurrentThreadId() };
+        let mut ctx = Box::new(HookContext {
+            shared: Arc::clone(&shared),
+            machine: AltHoldMachine::new(),
+            pending_seq: 0,
+            hook: None,
+        });
+        HOOK_CTX.with(|slot| {
+            *slot.borrow_mut() = Some(&mut *ctx as *mut HookContext);
+        });
+        let _clear_tls = ClearHookTls;
+        sync_hook_install(&mut ctx);
+
+        if ready.send(Ok(tid)).is_ok() {
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    match msg.message {
+                        WM_VOICE_SYNC_HOOK => {
+                            sync_hook_install(&mut ctx);
+                        }
+                        WM_VOICE_PRECHECK_RESULT => {
+                            let seq = msg.wParam.0 as u64;
+                            let allowed = msg.lParam.0 != 0;
+                            let hold_ms = ctx.shared.hold_ms();
+                            let action = ctx.machine.on_precheck_result(
+                                seq,
+                                allowed,
+                                hold_ms,
+                                Instant::now(),
+                            );
+                            dispatch_hold_action(&mut ctx, action);
+                        }
+                        WM_VOICE_HOLD_FIRED => {
+                            let seq = msg.wParam.0 as u64;
+                            if seq == ctx.pending_seq {
+                                let cur_fg = foreground_window().0;
+                                let alt_down = key_down(VK_LMENU) || key_down(VK_RMENU);
+                                let action = ctx.machine.on_hold_timer(
+                                    seq,
+                                    cur_fg,
+                                    alt_down,
+                                    any_mouse_button_down(),
+                                    Instant::now(),
+                                );
+                                dispatch_hold_action(&mut ctx, action);
+                            }
+                        }
+                        WM_VOICE_SESSION_ENDED => {
+                            let seq = msg.wParam.0 as u64;
+                            let action = ctx.machine.on_session_ended(seq);
+                            dispatch_hold_action(&mut ctx, action);
+                            sync_hook_install(&mut ctx);
+                        }
+                        _ => {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(hook) = ctx.hook.take() {
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+        ctx.shared.hook_active.store(false, Ordering::Release);
+    }
+
     struct HudUiState {
         shared: Arc<Shared>,
-        hook_ctx: Box<HookContext>,
         palette: ThemePalette,
+        surface_cache: SurfaceCache,
+        font_cache: FontCache,
         waveform: WaveformHistory,
         last_rect: Option<RECT>,
         last_dpi: u32,
         last_seq: u64,
         last_phase: VoiceHudPhase,
+        tick_timer_on: bool,
+        toast_timer_on: bool,
         reduced_motion: bool,
-        pending_seq: u64,
+        pending_hold_seq: u64,
     }
 
     fn system_reduced_motion() -> bool {
@@ -922,7 +1135,7 @@ mod win {
         ok && !animation.as_bool()
     }
 
-    fn ui_hook_loop(shared: Arc<Shared>, ready: SyncSender<Result<usize>>) {
+    fn ui_hud_loop(shared: Arc<Shared>, ready: SyncSender<Result<usize>>) {
         let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let run = || -> Result<()> {
             let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
@@ -942,26 +1155,21 @@ mod win {
                 instance,
             };
 
-            let palette = {
-                let cfg = shared.config.lock().unwrap().clone();
-                ThemePalette::for_config(&cfg, Some(&shared.data_dir))
-            };
+            let palette = shared.current_palette();
             let mut ui = Box::new(HudUiState {
                 shared: Arc::clone(&shared),
-                hook_ctx: Box::new(HookContext {
-                    shared: Arc::clone(&shared),
-                    hwnd: HWND::default(),
-                    machine: AltHoldMachine::new(),
-                    hook: HHOOK::default(),
-                }),
                 palette,
+                surface_cache: SurfaceCache::default(),
+                font_cache: FontCache::default(),
                 waveform: WaveformHistory::new(),
                 last_rect: None,
                 last_dpi: 96,
                 last_seq: 0,
                 last_phase: VoiceHudPhase::Hidden,
+                tick_timer_on: false,
+                toast_timer_on: false,
                 reduced_motion: system_reduced_motion(),
-                pending_seq: 0,
+                pending_hold_seq: 0,
             });
 
             let hwnd = unsafe {
@@ -986,23 +1194,6 @@ mod win {
             }
             .context("无法创建语音输入浮窗")?;
             let _destroy = DestroyOnDrop(hwnd);
-            ui.hook_ctx.hwnd = hwnd;
-
-            HOOK_CTX.with(|slot| {
-                *slot.borrow_mut() = Some(&mut *ui.hook_ctx as *mut HookContext);
-            });
-            let _clear_tls = ClearHookTls;
-
-            let hook = unsafe {
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
-            }
-            .context("无法安装长按 Alt 语音监听钩子")?;
-            ui.hook_ctx.hook = hook;
-            let _unhook = UnhookOnDrop(hook);
-
-            if unsafe { SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None) } == 0 {
-                return Err(anyhow!("无法启动语音浮窗定时器"));
-            }
 
             if ready.send(Ok(hwnd.0 as usize)).is_ok() {
                 let mut message = MSG::default();
@@ -1037,18 +1228,39 @@ mod win {
             }
         }
     }
-    struct UnhookOnDrop(HHOOK);
-    impl Drop for UnhookOnDrop {
-        fn drop(&mut self) {
-            let _ = unsafe { UnhookWindowsHookEx(self.0) };
-        }
-    }
     struct ClearHookTls;
     impl Drop for ClearHookTls {
         fn drop(&mut self) {
             HOOK_CTX.with(|slot| {
                 *slot.borrow_mut() = None;
             });
+        }
+    }
+
+    fn sync_hud_timers(hwnd: HWND, ui: &mut HudUiState, snapshot: &HudSnapshot) {
+        let want_tick = matches!(
+            snapshot.phase,
+            VoiceHudPhase::Listening | VoiceHudPhase::Transcribing
+        );
+        if want_tick && !ui.tick_timer_on {
+            if unsafe { SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None) } != 0 {
+                ui.tick_timer_on = true;
+            }
+        } else if !want_tick && ui.tick_timer_on {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TICK) };
+            ui.tick_timer_on = false;
+        }
+        if !want_tick && let Some(hide_at) = snapshot.hide_at {
+            let ms = hide_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(16, u32::MAX as u128) as u32;
+            if unsafe { SetTimer(Some(hwnd), TIMER_TOAST, ms, None) } != 0 {
+                ui.toast_timer_on = true;
+            }
+        } else if ui.toast_timer_on {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOAST) };
+            ui.toast_timer_on = false;
         }
     }
 
@@ -1075,24 +1287,23 @@ mod win {
             | WM_SETTINGCHANGE
             | WM_SYSCOLORCHANGE
             | WM_THEMECHANGED => {
-                let cfg = ui.shared.config.lock().unwrap().clone();
-                ui.palette = ThemePalette::for_config(&cfg, Some(&ui.shared.data_dir));
+                // Uses in-memory ThemeRegistry; never hits disk on system broadcasts.
+                ui.palette = ui.shared.current_palette();
                 ui.reduced_motion = system_reduced_motion();
-                update_voice_hud(hwnd, ui);
+                if ui.last_phase != VoiceHudPhase::Hidden {
+                    update_voice_hud(hwnd, ui);
+                }
                 LRESULT(0)
             }
-            WM_VOICE_PRECHECK_RESULT => {
-                let seq = wp.0 as u64;
-                let allowed = lp.0 != 0;
-                let hold_ms = ui.shared.hold_ms();
-                let action = ui
-                    .hook_ctx
-                    .machine
-                    .on_precheck_result(seq, allowed, hold_ms, Instant::now());
-                if matches!(action, HoldAction::ArmTimer { .. }) {
-                    ui.pending_seq = seq;
-                }
-                dispatch_hold_action(&mut ui.hook_ctx, action);
+            WM_VOICE_ARM_HOLD => {
+                ui.pending_hold_seq = wp.0 as u64;
+                let delay_ms = (lp.0 as u64).max(1) as u32;
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOLD) };
+                let _ = unsafe { SetTimer(Some(hwnd), TIMER_HOLD, delay_ms, None) };
+                LRESULT(0)
+            }
+            WM_VOICE_CANCEL_HOLD => {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOLD) };
                 LRESULT(0)
             }
             WM_VOICE_HUD_STATE => {
@@ -1102,46 +1313,43 @@ mod win {
                     VoiceHudPhase::Listening | VoiceHudPhase::Transcribing
                 ) && snapshot.seq != 0
                 {
-                    let action = ui.hook_ctx.machine.on_session_ended(snapshot.seq);
-                    dispatch_hold_action(&mut ui.hook_ctx, action);
+                    ui.shared
+                        .post_hook(WM_VOICE_SESSION_ENDED, snapshot.seq as usize, 0);
                 }
+                sync_hud_timers(hwnd, ui, &snapshot);
                 update_voice_hud(hwnd, ui);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_HOLD => {
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOLD) };
-                let seq = ui.pending_seq;
-                let cur_fg = foreground_window().0;
-                let alt_down = key_down(VK_LMENU) || key_down(VK_RMENU);
-                let action = ui.hook_ctx.machine.on_hold_timer(
-                    seq,
-                    cur_fg,
-                    alt_down,
-                    any_mouse_button_down(),
-                    Instant::now(),
-                );
-                dispatch_hold_action(&mut ui.hook_ctx, action);
+                ui.shared
+                    .post_hook(WM_VOICE_HOLD_FIRED, ui.pending_hold_seq as usize, 0);
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_TOAST => {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOAST) };
+                ui.toast_timer_on = false;
+                let mut guard = ui.shared.hud_state.lock().unwrap();
+                if guard.hide_at.is_some_and(|at| Instant::now() >= at) {
+                    guard.phase = VoiceHudPhase::Hidden;
+                    guard.hide_at = None;
+                }
+                let snapshot = guard.clone();
+                drop(guard);
+                sync_hud_timers(hwnd, ui, &snapshot);
+                update_voice_hud(hwnd, ui);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_TICK => {
-                // Do NOT poll GetAsyncKeyState for Alt while Active: Activate already
-                // sent a balanced synthetic Alt UP so GetAsyncKeyState reports UP while
-                // the user physically keeps holding Alt. Physical release arrives via
-                // WH_KEYBOARD_LL; focus switch and MAX_HOLD_DURATION bound runaway holds.
-                let hide_due = ui
-                    .shared
-                    .hud_state
-                    .lock()
-                    .unwrap()
-                    .hide_at
-                    .is_some_and(|at| Instant::now() >= at);
-                if hide_due {
+                let snapshot = {
                     let mut guard = ui.shared.hud_state.lock().unwrap();
                     if guard.hide_at.is_some_and(|at| Instant::now() >= at) {
                         guard.phase = VoiceHudPhase::Hidden;
                         guard.hide_at = None;
                     }
-                }
+                    guard.clone()
+                };
+                sync_hud_timers(hwnd, ui, &snapshot);
                 update_voice_hud(hwnd, ui);
                 LRESULT(0)
             }
@@ -1152,6 +1360,10 @@ mod win {
             WM_DESTROY => {
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOLD) };
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_TICK) };
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOAST) };
+                ui.tick_timer_on = false;
+                ui.toast_timer_on = false;
+                ui.surface_cache.clear();
                 set_active_voice_hud_rect(None);
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
@@ -1181,21 +1393,22 @@ mod win {
         let label = snapshot
             .phase
             .label(now.saturating_duration_since(snapshot.started_at));
-        let (bounds, dpi) = place_voice_hud(hwnd, &snapshot, &label);
+        let (bounds, dpi) = place_voice_hud(hwnd, &snapshot, &label, Some(&mut ui.font_cache));
         let screen = unsafe { GetDC(None) };
         if screen.is_invalid() {
             return;
         }
         let w = (bounds.right - bounds.left).max(1);
         let h = (bounds.bottom - bounds.top).max(1);
-        if let Some(mut surface) = DibSurface::compatible(screen, w, h) {
-            paint_voice_hud(
-                &mut surface,
+        if let Some(surface) = ui.surface_cache.acquire(screen, w, h, dpi) {
+            paint_voice_hud_cached(
+                surface,
                 snapshot.phase,
                 &label,
                 ui.waveform.bars(),
                 dpi,
                 ui.palette,
+                Some(&mut ui.font_cache),
             );
             let _ = unsafe { GdiFlush() };
             surface.commit_layered(
@@ -1221,9 +1434,14 @@ mod win {
         ui.last_phase = snapshot.phase;
     }
 
-    fn measure_voice_hud(dc: HDC, label: &str, dpi: u32) -> (i32, i32) {
+    fn measure_voice_hud(
+        dc: HDC,
+        label: &str,
+        dpi: u32,
+        font_cache: Option<&mut FontCache>,
+    ) -> (i32, i32) {
         let px = |v: i32| scaled(v, dpi);
-        let _font = Font::select(dc, px(13));
+        let _font = select_font(dc, 13, dpi, font_cache);
         let bars_w = ((WAVEFORM_BARS as f32) * BAR_WIDTH_DIP
             + (WAVEFORM_BARS.saturating_sub(1) as f32) * BAR_GAP_DIP)
             * (dpi as f32 / 96.0);
@@ -1243,7 +1461,12 @@ mod win {
         )
     }
 
-    fn place_voice_hud(hwnd: HWND, snapshot: &HudSnapshot, label: &str) -> (RECT, u32) {
+    fn place_voice_hud(
+        hwnd: HWND,
+        snapshot: &HudSnapshot,
+        label: &str,
+        font_cache: Option<&mut FontCache>,
+    ) -> (RECT, u32) {
         let target_hwnd = HWND(snapshot.target.0 as usize as _);
         let mut target_rect = RECT::default();
         let has_target = unsafe { GetWindowRect(target_hwnd, &mut target_rect) }.is_ok();
@@ -1274,7 +1497,7 @@ mod win {
         }
         let dc = unsafe { GetDC(Some(hwnd)) };
         let size = if !dc.is_invalid() {
-            let measured = measure_voice_hud(dc, label, dpi);
+            let measured = measure_voice_hud(dc, label, dpi, font_cache);
             unsafe { ReleaseDC(Some(hwnd), dc) };
             measured
         } else {
@@ -1298,6 +1521,7 @@ mod win {
         (placed, dpi)
     }
 
+    #[cfg(test)]
     pub(crate) fn paint_voice_hud(
         surface: &mut DibSurface,
         phase: VoiceHudPhase,
@@ -1305,6 +1529,18 @@ mod win {
         bars: &[f32; WAVEFORM_BARS],
         dpi: u32,
         palette: ThemePalette,
+    ) {
+        paint_voice_hud_cached(surface, phase, label, bars, dpi, palette, None);
+    }
+
+    fn paint_voice_hud_cached(
+        surface: &mut DibSurface,
+        phase: VoiceHudPhase,
+        label: &str,
+        bars: &[f32; WAVEFORM_BARS],
+        dpi: u32,
+        palette: ThemePalette,
+        font_cache: Option<&mut FontCache>,
     ) {
         let w = surface.width;
         let h = surface.height;
@@ -1378,7 +1614,7 @@ mod win {
         let text_left = pod_rect.right + px(POD_TEXT_GAP_DIP);
         let text_right = (w - px(RIGHT_PAD_DIP)).max(text_left);
         if text_right > text_left && !label.is_empty() {
-            let _font = Font::select(surface.dc, px(13));
+            let _font = select_font(surface.dc, 13, dpi, font_cache);
             unsafe {
                 let _ = SetBkMode(surface.dc, TRANSPARENT);
                 let _ = SetTextColor(surface.dc, palette.text_primary);
@@ -1665,6 +1901,29 @@ mod win {
         cur != orig && cur.0 != 0
     }
 
+    fn asr_loop(data_dir: PathBuf, rx: Receiver<AsrJob>) {
+        let mut engine = LocalAsrEngine::new(data_dir);
+        while let Ok(job) = rx.recv() {
+            match job {
+                AsrJob::Warm => {
+                    let _ = engine.ensure_loaded();
+                }
+                AsrJob::Unload => {
+                    engine.unload();
+                }
+                AsrJob::Transcribe { samples, reply } => {
+                    let result = engine.transcribe(&samples);
+                    drop(samples);
+                    let _ = reply.send(result);
+                }
+                AsrJob::Shutdown => {
+                    engine.unload();
+                    break;
+                }
+            }
+        }
+    }
+
     fn worker_loop(shared: Arc<Shared>, rx: Receiver<WorkerMsg>) {
         let _com = ComSta::enter();
         let mut detector = WeaselDetector::new();
@@ -1676,7 +1935,7 @@ mod win {
             let timeout = if active.is_some() {
                 Duration::from_millis(TICK_MS as u64)
             } else {
-                Duration::from_secs(1)
+                Duration::from_millis(250)
             };
             let msg = match rx.recv_timeout(timeout) {
                 Ok(msg) => Some(msg),
@@ -1706,17 +1965,7 @@ mod win {
                             None
                         };
                         let _ = anchor;
-                        let raw = shared.hud_hwnd.load(Ordering::Acquire);
-                        if raw != 0 {
-                            let _ = unsafe {
-                                PostMessageW(
-                                    Some(HWND(raw as usize as _)),
-                                    WM_VOICE_PRECHECK_RESULT,
-                                    WPARAM(seq as usize),
-                                    LPARAM(isize::from(allowed)),
-                                )
-                            };
-                        }
+                        shared.post_hook(WM_VOICE_PRECHECK_RESULT, seq as usize, isize::from(allowed));
                     }
                     WorkerMsg::Activate { seq, vk, fg_window } => {
                         // Always release the passed-through physical Alt DOWN exactly once.
@@ -1782,12 +2031,12 @@ mod win {
                         if shared.enabled.load(Ordering::Acquire)
                             && detect_voice_status(&shared.data_dir).ready
                         {
-                            let _ = shared.asr.lock().unwrap().ensure_loaded();
+                            shared.send_asr(AsrJob::Warm);
                         }
                     }
                     WorkerMsg::UnloadEngine => {
                         if active.is_none() {
-                            shared.asr.lock().unwrap().unload();
+                            shared.send_asr(AsrJob::Unload);
                         }
                     }
                     WorkerMsg::Shutdown => {
@@ -1852,8 +2101,37 @@ mod win {
             hide_at: None,
         });
 
-        let result = shared.asr.lock().unwrap().transcribe(&samples);
-        drop(samples);
+        // Offload inference to the non-COM ASR thread and pump STA messages while waiting.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let sent = {
+            if let Some(tx) = shared.asr_tx.lock().unwrap().as_ref() {
+                tx.send(AsrJob::Transcribe {
+                    samples,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            } else {
+                false
+            }
+        };
+        let result = if !sent {
+            Err(anyhow!("ASR worker unavailable"))
+        } else {
+            loop {
+                match reply_rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(res) => break res,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        pump_sta_messages();
+                        if shared.stopped.load(Ordering::Acquire) {
+                            break Err(anyhow!("stopped"));
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(anyhow!("ASR worker disconnected"));
+                    }
+                }
+            }
+        };
 
         match result {
             Ok(text) if !text.is_empty() => {

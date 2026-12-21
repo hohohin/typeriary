@@ -681,3 +681,39 @@ fn compilation_edited_markdown_persists_and_can_reset_to_original() -> Result<()
     assert!(store.purge_older_than_days(3651).is_err());
     Ok(())
 }
+
+#[test]
+fn performance_indexes_wal_limit_checkpoint_and_bounded_recall() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    let expected_indexes = [
+        "idx_commits_active_time",
+        "idx_commits_superseded_by",
+        "idx_commits_app_active",
+        "idx_commits_active_peer",
+        "idx_focus_dwells_app_dur",
+        "idx_compilations_created",
+        "idx_duplicate_commits_commit_id",
+    ];
+    for name in expected_indexes {
+        let count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1, "missing index {name}");
+    }
+    let journal_limit: i64 = store
+        .db
+        .pragma_query_value(None, "journal_size_limit", |row| row.get(0))?;
+    assert_eq!(journal_limit, 16_777_216);
+    store.insert_commit(&commit(1_000, "量子计算架构讨论", "SendClear"))?;
+    store.insert_commit(&commit(2_000, "量子计算性能压测", "SendClear"))?;
+    store.checkpoint_passive()?;
+    let ctx_hits = store.recall_for_context("量子", 1)?;
+    assert_eq!(ctx_hits.len(), 1);
+    assert_eq!(ctx_hits[0].timestamp_ms, 2_000);
+    let hud_hits = store.search_hud_memories("量子", 1)?;
+    assert_eq!(hud_hits.len(), 1);
+    Ok(())
+}
