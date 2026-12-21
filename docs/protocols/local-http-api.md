@@ -18,7 +18,7 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/state` | 无请求体。返回 `data_dir`、`daemon_running`、`daemon_error`、`translate_pause`、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`ollama`、`setup_job`、`compile_job` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`。 |
+| `GET /api/state` | 无请求体。返回 `data_dir`、`daemon_running`、`daemon_error`、`translate_pause`、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`ollama`、`setup_job`、`compile_job` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`、`voice`、`voice_setup_job`。 |
 | `GET /api/themes` | 返回 `active_theme`、`color_mode`、`themes_dir`、`themes`（内置 3 套 + `themes/*.json` 合规扩展主题）与 `custom_css_rules`。 |
 | `POST /api/themes/reload` | 重新扫描 `<data_dir>/themes/*.json`，通过安全 CSS 颜色校验后刷新服务端注册表与原生窗口/浮窗，返回最新主题列表与 `custom_css_rules`。 |
 | `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。支持 `ui_theme`、`ui_color_mode`、`window_bounds` 与 `onboarding_dismissed`（隐私锁锁定时仅允许这 4 个字段，其余字段返回 423）；主题变更即时热更新桌面窗口、托盘、图标与双浮窗且不重启采集后台。例如 `{"translate":{"enabled":false}}` 永久停用实时翻译。显式保存 `{"translate":{"enabled":true}}` 同时清除本次运行的全部翻译暂停状态。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config` 或 `GET /api/config`。 |
@@ -65,6 +65,8 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 | `POST /api/rime/install-grammar` | 下载并挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram`）后重新部署；支持 `TYPERIARY_RIME_GRAMMAR_URL` 指向本地或自定义 HTTP(S) 文件。 |
 | `POST /api/rime/deploy` | 部署 Typeriary 插件、横排样式、`default.custom.yaml` 切英文原码上屏补丁、`typeriary_context` 前文语境重排滤镜、粤语混输词表及条件语法补丁。允许空请求体（含 `Transfer-Encoding: chunked` 空体）、`{}` 或 `{"extra_schemas":["rime_ice"]}`。 |
 | `POST /api/rime/uninstall` | 从 Rime 用户配置中移除 Typeriary 插件、`default.custom.yaml` 切英文补丁、`typeriary_context` 滤镜、托管粤语词表及其余补丁（保留用户自有词库与下载的 `.gram` 文件）。 |
+| `GET /api/voice/setup` | 返回离线语音安装任务状态和 `voice` 检测结果（`ready`、`runtime_installed`、`model_installed`、`runtime_size_bytes`、`model_size_bytes`、`voice_dir`、`engine_name`）。 |
+| `POST /api/voice/install` | 受隐私锁 `423` 门控。下载并校验安装 `sherpa-onnx` v2.0.4 运行时与 SenseVoiceSmall int8 模型到 `<data_dir>/voice/`；支持 `TYPERIARY_VOICE_RUNTIME_URL` 与 `TYPERIARY_VOICE_MODEL_URL` 指向本地目录、`.tar.bz2`/`.tar` 或自定义 HTTPS 源。 |
 
 Rime 的 POST 路由均返回安装管理器的任务状态。安装、更新、卸载路由无需指定本地文件字段，轮询 `GET /api/rime/setup` 获取结果。
 

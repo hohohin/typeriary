@@ -137,6 +137,41 @@ impl RimeFuzzyConfig {
     }
 }
 
+pub const DEFAULT_VOICE_HOLD_MS: u64 = 350;
+pub const MIN_VOICE_HOLD_MS: u64 = 150;
+pub const MAX_VOICE_HOLD_MS: u64 = 1500;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct VoiceInputConfig {
+    pub enabled: bool,
+    pub hold_ms: u64,
+}
+
+impl Default for VoiceInputConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hold_ms: DEFAULT_VOICE_HOLD_MS,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct VoiceInputUpdate {
+    pub enabled: Option<bool>,
+    pub hold_ms: Option<u64>,
+}
+
+impl VoiceInputConfig {
+    fn updated(self, update: VoiceInputUpdate) -> Self {
+        Self {
+            enabled: update.enabled.unwrap_or(self.enabled),
+            hold_ms: update.hold_ms.unwrap_or(self.hold_ms),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranslateEnterMode {
@@ -407,6 +442,8 @@ pub struct GuiConfig {
     pub mode: BackendMode,
     #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
+    #[serde(default)]
+    pub voice_input: VoiceInputConfig,
     pub translate: TranslateConfig,
     pub local_model: String,
     pub ollama_base_url: String,
@@ -439,6 +476,7 @@ impl Default for GuiConfig {
             window_bounds: None,
             mode: BackendMode::LocalOllama,
             rime_fuzzy: RimeFuzzyConfig::default(),
+            voice_input: VoiceInputConfig::default(),
             translate: TranslateConfig::default(),
             local_model: "qwen3.5:9b".into(),
             ollama_base_url: "http://127.0.0.1:11434".into(),
@@ -481,6 +519,8 @@ pub struct PublicConfig {
     pub mode: BackendMode,
     #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
+    #[serde(default)]
+    pub voice_input: VoiceInputConfig,
     pub translate: PublicTranslateConfig,
     pub local_model: String,
     pub ollama_base_url: String,
@@ -528,6 +568,8 @@ pub struct ConfigUpdate {
     pub mode: Option<BackendMode>,
     #[serde(default)]
     pub rime_fuzzy: Option<RimeFuzzyUpdate>,
+    #[serde(default)]
+    pub voice_input: Option<VoiceInputUpdate>,
     pub translate: Option<TranslateUpdate>,
     pub local_model: Option<String>,
     pub ollama_base_url: Option<String>,
@@ -654,6 +696,9 @@ impl GuiConfig {
             rime_fuzzy: self
                 .rime_fuzzy
                 .updated(update.rime_fuzzy.unwrap_or_default()),
+            voice_input: self
+                .voice_input
+                .updated(update.voice_input.unwrap_or_default()),
             translate: self.translate.updated(update.translate.unwrap_or_default()),
             local_model: update
                 .local_model
@@ -738,6 +783,10 @@ impl GuiConfig {
             (200..=5000).contains(&self.translate.think_delay_ms),
             "translation think_delay_ms must be between 200 and 5000"
         );
+        ensure!(
+            (MIN_VOICE_HOLD_MS..=MAX_VOICE_HOLD_MS).contains(&self.voice_input.hold_ms),
+            "voice_input.hold_ms must be between {MIN_VOICE_HOLD_MS} and {MAX_VOICE_HOLD_MS}"
+        );
         Ok(())
     }
 
@@ -758,6 +807,7 @@ impl GuiConfig {
             window_bounds: self.window_bounds,
             mode: self.mode,
             rime_fuzzy: self.rime_fuzzy,
+            voice_input: self.voice_input,
             translate: self.translate.public(),
             local_model: self.local_model.clone(),
             ollama_base_url: self.ollama_base_url.clone(),
@@ -1180,6 +1230,48 @@ mod tests {
                 })
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn voice_input_defaults_validates_and_survives_partial_updates() -> Result<()> {
+        let legacy: GuiConfig = serde_json::from_str(r#"{"translate":{"enabled":false}}"#)?;
+        assert_eq!(
+            GuiConfig::default().voice_input,
+            VoiceInputConfig {
+                enabled: true,
+                hold_ms: DEFAULT_VOICE_HOLD_MS,
+            }
+        );
+        assert_eq!(legacy.voice_input, GuiConfig::default().voice_input);
+        let dir = ScratchDir::new()?;
+        let updated = legacy.updated(serde_json::from_value(serde_json::json!({
+            "voice_input": { "enabled": false }
+        }))?)?;
+        assert!(!updated.voice_input.enabled);
+        assert_eq!(updated.voice_input.hold_ms, DEFAULT_VOICE_HOLD_MS);
+        let updated = updated.updated(serde_json::from_value(serde_json::json!({
+            "voice_input": { "hold_ms": 500 }
+        }))?)?;
+        assert!(!updated.voice_input.enabled);
+        assert_eq!(updated.voice_input.hold_ms, 500);
+        updated.save(dir.path())?;
+        let reloaded = GuiConfig::load(dir.path())?;
+        assert_eq!(reloaded.voice_input, updated.voice_input);
+        assert_eq!(reloaded.public().voice_input, updated.voice_input);
+        for invalid in [MIN_VOICE_HOLD_MS - 1, MAX_VOICE_HOLD_MS + 1] {
+            let err = legacy
+                .updated(serde_json::from_value(serde_json::json!({
+                    "voice_input": { "hold_ms": invalid }
+                }))?)
+                .err()
+                .expect("out-of-range hold_ms should fail");
+            assert!(
+                err.to_string()
+                    .contains("voice_input.hold_ms must be between"),
+                "unexpected error: {err}"
+            );
+        }
         Ok(())
     }
 

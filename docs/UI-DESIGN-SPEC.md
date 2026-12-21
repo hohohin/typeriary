@@ -27,7 +27,7 @@
   - **`隐私词表`**：登记受保护人物/项目的规范名及别名，并管理已登记词表与遗忘映射。
   - **`记忆检索`**：左侧提供 200 ms 防抖实时检索、联系人、应用筛选、`GET /api/recall?paginated=1` 分页与「加载更多」，以及记忆检索浮窗快捷键提示（`#recall-hud-tip`，随启用状态显隐）；右侧集中管理记忆统计、自动保留天数与立即清理（不在「系统与安全」重复出现）、历史记录文件导入。
 - **`系统与安全`**：系统健康自检（全中文检查项、状态摘要与一键跳转控制台对应页按钮，不暴露工程术语与命令行指令）、桌面行为开关、记忆检索浮窗配置与进程黑名单。
-- **`输入法与采集` 小狼毫外观切换（[gui.html](../mvp/src/gui.html) / [rime.rs](../mvp/src/rime.rs)）**：提供「单行真胶囊 / 双层拼色胶囊 / 小狼毫默认」3 档滑动分段开关（`#rime-theme-segmented` + 纯 CSS 缩略预览条），对应 `RimeThemeMode`（`firefly_inline` / `firefly_stacked` / `default`），通过 `# typeriary-theme` 托管行写入 `weasel.custom.yaml`，支持任意切换与卸载干净回退。
+- **`输入法与采集` 小狼毫外观切换（[gui.html](../mvp/src/gui.html) / [rime.rs](../mvp/src/rime.rs)）**：提供「单行真胶囊 / 双层拼色胶囊 / 小狼毫默认」3 档滑动分段开关（`#rime-theme-segmented` + 纯 CSS 缩略预览条），对应 `RimeThemeMode`（`firefly_inline` / `firefly_stacked` / `default`），通过 `# typeriary-theme` 托管行写入 `weasel.custom.yaml`，支持任意切换与卸载干净回退；左侧「小狼毫状态」面板另提供离线语音模型状态（`#voice-model-status`）、实时生效的「小狼毫激活时长按 Alt 语音输入」开关（`#voice-input-enabled`）、触发阈值输入（`#voice-hold-ms`，150–1500 ms）以及「一键安装离线语音模型」按钮与日志（`#voice-install-model` / `#voice-log-details`）。
 
 ### 视觉 Token 与动效变量（与源码实盘对齐）
 - **字体与数字**：正文字体 `"Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif`（14px/1.55）；路径、模型标签、密钥与代码使用 `--mono`（`"Cascadia Mono", Consolas, monospace`）；统计数值与时间戳必须启用 `font-variant-numeric: tabular-nums` 防止数字跳动抖动。
@@ -71,6 +71,7 @@
 
 ### 记忆检索浮窗、桌面窗口与系统托盘（[win_hud.rs](../poc/hud-win/src/win_hud.rs)、[gui_window.rs](../mvp/src/gui_window.rs)、[app_icon.rs](../mvp/src/app_icon.rs)）
 - **记忆检索浮窗（Recall HUD）**：`Alt+Shift+Space` 呼出，基于 `GetDpiForMonitor` 与工作区尺寸计算定位（基准尺寸 `RECALL_SIZE_DIP = 492×296`），直连 SQLite FTS5 `MemoryStore::search_hud_memories` 检索全量历史（无 200 条内存上限）；采用直接 `DwmSetWindowAttribute` 圆角边框、120 ms cubic ease-out 淡入（遵循 `SPI_GETCLIENTAREAANIMATION`）、`EM_SETCUEBANNER` 搜索提示、48 DIP 双行抗锯齿胶囊列表行（第 1 行折叠正文与命中高亮，第 2 行弱化 `peer · title/app` 无悬空分隔符）、`PageUp`/`PageDown` 与悬停高亮、列表直接按键回传搜索框，并支持内存缓存主题热切换；选中后通过共享 `ClipboardSwap` 暂存（写入 3 项隐私标记）并延时 500 ms 所有者校验异步还原。隐私锁锁定时保持热键注册，呼出后显示紧凑锁定横幅（`记忆库已锁定 · 按 Enter 打开控制台解锁 · Esc 取消`），按 Enter 通过 `on_open_console` 唤起桌面控制台。
+- **Voice HUD（[voice_input.rs](../mvp/src/voice_input.rs)）**：小狼毫激活且未在组词时纯长按左/右 Alt 呼出，采用 `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` 38 DIP 真胶囊壳体（最大 300 DIP）+ 嵌套麦克风与 7 段动态波形舱，支持聆听中、识别中、未安装模型、麦克风错误、未检测到语音与上屏失败等状态，自动避让小狼毫候选框与翻译条，不再弹出 Windows 系统黑框，并随主题实时热更新（支持高对比与系统减少动态效果开关）。
 - **桌面主窗口与系统托盘**：最小内部尺寸收敛至 `460×500` DIP，启动时恢复并钳位持久化 `window_bounds` 至当前有效显示器工作区，二次启动经自定义 `WM_APP` 消息路由至 `tao` 事件循环唤起，切主题同步刷新 WebView2 背景色与直接 `DwmSetWindowAttribute` 标题栏；托盘安装容忍 Explorer 启动竞态不销毁主窗口，启用 `uxtheme.dll` 序号 135 `SetPreferredAppMode(AllowDark)` 深色原生右键菜单（加粗默认「打开控制面板」、隐私锁开启时显示「立即锁定记忆库」、「暂停/恢复实时翻译」、分隔线与「退出 Typeriary」），支持前台左键单击切换显隐、`WM_CONTEXTMENU`/`NIN_SELECT`/`NIN_KEYSELECT`，以及基于 `Shell_TrayWnd` 实时 DPI 的清晰托盘图标（切主题及 Explorer 重启后热更新）。
 
 ## 4. 动效语言与状态变化标准

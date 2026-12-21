@@ -61,6 +61,8 @@ pub struct DaemonController {
     translate_coordinator: Arc<Mutex<Option<Weak<TranslateCoordinator>>>>,
     #[cfg(windows)]
     context_reranker: Arc<Mutex<Option<Weak<ContextReranker>>>>,
+    #[cfg(windows)]
+    voice_coordinator: Arc<Mutex<Option<Weak<crate::voice_input::VoiceCoordinator>>>>,
     stop: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -87,6 +89,8 @@ impl DaemonController {
             translate_coordinator: Arc::default(),
             #[cfg(windows)]
             context_reranker: Arc::default(),
+            #[cfg(windows)]
+            voice_coordinator: Arc::default(),
             stop: None,
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
@@ -119,6 +123,7 @@ impl DaemonController {
             translate_pause: self.translate_pause.clone(),
             translate_coordinator: Some(Arc::clone(&self.translate_coordinator)),
             context_reranker: Some(Arc::clone(&self.context_reranker)),
+            voice_coordinator: Some(Arc::clone(&self.voice_coordinator)),
         };
         let worker = std::thread::Builder::new()
             .name("GUI capture".into())
@@ -153,6 +158,7 @@ impl DaemonController {
         {
             *self.translate_coordinator.lock().unwrap() = None;
             *self.context_reranker.lock().unwrap() = None;
+            *self.voice_coordinator.lock().unwrap() = None;
         }
     }
 
@@ -190,7 +196,50 @@ impl DaemonController {
 
     pub fn set_translate_config(&self, config: GuiConfig) {
         *self.translate_config.lock().unwrap() = config;
+        self.sync_voice_config();
         self.notify_theme_changed();
+    }
+
+    pub(crate) fn sync_voice_config(&self) {
+        #[cfg(windows)]
+        {
+            let enabled = self.translate_config.lock().unwrap().voice_input.enabled;
+            if let Some(voice) = self
+                .voice_coordinator
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+            {
+                voice.set_enabled(enabled);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn unload_voice_engine(&self) {
+        if let Some(voice) = self
+            .voice_coordinator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        {
+            voice.unload_engine();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reload_voice_engine(&self) {
+        if let Some(voice) = self
+            .voice_coordinator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        {
+            voice.reload_engine();
+        }
     }
 
     pub(crate) fn notify_theme_changed(&self) {
@@ -205,6 +254,15 @@ impl DaemonController {
                 .and_then(Weak::upgrade)
             {
                 coordinator.refresh_theme();
+            }
+            if let Some(voice) = self
+                .voice_coordinator
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+            {
+                voice.refresh_theme();
             }
             self.recall_hud_wake.lock().unwrap().notify_theme_changed();
         }
@@ -314,6 +372,7 @@ struct CaptureHealth {
     translate_pause: Arc<Mutex<TranslatePauseState>>,
     translate_coordinator: Option<Arc<Mutex<Option<Weak<TranslateCoordinator>>>>>,
     context_reranker: Option<Arc<Mutex<Option<Weak<ContextReranker>>>>>,
+    voice_coordinator: Option<Arc<Mutex<Option<Weak<crate::voice_input::VoiceCoordinator>>>>>,
 }
 
 #[cfg(windows)]
@@ -442,6 +501,7 @@ mod windows {
                 translate_pause: Arc::default(),
                 translate_coordinator: None,
                 context_reranker: None,
+                voice_coordinator: None,
             },
         )
     }
@@ -615,7 +675,7 @@ mod windows {
                     }
                 }
             }
-            let auxiliary = WorkerFailure::Report(health.error);
+            let auxiliary = WorkerFailure::Report(health.error.clone());
             let voice = VoiceFallback::default();
             let context_reranker = Arc::new(ContextReranker::new(Some(data_dir.to_owned())));
             if let Some(slot) = &health.context_reranker {
@@ -627,6 +687,29 @@ mod windows {
                 .set_context_reranker(Arc::clone(&context_reranker));
             let mut rime_blocked = options.blocked_processes;
             append_self_exclusions(&mut rime_blocked, gui);
+            let voice_coordinator = match crate::voice_input::VoiceCoordinator::start(
+                Arc::clone(&health.translate_config),
+                data_dir.to_owned(),
+                voice.sources.clone(),
+                rime_blocked.clone(),
+            ) {
+                Ok(coordinator) => {
+                    let coordinator = Arc::new(coordinator);
+                    if let Some(slot) = &health.voice_coordinator {
+                        *slot.lock().unwrap() = Some(Arc::downgrade(&coordinator));
+                    }
+                    Some(coordinator)
+                }
+                Err(failure) => {
+                    let message = format!("Voice input unavailable: {failure:#}");
+                    if let Some(error) = &health.error {
+                        *error.lock().unwrap() = Some(message);
+                    } else {
+                        eprintln!("{message}");
+                    }
+                    None
+                }
+            };
             let rime_voice = voice.clone();
             let rime_reranker = Arc::clone(&context_reranker);
             let rime_privacy_locked = Arc::clone(&health.privacy_locked);
@@ -714,6 +797,10 @@ mod windows {
             let uia_result = join_capture(uia, "Windows UIA");
             let wechat_result = wechat.map(|handle| join_capture(handle, "WeChat OCR"));
             let rime_result = join_capture(rime, "RIME named pipe");
+            if let Some(slot) = &health.voice_coordinator {
+                *slot.lock().unwrap() = None;
+            }
+            drop(voice_coordinator);
             writes?;
             uia_result?;
             wechat_result.transpose()?;

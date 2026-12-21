@@ -1780,3 +1780,71 @@ fn server_renders_theme_color_mode_and_initial_tab_on_root() -> Result<()> {
     assert!(html.contains(r#"html[data-ui-theme="classic_fluent"]"#));
     Ok(())
 }
+
+#[test]
+fn voice_input_config_round_trips_and_validates_over_http() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    let initial = client.get("/api/config")?;
+    assert_eq!(initial["voice_input"]["enabled"], true);
+    assert_eq!(
+        initial["voice_input"]["hold_ms"],
+        crate::config::DEFAULT_VOICE_HOLD_MS
+    );
+
+    let updated = client.post(
+        "/api/config",
+        json!({ "voice_input": { "enabled": false } }),
+    )?;
+    assert_eq!(updated["voice_input"]["enabled"], false);
+    assert_eq!(
+        updated["voice_input"]["hold_ms"],
+        crate::config::DEFAULT_VOICE_HOLD_MS
+    );
+
+    let updated = client.post("/api/config", json!({ "voice_input": { "hold_ms": 600 } }))?;
+    assert_eq!(updated["voice_input"]["enabled"], false);
+    assert_eq!(updated["voice_input"]["hold_ms"], 600);
+
+    client.expect_error(
+        "/api/config",
+        Some(json!({ "voice_input": { "hold_ms": 100 } })),
+        400,
+    )?;
+
+    drop(server);
+    let reloaded = GuiConfig::load(dir.path())?;
+    assert!(!reloaded.voice_input.enabled);
+    assert_eq!(reloaded.voice_input.hold_ms, 600);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn voice_setup_endpoint_state_and_privacy_lock_gate() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    let setup = client.get("/api/voice/setup")?;
+    assert_eq!(setup["running"], false);
+    assert_eq!(setup["voice"]["ready"], false);
+    assert_eq!(setup["voice"]["runtime_installed"], false);
+    assert_eq!(setup["voice"]["model_installed"], false);
+
+    let state = client.get("/api/state")?;
+    assert_eq!(state["voice"]["ready"], false);
+    assert_eq!(state["voice_setup_job"]["running"], false);
+
+    client.post("/api/privacy-lock/enable", json!({ "password": "test-pass" }))?;
+    client.post("/api/privacy-lock/lock", json!({}))?;
+    client.expect_error("/api/voice/install", Some(json!({})), 423)?;
+    client.expect_error(
+        "/api/config",
+        Some(json!({ "voice_input": { "enabled": false } })),
+        423,
+    )?;
+    Ok(())
+}

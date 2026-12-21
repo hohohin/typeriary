@@ -21,9 +21,16 @@ use windows::{
 };
 
 pub use crate::daemon::TranslatePauseSnapshot;
-pub(crate) use placement::weasel_candidate_visible;
+pub(crate) use placement::{
+    avoid_obstacles, caret_rect, clamp_position, default_placement, weasel_candidate_visible,
+    weasel_candidate_windows, work_area,
+};
 pub use state::{TranslateCoordinator, TranslatePauseScope, TranslatePauseState};
+pub(crate) use surface::{DibSurface, Font, ThemePalette, draw_text, readable_text, text_width};
+#[cfg(test)]
+pub(crate) use surface::rgb;
 pub(crate) use typeriary_poc_hud_win::win_clipboard::OpenClipboardGuard;
+pub(crate) use window::position_window;
 
 pub(super) const MIN_CARD_WIDTH: i32 = 280;
 pub(super) const MAX_CARD_WIDTH: i32 = 520;
@@ -48,7 +55,7 @@ pub(super) const FADE_H: i32 = 14;
 pub(super) const BODY_FLAGS: DRAW_TEXT_FORMAT =
     DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0);
 
-pub(super) const CLASS: PCWSTR = w!("TyperiaryTranslateBar");
+pub(crate) const CLASS: PCWSTR = w!("TyperiaryTranslateBar");
 pub(super) const TOOLTIP_CLASS: PCWSTR = w!("TyperiaryTranslateTooltip");
 pub(super) const MENU_CLASS: PCWSTR = w!("TyperiaryTranslateMenu");
 // winuser.h defines this message; windows-rs exports it under UI::Controls.
@@ -66,7 +73,7 @@ pub(super) fn hwnd(raw: usize) -> HWND {
     HWND(raw as _)
 }
 
-pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+pub(crate) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
         left,
         top,
@@ -75,7 +82,7 @@ pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     }
 }
 
-pub(super) fn scaled(value: i32, dpi: u32) -> i32 {
+pub(crate) fn scaled(value: i32, dpi: u32) -> i32 {
     (value * dpi as i32 + 48) / 96
 }
 

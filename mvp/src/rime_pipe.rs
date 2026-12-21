@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::OpenOptions,
     hash::{DefaultHasher, Hash, Hasher},
     mem::size_of,
@@ -19,9 +19,10 @@ use serde::Serialize;
 use typeriary_poc_capture_win::{
     core::{Access, ContextSnapshot, FocusTextScope, PrivacyGuard},
     privacy::{LocalPrivacyGuard, window_access},
-    win_sensor::{integrity_level, process_identity},
 };
-pub(crate) use typeriary_poc_capture_win::win_sensor::Apartment;
+pub(crate) use typeriary_poc_capture_win::win_sensor::{
+    Apartment, integrity_level, process_identity as process_identity_for_pid,
+};
 use windows::{
     Win32::{
         Foundation::{
@@ -90,7 +91,7 @@ const POLL: Duration = Duration::from_millis(100);
 const ORDERING_WINDOW: Duration = Duration::from_millis(12);
 const PEER_TTL: Duration = Duration::from_secs(5);
 const UIA_CONTEXT_TTL: Duration = Duration::from_millis(500);
-const HIGH_INTEGRITY: u32 = 0x3000; // SECURITY_MANDATORY_HIGH_RID
+pub(crate) const HIGH_INTEGRITY: u32 = 0x3000; // SECURITY_MANDATORY_HIGH_RID
 pub(crate) const EXCLUDED_PROCESSES: [&str; 3] =
     ["typeriary.exe", "typeriary-gui.exe", "msedgewebview2.exe"];
 
@@ -224,6 +225,8 @@ pub struct RimeContextSources {
     editable: Arc<Mutex<EditableTracker>>,
     focus_clock: Arc<Mutex<Option<FocusClock>>>,
     context_reranker: Arc<Mutex<Option<Arc<ContextReranker>>>>,
+    last_rime_window: Arc<Mutex<Option<(WindowKey, Instant)>>>,
+    voice_commits: Arc<Mutex<VecDeque<(WindowKey, String, Instant)>>>,
 }
 
 pub(crate) const MAX_IDLE_CUTOFF: Duration = Duration::from_secs(300);
@@ -323,6 +326,43 @@ impl EditableBuffer {
 }
 
 impl RimeContextSources {
+    pub(crate) fn record_rime_window(&self, window: WindowKey, now: Instant) {
+        *self.last_rime_window.lock().unwrap() = Some((window, now));
+    }
+
+    pub(crate) fn recent_rime_window(
+        &self,
+        window: WindowKey,
+        now: Instant,
+        max_age: Duration,
+    ) -> bool {
+        self.last_rime_window
+            .lock()
+            .unwrap()
+            .is_some_and(|(last, at)| {
+                last == window && now.saturating_duration_since(at) <= max_age
+            })
+    }
+
+    pub(crate) fn is_composing(&self, window: WindowKey) -> bool {
+        self.editable.lock().unwrap().composing_window == Some(window)
+    }
+
+    pub(crate) fn push_voice_commit(&self, window: WindowKey, text: String, now: Instant) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut queue = self.voice_commits.lock().unwrap();
+        while queue.len() >= 16 {
+            queue.pop_front();
+        }
+        queue.push_back((window, text, now));
+    }
+
+    fn take_voice_commits(&self) -> Vec<(WindowKey, String, Instant)> {
+        self.voice_commits.lock().unwrap().drain(..).collect()
+    }
+
     pub(crate) fn set_context_reranker(&self, reranker: Arc<ContextReranker>) {
         *self.context_reranker.lock().unwrap() = Some(reranker);
     }
@@ -1576,6 +1616,7 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                         if target.window != window {
                             continue;
                         }
+                        sources.record_rime_window(window, now);
                         if sources
                             .uia_scope(target, now)
                             .is_some_and(|scope| !scope.scope.editable)
@@ -1791,6 +1832,28 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                         .flatten()
                         .filter(|_| target.still_current())
                 };
+                for (voice_window, voice_text, voice_at) in sources.take_voice_commits() {
+                    if voice_window != target.window
+                        || state.deferred
+                        || now.saturating_duration_since(voice_at) > Duration::from_secs(2)
+                    {
+                        continue;
+                    }
+                    state.edit(
+                        Edit::Rime(RimePipeEvent {
+                            v: 1,
+                            op: RimeOp::Commit,
+                            text: voice_text,
+                        }),
+                        target,
+                        &sources,
+                        &deduper,
+                        bridge,
+                        now,
+                        inspect,
+                        || None,
+                    );
+                }
                 if state.is_composing(target.window) {
                     sources.suppress_uia_edit(target.window, None);
                 } else if !state.deferred && sources.has_uia_edit(target.window, now) {
@@ -2274,6 +2337,10 @@ fn focus_hwnd(window: WindowKey) -> Option<usize> {
         .filter(|&hwnd| hwnd != 0)
 }
 
+pub(crate) fn current_process_integrity() -> Result<u32> {
+    Ok(integrity_level(unsafe { GetCurrentProcess() })?)
+}
+
 pub(crate) fn check_sensor_integrity() -> Result<()> {
     // WindowsSensor rejects targets above its own integrity. Running it as admin
     // would make elevated editable values readable before they reached the daemon.
@@ -2330,7 +2397,7 @@ impl ForegroundInspector {
         if window.1 == 0 || window.1 == std::process::id() {
             return Ok(None);
         }
-        let (process, integrity) = process_identity(window.1)?;
+        let (process, integrity) = process_identity_for_pid(window.1)?;
         if integrity >= HIGH_INTEGRITY
             || window_access(self.integrity, integrity, false) != Access::Normal
             || self.guard.check(&process, false) != Access::Normal
@@ -3955,5 +4022,27 @@ mod tests {
             inspected,
         );
         assert_eq!(bridge.drafts.lock().unwrap().as_slice(), ["测试", "第一行加字"]);
+    }
+
+    #[test]
+    fn voice_commit_queue_bounds_skips_empty_and_drains_in_order() {
+        let now = Instant::now();
+        let window = (100u64, 42u32);
+        let sources = RimeContextSources::default();
+        sources.push_voice_commit(window, "   ".into(), now);
+        assert!(sources.take_voice_commits().is_empty());
+
+        for i in 0..20 {
+            sources.push_voice_commit(window, format!("词{i}"), now);
+        }
+        let drained = sources.take_voice_commits();
+        assert_eq!(drained.len(), 16);
+        assert_eq!(drained.first().unwrap().1, "词4");
+        assert_eq!(drained.last().unwrap().1, "词19");
+        assert!(sources.take_voice_commits().is_empty());
+
+        assert!(!sources.recent_rime_window(window, now, Duration::from_secs(5)));
+        sources.record_rime_window(window, now);
+        assert!(sources.recent_rime_window(window, now, Duration::from_secs(5)));
     }
 }

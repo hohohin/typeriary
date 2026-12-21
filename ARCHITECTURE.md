@@ -11,6 +11,7 @@
 ## 从输入到提交
 
 - 默认 `rime-hybrid`。Weasel 中 `typeriary_capture.lua` 观察上屏与编辑事件，通过双向 Named Pipe `\\.\pipe\typeriary-rime-v1` 交给采集后台组稿。`typeriary_corrector.lua` 在输入法侧补充拼写候选。窗口、进程或联系人切换时，后台在内存中按焦点作用域暂存近期未发送草稿（最多 16 份、30 分钟过期），切回后优先同步可读控件文本或恢复暂存草稿；普通回车才将非空白草稿作为有效提交交给存储层。粘贴快捷键提示后台在本机确认焦点权限后读取纯文本剪贴板并触发翻译。见 [Rime 帧格式与应答](docs/protocols/rime-pipe-v1.md)。
+- 小狼毫激活且未处于组词态或受限焦点时，纯长按左/右 `Alt`（默认阈值 350 ms，避开组合键）由 `voice_input.rs` 与 `voice_asr.rs` 执行纯本地离线语音输入：通过非阻塞 `WH_KEYBOARD_LL` 钩子触发 WinMM 16 kHz 单声道内存录音（零临时文件，解码后清零），常驻加载 `<data_dir>/voice/` 下的 `sherpa-onnx` 运行时与 SenseVoiceSmall int8 模型完成离线识别，期间仅展示不抢焦点的同主题 Firefly 真胶囊 **Voice HUD**（实时 PCM 波形，不依赖 Windows `Win+H` 或网络代理）；松开后经 `SendInput(KEYEVENTF_UNICODE)` 上屏并通过 `RimeContextSources::push_voice_commit` 直接接入记忆与实时翻译。
 - UIA 观察前台焦点并补采语音、粘贴等批量输入。输入框清空时筛选有效提交，并与近期 Rime 输入去重。可编辑焦点持续至少 1000 ms 时写入独立停留记录（`focus_dwells`），有效提交可附带关联的 `dwell_ms`；系统键鼠空闲满 5 分钟自动截断回溯。`adapters.json` 先匹配窗口标题，必要时在当前 HWND 标题栏内查询；UIA 预算 50 ms，按 HWND 缓存 500 ms。密码框、进程黑名单、高权限窗口与自排除进程在采集入口由隐私门控拦截并终止停留计时。见 [适配器协议](docs/protocols/adapters-schema.md)。
 - 微信 4.x 在 `rime-hybrid` 采集链路中使用 `typeriary-poc-wechat-ocr` 仅裁剪会话标题，通过 `Windows.Media.Ocr` 识别联系人，并在读取前校验进程完整性级别；可通过 `disable_wechat`、`--disable-wechat` 或 `blocked_processes` 停用。见 [采集后台](mvp/src/daemon.rs)、[微信 OCR](poc/wechat-header-ocr/src/ocr.rs)。
 

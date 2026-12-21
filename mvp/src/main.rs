@@ -25,7 +25,10 @@ use typeriary_poc_privacy_gateway::{
     vault::Vault,
 };
 
-use cli::{Cli, Command, CompileOptions, GuiOptions, HELP, HudOptions, ReportFormat, RimeAction};
+use cli::{
+    Cli, Command, CompileOptions, GuiOptions, HELP, HudOptions, ReportFormat, RimeAction,
+    VoiceAction,
+};
 
 fn main() -> ExitCode {
     let cli =
@@ -125,6 +128,7 @@ fn run(cli: Cli) -> Result<()> {
             mcp::run_stdio(&data_dir)?;
         }
         Command::Rime(action) => write_json(&mut output, &run_rime(&data_dir, action)?, cli.json)?,
+        Command::Voice(action) => write_json(&mut output, &run_voice(&data_dir, action)?, cli.json)?,
         Command::VaultList => write_json(
             &mut output,
             &open_vault(&data_dir)?.list_entities()?,
@@ -228,6 +232,26 @@ fn run_rime(dir: &Path, action: RimeAction) -> Result<serde_json::Value> {
 #[cfg(not(windows))]
 fn run_rime(_: &Path, _: RimeAction) -> Result<serde_json::Value> {
     anyhow::bail!("rime commands are available only on Windows")
+}
+
+#[cfg(windows)]
+fn run_voice(dir: &Path, action: VoiceAction) -> Result<serde_json::Value> {
+    use typeriary::voice_asr::{self, LocalAsrEngine};
+    Ok(match action {
+        VoiceAction::Status => serde_json::to_value(voice_asr::detect_voice_status(dir))?,
+        VoiceAction::Install => {
+            let status = voice_asr::install_voice_assets(dir, &|line| {
+                eprintln!("{line}");
+            })?;
+            serde_json::to_value(status)?
+        }
+        VoiceAction::Check => serde_json::to_value(LocalAsrEngine::self_check(dir)?)?,
+    })
+}
+
+#[cfg(not(windows))]
+fn run_voice(_: &Path, _: VoiceAction) -> Result<serde_json::Value> {
+    anyhow::bail!("voice commands are available only on Windows")
 }
 
 #[cfg(windows)]

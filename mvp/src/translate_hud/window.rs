@@ -967,7 +967,7 @@ fn prefer_rounded_corners(window: HWND, border: COLORREF) -> bool {
     }
 }
 
-pub(super) fn position_window(
+pub(crate) fn position_window(
     window: HWND,
     bounds: RECT,
     weasel: Option<HWND>,

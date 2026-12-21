@@ -729,7 +729,7 @@ impl Panel {
 }
 
 // Keep the original selection alive until the owned GDI object is deselected.
-pub(super) struct SelectedObject<T: Copy + Into<HGDIOBJ>> {
+pub(crate) struct SelectedObject<T: Copy + Into<HGDIOBJ>> {
     dc: HDC,
     previous: HGDIOBJ,
     pub handle: T,
@@ -757,7 +757,7 @@ impl<T: Copy + Into<HGDIOBJ>> Drop for SelectedObject<T> {
     }
 }
 
-pub(super) type Font = SelectedObject<HFONT>;
+pub(crate) type Font = SelectedObject<HFONT>;
 pub(super) type Brush = SelectedObject<HBRUSH>;
 
 fn create_ui_font(height: i32) -> HFONT {
@@ -782,7 +782,7 @@ fn create_ui_font(height: i32) -> HFONT {
 }
 
 impl Font {
-    pub(super) fn select(dc: HDC, height: i32) -> Self {
+    pub(crate) fn select(dc: HDC, height: i32) -> Self {
         Self::new(dc, create_ui_font(height))
     }
 }
@@ -897,7 +897,7 @@ pub(super) struct RenderCache {
 
 // A selected top-down DIB. GDI and the software rasterizer share these pixels on the HUD thread.
 #[derive(Default)]
-pub(super) struct DibSurface {
+pub(crate) struct DibSurface {
     pub dc: HDC,
     pub bitmap: HBITMAP,
     previous: HGDIOBJ,
@@ -909,7 +909,7 @@ pub(super) struct DibSurface {
 type PointF = (f32, f32);
 
 impl DibSurface {
-    pub(super) fn compatible(reference: HDC, width: i32, height: i32) -> Option<Self> {
+    pub(crate) fn compatible(reference: HDC, width: i32, height: i32) -> Option<Self> {
         if width <= 0
             || height <= 0
             || i64::from(width) * i64::from(height) > isize::MAX as i64 / 4
@@ -946,7 +946,7 @@ impl DibSurface {
         (!surface.bits.is_null() && !surface.previous.is_invalid()).then_some(surface)
     }
 
-    pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u32] {
         // CreateDIBSection owns height tightly packed rows of width BGRA pixels until Drop.
         unsafe {
             std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize)
@@ -962,7 +962,7 @@ impl DibSurface {
         )
     }
 
-    pub(super) fn fill_rect(&mut self, area: RECT, color: COLORREF) {
+    pub(crate) fn fill_rect(&mut self, area: RECT, color: COLORREF) {
         let r = self.clip(area);
         if r.left >= r.right {
             return;
@@ -991,7 +991,7 @@ impl DibSurface {
         }
     }
 
-    pub(super) fn aa_circle(&mut self, (cx, cy): PointF, r: f32, color: COLORREF, opacity: f32) {
+    pub(crate) fn aa_circle(&mut self, (cx, cy): PointF, r: f32, color: COLORREF, opacity: f32) {
         self.raster(
             pixel_bounds(cx - r, cy - r, cx + r, cy + r),
             color,
@@ -1014,7 +1014,7 @@ impl DibSurface {
         );
     }
 
-    pub(super) fn aa_round_rect(
+    pub(crate) fn aa_round_rect(
         &mut self,
         area: RECT,
         radius: f32,
@@ -1051,7 +1051,7 @@ impl DibSurface {
         }
     }
 
-    pub(super) fn aa_segment(&mut self, a: PointF, b: PointF, stroke: f32, color: COLORREF) {
+    pub(crate) fn aa_segment(&mut self, a: PointF, b: PointF, stroke: f32, color: COLORREF) {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let radius = stroke / 2.0;
         let bounds = pixel_bounds(
@@ -1130,7 +1130,7 @@ impl DibSurface {
         }
     }
 
-    pub(super) fn apply_capsule_mask(
+    pub(crate) fn apply_capsule_mask(
         &mut self,
         area: RECT,
         radius: f32,
@@ -1168,7 +1168,7 @@ impl DibSurface {
         }
     }
 
-    pub(super) fn commit_layered(&self, window: HWND, origin: POINT) {
+    pub(crate) fn commit_layered(&self, window: HWND, origin: POINT) {
         let size = SIZE {
             cx: self.width,
             cy: self.height,
@@ -1247,12 +1247,12 @@ impl Drop for DibSurface {
     }
 }
 
-pub(super) const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+pub(crate) const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ThemePalette {
+pub(crate) struct ThemePalette {
     pub high_contrast: bool,
     pub surface: COLORREF,
     pub border: COLORREF,
@@ -1354,7 +1354,7 @@ impl ThemePalette {
         status_error: rgb(255, 118, 134),
     };
 
-    pub(super) fn high_contrast(
+    pub(crate) fn high_contrast(
         surface: COLORREF,
         text: COLORREF,
         accent: COLORREF,
@@ -1431,7 +1431,7 @@ impl ThemePalette {
         None
     }
 
-    pub(super) fn from_hud_rgb(p: &crate::theme::HudRgbPalette) -> Self {
+    pub(crate) fn from_hud_rgb(p: &crate::theme::HudRgbPalette) -> Self {
         let c = |[r, g, b]: [u8; 3]| rgb(r.into(), g.into(), b.into());
         Self {
             high_contrast: false,
@@ -1482,9 +1482,23 @@ impl ThemePalette {
         };
         Self::from_hud_rgb(registry.hud_rgb_for(&theme_id, color_mode))
     }
+
+    pub(crate) fn for_config(
+        cfg: &crate::config::GuiConfig,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
+        if let Some(hc) = Self::high_contrast_system() {
+            return hc;
+        }
+        let registry = match data_dir {
+            Some(dir) => crate::theme::ThemeRegistry::load(dir),
+            None => crate::theme::ThemeRegistry::builtins_only(),
+        };
+        Self::from_hud_rgb(registry.hud_rgb_for(&cfg.ui_theme, cfg.ui_color_mode))
+    }
 }
 
-pub(super) fn contrast(a: COLORREF, b: COLORREF) -> f64 {
+pub(crate) fn contrast(a: COLORREF, b: COLORREF) -> f64 {
     let luminance = |color: COLORREF| {
         let channel = |shift: u32| {
             let x = f64::from((color.0 >> shift) & 255) / 255.0;
@@ -1500,7 +1514,7 @@ pub(super) fn contrast(a: COLORREF, b: COLORREF) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn readable_text(preferred: COLORREF, background: COLORREF) -> COLORREF {
+pub(crate) fn readable_text(preferred: COLORREF, background: COLORREF) -> COLORREF {
     let black = rgb(0, 0, 0);
     if contrast(preferred, background) >= 4.5 {
         preferred
@@ -1712,7 +1726,7 @@ fn paint_button(surface: &mut DibSurface, ctx: &ButtonPaint<'_>) {
 }
 
 // DrawTextW may dereference the slice pointer even for zero characters.
-pub(super) fn draw_text(dc: HDC, text: &str, area: &mut RECT, flags: DRAW_TEXT_FORMAT) -> i32 {
+pub(crate) fn draw_text(dc: HDC, text: &str, area: &mut RECT, flags: DRAW_TEXT_FORMAT) -> i32 {
     let mut wide: Vec<_> = text.encode_utf16().collect();
     if wide.is_empty() {
         return 0;
@@ -1726,7 +1740,7 @@ pub(super) fn toolbar_width(dpi: u32, split_send: bool) -> i32 {
         + scaled(PRIMARY_GAP, dpi)
 }
 
-pub(super) fn text_width(dc: HDC, text: &str) -> i32 {
+pub(crate) fn text_width(dc: HDC, text: &str) -> i32 {
     let mut area = RECT::default();
     draw_text(dc, text, &mut area, DT_SINGLELINE | DT_CALCRECT);
     area.right

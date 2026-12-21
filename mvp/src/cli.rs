@@ -33,6 +33,7 @@ Usage: typeriary [--data-dir DIR] <command> [options]
     [--hotkey CHORD] [--limit N]
   doctor [--json]
   rime status|deploy|uninstall|install-ice|install-grammar [--json]
+  voice status|install|check [--json]
   vault list [--json]
   vault register --kind person|project CANONICAL [--alias A]... [--json]
   vault forget SELECTOR [--json]
@@ -76,6 +77,7 @@ pub(crate) enum Command {
     Stats,
     Doctor,
     Rime(RimeAction),
+    Voice(VoiceAction),
     VaultList,
     VaultRegister {
         kind: Option<EntityKind>,
@@ -99,6 +101,12 @@ pub(crate) enum RimeAction {
     Uninstall,
     InstallIce,
     InstallGrammar,
+}
+
+pub(crate) enum VoiceAction {
+    Status,
+    Install,
+    Check,
 }
 
 #[derive(Default)]
@@ -192,7 +200,7 @@ impl Cli {
             "stats" => Command::Stats,
             "doctor" => Command::Doctor,
             "mcp" => Command::Mcp,
-            "rime" | "vault" | "config" | "memory" => {
+            "rime" | "voice" | "vault" | "config" | "memory" => {
                 while args.peek().is_some_and(|v| v == "--data-dir") {
                     args.next();
                     set_data_dir(&mut data_dir, &mut args)?;
@@ -204,6 +212,9 @@ impl Cli {
                     ("rime", Some("uninstall")) => Command::Rime(RimeAction::Uninstall),
                     ("rime", Some("install-ice")) => Command::Rime(RimeAction::InstallIce),
                     ("rime", Some("install-grammar")) => Command::Rime(RimeAction::InstallGrammar),
+                    ("voice", Some("status")) => Command::Voice(VoiceAction::Status),
+                    ("voice", Some("install")) => Command::Voice(VoiceAction::Install),
+                    ("voice", Some("check")) => Command::Voice(VoiceAction::Check),
                     ("vault", Some("list")) => Command::VaultList,
                     ("vault", Some("register")) => Command::VaultRegister {
                         kind: None,
@@ -285,7 +296,8 @@ impl Cli {
                     | Command::ConfigSet(_)
                     | Command::MemoryDelete(_)
                     | Command::MemoryPurge(_)
-                    | Command::Rime(_),
+                    | Command::Rime(_)
+                    | Command::Voice(_),
                     "--json",
                 ) => json = true,
                 (Command::VaultRegister { kind, .. }, "--kind") => {
@@ -724,5 +736,22 @@ mod tests {
         assert!(
             Cli::parse(["rime", "install-predict"].into_iter().map(OsString::from)).is_err()
         );
+    }
+
+    #[test]
+    fn parses_voice_subcommands() {
+        assert!(matches!(
+            parse(&["voice", "status", "--json"]).command,
+            Command::Voice(VoiceAction::Status)
+        ));
+        assert!(matches!(
+            parse(&["voice", "install"]).command,
+            Command::Voice(VoiceAction::Install)
+        ));
+        assert!(matches!(
+            parse(&["voice", "check", "--json"]).command,
+            Command::Voice(VoiceAction::Check)
+        ));
+        assert!(Cli::parse(["voice", "unknown"].into_iter().map(OsString::from)).is_err());
     }
 }

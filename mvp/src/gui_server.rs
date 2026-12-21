@@ -24,7 +24,10 @@ use typeriary_poc_privacy_gateway::{
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
-use crate::rime_setup::{RimeInstallManager, RimeSetupAction};
+use crate::{
+    rime_setup::{RimeInstallManager, RimeSetupAction},
+    voice_asr::{VoiceSetupManager, detect_voice_status},
+};
 use crate::{
     compile::{CompileRange, CompileSettings, CompileWindow, compile_memories_in_range},
     config::{
@@ -119,6 +122,8 @@ impl GuiServer {
             setup: SetupManager::default(),
             #[cfg(windows)]
             rime_setup: RimeInstallManager::default(),
+            #[cfg(windows)]
+            voice_setup: VoiceSetupManager::default(),
             compile: Mutex::new(CompileJob::default()),
         });
         if start_daemon {
@@ -262,6 +267,8 @@ struct AppState {
     setup: SetupManager,
     #[cfg(windows)]
     rime_setup: RimeInstallManager,
+    #[cfg(windows)]
+    voice_setup: VoiceSetupManager,
     compile: Mutex<CompileJob>,
 }
 
@@ -661,6 +668,9 @@ impl AppState {
             controls.daemon.resume_translate_pause();
         }
         drop(runtime);
+        if config.voice_input != current.voice_input {
+            controls.daemon.sync_voice_config();
+        }
         if theme_changed {
             controls.daemon.notify_theme_changed();
             if let Some(visual) = visual
@@ -831,6 +841,8 @@ impl AppState {
             let mut state = state;
             state["rime"] = self.rime_status();
             state["rime_setup_job"] = json!(self.rime_setup.state());
+            state["voice"] = json!(detect_voice_status(&self.data_dir));
+            state["voice_setup_job"] = json!(self.voice_setup.state());
             Ok(state)
         }
         #[cfg(not(windows))]
@@ -1455,7 +1467,8 @@ fn route(
             | "/api/test-connection"
             | "/api/translate/test"
             | "/api/translate/resume"
-            | "/api/ollama/setup",
+            | "/api/ollama/setup"
+            | "/api/voice/install",
         ) => {
             let runtime = state.privacy_lock.lock().unwrap();
             if state.is_privacy_locked(&runtime) {
@@ -1539,6 +1552,41 @@ fn route(
                 observer(visual);
             }
             Ok(payload)
+        }
+        #[cfg(windows)]
+        (&Method::Get, "/api/voice/setup") => {
+            let mut job = json!(state.voice_setup.state());
+            job["voice"] = json!(detect_voice_status(&state.data_dir));
+            Ok(job)
+        }
+        #[cfg(windows)]
+        (&Method::Post, "/api/voice/install") => {
+            state.check_open()?;
+            let unload_state = Arc::clone(state);
+            let reload_state = Arc::clone(state);
+            state
+                .voice_setup
+                .start_install(
+                    state.data_dir.clone(),
+                    Some(Arc::new(move || {
+                        unload_state
+                            .controls
+                            .lock()
+                            .unwrap()
+                            .daemon
+                            .unload_voice_engine();
+                    })),
+                    Some(Arc::new(move || {
+                        reload_state
+                            .controls
+                            .lock()
+                            .unwrap()
+                            .daemon
+                            .reload_voice_engine();
+                    })),
+                )
+                .map_err(ApiError::bad_request)?;
+            Ok(json!(state.voice_setup.state()))
         }
         #[cfg(windows)]
         (&Method::Get, "/api/rime/setup") => {

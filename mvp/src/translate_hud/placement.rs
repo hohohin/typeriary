@@ -44,7 +44,7 @@ pub(super) fn window_anchor_rect(window: WindowKey) -> Option<AnchorRect> {
         })
 }
 
-pub(super) fn work_area(monitor: HMONITOR) -> Option<RECT> {
+pub(crate) fn work_area(monitor: HMONITOR) -> Option<RECT> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -66,7 +66,7 @@ pub(super) fn monitor_dpi(window: HWND, monitor: HMONITOR) -> u32 {
     dpi.max(96)
 }
 
-pub(super) fn clamp_position((x, y): (i32, i32), (width, height): (i32, i32), work: RECT) -> RECT {
+pub(crate) fn clamp_position((x, y): (i32, i32), (width, height): (i32, i32), work: RECT) -> RECT {
     let width = width.min(work.right - work.left);
     let height = height.min(work.bottom - work.top);
     let x = x.clamp(work.left, work.right - width);
@@ -86,7 +86,7 @@ pub(super) fn drag_position(
     clamp_position((x, y), size, work)
 }
 
-pub(super) fn default_placement(
+pub(crate) fn default_placement(
     target: RECT,
     input: Option<RECT>,
     work: RECT,
@@ -161,7 +161,7 @@ pub(super) fn union_rect(a: RECT, b: RECT) -> RECT {
     )
 }
 
-pub(super) fn avoid_obstacles(
+pub(crate) fn avoid_obstacles(
     bar: RECT,
     obstacles: &[RECT],
     input: Option<RECT>,
@@ -224,12 +224,12 @@ pub(super) fn avoid_obstacles(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct WeaselWindow {
+pub(crate) struct WeaselWindow {
     pub hwnd: HWND,
     pub rect: RECT,
 }
 
-pub(super) fn weasel_candidate_windows(work: RECT) -> Vec<WeaselWindow> {
+pub(crate) fn weasel_candidate_windows(work: RECT) -> Vec<WeaselWindow> {
     struct Search {
         work: RECT,
         windows: Vec<WeaselWindow>,
@@ -498,7 +498,10 @@ pub(super) fn place_window(
     }
     panel.work = work;
     let size = panel.step_size_animation(now, dpi, animations_enabled);
-    let obstacles: Vec<_> = windows.iter().map(|w| w.rect).collect();
+    let mut obstacles: Vec<_> = windows.iter().map(|w| w.rect).collect();
+    if let Some(voice_rect) = crate::voice_input::active_voice_hud_rect() {
+        obstacles.push(voice_rect);
+    }
     let gap = scaled(8, dpi);
     let bounds = if let Some(position) = fixed {
         clamp_position(position, size, work)
@@ -515,7 +518,7 @@ pub(super) fn place_window(
     Some((bounds, dpi, primary))
 }
 
-fn caret_rect(info: GUITHREADINFO, bounds: RECT, window: HWND) -> Option<RECT> {
+pub(crate) fn caret_rect(info: GUITHREADINFO, bounds: RECT, window: HWND) -> Option<RECT> {
     let caret = info.hwndCaret;
     if caret.is_invalid()
         || unsafe { GetAncestor(caret, GA_ROOT) } != window

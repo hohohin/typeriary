@@ -12,6 +12,7 @@ Typeriary 在用户的 Windows 会话中采集、检索和处理工作记忆。�
 | 配置与密钥 | Windows 对 `config.json` 内分析、翻译的 API Key 分别使用 DPAPI（`CryptProtectData` / `CryptUnprotectData`）。`PublicConfig` 及控制面 HTTP 响应隐藏完整凭据。与 SQLite 分开存储的主密钥为 32 字节，环境变量 `TYPERIARY_VAULT_KEY` 的编码为 64 个十六进制字符。文件方式使用 `vault.key`。请结合 Windows DPAPI、当前用户文件权限与独立备份保护密钥。 |
 | 编译出站 | 本机正则与熵值规则将命中秘密替换为 `[SECRET]`，假名库替换已登记实体；`queue.sqlite3` 保存脱敏载荷、执行状态和受保护结果。本机还原报告时保留秘密掩码。未登记姓名和业务细节可能保留在文本中。 |
 | 实时翻译出站 | **自定义或远程实时翻译会直接发送待译草稿原文，包括未按回车提交的文字。** 离线或严格隐私场景请选择本机 Ollama，或关闭实时翻译。 |
+| 离线语音输入 | 长按 Alt 语音输入默认使用本机 `<data_dir>/voice/` 下的 `sherpa-onnx` 运行时与 SenseVoiceSmall int8 模型（首次可一键下载或经 `TYPERIARY_VOICE_RUNTIME_URL` / `TYPERIARY_VOICE_MODEL_URL` 指定本地归档，归档解压前经 `tar.exe` 路径穿越校验；`POST /api/voice/install` 与 `voice_input` 配置变更在隐私锁锁定时返回 `423`）。录音仅在内存 `Zeroizing<Vec<f32>>` 中保存并随解码结束立即清零，不写入任何音频临时文件；不联网、不触发 Windows `Win+H`。 |
 
 字段、密钥优先级与版本差异见 [存储协议](docs/protocols/storage-schema.md)。鉴权的本机检索和报告接口仍能读取私人工作内容，请保管控制面板会话地址与 token。
 

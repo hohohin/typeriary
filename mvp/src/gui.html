@@ -924,6 +924,7 @@
               <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
               <div><dt>雾凇拼音 (rime-ice)</dt><dd id="rime-ice-status">正在检测…</dd></div>
               <div><dt>万象语法模型</dt><dd id="rime-grammar-status">正在检测…</dd></div>
+              <div><dt>离线语音模型</dt><dd id="voice-model-status">正在检测…</dd></div>
               <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
               <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
               <div><dt>采集通道</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
@@ -940,6 +941,16 @@
             <p id="rime-capture-guide" class="capture-guide small" role="status" hidden></p>
             <label class="switch-row"><span>识别微信对话标题</span><input class="toggle-switch" type="checkbox" id="capture-wechat" disabled></label>
             <p id="capture-message" class="message small" role="status"></p>
+            <label class="switch-row"><span>小狼毫激活时长按 Alt 语音输入<span class="small muted">纯本地离线 SenseVoice 识别，不依赖 Windows Win+H 与网络代理；未在组词时纯长按左/右 Alt 录音，松开自动上屏并接入记忆与实时翻译</span></span><input class="toggle-switch" type="checkbox" id="voice-input-enabled"></label>
+            <div class="field" id="voice-hold-wrap" hidden><label for="voice-hold-ms">长按触发阈值（150–1500 毫秒）</label><input id="voice-hold-ms" type="number" min="150" max="1500" step="50" class="mono"></div>
+            <div class="row" id="voice-actions">
+              <button type="button" id="voice-install-model">一键安装离线语音模型</button>
+            </div>
+            <p id="voice-message" class="message small" role="status"></p>
+            <details id="voice-log-details" hidden>
+              <summary>离线语音模型安装日志</summary>
+              <pre id="voice-logs" class="log" tabindex="0">等待操作。</pre>
+            </details>
             <details id="rime-log-details">
               <summary>安装与部署日志</summary>
               <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
@@ -1191,6 +1202,10 @@
     let rimeStarting = false;
     let checkingRime = false;
     let rimeVersion = 0;
+    let voiceStatus, voiceJob;
+    let voiceStarting = false;
+    let checkingVoice = false;
+    let voiceVersion = 0;
     let fuzzyDirty = false;
     let fuzzyDeploying = false;
     let savedTranslate;
@@ -1505,7 +1520,7 @@
         if (privacyLock.locked) el('memory-unlock-password').focus();
         else loadMemoryPane();
       }
-      if (name === 'capture' && !initial) refreshRime();
+      if (name === 'capture' && !initial) { refreshRime(); refreshVoice(); }
     }
     selectTab(currentTab, { initial: true });
     for (const [index, tab] of tabs.entries()) {
@@ -1813,6 +1828,10 @@
       if (!el('analysis-think').dataset.busy) el('analysis-think').disabled = !local;
       el('register-peers').checked = saved.register_peers;
       el('capture-wechat').checked = !saved.disable_wechat;
+      const voice = saved.voice_input || { enabled: true, hold_ms: 350 };
+      el('voice-input-enabled').checked = Boolean(voice.enabled);
+      el('voice-hold-ms').value = String(voice.hold_ms ?? 350);
+      el('voice-hold-wrap').hidden = !voice.enabled;
       if (!el('recall-hud-enabled').dataset.busy) el('recall-hud-enabled').checked = saved.recall_hud_enabled;
       if (!el('minimize-to-tray').dataset.busy) el('minimize-to-tray').checked = saved.minimize_to_tray;
       if (!el('autostart').dataset.busy) el('autostart').checked = saved.autostart;
@@ -2141,7 +2160,102 @@
       const normalized = rimeThemeModes.includes(mode) ? mode : 'firefly_inline';
       rimeThemeMode = normalized;
       el('rime-theme-segmented').dataset.active = String(rimeThemeModes.indexOf(normalized));
-      for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
+      listen('voice-input-enabled', 'change', () => saveVoiceInputConfig());
+    listen('voice-hold-ms', 'change', () => saveVoiceInputConfig());
+    listen('voice-install-model', 'click', () => startVoiceInstall());
+    function renderVoice(status, job) {
+      if (status) voiceStatus = status;
+      if (job) {
+        const logDetails = el('voice-log-details');
+        if (job.running !== voiceJob?.running || job.error !== voiceJob?.error || job.logs?.length) {
+          logDetails.hidden = false;
+          if (job.running || job.error) logDetails.open = true;
+        }
+        voiceJob = job;
+      }
+      if (!voiceStatus) return;
+      const modelEl = el('voice-model-status');
+      const totalMb = Math.round(((voiceStatus.runtime_size_bytes || 0) + (voiceStatus.model_size_bytes || 0)) / (1024 * 1024));
+      if (voiceStatus.ready) {
+        modelEl.textContent = totalMb >= 1 ? `已就绪（${totalMb} MB）` : '已就绪';
+        modelEl.classList.add('good');
+      } else if (voiceStatus.runtime_installed || voiceStatus.model_installed) {
+        modelEl.textContent = '部分安装（点击下方补全）';
+        modelEl.classList.remove('good');
+      } else {
+        modelEl.textContent = '未安装（~175 MB）';
+        modelEl.classList.remove('good');
+      }
+      const busy = voiceStarting || Boolean(voiceJob?.running);
+      const installBtn = el('voice-install-model');
+      installBtn.disabled = busy || voiceStatus.ready;
+      installBtn.textContent = busy ? '正在安装离线语音模型…' : (voiceStatus.ready ? '离线语音模型已就绪' : '一键安装离线语音模型');
+      if (voiceJob) {
+        const feedback = voiceJob.error || (voiceJob.running ? '正在下载并安装 sherpa-onnx 与 SenseVoice 模型…' : (voiceJob.completed ? '离线语音模型已安装完成，可直接长按 Alt 试用。' : ''));
+        if (feedback) message('voice-message', feedback, Boolean(voiceJob.error));
+        const logs = el('voice-logs');
+        const body = (voiceJob.logs || []).join('\n') || (busy ? '正在启动…' : '等待操作。');
+        if (logs.textContent !== body) {
+          const follow = logs.scrollHeight - logs.scrollTop <= logs.clientHeight + 8;
+          logs.textContent = body;
+          if (follow) logs.scrollTop = logs.scrollHeight;
+        }
+      }
+    }
+    async function refreshVoice() {
+      if (checkingVoice || voiceStarting) return;
+      checkingVoice = true;
+      const version = voiceVersion;
+      try {
+        const job = await api('/api/voice/setup');
+        if (version === voiceVersion) renderVoice(job.voice, job);
+      } catch (error) {
+        if (version === voiceVersion) message('voice-message', error.message, true);
+      } finally {
+        checkingVoice = false;
+      }
+    }
+    async function startVoiceInstall() {
+      if (voiceStarting || voiceJob?.running) return;
+      voiceStarting = true;
+      voiceVersion++;
+      renderVoice();
+      try {
+        const job = await api('/api/voice/install', {});
+        voiceStarting = false;
+        renderVoice(null, job);
+        refreshVoice();
+      } catch (error) {
+        voiceStarting = false;
+        renderVoice();
+        message('voice-message', error.message, true);
+      }
+    }
+    async function saveVoiceInputConfig() {
+      const enabled = el('voice-input-enabled').checked;
+      const rawHold = el('voice-hold-ms').value.trim();
+      const holdMs = Number(rawHold);
+      el('voice-hold-wrap').hidden = !enabled;
+      if (!Number.isInteger(holdMs) || holdMs < 150 || holdMs > 1500) {
+        message('voice-message', '长按触发阈值须为 150–1500 之间的整数毫秒。', true);
+        return;
+      }
+      el('voice-input-enabled').disabled = true;
+      el('voice-hold-ms').disabled = true;
+      try {
+        const saved = await api('/api/config', { voice_input: { enabled, hold_ms: holdMs } });
+        stateRequest++;
+        renderConfig(saved);
+        message('voice-message', enabled ? `已开启（长按 ${saved.voice_input.hold_ms} ms 触发，实时生效）。` : '已关闭语音输入。');
+      } catch (error) {
+        if (config?.voice_input) renderConfig(config);
+        message('voice-message', error.message, true);
+      } finally {
+        el('voice-input-enabled').disabled = false;
+        el('voice-hold-ms').disabled = false;
+      }
+    }
+    for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
         btn.setAttribute('aria-pressed', String(btn.dataset.mode === normalized));
       }
       el('rime-theme-preview').dataset.mode = normalized;
@@ -2164,6 +2278,101 @@
       setUnsaved('fuzzy-unsaved', true);
       syncFuzzyDetails();
       message('fuzzy-message');
+    }
+    listen('voice-input-enabled', 'change', () => saveVoiceInputConfig());
+    listen('voice-hold-ms', 'change', () => saveVoiceInputConfig());
+    listen('voice-install-model', 'click', () => startVoiceInstall());
+    function renderVoice(status, job) {
+      if (status) voiceStatus = status;
+      if (job) {
+        const logDetails = el('voice-log-details');
+        if (job.running !== voiceJob?.running || job.error !== voiceJob?.error || job.logs?.length) {
+          logDetails.hidden = false;
+          if (job.running || job.error) logDetails.open = true;
+        }
+        voiceJob = job;
+      }
+      if (!voiceStatus) return;
+      const modelEl = el('voice-model-status');
+      const totalMb = Math.round(((voiceStatus.runtime_size_bytes || 0) + (voiceStatus.model_size_bytes || 0)) / (1024 * 1024));
+      if (voiceStatus.ready) {
+        modelEl.textContent = totalMb >= 1 ? `已就绪（${totalMb} MB）` : '已就绪';
+        modelEl.classList.add('good');
+      } else if (voiceStatus.runtime_installed || voiceStatus.model_installed) {
+        modelEl.textContent = '部分安装（点击下方补全）';
+        modelEl.classList.remove('good');
+      } else {
+        modelEl.textContent = '未安装（~175 MB）';
+        modelEl.classList.remove('good');
+      }
+      const busy = voiceStarting || Boolean(voiceJob?.running);
+      const installBtn = el('voice-install-model');
+      installBtn.disabled = busy || voiceStatus.ready;
+      installBtn.textContent = busy ? '正在安装离线语音模型…' : (voiceStatus.ready ? '离线语音模型已就绪' : '一键安装离线语音模型');
+      if (voiceJob) {
+        const feedback = voiceJob.error || (voiceJob.running ? '正在下载并安装 sherpa-onnx 与 SenseVoice 模型…' : (voiceJob.completed ? '离线语音模型已安装完成，可直接长按 Alt 试用。' : ''));
+        if (feedback) message('voice-message', feedback, Boolean(voiceJob.error));
+        const logs = el('voice-logs');
+        const body = (voiceJob.logs || []).join('\n') || (busy ? '正在启动…' : '等待操作。');
+        if (logs.textContent !== body) {
+          const follow = logs.scrollHeight - logs.scrollTop <= logs.clientHeight + 8;
+          logs.textContent = body;
+          if (follow) logs.scrollTop = logs.scrollHeight;
+        }
+      }
+    }
+    async function refreshVoice() {
+      if (checkingVoice || voiceStarting) return;
+      checkingVoice = true;
+      const version = voiceVersion;
+      try {
+        const job = await api('/api/voice/setup');
+        if (version === voiceVersion) renderVoice(job.voice, job);
+      } catch (error) {
+        if (version === voiceVersion) message('voice-message', error.message, true);
+      } finally {
+        checkingVoice = false;
+      }
+    }
+    async function startVoiceInstall() {
+      if (voiceStarting || voiceJob?.running) return;
+      voiceStarting = true;
+      voiceVersion++;
+      renderVoice();
+      try {
+        const job = await api('/api/voice/install', {});
+        voiceStarting = false;
+        renderVoice(null, job);
+        refreshVoice();
+      } catch (error) {
+        voiceStarting = false;
+        renderVoice();
+        message('voice-message', error.message, true);
+      }
+    }
+    async function saveVoiceInputConfig() {
+      const enabled = el('voice-input-enabled').checked;
+      const rawHold = el('voice-hold-ms').value.trim();
+      const holdMs = Number(rawHold);
+      el('voice-hold-wrap').hidden = !enabled;
+      if (!Number.isInteger(holdMs) || holdMs < 150 || holdMs > 1500) {
+        message('voice-message', '长按触发阈值须为 150–1500 之间的整数毫秒。', true);
+        return;
+      }
+      el('voice-input-enabled').disabled = true;
+      el('voice-hold-ms').disabled = true;
+      try {
+        const saved = await api('/api/config', { voice_input: { enabled, hold_ms: holdMs } });
+        stateRequest++;
+        renderConfig(saved);
+        message('voice-message', enabled ? `已开启（长按 ${saved.voice_input.hold_ms} ms 触发，实时生效）。` : '已关闭语音输入。');
+      } catch (error) {
+        if (config?.voice_input) renderConfig(config);
+        message('voice-message', error.message, true);
+      } finally {
+        el('voice-input-enabled').disabled = false;
+        el('voice-hold-ms').disabled = false;
+      }
     }
     for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {
       btn.addEventListener('click', () => setRimeThemeMode(btn.dataset.mode, true));
@@ -3326,6 +3535,9 @@
         if (data.rime && (!rimeStatus || (!rimeStarting && !checkingRime && rimeVer === rimeVersion))) {
           renderRime(data.rime, data.rime_setup_job);
         }
+        if (data.voice && (!voiceStatus || (!voiceStarting && !checkingVoice))) {
+          renderVoice(data.voice, data.voice_setup_job);
+        }
         renderTranslate(data.config.translate);
         renderTranslatePause(data.translate_pause);
         if (refreshSetup) {
@@ -3389,12 +3601,14 @@
     }, 750);
     setInterval(() => {
       if (!document.hidden && (currentTab === 'capture' || rimeJob?.running)) refreshRime();
+      if (!document.hidden && (currentTab === 'capture' || voiceJob?.running)) refreshVoice();
     }, 750);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
       refreshState();
       pollJobs();
       if (currentTab === 'capture' || rimeJob?.running) refreshRime();
+      if (currentTab === 'capture' || voiceJob?.running) refreshVoice();
     });
   </script>
 </body>
