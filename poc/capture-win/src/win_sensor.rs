@@ -453,10 +453,11 @@ impl Worker {
         };
 
         let editable = source.is_some();
-        let from_value = matches!(&source, Some(TextSource::Value(_)));
         let mut text = source.map(TextSource::read).transpose()?.flatten();
         self.check_focus(window, &element)?;
-        let empty_value = from_value && text.as_ref().is_some_and(|text| text.trim().is_empty());
+        let empty_value = text
+            .as_ref()
+            .is_some_and(|text| !text.chars().any(is_meaningful));
         let pattern = self.scope_pattern(window, &element, &path, editable)?;
         let mut text_scope = if let Some(pattern) = pattern {
             let mut scope = self.read_text_scope(window, &element, &pattern, editable)?;
@@ -544,7 +545,7 @@ impl Worker {
                 control_id: id,
                 text,
             }),
-            scope_control_id: text_scope.as_ref().map(|_| id),
+            scope_control_id: Some(id),
             text_scope,
         })
     }
@@ -2057,5 +2058,29 @@ mod tests {
         assert!(should_refresh_peer(Some(true), false));
         assert!(!should_refresh_peer(Some(false), false));
         assert!(!should_refresh_peer(Some(true), true));
+    }
+
+    #[test]
+    fn zero_width_empty_value_discards_scope_overlays() {
+        let mut text = Some("\u{200b}\u{feff} \r\n".to_owned());
+        let empty_value = text
+            .as_ref()
+            .is_some_and(|text| !text.chars().any(is_meaningful));
+        assert!(empty_value);
+        let mut scope = FocusTextScope {
+            editable: true,
+            multiline: true,
+            selection: Some("Overlay".into()),
+            current_line: Some("Overlay".into()),
+            anchor: Some([1, 2, 3, 4]),
+        };
+        clear_placeholder_text(&mut text, Some(&mut scope), empty_value, &[]);
+        assert_eq!(
+            scope,
+            FocusTextScope {
+                editable: true,
+                ..FocusTextScope::default()
+            }
+        );
     }
 }

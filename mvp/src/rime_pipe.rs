@@ -255,6 +255,7 @@ struct EditableTracker {
     // Only the current foreground control can supply a live buffer. A focus change starts
     // a baseline, even when another window used the same control ID or contained the same text.
     current: Option<EditableBuffer>,
+    focused_control: Option<FocusedControl>,
     scope: Option<ObservedScope>,
     edit_seq: u64,
     seen: u64,
@@ -264,11 +265,19 @@ struct EditableTracker {
     uia_suppress_until: Option<Instant>,
 }
 
+struct FocusedControl {
+    window: WindowKey,
+    focus: Option<usize>,
+    control_id: u64,
+    observed_at: Instant,
+}
+
 struct EditableBuffer {
     window: WindowKey,
     focus: Option<usize>,
     control_id: u64,
     peer: Option<String>,
+    dialog_title: Option<String>,
     observed_at: Instant,
     text: Option<String>,
     seedable: bool,
@@ -281,9 +290,65 @@ struct ObservedScope {
     focus: Option<usize>,
     control: Option<u64>,
     peer: Option<String>,
+    dialog_title: Option<String>,
     observed_at: Instant,
     scope: FocusTextScope,
     full_text: Option<String>,
+}
+
+fn is_blank_text(text: &str) -> bool {
+    !text.chars().any(crate::rime::effective_char)
+}
+
+pub(crate) fn normalize_dialog_title(title: &str) -> String {
+    let mut rest = title.trim();
+    loop {
+        let stripped = rest.trim_start_matches(['*', '●', '•']).trim_start();
+        if stripped.len() != rest.len() && !stripped.is_empty() {
+            rest = stripped;
+            continue;
+        }
+        if let Some(badge_rest) = strip_leading_unread_badge(rest) {
+            rest = badge_rest;
+            continue;
+        }
+        break;
+    }
+    rest.trim().to_owned()
+}
+
+fn strip_leading_unread_badge(text: &str) -> Option<&str> {
+    let close = match text.as_bytes().first()? {
+        b'(' => ')',
+        b'[' => ']',
+        _ => return None,
+    };
+    let inner = &text[1..];
+    let end = inner.find(close)?;
+    let badge = &inner[..end];
+    let digits = badge.strip_suffix('+').unwrap_or(badge);
+    if !(1..=3).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after = &inner[end + 1..];
+    if !after.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let remaining = after.trim_start();
+    (!remaining.is_empty()).then_some(remaining)
+}
+
+fn dialog_scope_title(peer: Option<&str>, context: &ContextSnapshot) -> Option<String> {
+    if peer.is_some() {
+        return None;
+    }
+    let raw = context
+        .file_name
+        .as_deref()
+        .or(context.tab_title.as_deref())
+        .unwrap_or(&context.window_title);
+    let normalized = normalize_dialog_title(raw);
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 impl ObservedScope {
@@ -296,7 +361,17 @@ impl ObservedScope {
         self.scope
             .selection
             .as_deref()
-            .filter(|text| !text.trim().is_empty())
+            .filter(|text| !is_blank_text(text))
+    }
+
+    fn is_empty_editable(&self) -> bool {
+        self.scope.editable && self.full_text.as_deref().is_some_and(is_blank_text)
+    }
+
+    fn is_empty_current_line(&self) -> bool {
+        self.scope.editable
+            && self.full_text.is_none()
+            && self.scope.current_line.as_deref().is_some_and(is_blank_text)
     }
 }
 
@@ -349,9 +424,12 @@ impl RimeContextSources {
     }
 
     pub(crate) fn push_voice_commit(&self, window: WindowKey, text: String, now: Instant) {
-        if text.trim().is_empty() {
+        if is_blank_text(&text) {
             return;
         }
+        // Give host UIA a short settle window after SendInput(KEYEVENTF_UNICODE) so a
+        // lagging empty UIA snapshot cannot wipe the voice draft or translate bar.
+        self.suppress_uia_edit(window, Some(now + COMPOSING_UIA_SETTLE));
         let mut queue = self.voice_commits.lock().unwrap();
         while queue.len() >= 16 {
             queue.pop_front();
@@ -429,12 +507,21 @@ impl RimeContextSources {
         let peer = self
             .peer_name(window, observed_at)
             .or_else(|| context.peer_name.clone());
+        let dialog_title = dialog_scope_title(peer.as_deref(), context);
         let mut reranker_update: Option<Option<String>> = None;
         {
             let mut edits = self.editable.lock().unwrap();
             if edits.injecting || edits.ignore_through.is_some_and(|end| observed_at <= end) {
                 return;
             }
+            edits.focused_control = editable.map(|(id, _)| id).or(scope_control_id).map(|control_id| {
+                FocusedControl {
+                    window,
+                    focus,
+                    control_id,
+                    observed_at,
+                }
+            });
             let suppressed = edits.composing_window == Some(window)
                 || edits
                     .uia_suppress_until
@@ -460,6 +547,7 @@ impl RimeContextSources {
                 focus,
                 control: scope_control_id,
                 peer: peer.clone(),
+                dialog_title: dialog_title.clone(),
                 observed_at,
                 scope,
                 full_text: full_text.clone(),
@@ -490,6 +578,7 @@ impl RimeContextSources {
             if let Some(buffer) = &mut edits.current
                 && (buffer.window, buffer.control_id, buffer.focus) == (window, control_id, focus)
                 && buffer.peer == peer
+                && buffer.dialog_title == dialog_title
             {
                 buffer.observed_at = observed_at;
                 if !suppressed && buffer.fingerprint != fingerprint {
@@ -507,6 +596,7 @@ impl RimeContextSources {
                     focus,
                     control_id,
                     peer,
+                    dialog_title,
                     observed_at,
                     text: if suppressed { None } else { full_text },
                     seedable: !suppressed,
@@ -528,6 +618,7 @@ impl RimeContextSources {
     pub(crate) fn publish_uia_non_editable(&self, _window: WindowKey) {
         let mut edits = self.editable.lock().unwrap();
         edits.current = None;
+        edits.focused_control = None;
         edits.scope = None;
         edits.seen = edits.edit_seq;
     }
@@ -578,18 +669,79 @@ impl RimeContextSources {
         }
     }
 
-    fn control(&self, window: WindowKey, focus: Option<usize>, now: Instant) -> Option<u64> {
-        self.editable
+    pub(crate) fn focused_control(
+        &self,
+        window: WindowKey,
+        focus: Option<usize>,
+        now: Instant,
+    ) -> Option<u64> {
+        let edits = self.editable.lock().unwrap();
+        edits
+            .focused_control
+            .as_ref()
+            .filter(|c| {
+                c.window == window
+                    && c.focus == focus
+                    && now.saturating_duration_since(c.observed_at) < UIA_CONTEXT_TTL
+            })
+            .map(|c| c.control_id)
+            .or_else(|| {
+                edits
+                    .current
+                    .as_ref()
+                    .filter(|b| {
+                        b.window == window
+                            && b.focus == focus
+                            && now.saturating_duration_since(b.observed_at) < UIA_CONTEXT_TTL
+                    })
+                    .map(|b| b.control_id)
+            })
+    }
+
+    pub(crate) fn has_fresh_uia(&self, window: WindowKey, now: Instant) -> bool {
+        self.uia
             .lock()
             .unwrap()
-            .current
             .as_ref()
-            .filter(|b| {
-                b.window == window
-                    && b.focus == focus
-                    && now.saturating_duration_since(b.observed_at) < UIA_CONTEXT_TTL
+            .is_some_and(|(key, _, at)| {
+                *key == window && now.saturating_duration_since(*at) < UIA_CONTEXT_TTL
             })
-            .map(|b| b.control_id)
+    }
+
+    pub(crate) fn dialog_title(&self, window: WindowKey, now: Instant) -> Option<String> {
+        let peer = self.peer_name(window, now);
+        let uia = self.uia.lock().unwrap();
+        let (_, context, observed) = uia.as_ref()?;
+        if context.access != Access::Normal
+            || (context.window_id, context.process_id) != window
+            || now.saturating_duration_since(*observed) >= UIA_CONTEXT_TTL
+        {
+            return None;
+        }
+        dialog_scope_title(peer.as_deref().or(context.peer_name.as_deref()), context)
+    }
+
+    pub(crate) fn is_editable_empty_since(
+        &self,
+        window: WindowKey,
+        focus: Option<usize>,
+        since: Instant,
+        now: Instant,
+    ) -> bool {
+        let edits = self.editable.lock().unwrap();
+        if let Some(scope) = edits.scope.as_ref().filter(|s| {
+            (s.window, s.focus) == (window, focus)
+                && s.observed_at >= since
+                && now.saturating_duration_since(s.observed_at) < UIA_CONTEXT_TTL
+        }) {
+            return scope.is_empty_editable() || scope.is_empty_current_line();
+        }
+        edits.current.as_ref().is_some_and(|b| {
+            (b.window, b.focus) == (window, focus)
+                && b.observed_at >= since
+                && now.saturating_duration_since(b.observed_at) < UIA_CONTEXT_TTL
+                && b.text.as_deref().is_some_and(is_blank_text)
+        })
     }
 
     pub(crate) fn suppress_uia_edit(&self, window: WindowKey, until: Option<Instant>) {
@@ -613,7 +765,7 @@ impl RimeContextSources {
         edits.seen = edits.edit_seq;
     }
 
-    fn uia_suppressed(&self, window: WindowKey, now: Instant) -> bool {
+    pub(crate) fn uia_suppressed(&self, window: WindowKey, now: Instant) -> bool {
         let edits = self.editable.lock().unwrap();
         edits.composing_window == Some(window)
             || edits.uia_suppress_until.is_some_and(|until| now <= until)
@@ -662,6 +814,7 @@ impl RimeContextSources {
         let mut edits = self.editable.lock().unwrap();
         edits.injecting = injecting;
         edits.current = None;
+        edits.focused_control = None;
         edits.scope = None;
         edits.ignore_through = Some(Instant::now());
     }
@@ -726,6 +879,13 @@ impl RimeContextSources {
             .is_some_and(|b| (b.window, b.focus) != (window, focus))
         {
             edits.current = None;
+        }
+        if edits
+            .focused_control
+            .as_ref()
+            .is_some_and(|c| (c.window, c.focus) != (window, focus))
+        {
+            edits.focused_control = None;
         }
         if edits
             .scope
@@ -823,7 +983,7 @@ impl InputFocus {
         Self {
             window,
             hwnd,
-            control: sources.control(window, hwnd, now),
+            control: sources.focused_control(window, hwnd, now),
         }
     }
 
@@ -837,6 +997,7 @@ struct PipeDraft {
     composer: RimeComposerEngine,
     approved_focus: Option<usize>,
     approved_control: Option<u64>,
+    approved_dialog_title: Option<String>,
     approved_anchor: Option<AnchorRect>,
     // An intercepted Enter retains its draft until send succeeds, another edit or blur.
     deferred: bool,
@@ -848,9 +1009,61 @@ struct PipeDraft {
     reranker: Option<Arc<ContextReranker>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ScopeTarget {
+    focus: InputFocus,
+    control: Option<u64>,
+    peer: Option<String>,
+    dialog_title: Option<String>,
+}
+
+impl ScopeTarget {
+    fn compatible_with(&self, next: &Self, fresh_uia: bool, allow_control_drop: bool) -> bool {
+        if self.focus.window != next.focus.window || self.focus.hwnd != next.focus.hwnd {
+            return false;
+        }
+        let focus_ctrl_ok = match (self.focus.control, next.focus.control) {
+            (None, _) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(_), None) => allow_control_drop && !fresh_uia,
+        };
+        let scope_ctrl_ok = match (self.control, next.control) {
+            (None, _) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(_), None) => allow_control_drop && !fresh_uia,
+        };
+        let peer_ok = match (self.peer.as_deref(), next.peer.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            (None, _) => true,
+            (Some(_), None) => !fresh_uia,
+        };
+        let title_ok = self.peer.is_some()
+            || next.peer.is_some()
+            || self.dialog_title.is_none()
+            || next.dialog_title.is_none()
+            || self.dialog_title == next.dialog_title;
+        focus_ctrl_ok && scope_ctrl_ok && peer_ok && title_ok
+    }
+
+    fn merge(&mut self, next: &Self) {
+        if self.focus.control.is_none() {
+            self.focus.control = next.focus.control;
+        }
+        if self.control.is_none() {
+            self.control = next.control;
+        }
+        if self.peer.is_none() && next.peer.is_some() {
+            self.peer.clone_from(&next.peer);
+            self.dialog_title = None;
+        } else if self.peer.is_none() && self.dialog_title.is_none() {
+            self.dialog_title.clone_from(&next.dialog_title);
+        }
+    }
+}
+
 #[derive(Default)]
 struct ScopeTranslation {
-    target: Option<(InputFocus, Option<u64>, Option<String>)>,
+    target: Option<ScopeTarget>,
     active: Option<TranslatePayload>,
     selection_anchor: Option<[i32; 4]>,
     edited: bool,
@@ -859,52 +1072,41 @@ struct ScopeTranslation {
 }
 
 impl ScopeTranslation {
-    fn same_target(
-        previous: &(InputFocus, Option<u64>, Option<String>),
-        target: InputFocus,
-        control: Option<u64>,
-        peer: Option<&str>,
-    ) -> bool {
-        if previous.0.window != target.window || previous.0.hwnd != target.hwnd {
-            return false;
-        }
-        let prev_ctrl = previous.1.or(previous.0.control);
-        let next_ctrl = control.or(target.control);
-        let control_ok = !matches!((prev_ctrl, next_ctrl), (Some(a), Some(b)) if a != b);
-        control_ok && !peers_conflict(previous.2.as_deref(), peer)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         target: InputFocus,
         scope: Option<&ObservedScope>,
+        peer: Option<String>,
+        dialog_title: Option<String>,
         draft: Option<&str>,
         edited: bool,
         dragging: bool,
     ) -> Option<Option<TranslatePayload>> {
-        let control = scope.and_then(|s| s.control);
-        let peer = scope.and_then(|s| s.peer.as_deref());
+        let key = ScopeTarget {
+            focus: target,
+            control: scope.and_then(|s| s.control),
+            peer,
+            dialog_title,
+        };
         let previous = self.active.clone();
-        if let Some(prev) = self
-            .target
-            .as_mut()
-            .filter(|prev| Self::same_target(prev, target, control, peer))
-        {
-            prev.0 = InputFocus {
-                control: target.control.or(prev.0.control),
-                ..target
-            };
-            if control.is_some() {
-                prev.1 = control;
-            }
-            if let Some(peer) = peer {
-                prev.2 = Some(peer.to_owned());
+        let allow_control_drop = scope.is_some_and(|s| s.scope.editable);
+        if let Some(existing) = &mut self.target {
+            if existing.compatible_with(&key, false, allow_control_drop) {
+                existing.merge(&key);
+            } else {
+                self.target = Some(key);
+                self.active = None;
+                self.selection_anchor = None;
+                self.edited = false;
             }
         } else {
-            self.target = Some((target, control, peer.map(str::to_owned)));
+            self.target = Some(key);
+        }
+        if scope.is_some_and(ObservedScope::is_empty_editable) {
             self.active = None;
             self.selection_anchor = None;
-            self.edited = false;
+            return (previous != self.active).then(|| self.active.clone());
         }
         let is_editable = scope.is_none_or(|s| s.scope.editable);
         self.edited |= edited && is_editable;
@@ -942,10 +1144,10 @@ impl ScopeTranslation {
             });
         } else if is_editable && self.edited && (edited || was_selected) {
             let line = match scope.and_then(|s| s.scope.current_line.as_deref()) {
-                Some(line) => (!line.trim().is_empty() && line.len() <= 4096).then_some(line),
+                Some(line) => (!is_blank_text(line) && line.len() <= 4096).then_some(line),
                 None => draft
                     .and_then(|text| text.rsplit('\n').next())
-                    .filter(|line| !line.trim().is_empty() && line.len() <= 4096),
+                    .filter(|line| !is_blank_text(line) && line.len() <= 4096),
             };
             self.active =
                 line.map(|line| TranslatePayload::current_line(line, full_text, multiline));
@@ -1048,6 +1250,7 @@ impl PipeDraft {
     }
 
     fn hide(&mut self, bridge: Option<&dyn RimeTranslateBridge>) {
+        self.approved_dialog_title = None;
         self.approved_anchor = None;
         self.translation = ScopeTranslation::default();
         self.deferred = false;
@@ -1102,6 +1305,7 @@ impl PipeDraft {
                 if let Some(reranker) = &self.reranker {
                     reranker.set_restricted(true);
                 }
+                self.hide(bridge);
             }
             return;
         };
@@ -1125,22 +1329,39 @@ impl PipeDraft {
                 window_title(target.window),
                 now,
             );
-            if peers_conflict(active_peer.as_deref(), updated.peer_name.as_deref()) {
+            let peer_changed = peers_conflict(active_peer.as_deref(), updated.peer_name.as_deref())
+                || (active_peer.is_some()
+                    && updated.peer_name.is_none()
+                    && sources.has_fresh_uia(target.window, now));
+            let live_title = if active_peer.is_none() && updated.peer_name.is_none() {
+                sources.dialog_title(target.window, now)
+            } else {
+                None
+            };
+            let title_changed = self.approved_dialog_title.is_some()
+                && live_title.is_some()
+                && self.approved_dialog_title != live_title;
+            if peer_changed || title_changed {
                 self.suspend(now, bridge);
             } else {
                 if active_peer.is_none()
                     && let Some(peer) = updated.peer_name.clone()
                 {
                     self.composer.adopt_peer(peer.clone());
-                    if let Some((_, _, saved_peer)) = &mut self.translation.target {
-                        *saved_peer = Some(peer);
+                    if let Some(saved) = &mut self.translation.target {
+                        saved.peer = Some(peer);
+                        saved.dialog_title = None;
                     }
+                    self.approved_dialog_title = None;
                     if let Some(bridge) = bridge {
                         bridge.update_context(target.window, &updated);
                     }
                 }
                 if target.control.is_some() {
                     self.approved_control = target.control;
+                }
+                if self.approved_dialog_title.is_none() {
+                    self.approved_dialog_title = live_title;
                 }
             }
         }
@@ -1178,15 +1399,20 @@ impl PipeDraft {
         if let Some(active) = self.composer.context() {
             if (active.window_id, active.process_id) != target.window
                 || peers_conflict(active.peer_name.as_deref(), context.peer_name.as_deref())
+                || (active.peer_name.is_some()
+                    && context.peer_name.is_none()
+                    && sources.has_fresh_uia(target.window, now))
             {
                 self.suspend(now, bridge);
             } else if active.peer_name.is_none()
                 && let Some(peer) = context.peer_name.clone()
             {
                 self.composer.adopt_peer(peer.clone());
-                if let Some((_, _, saved_peer)) = &mut self.translation.target {
-                    *saved_peer = Some(peer);
+                if let Some(saved) = &mut self.translation.target {
+                    saved.peer = Some(peer);
+                    saved.dialog_title = None;
                 }
+                self.approved_dialog_title = None;
                 if let Some(bridge) = bridge {
                     bridge.update_context(target.window, &context);
                 }
@@ -1198,6 +1424,11 @@ impl PipeDraft {
         if target.control.is_some() || self.composer.context().is_none() {
             self.approved_control = target.control;
         }
+        self.approved_dialog_title = if context.peer_name.is_none() {
+            sources.dialog_title(target.window, now)
+        } else {
+            None
+        };
         context
     }
 
@@ -1232,12 +1463,13 @@ impl PipeDraft {
         }
         let context = self.context(target, &inspected, sources, now, bridge);
         let from_rime = matches!(edit, Edit::Rime(_));
+        let is_backspace = matches!(&edit, Edit::Rime(event) if event.op == RimeOp::Backspace);
         match edit {
             Edit::Uia => {
                 let Some(text) = sources.take_uia_edit(&context, target.hwnd, now) else {
                     return;
                 };
-                if text.trim().is_empty() {
+                if is_blank_text(&text) {
                     self.composer.clear_scope(Some(&context), target.hwnd);
                 } else if !self
                     .composer
@@ -1324,6 +1556,31 @@ impl PipeDraft {
                 }
             }
         }
+        if is_backspace
+            && self.composer.draft_text().is_none_or(is_blank_text)
+            && scope.as_ref().is_none_or(|s| {
+                s.full_text.as_deref().is_some_and(|full| {
+                    is_blank_text(full)
+                        || full
+                            .chars()
+                            .filter(|&c| crate::rime::effective_char(c))
+                            .count()
+                            <= 1
+                })
+            })
+        {
+            self.composer.clear_scope(Some(&context), target.hwnd);
+            if let Some(reranker) = &self.reranker {
+                reranker.clear_active();
+            }
+            self.translation.active = None;
+            self.translation.selection_anchor = None;
+            self.translation.pending_edit = None;
+            if let Some(bridge) = bridge {
+                bridge.on_clear();
+            }
+            return;
+        }
         self.sync_reranker_active(target.window, scope.as_ref());
         self.approved_anchor = inspected.anchor;
         if from_rime
@@ -1367,10 +1624,18 @@ impl PipeDraft {
             .context()
             .filter(|active| active.same_scope(context))
             .and_then(|_| self.composer.draft_text());
+        let peer = scope
+            .and_then(|s| s.peer.clone())
+            .or_else(|| context.peer_name.clone());
+        let dialog_title = if peer.is_some() {
+            None
+        } else {
+            scope.and_then(|s| s.dialog_title.clone())
+        };
         let previous_anchor = self.translation.selection_anchor;
         let change = self
             .translation
-            .update(target, scope, draft, edited, dragging);
+            .update(target, scope, peer, dialog_title, draft, edited, dragging);
         let selection_anchor =
             self.translation
                 .selection_anchor
@@ -1416,44 +1681,46 @@ impl PipeDraft {
             return;
         }
         let scope = sources.uia_scope(target, now);
-        let control = scope.as_ref().and_then(|scope| scope.control);
-        let peer = scope.as_ref().and_then(|scope| scope.peer.as_deref());
-        let reset_translation = self.translation.target.as_ref().is_some_and(
-            |(previous, previous_control, previous_peer)| {
-                let control_changed = matches!(
-                    (*previous_control, control),
-                    (Some(old), Some(new)) if old != new
-                ) || matches!(
-                    (previous.control, target.control),
-                    (Some(old), Some(new)) if old != new
-                ) || (previous_control.is_some()
-                    && control.is_none()
-                    && (self.composer.draft_text().is_none()
-                        || self.translation.active.as_ref().is_some_and(|active| {
-                            active.full_text.is_none()
-                                || active.kind != TranslateScopeKind::EditableCurrentLine
-                        })));
-                previous.window != target.window
-                    || previous.hwnd != target.hwnd
-                    || control_changed
-                    || peers_conflict(previous_peer.as_deref(), peer)
-            },
-        );
-        if reset_translation {
+        let scope_control = scope.as_ref().and_then(|scope| scope.control);
+        let peer = scope
+            .as_ref()
+            .and_then(|scope| scope.peer.clone())
+            .or_else(|| sources.peer_name(target.window, now));
+        let dialog_title = if peer.is_some() {
+            None
+        } else {
+            scope
+                .as_ref()
+                .and_then(|scope| scope.dialog_title.clone())
+                .or_else(|| sources.dialog_title(target.window, now))
+        };
+        let current_target = ScopeTarget {
+            focus: target,
+            control: scope_control,
+            peer,
+            dialog_title,
+        };
+        let fresh_uia = sources.has_fresh_uia(target.window, now);
+        let allow_control_drop = scope.as_ref().is_some_and(|s| s.scope.editable)
+            && self.composer.draft_text().is_some()
+            && !self.translation.active.as_ref().is_some_and(|active| {
+                active.full_text.is_none()
+                    || active.kind != TranslateScopeKind::EditableCurrentLine
+            });
+        let switched_non_editable = self
+            .translation
+            .active
+            .as_ref()
+            .is_some_and(|p| p.kind == TranslateScopeKind::EditableCurrentLine)
+            && scope.as_ref().is_some_and(|s| !s.scope.editable);
+        if self.translation.target.as_ref().is_some_and(|previous| {
+            !previous.compatible_with(&current_target, fresh_uia, allow_control_drop)
+        }) || switched_non_editable
+        {
             self.translation = ScopeTranslation::default();
             bridge.on_clear();
-        } else if let Some((prev_focus, prev_control, saved_peer)) = &mut self.translation.target {
-            if prev_focus.control.is_none() && target.control.is_some() {
-                prev_focus.control = target.control;
-            }
-            if prev_control.is_none() && control.is_some() {
-                *prev_control = control;
-            }
-            if saved_peer.is_none()
-                && let Some(peer) = peer
-            {
-                *saved_peer = Some(peer.to_owned());
-            }
+        } else if let Some(previous) = &mut self.translation.target {
+            previous.merge(&current_target);
         }
         if let Some(rime_at) = self.translation.last_rime_edit
             && scope.as_ref().is_some_and(|s| s.observed_at <= rime_at)
@@ -1464,9 +1731,11 @@ impl PipeDraft {
         let has_pending = self
             .translation
             .pending_edit
-            .is_some_and(|(at, focus, _)| {
+            .is_some_and(|(at, focus, control)| {
                 focus.window == target.window
                     && focus.hwnd == target.hwnd
+                    && !matches!((focus.control, target.control), (Some(a), Some(b)) if a != b)
+                    && !matches!((control, scope_control), (Some(a), Some(b)) if a != b)
                     && (scope.as_ref().is_some_and(|s| s.observed_at >= at)
                         || now.saturating_duration_since(at) >= Duration::from_millis(150))
             });
@@ -1480,6 +1749,29 @@ impl PipeDraft {
             return;
         }
         let edited = has_pending;
+        if (self.translation.pending_edit.is_none() || edited)
+            && self.translation.active.is_some()
+            && scope
+                .as_ref()
+                .is_some_and(|s| s.is_empty_editable() || s.is_empty_current_line())
+        {
+            if scope.as_ref().is_some_and(ObservedScope::is_empty_editable)
+                && self
+                    .composer
+                    .context()
+                    .is_some_and(|active| (active.window_id, active.process_id) == target.window)
+            {
+                self.composer.clear_scope(None, target.hwnd);
+                if let Some(reranker) = &self.reranker {
+                    reranker.clear_active();
+                }
+            }
+            self.translation.active = None;
+            self.translation.selection_anchor = None;
+            self.translation.pending_edit = None;
+            bridge.on_clear();
+            return;
+        }
         let selection = scope.as_ref().and_then(ObservedScope::selection);
         let prior_selection = self
             .translation
@@ -1614,6 +1906,17 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                         let target = InputFocus::foreground(&sources, now);
                         state.observe(target, &sources, now, bridge);
                         if target.window != window {
+                            if state
+                                .translation
+                                .target
+                                .as_ref()
+                                .is_some_and(|t| t.focus.window != target.window)
+                            {
+                                state.translation = ScopeTranslation::default();
+                                if let Some(bridge) = bridge {
+                                    bridge.on_clear();
+                                }
+                            }
                             continue;
                         }
                         sources.record_rime_window(window, now);
@@ -2830,6 +3133,7 @@ mod tests {
             focus: target.hwnd,
             control: target.control,
             peer: None,
+            dialog_title: None,
             observed_at: Instant::now(),
             scope: FocusTextScope {
                 editable: true,
@@ -2841,20 +3145,20 @@ mod tests {
         };
         let draft = Some("旧草稿");
         assert_eq!(
-            translation.update(target, Some(&observed), draft, true, false),
+            translation.update(target, Some(&observed), None, None, draft, true, false),
             Some(Some(TranslatePayload::current_line("当前行", None, true)))
         );
 
         observed.scope.current_line = Some(String::new());
         assert_eq!(
-            translation.update(target, Some(&observed), draft, true, false),
+            translation.update(target, Some(&observed), None, None, draft, true, false),
             Some(None)
         );
         assert!(translation.active.is_none());
 
         observed.scope.current_line = None;
         assert_eq!(
-            translation.update(target, Some(&observed), draft, true, false),
+            translation.update(target, Some(&observed), None, None, draft, true, false),
             Some(Some(TranslatePayload::current_line("旧草稿", None, true)))
         );
     }
@@ -3000,9 +3304,15 @@ mod tests {
         let now = start + Duration::from_millis(3);
         let observed = sources.uia_scope(target(), now).unwrap();
         assert_eq!(
-            state
-                .translation
-                .update(target(), Some(&observed), Some(edited), false, true),
+            state.translation.update(
+                target(),
+                Some(&observed),
+                observed.peer.clone(),
+                observed.dialog_title.clone(),
+                Some(edited),
+                false,
+                true
+            ),
             None
         );
         state.poll_translation(target(), &sources, now, Some(&bridge), inspected);
@@ -4044,5 +4354,464 @@ mod tests {
         assert!(!sources.recent_rime_window(window, now, Duration::from_secs(5)));
         sources.record_rime_window(window, now);
         assert!(sources.recent_rime_window(window, now, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn normalize_dialog_title_strips_badges_and_dirty_markers_without_touching_years() {
+        assert_eq!(normalize_dialog_title("  * (1) Chat A  "), "Chat A");
+        assert_eq!(normalize_dialog_title("●• [999+] * Chat A"), "Chat A");
+        assert_eq!(normalize_dialog_title("(12) Chat A"), "Chat A");
+        assert_eq!(normalize_dialog_title("(2026) Roadmap"), "(2026) Roadmap");
+        assert_eq!(normalize_dialog_title("(1)Roadmap"), "(1)Roadmap");
+        assert_eq!(normalize_dialog_title("(1)"), "(1)");
+        assert_eq!(normalize_dialog_title("* "), "*");
+    }
+
+    #[test]
+    fn scope_translation_never_falls_back_to_draft_when_uia_full_text_is_empty() {
+        let target = target();
+        let mut translation = ScopeTranslation::default();
+        let mut observed = ObservedScope {
+            window: target.window,
+            focus: target.hwnd,
+            control: target.control,
+            peer: None,
+            dialog_title: None,
+            observed_at: Instant::now(),
+            scope: FocusTextScope {
+                editable: true,
+                current_line: Some("你好".into()),
+                ..Default::default()
+            },
+            full_text: Some("你好".into()),
+        };
+        assert_eq!(
+            translation.update(target, Some(&observed), None, None, Some("你好"), true, false),
+            Some(Some(TranslatePayload::current_line(
+                "你好",
+                Some("你好".into()),
+                false
+            )))
+        );
+        for blank in ["", "  \n", "\u{200b}\u{feff} "] {
+            observed.full_text = Some(blank.into());
+            observed.scope.current_line = None;
+            let was_active = translation.active.is_some();
+            assert_eq!(
+                translation.update(target, Some(&observed), None, None, Some("旧草稿"), false, false),
+                was_active.then_some(None)
+            );
+            assert!(translation.active.is_none());
+        }
+    }
+
+    #[test]
+    fn empty_box_clears_even_without_uia_fingerprint_change_or_full_text() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut state = PipeDraft::default();
+        let target = target();
+        let now = Instant::now();
+
+        // Baseline buffer fingerprint is hash("").
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        // Simulate Rime typing while UIA still reports empty text (same fingerprint).
+        state.edit(
+            hint(RimeOp::Commit, "你好"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        state.translation.pending_edit = None;
+        state.translation.active = Some(TranslatePayload::current_line("你好", None, false));
+        state.translation.target = Some(ScopeTarget {
+            focus: target,
+            control: target.control,
+            peer: None,
+            dialog_title: None,
+        });
+        // Post-edit UIA poll still observes empty text (same fingerprint as baseline "").
+        let t1 = now + Duration::from_millis(1);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            t1,
+        );
+        assert!(!sources.has_uia_edit(target.window, t1));
+        state.poll_translation(target, &sources, t1, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        assert!(state.composer.draft_text().is_none());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
+
+        // Full text None (oversized doc) with empty current_line also clears.
+        let t2 = now + Duration::from_millis(5);
+        sources.publish_uia_scope(
+            &sample(),
+            None,
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("".into()),
+                ..Default::default()
+            }),
+            t2,
+        );
+        state.translation.active = Some(TranslatePayload::current_line("旧行", None, true));
+        state.translation.target = Some(ScopeTarget {
+            focus: target,
+            control: target.control,
+            peer: None,
+            dialog_title: None,
+        });
+        state.poll_translation(target, &sources, t2, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn single_char_backspace_clears_translation_immediately() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut state = PipeDraft::default();
+        let target = target();
+        let now = Instant::now();
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "a")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("a".into()),
+                ..Default::default()
+            }),
+            now,
+        );
+        state.edit(
+            Edit::Uia,
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        let typed = now + Duration::from_millis(1);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "你")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("你".into()),
+                ..Default::default()
+            }),
+            typed,
+        );
+        state.edit(
+            Edit::Uia,
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            typed,
+            inspected,
+            || None,
+        );
+        assert!(state.translation.active.is_some());
+        state.edit(
+            hint(RimeOp::Backspace, ""),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            typed + Duration::from_millis(1),
+            inspected,
+            || None,
+        );
+        assert!(state.translation.active.is_none());
+        assert!(state.composer.draft_text().is_none());
+        assert!(state.translation.pending_edit.is_none());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn focus_control_peer_and_dialog_title_switches_clear_without_fake_edits() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut state = PipeDraft::default();
+        let target = target();
+        let now = Instant::now();
+        let snap = |title: &str, peer: Option<&str>| ContextSnapshot {
+            window_title: title.into(),
+            peer_name: peer.map(str::to_owned),
+            ..sample()
+        };
+        let seed_editable = |state: &mut PipeDraft, snap: &ContextSnapshot, text: &str, at| {
+            sources.publish_uia(snap, at);
+            sources.publish_uia_scope(
+                snap,
+                Some((7, "")),
+                Some(7),
+                Some(FocusTextScope {
+                    editable: true,
+                    ..Default::default()
+                }),
+                at,
+            );
+            sources.publish_uia_scope(
+                snap,
+                Some((7, text)),
+                Some(7),
+                Some(FocusTextScope {
+                    editable: true,
+                    current_line: Some(text.into()),
+                    ..Default::default()
+                }),
+                at,
+            );
+            state.edit(
+                Edit::Uia,
+                target,
+                &sources,
+                &deduper,
+                Some(&bridge),
+                at,
+                inspected,
+                || None,
+            );
+            assert!(state.translation.active.is_some());
+        };
+
+        // 1. Seed in Chat A.
+        let t0 = now;
+        sources.publish_uia(&snap("Chat A", None), t0);
+        sources.publish_uia_scope(
+            &snap("Chat A", None),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            t0,
+        );
+        seed_editable(&mut state, &snap("Chat A", None), "你好", t0 + Duration::from_millis(1));
+        assert!(state.translation.active.is_some());
+
+        // 2. Dirty marker and unread badge keep the same dialog open.
+        let t1 = t0 + Duration::from_millis(2);
+        sources.publish_uia(&snap("(1) * Chat A", None), t1);
+        sources.publish_uia_scope(
+            &snap("(1) * Chat A", None),
+            Some((7, "你好")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("你好".into()),
+                ..Default::default()
+            }),
+            t1,
+        );
+        state.observe(target, &sources, t1, Some(&bridge));
+        state.poll_translation(target, &sources, t1, Some(&bridge), inspected);
+        assert!(state.translation.active.is_some());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
+
+        // 3. Dialog title switches to Chat B reusing control_id 7: clears & does NOT fire fake edit.
+        let t2 = t0 + Duration::from_millis(3);
+        sources.publish_uia(&snap("Chat B", None), t2);
+        sources.publish_uia_scope(
+            &snap("Chat B", None),
+            Some((7, "已有草稿")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("已有草稿".into()),
+                ..Default::default()
+            }),
+            t2,
+        );
+        assert!(!sources.has_uia_edit(target.window, t2));
+        state.observe(target, &sources, t2, Some(&bridge));
+        state.poll_translation(target, &sources, t2, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        let clears_after_title = bridge.clears.load(Ordering::Relaxed);
+        assert!(clears_after_title >= 1);
+
+        // 4. Switching to a custom non-editable control with text_scope: None via scope_control_id clears.
+        let t3 = t0 + Duration::from_millis(4);
+        seed_editable(&mut state, &snap("Chat B", None), "再见", t3);
+        let t4 = t0 + Duration::from_millis(5);
+        sources.publish_uia_scope(&snap("Chat B", None), None, Some(99), None, t4);
+        let moved = InputFocus {
+            control: sources.focused_control(target.window, target.hwnd, t4),
+            ..target
+        };
+        assert_eq!(moved.control, Some(99));
+        state.poll_translation(moved, &sources, t4, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        assert!(bridge.clears.load(Ordering::Relaxed) > clears_after_title);
+
+        // 5. Switching to FocusTextScope { editable: false, .. } clears.
+        let t5 = t0 + Duration::from_millis(6);
+        let clears_before_ro = bridge.clears.load(Ordering::Relaxed);
+        seed_editable(&mut state, &snap("Chat B", None), "继续", t5);
+        let t6 = t0 + Duration::from_millis(7);
+        sources.publish_uia_scope(
+            &snap("Chat B", None),
+            None,
+            Some(7),
+            Some(FocusTextScope {
+                editable: false,
+                ..Default::default()
+            }),
+            t6,
+        );
+        state.poll_translation(target, &sources, t6, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        assert!(bridge.clears.load(Ordering::Relaxed) > clears_before_ro);
+
+        // 6. Peer switching Some("甲") -> Some("乙") and Some("甲") -> None clears.
+        let t7 = t0 + Duration::from_millis(8);
+        let clears_before_peer = bridge.clears.load(Ordering::Relaxed);
+        sources.publish_wechat(target.window, Some("甲".into()));
+        seed_editable(&mut state, &snap("WeChat", Some("甲")), "你好甲", t7);
+        assert!(state.translation.active.is_some());
+        let t8 = t0 + Duration::from_millis(9);
+        sources.publish_wechat(target.window, Some("乙".into()));
+        sources.publish_uia(&snap("WeChat", Some("乙")), t8);
+        sources.publish_uia_scope(
+            &snap("WeChat", Some("乙")),
+            Some((7, "你好乙")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("你好乙".into()),
+                ..Default::default()
+            }),
+            t8,
+        );
+        state.observe(target, &sources, t8, Some(&bridge));
+        state.poll_translation(target, &sources, t8, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        let clears_after_peer_b = bridge.clears.load(Ordering::Relaxed);
+        assert!(clears_after_peer_b > clears_before_peer);
+
+        let t9 = t0 + Duration::from_millis(10);
+        seed_editable(&mut state, &snap("WeChat", Some("乙")), "你好乙二", t9);
+        assert!(state.translation.active.is_some());
+        let t10 = t0 + Duration::from_millis(11);
+        sources.publish_wechat(target.window, None);
+        sources.publish_uia(&snap("WeChat", None), t10);
+        sources.publish_uia_scope(
+            &snap("WeChat", None),
+            Some((7, "无联系人")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("无联系人".into()),
+                ..Default::default()
+            }),
+            t10,
+        );
+        state.observe(target, &sources, t10, Some(&bridge));
+        state.poll_translation(target, &sources, t10, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        assert!(bridge.clears.load(Ordering::Relaxed) > clears_after_peer_b);
+    }
+
+    #[test]
+    fn voice_commit_survives_lagging_empty_uia_during_settle_then_clears_when_truly_emptied() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut state = PipeDraft::default();
+        let target = target();
+        let t0 = Instant::now();
+
+        // Empty editable input box before speaking.
+        sources.publish_uia(&sample(), t0);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            t0,
+        );
+
+        // Voice input injects text and pushes a voice commit.
+        let t1 = t0 + Duration::from_millis(5);
+        sources.push_voice_commit(target.window, "明天开会".into(), t1);
+        let commits = sources.take_voice_commits();
+        assert_eq!(commits.len(), 1);
+        state.edit(
+            hint(RimeOp::Commit, &commits[0].1),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            t1,
+            inspected,
+            || None,
+        );
+        assert_eq!(bridge.drafts.lock().unwrap().as_slice(), ["明天开会"]);
+        assert!(state.translation.active.is_some());
+
+        // Lagging empty UIA snapshot during settle window must NOT wipe the voice translation.
+        let t2 = t1 + Duration::from_millis(30);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            t2,
+        );
+        state.poll_translation(target, &sources, t2, Some(&bridge), inspected);
+        assert!(state.translation.active.is_some());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
+
+        // After the settle window, a genuine empty UIA snapshot clears the translation.
+        let t3 = t1 + COMPOSING_UIA_SETTLE + Duration::from_millis(20);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            t3,
+        );
+        state.poll_translation(target, &sources, t3, Some(&bridge), inspected);
+        assert!(state.translation.active.is_none());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
     }
 }

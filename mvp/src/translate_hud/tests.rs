@@ -2754,3 +2754,467 @@ fn pause_menu_measures_dynamic_width_for_dpi() -> Result<()> {
     assert!(widths[0] < widths[1] && widths[1] < widths[2]);
     Ok(())
 }
+
+#[test]
+fn target_language_gating_skips_matching_drafts_and_clears_on_config_change() {
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.enter_mode = TranslateEnterMode::Translation;
+    config.translate.target = TranslateTarget::English;
+    let (bar, _) = test_coordinator(config);
+    let window = foreground_window();
+    let context = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "test".into(),
+        window_title: String::new(),
+        peer_name: None,
+    };
+    bar.on_draft_changed(window, &context, &input("Hello, world!"), None);
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+    assert!(!bar.should_intercept_enter(window, &context, "Hello, world!"));
+
+    bar.on_draft_changed(window, &context, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    bar.shared.config.lock().unwrap().translate.target = TranslateTarget::Chinese;
+    assert!(bar.shared.view().is_none());
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+
+    bar.shared.config.lock().unwrap().translate.target = TranslateTarget::Japanese;
+    bar.on_draft_changed(window, &context, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    bar.on_draft_changed(window, &context, &input("こんにちは"), None);
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+}
+
+#[test]
+fn view_clears_draft_on_focus_peer_title_privacy_or_post_draft_empty_buffer() {
+    use typeriary_poc_capture_win::core::{Access, ContextSnapshot, FocusTextScope};
+
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.target = TranslateTarget::English;
+    let (bar, _) = test_coordinator(config);
+    let window = foreground_window();
+    let sources = bar.shared.sources.clone();
+    let make_ctx = |peer: Option<&str>, title: &str| RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "editor.exe".into(),
+        window_title: title.into(),
+        peer_name: peer.map(str::to_owned),
+    };
+    let make_snap = |peer: Option<&str>, title: &str| ContextSnapshot {
+        window_id: window.0,
+        process_id: window.1,
+        process_name: "editor.exe".into(),
+        window_title: title.into(),
+        peer_name: peer.map(str::to_owned),
+        access: Access::Normal,
+        ..Default::default()
+    };
+    let publish = |snap: &ContextSnapshot,
+                   editable: Option<(u64, &str)>,
+                   scope_id: Option<u64>,
+                   scope: Option<FocusTextScope>,
+                   at: Instant| {
+        sources.publish_uia(snap, at);
+        sources.publish_uia_scope(snap, editable, scope_id, scope, at);
+    };
+
+    // 1. Stale empty sample observed before draft.created_at does NOT clear.
+    let before = Instant::now() - Duration::from_millis(20);
+    let snap_a = make_snap(None, "Chat A");
+    publish(
+        &snap_a,
+        Some((7, "")),
+        Some(7),
+        Some(FocusTextScope {
+            editable: true,
+            ..Default::default()
+        }),
+        before,
+    );
+    let ctx_a = make_ctx(None, "Chat A");
+    bar.on_draft_changed(window, &ctx_a, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+
+    // 2. Suppressed empty sample after draft.created_at does NOT clear.
+    let now = Instant::now();
+    sources.suppress_uia_edit(window, Some(now + Duration::from_millis(50)));
+    publish(
+        &snap_a,
+        Some((7, "")),
+        Some(7),
+        Some(FocusTextScope {
+            editable: true,
+            ..Default::default()
+        }),
+        now,
+    );
+    assert!(bar.shared.view().is_some());
+
+    // 3. After suppression ends, fresh empty sample clears.
+    thread::sleep(Duration::from_millis(65));
+    let after = Instant::now();
+    publish(
+        &snap_a,
+        Some((7, "")),
+        Some(7),
+        Some(FocusTextScope {
+            editable: true,
+            ..Default::default()
+        }),
+        after,
+    );
+    assert!(bar.shared.view().is_none());
+
+    // 4. Fresh UIA changing focused_control clears view (even with text_scope: None).
+    publish(
+        &snap_a,
+        Some((7, "你好")),
+        Some(7),
+        Some(FocusTextScope {
+            editable: true,
+            current_line: Some("你好".into()),
+            ..Default::default()
+        }),
+        after,
+    );
+    bar.on_draft_changed(window, &ctx_a, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    publish(&snap_a, None, Some(99), None, Instant::now());
+    assert!(bar.shared.view().is_none());
+
+    // 5. Dirty/unread badges keep the draft, while a different dialog title clears.
+    publish(
+        &snap_a,
+        Some((7, "你好")),
+        Some(7),
+        Some(FocusTextScope {
+            editable: true,
+            current_line: Some("你好".into()),
+            ..Default::default()
+        }),
+        Instant::now(),
+    );
+    bar.on_draft_changed(window, &ctx_a, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    publish(
+        &make_snap(None, "(1) * Chat A"),
+        Some((7, "你好")),
+        Some(7),
+        None,
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_some());
+    publish(
+        &make_snap(None, "Chat B"),
+        Some((7, "你好")),
+        Some(7),
+        None,
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_none());
+
+    // 6. Peer change (Some -> Some and Some -> None) clears.
+    let snap_p1 = make_snap(Some("甲"), "WeChat");
+    let ctx_p1 = make_ctx(Some("甲"), "WeChat");
+    sources.publish_wechat(window, Some("甲".into()));
+    publish(&snap_p1, Some((7, "你好")), Some(7), None, Instant::now());
+    bar.on_draft_changed(window, &ctx_p1, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    sources.publish_wechat(window, Some("乙".into()));
+    publish(
+        &make_snap(Some("乙"), "WeChat"),
+        Some((7, "你好")),
+        Some(7),
+        None,
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_none());
+
+    sources.publish_wechat(window, Some("甲".into()));
+    publish(&snap_p1, Some((7, "你好")), Some(7), None, Instant::now());
+    bar.on_draft_changed(window, &ctx_p1, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    sources.publish_wechat(window, None);
+    publish(
+        &make_snap(None, "WeChat"),
+        Some((7, "你好")),
+        Some(7),
+        None,
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_none());
+
+    // 7. privacy_denied clears.
+    publish(&snap_a, Some((7, "你好")), Some(7), None, Instant::now());
+    bar.on_draft_changed(window, &ctx_a, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    sources.publish_uia(
+        &ContextSnapshot {
+            access: Access::BlockedPassword,
+            ..snap_a
+        },
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_none());
+}
+
+#[test]
+fn numeric_and_punct_drafts_do_not_trigger_translation() {
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.enter_mode = TranslateEnterMode::Translation;
+    let (bar, _) = test_coordinator(config);
+    let window = foreground_window();
+    let context = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "test".into(),
+        window_title: String::new(),
+        peer_name: None,
+    };
+    let numeric_drafts = [
+        "12345",
+        "3.14!",
+        "2026-12-19",
+        "1,000.50",
+        "１２３，４５６！",
+        "12:30",
+        "100%",
+    ];
+    for target in [
+        TranslateTarget::AutoZhEn,
+        TranslateTarget::English,
+        TranslateTarget::Chinese,
+    ] {
+        bar.shared.config.lock().unwrap().translate.target = target;
+        for text in numeric_drafts {
+            bar.on_draft_changed(window, &context, &input(text), None);
+            assert!(
+                bar.shared.state.lock().unwrap().draft.is_none(),
+                "expected no draft for {text:?} -> {target:?}"
+            );
+            assert!(
+                bar.shared.view().is_none(),
+                "expected hidden view for {text:?} -> {target:?}"
+            );
+            assert!(
+                !bar.should_intercept_enter(window, &context, text),
+                "expected no enter intercept for {text:?} -> {target:?}"
+            );
+        }
+    }
+
+    bar.shared.config.lock().unwrap().translate.target = TranslateTarget::English;
+    bar.on_draft_changed(window, &context, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    bar.on_draft_changed(window, &context, &input("123.45!"), None);
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+    assert!(bar.shared.view().is_none());
+
+    bar.on_draft_changed(window, &context, &input("3点开会"), None);
+    assert!(bar.shared.view().is_some());
+}
+
+#[test]
+fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_streams()
+-> Result<()> {
+    let window = foreground_window();
+    let context = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "test".into(),
+        window_title: String::new(),
+        peer_name: None,
+    };
+
+    // 1. Shared::view() and should_intercept_enter() auto-clear Ready and Refining pure digits.
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.enter_mode = TranslateEnterMode::Translation;
+    config.translate.target = TranslateTarget::English;
+    let (bar, _) = test_coordinator(config.clone());
+
+    bar.on_draft_changed(window, &context, &input("一二三"), None);
+    bar.shared.state.lock().unwrap().draft.as_mut().unwrap().status =
+        Translation::Ready("12345".into());
+    assert!(!bar.should_intercept_enter(window, &context, "一二三"));
+    assert!(bar.shared.view().is_none());
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+
+    bar.on_draft_changed(window, &context, &input("一二三"), None);
+    bar.shared.state.lock().unwrap().draft.as_mut().unwrap().status = Translation::Refining {
+        base: " １２３ ４５６ ".into(),
+        phase: RefinePhase::Waiting,
+    };
+    assert!(!bar.should_intercept_enter(window, &context, "一二三"));
+    assert!(bar.shared.view().is_none());
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+
+    // 2. Cached restore (EditableSelection -> EditableCurrentLine) clears when cache holds pure digits.
+    let target = FocusTarget::capture(window, None);
+    let selection_payload = TranslatePayload {
+        kind: TranslateScopeKind::EditableSelection,
+        text: "一二三".into(),
+        full_text: Some("一二三".into()),
+        multiline: false,
+    };
+    let mut state = bar.shared.state.lock().unwrap();
+    let tag = provider_tag(&config, false);
+    state
+        .cache
+        .insert(TranslateTarget::English, tag, "一二三".into(), "123".into());
+    state.set_draft(target, context.clone(), &selection_payload, &config);
+    assert!(state.draft.is_some());
+    state.set_draft(target, context.clone(), &input("一二三"), &config);
+    assert!(state.draft.is_none());
+    drop(state);
+
+    // 3. Fast-only live translation returning pure digits clears draft and suppresses auto-send.
+    {
+        let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", backend.server_addr()),
+            ..Default::default()
+        };
+        config.translate.enabled = true;
+        config.translate.enter_mode = TranslateEnterMode::Translation;
+        config.translate.target = TranslateTarget::English;
+        config.translate.think = false;
+        config.translate.debounce_ms = 0;
+        let (mut bar, actions) = test_coordinator(config);
+        bar.on_draft_changed(window, &context, &input("一二三"), None);
+        let generation = bar
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .generation;
+        bar.shared
+            .state
+            .lock()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .pending_auto_send = Some(generation);
+        let shared = bar.shared.clone();
+        bar.workers
+            .push(thread::spawn(move || translation_loop(&shared)));
+        receive_chat(&backend, "一二三", None)?.respond(Response::from_string(
+            r#"{"message":{"content":"123"},"done":true}"#,
+        ))?;
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if bar.shared.state.lock().unwrap().draft.is_none() {
+                break;
+            }
+            ensure!(
+                Instant::now() < until,
+                "expected fast pure-digit draft to clear"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bar.shared.view().is_none());
+        assert!(actions.try_recv().is_err());
+    }
+
+    // 4. Two-stage refinement returning pure digits clears the draft.
+    {
+        let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", backend.server_addr()),
+            ..Default::default()
+        };
+        config.translate.enabled = true;
+        config.translate.target = TranslateTarget::English;
+        config.translate.think = true;
+        config.translate.think_delay_ms = 0;
+        config.translate.debounce_ms = 0;
+        let (mut bar, _) = test_coordinator(config);
+        bar.on_draft_changed(window, &context, &input("一二三"), None);
+        let shared = bar.shared.clone();
+        bar.workers
+            .push(thread::spawn(move || translation_loop(&shared)));
+        receive_chat(&backend, "一二三", None)?.respond(Response::from_string(
+            r#"{"message":{"content":"one two three"},"done":true}"#,
+        ))?;
+        receive_chat(&backend, "一二三", Some("one two three"))?.respond(Response::from_string(
+            r#"{"message":{"content":"<translation>123</translation>"},"done":true}"#,
+        ))?;
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if bar.shared.state.lock().unwrap().draft.is_none() {
+                break;
+            }
+            ensure!(
+                Instant::now() < until,
+                "expected refined pure-digit draft to clear"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bar.shared.view().is_none());
+    }
+
+    // 5. Streaming digit-prefixed sentence does NOT close mid-stream and finishes Ready.
+    {
+        let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let mut config = GuiConfig {
+            ollama_base_url: format!("http://{}", backend.server_addr()),
+            ..Default::default()
+        };
+        config.translate.enabled = true;
+        config.translate.target = TranslateTarget::English;
+        config.translate.think = false;
+        config.translate.debounce_ms = 0;
+        let (mut bar, _) = test_coordinator(config);
+        bar.on_draft_changed(window, &context, &input("3点开会"), None);
+        let shared = bar.shared.clone();
+        bar.workers
+            .push(thread::spawn(move || translation_loop(&shared)));
+        let mut writer = receive_chat(&backend, "3点开会", None)?.into_writer();
+        write!(writer, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+        writeln!(writer, "{{\"message\":{{\"content\":\"3\"}}}}")?;
+        writer.flush()?;
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(view) = bar.shared.view()
+                && view.display_text() == "3"
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < until,
+                "expected digit-prefixed partial stream to remain visible"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        writeln!(
+            writer,
+            "{{\"message\":{{\"content\":\" PM meeting\"}},\"done\":true}}"
+        )?;
+        writer.flush()?;
+        drop(writer);
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(view) = bar.shared.view()
+                && view.status_label == "就绪"
+                && view.display_text() == "3 PM meeting"
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < until,
+                "expected digit-prefixed stream to finish Ready"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(())
+}

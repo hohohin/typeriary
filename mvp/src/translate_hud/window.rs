@@ -689,7 +689,7 @@ impl Hud {
     }
 
     fn hide(&self, window: HWND) {
-        if self.reset_panel(window) {
+        if self.reset_panel(window) || unsafe { IsWindowVisible(window) }.as_bool() {
             let _ = unsafe { ShowWindow(window, SW_HIDE) };
         }
         self.sync_timer(window);

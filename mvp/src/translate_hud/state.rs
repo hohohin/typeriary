@@ -25,7 +25,7 @@ use windows::Win32::{
             KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_LWIN, VK_MENU,
             VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
         },
-        WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+        WindowsAndMessaging::{IsIconic, PostMessageW, WM_CLOSE},
     },
 };
 
@@ -40,8 +40,8 @@ use crate::{
     store::NewCommit,
     translate::{
         StreamControl, StreamError, StreamResult, TranslationCache, TranslationEvent,
-        local_translation_model, provider_tag, resolve_cached_full_translation,
-        resolve_target_language, should_translate_draft, translate_with_agent_draft,
+        is_pure_digits, local_translation_model, provider_tag, resolve_cached_full_translation,
+        resolve_target_language, should_translate_for_target, translate_with_agent_draft,
         translation_agent, warmup_translation_model,
     },
     unix_time_ms,
@@ -218,6 +218,8 @@ pub(super) struct Draft {
     pub generation: u64,
     pub session: u64,
     pub target: FocusTarget,
+    pub uia_control: Option<u64>,
+    pub dialog_title: Option<String>,
     pub context: RimeContext,
     pub original: String,
     pub scope: TranslateScopeKind,
@@ -225,6 +227,7 @@ pub(super) struct Draft {
     pub multiline: bool,
     pub copied_feedback_until: Option<Instant>,
     pub settings: Settings,
+    pub created_at: Instant,
     // None requests an immediate translation after a language, model or thinking-mode change.
     pub edited_at: Option<Instant>,
     pub status: Translation,
@@ -610,9 +613,22 @@ impl State {
         self.temporary_position = None;
     }
 
+    #[cfg(test)]
     pub(super) fn set_draft(
         &mut self,
         target: FocusTarget,
+        context: RimeContext,
+        payload: &TranslatePayload,
+        config: &GuiConfig,
+    ) {
+        self.set_draft_with_scope(target, None, None, context, payload, config);
+    }
+
+    pub(super) fn set_draft_with_scope(
+        &mut self,
+        target: FocusTarget,
+        uia_control: Option<u64>,
+        dialog_title: Option<String>,
         context: RimeContext,
         payload: &TranslatePayload,
         config: &GuiConfig,
@@ -622,7 +638,14 @@ impl State {
         let mut restore_cached = false;
         let (session, closed) = match &self.draft {
             Some(previous)
-                if previous.target.same_focus(target) && previous.context.same_scope(&context) =>
+                if previous.target.same_focus(target)
+                    && previous.context.same_scope(&context)
+                    && (previous.uia_control.is_none()
+                        || uia_control.is_none()
+                        || previous.uia_control == uia_control)
+                    && (previous.dialog_title.is_none()
+                        || dialog_title.is_none()
+                        || previous.dialog_title == dialog_title) =>
             {
                 restore_cached = previous.scope == TranslateScopeKind::EditableSelection
                     && payload.kind == TranslateScopeKind::EditableCurrentLine;
@@ -635,20 +658,29 @@ impl State {
         };
         let status = if restore_cached {
             let (tags, start) = translation_provider_tags(config);
-            resolve_cached_full_translation(
+            match resolve_cached_full_translation(
                 &self.cache,
                 config.translate.target,
                 &tags[start..],
                 &payload.text,
-            )
-            .map_or(Translation::Debouncing, Translation::Ready)
+            ) {
+                Some(translated) if is_pure_digits(&translated) => {
+                    self.clear_draft();
+                    return;
+                }
+                Some(translated) => Translation::Ready(translated),
+                None => Translation::Debouncing,
+            }
         } else {
             Translation::Debouncing
         };
+        let now = Instant::now();
         self.draft = Some(Draft {
             session,
             generation: self.generation,
             target,
+            uia_control,
+            dialog_title,
             context,
             original: payload.text.clone(),
             scope: payload.kind,
@@ -656,7 +688,8 @@ impl State {
             multiline: payload.multiline,
             copied_feedback_until: None,
             settings: Settings::read(config),
-            edited_at: Some(Instant::now()),
+            created_at: now,
+            edited_at: Some(now),
             status,
             pending_auto_send: None,
             sending: None,
@@ -725,7 +758,10 @@ impl State {
         let Some(draft) = &mut self.draft else {
             return false;
         };
-        if !config.translate.enabled {
+        if !config.translate.enabled
+            || !should_translate_for_target(&draft.original, config.translate.target)
+            || draft.status.sendable_text().is_some_and(is_pure_digits)
+        {
             self.clear_draft();
             return true;
         }
@@ -914,7 +950,11 @@ impl Shared {
         if !state
             .draft
             .as_ref()
-            .is_some_and(|d| d.session == drag.session && !d.closed && d.target.has_focus())
+            .is_some_and(|d| {
+                d.session == drag.session
+                    && !d.closed
+                    && self.draft_focus_valid(d, Instant::now())
+            })
             || config.translate.pinned_position != drag.pinned_position
         {
             return;
@@ -982,6 +1022,57 @@ impl Shared {
         }
     }
 
+    fn draft_focus_valid(&self, draft: &Draft, now: Instant) -> bool {
+        if !draft.target.has_focus() || self.sources.privacy_denied(draft.target.window, now) {
+            return false;
+        }
+        let focus = (draft.target.control != 0).then_some(draft.target.control);
+        let fresh_uia = self.sources.has_fresh_uia(draft.target.window, now);
+        if let Some(saved_control) = draft.uia_control {
+            let live_control = self
+                .sources
+                .focused_control(draft.target.window, focus, now);
+            if live_control.is_some_and(|c| c != saved_control)
+                || (fresh_uia && live_control.is_none())
+            {
+                return false;
+            }
+        }
+        let live_peer = self.sources.peer_name(draft.target.window, now);
+        if let Some(saved_peer) = draft.context.peer_name.as_deref() {
+            if live_peer.as_deref().is_some_and(|p| p != saved_peer)
+                || (fresh_uia && live_peer.is_none())
+            {
+                return false;
+            }
+        } else if live_peer.is_some() {
+            return false;
+        }
+        if draft.context.peer_name.is_none() && live_peer.is_none() {
+            let live_title = self.sources.dialog_title(draft.target.window, now);
+            if let (Some(saved_title), Some(live_title)) =
+                (draft.dialog_title.as_deref(), live_title.as_deref())
+                && saved_title != live_title
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn draft_still_nonempty(&self, draft: &Draft, composing: bool, now: Instant) -> bool {
+        if composing
+            || draft.scope == TranslateScopeKind::ReadOnlySelection
+            || self.sources.uia_suppressed(draft.target.window, now)
+        {
+            return true;
+        }
+        let focus = (draft.target.control != 0).then_some(draft.target.control);
+        !self
+            .sources
+            .is_editable_empty_since(draft.target.window, focus, draft.created_at, now)
+    }
+
     fn show_partial(
         &self,
         generation: u64,
@@ -997,17 +1088,21 @@ impl Shared {
         {
             return StreamControl::Cancel;
         }
+        let now = Instant::now();
+        let composing = state.composing;
         let Some(draft) = state
             .draft
-            .as_mut()
+            .as_ref()
             .filter(|d| d.generation == generation && !d.closed)
         else {
             return StreamControl::Cancel;
         };
-        if !draft.target.has_focus() {
+        if !self.draft_focus_valid(draft, now) || !self.draft_still_nonempty(draft, composing, now)
+        {
             state.clear_draft();
             return StreamControl::Cancel;
         }
+        let draft = state.draft.as_mut().unwrap();
         if let Translation::Refining { phase, .. } = &mut draft.status {
             *phase = match event {
                 TranslationEvent::Thinking => RefinePhase::Thinking,
@@ -1026,8 +1121,13 @@ impl Shared {
         let config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         self.refresh_settings(&mut state, &config);
+        let now = Instant::now();
+        let composing = state.composing;
         let draft = state.draft.as_ref()?;
-        if self.is_paused(draft.target, &draft.context) || !draft.target.has_focus() {
+        if self.is_paused(draft.target, &draft.context)
+            || !self.draft_focus_valid(draft, now)
+            || !self.draft_still_nonempty(draft, composing, now)
+        {
             state.clear_draft();
             self.wake.notify_one();
             return None;
@@ -1077,12 +1177,31 @@ impl RimeTranslateBridge for TranslateCoordinator {
             config.translate.enabled,
             self.shared.privacy_locked.load(Ordering::Acquire),
         );
+        let now = Instant::now();
         let target = FocusTarget::capture(window, anchor);
+        let focus = (target.control != 0).then_some(target.control);
+        let uia_control = self.shared.sources.focused_control(window, focus, now);
+        let dialog_title = if context.peer_name.is_none() {
+            self.shared.sources.dialog_title(window, now)
+        } else {
+            None
+        };
         if config.translate.enabled
-            && should_translate_draft(&payload.text)
+            && should_translate_for_target(&payload.text, config.translate.target)
+            && payload
+                .full_text
+                .as_deref()
+                .is_none_or(|t| t.chars().any(crate::rime::effective_char))
             && !self.shared.is_paused(target, context)
         {
-            state.set_draft(target, context.clone(), payload, &config);
+            state.set_draft_with_scope(
+                target,
+                uia_control,
+                dialog_title,
+                context.clone(),
+                payload,
+                &config,
+            );
         } else {
             state.clear_draft();
         }
@@ -1100,6 +1219,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
                 && context.peer_name.is_some()
         }) {
             draft.context.peer_name = context.peer_name.clone();
+            draft.dialog_title = None;
             if self.shared.is_paused(draft.target, &draft.context) {
                 state.clear_draft();
                 true
@@ -1147,25 +1267,25 @@ impl RimeTranslateBridge for TranslateCoordinator {
             self.refresh_hud();
             return false;
         }
+        let now = Instant::now();
+        let state = self.shared.state.lock().unwrap();
         config.translate.enabled
             && config.translate.enter_mode == TranslateEnterMode::Translation
             && foreground_window() == window
-            && self
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .draft
-                .as_ref()
-                .is_some_and(|current| {
-                    current.can_intercept_enter()
-                        && current.full_original().is_some_and(|full| {
-                            full == draft.replace("\r\n", "\n").replace('\r', "\n")
-                        })
-                        && current.target.has_focus()
-                        && current.target.window == window
-                        && current.context.same_scope(context)
-                })
+            && state.draft.as_ref().is_some_and(|current| {
+                current.can_intercept_enter()
+                    && should_translate_for_target(&current.original, config.translate.target)
+                    && !current.status.sendable_text().is_some_and(is_pure_digits)
+                    && current.full_original().is_some_and(|full| {
+                        full == draft.replace("\r\n", "\n").replace('\r', "\n")
+                    })
+                    && self.shared.draft_focus_valid(current, now)
+                    && self
+                        .shared
+                        .draft_still_nonempty(current, state.composing, now)
+                    && current.target.window == window
+                    && current.context.same_scope(context)
+            })
     }
 
     fn request_send_translation(
@@ -1177,8 +1297,12 @@ impl RimeTranslateBridge for TranslateCoordinator {
     ) {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
+        let now = Instant::now();
         let target = FocusTarget::capture(window, anchor);
-        if !is_translatable_uia_buffer(&original) || self.shared.is_paused(target, &context) {
+        if !is_translatable_uia_buffer(&original)
+            || !should_translate_for_target(&original, config.translate.target)
+            || self.shared.is_paused(target, &context)
+        {
             state.clear_draft();
             self.shared.wake.notify_one();
             drop(state);
@@ -1200,7 +1324,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
                 && draft.target.window == window
                 && draft.context.same_scope(&context)
                 && draft.target.same_focus(target)
-                && draft.target.has_focus()
+                && self.shared.draft_focus_valid(draft, now)
                 && draft.sending.is_none()
         }) else {
             return;
@@ -1278,7 +1402,10 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             );
             continue;
         }
-        if !draft.target.has_focus() {
+        let now = Instant::now();
+        if !shared.draft_focus_valid(draft, now)
+            || !shared.draft_still_nonempty(draft, composing, now)
+        {
             state.clear_draft();
             drop(state);
             drop(config);
@@ -1378,9 +1505,11 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             }
         };
 
+        let now = Instant::now();
+        let composing = state.composing;
         let Some(draft) = state
             .draft
-            .as_mut()
+            .as_ref()
             .filter(|d| d.generation == generation && !d.closed)
         else {
             continue;
@@ -1388,13 +1517,25 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
         if shared.stopped.load(Ordering::Acquire) {
             return;
         }
-        if !draft.target.has_focus() {
+        if !shared.draft_focus_valid(draft, now)
+            || !shared.draft_still_nonempty(draft, composing, now)
+        {
             state.clear_draft();
             drop(state);
             drop(config);
             shared.notify_hud();
             continue;
         }
+        if let Ok(translated) = &result
+            && is_pure_digits(translated)
+        {
+            state.clear_draft();
+            drop(state);
+            drop(config);
+            shared.notify_hud();
+            continue;
+        }
+        let draft = state.draft.as_mut().unwrap();
         draft.status = match result {
             Ok(base)
                 if refine_after_fast
@@ -1510,7 +1651,7 @@ fn send_draft(
         || !config.translate.enabled
         || !draft.settings.same_base(settings)
         || draft.settings.think != settings.think
-        || !draft.target.has_focus()
+        || !shared.draft_focus_valid(draft, Instant::now())
     {
         draft.sending = None;
         shared.wake.notify_one();
@@ -1543,7 +1684,7 @@ fn send_draft(
                     .draft
                     .as_ref()
                     .is_some_and(|d| d.generation == generation && d.sending == Some(kind))
-                && draft.target.has_focus()
+                && shared.draft_focus_valid(&draft, Instant::now())
                 && !shared
                     .sources
                     .privacy_denied(draft.target.window, Instant::now())
@@ -1732,13 +1873,9 @@ impl FocusTarget {
     }
 
     pub(super) fn has_focus(self) -> bool {
-        if foreground_window() != self.window {
-            return false;
-        }
-        if self.control == 0 {
-            return true;
-        }
-        Self::capture(self.window, None).control == self.control
+        foreground_window() == self.window
+            && (self.window.0 == 0 || !unsafe { IsIconic(hwnd(self.window.0 as usize)) }.as_bool())
+            && (self.control == 0 || Self::capture(self.window, None).control == self.control)
     }
 }
 
