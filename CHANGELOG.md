@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.10.0 — 2026-12-23
+
+- **纯本地离线语音输入（右 Alt 长按）与 Voice HUD**：新增小狼毫激活且非组词态下的纯本地离线语音输入（`sherpa-onnx` + SenseVoiceSmall int8，WinMM 内存录音、解码后清零、不依赖 Windows `Win+H` 或网络代理），仅响应右 Alt 并避开左 Alt 快捷键误触与组合键，长按阈值放宽为 `0–5000 ms`（支持 `Enter` 提交并实时热同步），配备不抢焦点 Firefly 真胶囊 Voice HUD 与控制台一键安装及 `typeriary voice status|install|check` 命令。
+- **全链路卡顿、泄漏与热路径重构**：分离独立 `Voice key hook` 与非 COM `Voice ASR` 线程；清除控制台重复监听器泄漏并联动托盘隐藏停表；`win_sensor` 与 `ForegroundInspector` 增加同焦点缓存与空闲退避；`ContextReranker` 改为预渲染快照与常驻连接；`memory.sqlite3` 补齐 7 个覆盖/部分索引、16 MiB `journal_size_limit` 与周期性 `PASSIVE` WAL checkpoint；消除空草稿回车死锁与 12 ms 等待，优化翻译连接池与取消收敛，并将 `gui_server` 改为 `RwLock` 与分池并发。
+- **可扩展主题引擎与全端视觉升级**：新增单一事实来源 `ThemeRegistry`（内置 3 套主题并支持 `<data_dir>/themes/*.json` 外部主题包），实现控制台、DWM 标题栏、实时 DPI 托盘图标、`/favicon.ico` 与双原生浮窗零重启热更替；Translate HUD 模块化拆分并优化微信 4.x 左侧停靠避让打字区、空框/失焦清空与目标语言门控；Recall HUD 直连 FTS5 全量检索并升级 48 DIP 双行抗锯齿胶囊。
+- **全仓审计加固与协议完善**：补齐隐私锁 `423` 门控与锁定态 `/api/config` 白名单、强制 `Host` 校验、报告编辑持久化（`compilations.edited_markdown`）、FTS5 分页检索、共享 `ClipboardSwap`（3 项隐私标记 + 500 ms 所有者校验还原）、`install.ps1` 优雅停止与卸载清理及 `clippy -D warnings` CI 门禁。
+
 ## v0.9.9 — 2026-12-14
 
 - **优先级翻译读取范围、划词复制与占位提醒过滤**：实时翻译读取范围改为按「选中范围 > 当前逻辑行」优先级解析；支持只读窗口/长文档划词直接复制译文，可编辑选区提供「发选区 / 发全文」分裂按钮（复用译文缓存零重翻）；过滤 UIA 占位提示文本，避免误入记忆库与翻译。

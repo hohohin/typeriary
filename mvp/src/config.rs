@@ -138,8 +138,8 @@ impl RimeFuzzyConfig {
 }
 
 pub const DEFAULT_VOICE_HOLD_MS: u64 = 350;
-pub const MIN_VOICE_HOLD_MS: u64 = 150;
-pub const MAX_VOICE_HOLD_MS: u64 = 1500;
+pub const MIN_VOICE_HOLD_MS: u64 = 0;
+pub const MAX_VOICE_HOLD_MS: u64 = 5000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -784,7 +784,7 @@ impl GuiConfig {
             "translation think_delay_ms must be between 200 and 5000"
         );
         ensure!(
-            (MIN_VOICE_HOLD_MS..=MAX_VOICE_HOLD_MS).contains(&self.voice_input.hold_ms),
+            self.voice_input.hold_ms <= MAX_VOICE_HOLD_MS,
             "voice_input.hold_ms must be between {MIN_VOICE_HOLD_MS} and {MAX_VOICE_HOLD_MS}"
         );
         Ok(())
@@ -1259,19 +1259,30 @@ mod tests {
         let reloaded = GuiConfig::load(dir.path())?;
         assert_eq!(reloaded.voice_input, updated.voice_input);
         assert_eq!(reloaded.public().voice_input, updated.voice_input);
-        for invalid in [MIN_VOICE_HOLD_MS - 1, MAX_VOICE_HOLD_MS + 1] {
-            let err = legacy
-                .updated(serde_json::from_value(serde_json::json!({
-                    "voice_input": { "hold_ms": invalid }
-                }))?)
-                .err()
-                .expect("out-of-range hold_ms should fail");
-            assert!(
-                err.to_string()
-                    .contains("voice_input.hold_ms must be between"),
-                "unexpected error: {err}"
-            );
+        for valid in [MIN_VOICE_HOLD_MS, MAX_VOICE_HOLD_MS] {
+            let checked = legacy.updated(serde_json::from_value(serde_json::json!({
+                "voice_input": { "hold_ms": valid }
+            }))?)?;
+            assert_eq!(checked.voice_input.hold_ms, valid);
         }
+        let err = legacy
+            .updated(serde_json::from_value(serde_json::json!({
+                "voice_input": { "hold_ms": MAX_VOICE_HOLD_MS + 1 }
+            }))?)
+            .err()
+            .expect("out-of-range hold_ms should fail");
+        assert!(
+            err.to_string()
+                .contains("voice_input.hold_ms must be between"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            serde_json::from_value::<ConfigUpdate>(serde_json::json!({
+                "voice_input": { "hold_ms": -1 }
+            }))
+            .is_err(),
+            "negative hold_ms should fail deserialization"
+        );
         Ok(())
     }
 

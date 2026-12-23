@@ -941,8 +941,8 @@
             <p id="rime-capture-guide" class="capture-guide small" role="status" hidden></p>
             <label class="switch-row"><span>识别微信对话标题</span><input class="toggle-switch" type="checkbox" id="capture-wechat" disabled></label>
             <p id="capture-message" class="message small" role="status"></p>
-            <label class="switch-row"><span>小狼毫激活时长按 Alt 语音输入<span class="small muted">纯本地离线 SenseVoice 识别，不依赖 Windows Win+H 与网络代理；未在组词时纯长按左/右 Alt 录音，松开自动上屏并接入记忆与实时翻译</span></span><input class="toggle-switch" type="checkbox" id="voice-input-enabled"></label>
-            <div class="field" id="voice-hold-wrap" hidden><label for="voice-hold-ms">长按触发阈值（150–1500 毫秒）</label><input id="voice-hold-ms" type="number" min="150" max="1500" step="50" class="mono"></div>
+            <label class="switch-row"><span>小狼毫激活时长按右 Alt 语音输入<span class="small muted">纯本地离线 SenseVoice 识别，不依赖 Windows Win+H 与网络代理；未在组词时纯长按右 Alt 录音，松开自动上屏并接入记忆与实时翻译</span></span><input class="toggle-switch" type="checkbox" id="voice-input-enabled"></label>
+            <div class="field" id="voice-hold-wrap" hidden><label for="voice-hold-ms">长按触发阈值（0–5000 毫秒，0 为按下即触发）</label><input id="voice-hold-ms" type="number" min="0" max="5000" step="1" class="mono"></div>
             <div class="row" id="voice-actions">
               <button type="button" id="voice-install-model">一键安装离线语音模型</button>
             </div>
@@ -1844,7 +1844,7 @@
       el('capture-wechat').checked = !saved.disable_wechat;
       const voice = saved.voice_input || { enabled: true, hold_ms: 350 };
       el('voice-input-enabled').checked = Boolean(voice.enabled);
-      el('voice-hold-ms').value = String(voice.hold_ms ?? 350);
+      if (document.activeElement !== el('voice-hold-ms')) el('voice-hold-ms').value = String(voice.hold_ms ?? 350);
       el('voice-hold-wrap').hidden = !voice.enabled;
       if (!el('recall-hud-enabled').dataset.busy) el('recall-hud-enabled').checked = saved.recall_hud_enabled;
       if (!el('minimize-to-tray').dataset.busy) el('minimize-to-tray').checked = saved.minimize_to_tray;
@@ -2200,6 +2200,7 @@
     }
     listen('voice-input-enabled', 'change', () => saveVoiceInputConfig());
     listen('voice-hold-ms', 'change', () => saveVoiceInputConfig());
+    listen('voice-hold-ms', 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); el('voice-hold-ms').blur(); } });
     listen('voice-install-model', 'click', () => startVoiceInstall());
     function renderVoice(status, job) {
       if (status) voiceStatus = status;
@@ -2274,8 +2275,8 @@
       const rawHold = el('voice-hold-ms').value.trim();
       const holdMs = Number(rawHold);
       el('voice-hold-wrap').hidden = !enabled;
-      if (!Number.isInteger(holdMs) || holdMs < 150 || holdMs > 1500) {
-        message('voice-message', '长按触发阈值须为 150–1500 之间的整数毫秒。', true);
+      if (rawHold === '' || !Number.isInteger(holdMs) || holdMs < 0 || holdMs > 5000) {
+        message('voice-message', '长按触发阈值须为 0–5000 之间的整数毫秒。', true);
         return;
       }
       el('voice-input-enabled').disabled = true;
@@ -2284,7 +2285,7 @@
         const saved = await api('/api/config', { voice_input: { enabled, hold_ms: holdMs } });
         stateRequest++;
         renderConfig(saved);
-        message('voice-message', enabled ? `已开启（长按 ${saved.voice_input.hold_ms} ms 触发，实时生效）。` : '已关闭语音输入。');
+        message('voice-message', enabled ? `已开启（长按右 Alt ${saved.voice_input.hold_ms} ms 触发，实时生效）。` : '已关闭语音输入。');
       } catch (error) {
         if (config?.voice_input) renderConfig(config);
         message('voice-message', error.message, true);

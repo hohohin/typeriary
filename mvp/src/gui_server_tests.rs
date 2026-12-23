@@ -1804,15 +1804,21 @@ fn voice_input_config_round_trips_and_validates_over_http() -> Result<()> {
         crate::config::DEFAULT_VOICE_HOLD_MS
     );
 
+    let updated = client.post("/api/config", json!({ "voice_input": { "hold_ms": 0 } }))?;
+    assert_eq!(updated["voice_input"]["hold_ms"], 0);
+    let updated = client.post("/api/config", json!({ "voice_input": { "hold_ms": 5000 } }))?;
+    assert_eq!(updated["voice_input"]["hold_ms"], 5000);
     let updated = client.post("/api/config", json!({ "voice_input": { "hold_ms": 600 } }))?;
     assert_eq!(updated["voice_input"]["enabled"], false);
     assert_eq!(updated["voice_input"]["hold_ms"], 600);
 
-    client.expect_error(
-        "/api/config",
-        Some(json!({ "voice_input": { "hold_ms": 100 } })),
-        400,
-    )?;
+    for invalid in [json!(-1), json!(5001)] {
+        client.expect_error(
+            "/api/config",
+            Some(json!({ "voice_input": { "hold_ms": invalid } })),
+            400,
+        )?;
+    }
 
     drop(server);
     let reloaded = GuiConfig::load(dir.path())?;

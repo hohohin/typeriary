@@ -203,7 +203,7 @@ impl DaemonController {
     pub(crate) fn sync_voice_config(&self) {
         #[cfg(windows)]
         {
-            let enabled = self.translate_config.lock().unwrap().voice_input.enabled;
+            let voice_cfg = self.translate_config.lock().unwrap().voice_input;
             if let Some(voice) = self
                 .voice_coordinator
                 .lock()
@@ -211,7 +211,8 @@ impl DaemonController {
                 .as_ref()
                 .and_then(Weak::upgrade)
             {
-                voice.set_enabled(enabled);
+                voice.set_hold_ms(voice_cfg.hold_ms);
+                voice.set_enabled(voice_cfg.enabled);
             }
         }
     }

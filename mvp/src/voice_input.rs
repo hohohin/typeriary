@@ -77,7 +77,7 @@ impl AltHoldMachine {
         mouse_down: bool,
         now: Instant,
     ) -> (KeyDisposition, HoldAction) {
-        if vk != VK_LMENU_CODE && vk != VK_RMENU_CODE {
+        if vk != VK_RMENU_CODE {
             return (KeyDisposition::PassThrough, HoldAction::None);
         }
         match self.state {
@@ -415,8 +415,8 @@ mod win {
     };
 
     use super::{
-        AltHoldMachine, HoldAction, KeyDisposition, MAX_HOLD_DURATION, VK_LMENU_CODE,
-        VK_RMENU_CODE, VoiceHudPhase, WAVEFORM_BARS, WaveformHistory,
+        AltHoldMachine, HoldAction, KeyDisposition, MAX_HOLD_DURATION, VK_RMENU_CODE,
+        VoiceHudPhase, WAVEFORM_BARS, WaveformHistory,
     };
     use crate::{
         config::GuiConfig,
@@ -691,6 +691,10 @@ mod win {
             }
         }
 
+        pub fn set_hold_ms(&self, hold_ms: u64) {
+            self.shared.hold_ms.store(hold_ms, Ordering::Release);
+        }
+
         pub fn set_enabled(&self, enabled: bool) {
             let prev = self.shared.enabled.swap(enabled, Ordering::AcqRel);
             if prev != enabled {
@@ -907,7 +911,11 @@ mod win {
     }
 
     fn other_modifiers_down() -> bool {
-        key_down(VK_CONTROL) || key_down(VK_SHIFT) || key_down(VK_LWIN) || key_down(VK_RWIN)
+        key_down(VK_CONTROL)
+            || key_down(VK_SHIFT)
+            || key_down(VK_LWIN)
+            || key_down(VK_RWIN)
+            || key_down(VK_LMENU)
     }
 
     fn any_mouse_button_down() -> bool {
@@ -979,7 +987,7 @@ mod win {
                 let msg = wparam.0 as u32;
                 let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-                let is_alt = vk == VK_LMENU_CODE || vk == VK_RMENU_CODE;
+                let is_alt = vk == VK_RMENU_CODE;
                 let swallow = HOOK_CTX.with(|slot| {
                     let Some(ptr) = *slot.borrow() else {
                         return false;
@@ -1074,12 +1082,12 @@ mod win {
                             let seq = msg.wParam.0 as u64;
                             if seq == ctx.pending_seq {
                                 let cur_fg = foreground_window().0;
-                                let alt_down = key_down(VK_LMENU) || key_down(VK_RMENU);
+                                let alt_down = key_down(VK_RMENU);
                                 let action = ctx.machine.on_hold_timer(
                                     seq,
                                     cur_fg,
                                     alt_down,
-                                    any_mouse_button_down(),
+                                    any_mouse_button_down() || other_modifiers_down(),
                                     Instant::now(),
                                 );
                                 dispatch_hold_action(&mut ctx, action);
@@ -2282,12 +2290,12 @@ mod tests {
         let mut m = AltHoldMachine::new();
         let t0 = Instant::now();
         assert_eq!(
-            m.on_alt_down(VK_LMENU_CODE, 100, false, false, t0),
+            m.on_alt_down(VK_RMENU_CODE, 100, false, false, t0),
             (
                 KeyDisposition::PassThrough,
                 HoldAction::Precheck {
                     seq: 1,
-                    vk: VK_LMENU_CODE,
+                    vk: VK_RMENU_CODE,
                     fg_hwnd: 100
                 }
             )
@@ -2300,7 +2308,7 @@ mod tests {
             }
         );
         assert_eq!(
-            m.on_alt_up(VK_LMENU_CODE),
+            m.on_alt_up(VK_RMENU_CODE),
             (KeyDisposition::PassThrough, HoldAction::CancelTimer)
         );
         assert_eq!(
@@ -2314,23 +2322,23 @@ mod tests {
         let t0 = Instant::now();
         for combo_vk in [0x09u16 /* Tab */, 0x73 /* F4 */, 0x20 /* Space */] {
             let mut m = AltHoldMachine::new();
-            m.on_alt_down(VK_LMENU_CODE, 1, false, false, t0);
+            m.on_alt_down(VK_RMENU_CODE, 1, false, false, t0);
             assert_eq!(
                 m.on_other_key_down(combo_vk),
                 (KeyDisposition::PassThrough, HoldAction::CancelTimer)
             );
             assert_eq!(
-                m.on_alt_up(VK_LMENU_CODE),
+                m.on_alt_up(VK_RMENU_CODE),
                 (KeyDisposition::PassThrough, HoldAction::None)
             );
         }
         let mut m = AltHoldMachine::new();
         assert_eq!(
-            m.on_alt_down(VK_LMENU_CODE, 1, true, false, t0),
+            m.on_alt_down(VK_RMENU_CODE, 1, true, false, t0),
             (KeyDisposition::PassThrough, HoldAction::None)
         );
         assert_eq!(
-            m.on_alt_up(VK_LMENU_CODE),
+            m.on_alt_up(VK_RMENU_CODE),
             (KeyDisposition::PassThrough, HoldAction::None)
         );
         let mut m = AltHoldMachine::new();
@@ -2343,56 +2351,121 @@ mod tests {
     }
 
     #[test]
-    fn pure_left_and_right_alt_hold_activate_swallow_repeats_and_stop() {
+    fn pure_right_alt_hold_activates_swallows_repeats_and_stops() {
         let t0 = Instant::now();
-        for vk in [VK_LMENU_CODE, VK_RMENU_CODE] {
-            let mut m = AltHoldMachine::new();
-            let (_, pre) = m.on_alt_down(vk, 42, false, false, t0);
-            assert_eq!(
-                pre,
-                HoldAction::Precheck {
+        let vk = VK_RMENU_CODE;
+        let mut m = AltHoldMachine::new();
+        let (_, pre) = m.on_alt_down(vk, 42, false, false, t0);
+        assert_eq!(
+            pre,
+            HoldAction::Precheck {
+                seq: 1,
+                vk,
+                fg_hwnd: 42
+            }
+        );
+        assert_eq!(
+            m.on_precheck_result(1, true, 350, t0 + Duration::from_millis(20)),
+            HoldAction::ArmTimer {
+                seq: 1,
+                delay_ms: 330
+            }
+        );
+        assert_eq!(
+            m.on_hold_timer(1, 42, true, false, t0 + Duration::from_millis(350)),
+            HoldAction::ActivateVoice {
+                seq: 1,
+                vk,
+                fg_hwnd: 42
+            }
+        );
+        assert_eq!(
+            m.on_alt_down(vk, 42, false, false, t0 + Duration::from_millis(450)),
+            (KeyDisposition::Swallow, HoldAction::None)
+        );
+        assert_eq!(
+            m.on_alt_up(vk),
+            (
+                KeyDisposition::Swallow,
+                HoldAction::StopVoice {
                     seq: 1,
-                    vk,
-                    fg_hwnd: 42
+                    cancel: false
                 }
-            );
-            assert_eq!(
-                m.on_precheck_result(1, true, 350, t0 + Duration::from_millis(20)),
-                HoldAction::ArmTimer {
-                    seq: 1,
-                    delay_ms: 330
-                }
-            );
-            assert_eq!(
-                m.on_hold_timer(1, 42, true, false, t0 + Duration::from_millis(350)),
-                HoldAction::ActivateVoice {
-                    seq: 1,
-                    vk,
-                    fg_hwnd: 42
-                }
-            );
-            assert_eq!(
-                m.on_alt_down(vk, 42, false, false, t0 + Duration::from_millis(450)),
-                (KeyDisposition::Swallow, HoldAction::None)
-            );
-            assert_eq!(
-                m.on_alt_up(vk),
-                (
-                    KeyDisposition::Swallow,
-                    HoldAction::StopVoice {
-                        seq: 1,
-                        cancel: false
-                    }
-                )
-            );
-        }
+            )
+        );
+    }
+
+    #[test]
+    fn left_alt_is_ignored_and_cancels_pending_right_alt() {
+        let t0 = Instant::now();
+        let mut m = AltHoldMachine::new();
+        assert_eq!(
+            m.on_alt_down(VK_LMENU_CODE, 42, false, false, t0),
+            (KeyDisposition::PassThrough, HoldAction::None)
+        );
+        assert_eq!(
+            m.on_alt_up(VK_LMENU_CODE),
+            (KeyDisposition::PassThrough, HoldAction::None)
+        );
+        assert!(!m.is_active());
+
+        let (_, pre) = m.on_alt_down(VK_RMENU_CODE, 42, false, false, t0);
+        assert_eq!(
+            pre,
+            HoldAction::Precheck {
+                seq: 1,
+                vk: VK_RMENU_CODE,
+                fg_hwnd: 42
+            }
+        );
+        m.on_precheck_result(1, true, 350, t0);
+        assert_eq!(
+            m.on_other_key_down(VK_LMENU_CODE),
+            (KeyDisposition::PassThrough, HoldAction::CancelTimer)
+        );
+        assert_eq!(
+            m.on_hold_timer(1, 42, true, false, t0 + Duration::from_millis(350)),
+            HoldAction::None
+        );
+    }
+
+    #[test]
+    fn zero_and_extended_hold_thresholds_arm_timer_cleanly() {
+        let t0 = Instant::now();
+        let mut m = AltHoldMachine::new();
+        m.on_alt_down(VK_RMENU_CODE, 42, false, false, t0);
+        assert_eq!(
+            m.on_precheck_result(1, true, 0, t0 + Duration::from_millis(12)),
+            HoldAction::ArmTimer {
+                seq: 1,
+                delay_ms: 0
+            }
+        );
+        assert_eq!(
+            m.on_hold_timer(1, 42, true, false, t0 + Duration::from_millis(12)),
+            HoldAction::ActivateVoice {
+                seq: 1,
+                vk: VK_RMENU_CODE,
+                fg_hwnd: 42
+            }
+        );
+
+        let mut m = AltHoldMachine::new();
+        m.on_alt_down(VK_RMENU_CODE, 42, false, false, t0);
+        assert_eq!(
+            m.on_precheck_result(1, true, 5000, t0 + Duration::from_millis(25)),
+            HoldAction::ArmTimer {
+                seq: 1,
+                delay_ms: 4975
+            }
+        );
     }
 
     #[test]
     fn precheck_rejection_and_focus_switch_abort_activation() {
         let t0 = Instant::now();
         let mut m = AltHoldMachine::new();
-        m.on_alt_down(VK_LMENU_CODE, 10, false, false, t0);
+        m.on_alt_down(VK_RMENU_CODE, 10, false, false, t0);
         assert_eq!(
             m.on_precheck_result(1, false, 350, t0 + Duration::from_millis(5)),
             HoldAction::None
@@ -2403,7 +2476,7 @@ mod tests {
         );
 
         let mut m = AltHoldMachine::new();
-        m.on_alt_down(VK_LMENU_CODE, 10, false, false, t0);
+        m.on_alt_down(VK_RMENU_CODE, 10, false, false, t0);
         m.on_precheck_result(1, true, 350, t0);
         assert_eq!(
             m.on_hold_timer(1, 99, true, false, t0 + Duration::from_millis(350)),
@@ -2415,7 +2488,7 @@ mod tests {
     fn esc_and_session_ended_stop_active_session() {
         let t0 = Instant::now();
         let mut m = AltHoldMachine::new();
-        m.on_alt_down(VK_LMENU_CODE, 10, false, false, t0);
+        m.on_alt_down(VK_RMENU_CODE, 10, false, false, t0);
         m.on_precheck_result(1, true, 350, t0);
         m.on_hold_timer(1, 10, true, false, t0 + Duration::from_millis(350));
         assert_eq!(
