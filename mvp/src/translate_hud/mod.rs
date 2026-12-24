@@ -6,7 +6,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::{
     Win32::{
@@ -70,7 +70,61 @@ pub(super) const WM_DRAFT_CHANGED: u32 = WM_APP + 1;
 pub(super) const WM_THEME_REFRESH: u32 = WM_APP + 2;
 pub(super) const TOOLTIP_DELAY: Duration = Duration::from_millis(250);
 pub(super) const RESIZE_ANIM_MS: f32 = 150.0;
+pub(crate) const FADE_IN_MS: f32 = 120.0;
+pub(crate) const FADE_OUT_MS: f32 = 100.0;
+pub(crate) const FADE_IN_START_ALPHA: u8 = 24;
 pub(super) const THINK_PULSE_PERIOD_MS: f32 = 1400.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FadeAnim {
+    from: u8,
+    to: u8,
+    started: Instant,
+    duration_ms: f32,
+}
+
+impl FadeAnim {
+    pub(crate) fn fade_in(from: u8, now: Instant, animations_enabled: bool) -> Option<Self> {
+        if !animations_enabled || from == 255 {
+            return None;
+        }
+        let ratio = ((255 - from) as f32 / 255.0).max(0.25);
+        Some(Self {
+            from,
+            to: 255,
+            started: now,
+            duration_ms: FADE_IN_MS * ratio,
+        })
+    }
+
+    pub(crate) fn fade_out(from: u8, now: Instant, animations_enabled: bool) -> Option<Self> {
+        if !animations_enabled || from == 0 {
+            return None;
+        }
+        let ratio = (from as f32 / 255.0).max(0.25);
+        Some(Self {
+            from,
+            to: 0,
+            started: now,
+            duration_ms: FADE_OUT_MS * ratio,
+        })
+    }
+
+    pub(crate) fn start_alpha(&self) -> u8 {
+        self.from
+    }
+
+    pub(crate) fn sample(&self, now: Instant) -> (u8, bool) {
+        let elapsed_ms = now.saturating_duration_since(self.started).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / self.duration_ms).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return (self.to, true);
+        }
+        let eased = ease_out_cubic(t);
+        let value = self.from as f32 + (self.to as f32 - self.from as f32) * eased;
+        (value.round().clamp(0.0, 255.0) as u8, false)
+    }
+}
 
 pub(super) fn hwnd(raw: usize) -> HWND {
     HWND(raw as _)
@@ -98,7 +152,7 @@ pub(super) fn mul_div(a: i32, b: i32, divisor: i32) -> i32 {
     ((i64::from(a) * i64::from(b) + i64::from(divisor / 2)) / i64::from(divisor)) as i32
 }
 
-pub(super) fn ease_out_cubic(t: f32) -> f32 {
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u * u
 }

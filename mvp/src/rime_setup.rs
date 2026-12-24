@@ -2,6 +2,7 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -795,6 +796,17 @@ pub fn uninstall_plugin_from(user_dir: &Path, deployer: Option<&Path>) -> Result
     finish_action(user_dir, deployer, updated_schemas, lua_changed)
 }
 
+const BASE_REDEPLOY_TIMEOUT: Duration = Duration::from_secs(60);
+const GRAMMAR_REDEPLOY_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) fn redeploy_timeout(user_dir: &Path) -> Duration {
+    if user_dir.join(WANXIANG_GRAMMAR_FILE).is_file() {
+        GRAMMAR_REDEPLOY_TIMEOUT
+    } else {
+        BASE_REDEPLOY_TIMEOUT
+    }
+}
+
 fn finish_action(
     user_dir: &Path,
     deployer: Option<&Path>,
@@ -804,7 +816,7 @@ fn finish_action(
     let redeployed = if let Some(deployer) = deployer.filter(|path| path.is_file()) {
         #[cfg(windows)]
         {
-            windows_setup::redeploy(deployer)?;
+            windows_setup::redeploy(deployer, redeploy_timeout(user_dir))?;
             true
         }
         #[cfg(not(windows))]
@@ -919,7 +931,7 @@ mod windows_setup {
         (user_dir, deployer)
     }
 
-    pub(super) fn redeploy(deployer: &Path) -> Result<()> {
+    pub(super) fn redeploy(deployer: &Path, timeout: Duration) -> Result<()> {
         let mut command = quiet_command(deployer);
         if let Some(dir) = deployer.parent() {
             command.current_dir(dir);
@@ -930,7 +942,7 @@ mod windows_setup {
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("execute {} /deploy", deployer.display()))?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + timeout;
         let status = loop {
             if let Some(status) = child
                 .try_wait()
@@ -941,7 +953,10 @@ mod windows_setup {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                anyhow::bail!("WeaselDeployer /deploy timed out after 30s");
+                anyhow::bail!(
+                    "WeaselDeployer /deploy timed out after {}s",
+                    timeout.as_secs()
+                );
             }
             thread::sleep(Duration::from_millis(100));
         };
@@ -2467,6 +2482,15 @@ mod tests {
         );
         assert!(dir.path().join(WANXIANG_GRAMMAR_FILE).exists());
         fs::remove_dir(dir.path().join("lua"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn redeploy_timeout_expands_when_grammar_model_exists() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        assert_eq!(redeploy_timeout(dir.path()), Duration::from_secs(60));
+        fs::write(dir.path().join(WANXIANG_GRAMMAR_FILE), b"grammar")?;
+        assert_eq!(redeploy_timeout(dir.path()), Duration::from_secs(120));
         Ok(())
     }
 }

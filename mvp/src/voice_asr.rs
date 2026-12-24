@@ -190,10 +190,59 @@ pub fn clean_sense_voice_text(raw: &str) -> String {
 }
 
 pub fn audio_has_speech(samples: &[f32]) -> bool {
-    if samples.len() < 2400 {
+    const MIN_SPEECH_SAMPLES: usize = 2400; // 150 ms at 16 kHz
+    const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
+    const MIN_ACTIVE_FRAMES: usize = 3; // 60 ms total voiced activity
+    const MIN_FRAME_RMS: f32 = 0.008;
+    const MIN_FRAME_PEAK: f32 = 0.015;
+    const LOUD_SPEECH_RMS: f32 = 0.025;
+    const MIN_MODULATION_RATIO: f32 = 1.45;
+    const MODULATION_PEAK_BYPASS: f32 = 0.035;
+
+    if samples.len() < MIN_SPEECH_SAMPLES {
         return false;
     }
-    samples.iter().any(|&s| s.abs() >= 0.004)
+
+    let dc = (samples.iter().copied().map(f64::from).sum::<f64>() / samples.len() as f64) as f32;
+    let mut active_frames = 0usize;
+    let mut min_frame_rms = f32::INFINITY;
+    let mut max_frame_rms = 0.0f32;
+    let mut overall_peak = 0.0f32;
+
+    for frame in samples.chunks_exact(FRAME_SAMPLES) {
+        let mut sum_sq = 0.0f64;
+        let mut frame_peak = 0.0f32;
+        for &raw in frame {
+            let centered = raw - dc;
+            let abs = centered.abs();
+            if abs > frame_peak {
+                frame_peak = abs;
+            }
+            let v = f64::from(centered);
+            sum_sq += v * v;
+        }
+        let rms = (sum_sq / FRAME_SAMPLES as f64).sqrt() as f32;
+        if rms < min_frame_rms {
+            min_frame_rms = rms;
+        }
+        if rms > max_frame_rms {
+            max_frame_rms = rms;
+        }
+        if frame_peak > overall_peak {
+            overall_peak = frame_peak;
+        }
+        if rms >= MIN_FRAME_RMS && frame_peak >= MIN_FRAME_PEAK {
+            active_frames += 1;
+        }
+    }
+
+    if active_frames < MIN_ACTIVE_FRAMES {
+        return false;
+    }
+    if max_frame_rms >= LOUD_SPEECH_RMS || overall_peak >= MODULATION_PEAK_BYPASS {
+        return true;
+    }
+    min_frame_rms == 0.0 || max_frame_rms >= min_frame_rms * MIN_MODULATION_RATIO
 }
 
 pub fn validate_tar_entries(listing: &str) -> Result<()> {
@@ -1455,6 +1504,10 @@ mod win {
             }
         }
 
+        pub fn is_loaded(&self) -> bool {
+            self.loaded.is_some()
+        }
+
         pub fn unload(&mut self) {
             self.loaded = None;
         }
@@ -1767,12 +1820,41 @@ mod tests {
     }
 
     #[test]
-    fn audio_has_speech_requires_duration_and_amplitude() {
+    fn audio_has_speech_rejects_noise_dc_and_clicks_and_accepts_speech() {
+        // Too short even if loud.
         assert!(!audio_has_speech(&vec![0.5; 1000]));
-        assert!(!audio_has_speech(&vec![0.001; 4000]));
-        let mut speech = vec![0.0; 4000];
-        speech[1200] = 0.05;
-        assert!(audio_has_speech(&speech));
+        // Pure silence / very low background noise.
+        assert!(!audio_has_speech(&vec![0.001; 4800]));
+        // Constant DC offset from cheap microphones.
+        assert!(!audio_has_speech(&vec![0.05; 4800]));
+        // Single-sample click / keyboard thump inside silence.
+        let mut click = vec![0.0; 4800];
+        click[1200] = 0.2;
+        assert!(!audio_has_speech(&click));
+        // Steady flat low-amplitude fan hum (±0.009, no modulation).
+        let hum: Vec<f32> = (0..4800)
+            .map(|i| 0.009 * (i as f32 * 0.15).sin())
+            .collect();
+        // Wait: verify amplitude/RMS of steady sine: peak 0.009 < MIN_FRAME_PEAK (0.015),
+        // also test a steady square/hum right above RMS/peak gate with flat envelope.
+        assert!(!audio_has_speech(&hum));
+        let flat_hum: Vec<f32> = (0..4800)
+            .map(|i| if (i / 10) % 2 == 0 { 0.016 } else { -0.016 })
+            .collect();
+        assert!(!audio_has_speech(&flat_hum));
+
+        // Short soft speech burst (120 ms modulated burst inside silence).
+        let mut soft_burst = vec![0.0; 4800];
+        for (i, sample) in soft_burst[1200..3120].iter_mut().enumerate() {
+            *sample = 0.025 * (i as f32 * 0.22).sin();
+        }
+        assert!(audio_has_speech(&soft_burst));
+
+        // Continuous loud speech-level sine.
+        let loud: Vec<f32> = (0..4800)
+            .map(|i| 0.08 * (i as f32 * 0.18).sin())
+            .collect();
+        assert!(audio_has_speech(&loud));
     }
 
     #[test]

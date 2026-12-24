@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.10.1 — 2026-12-24
+
+- **原生双浮窗平滑显隐与共享动效原语**：提炼共享 `FadeAnim`（120 ms 淡入 / 100 ms 淡出 cubic ease-out，遵循 `SPI_GETCLIENTAREAANIMATION` 减少动态效果开关）及 `DibSurface::commit_layered_alpha` / `SurfaceCache::current` 复用原语；Translate HUD 落地可打断淡入淡出（淡出期即时清空视图并返回 `HTTRANSPARENT` 透传点击，避免误触残留）。
+- **语音输入模块化、抗底噪幻觉与按需热生命周期**：将 `voice_input` 拆分为 `mod / state / hook / hud / worker` 模块；右 Alt 激活瞬间并发预热 ONNX 模型，空闲满 10 分钟自动卸载释放内存；新增去直流 + 20 ms 分帧 RMS/峰值与调制比门控（`audio_has_speech`）阻断静音/底噪触发的 ASR 幻觉文本；Voice HUD 同步接入 `FadeAnim` 淡入淡出、140 ms `VoiceWidthAnim` 宽度平滑插值（模板锁宽避免跳动）及 60 秒上限最后 10 秒倒计时提醒。
+- **语音长按手感控件与小狼毫自适应部署超时**：控制台语音长按阈值升级为手感预设胶囊（`0 / 200 / 350 / 600 ms`）+ `0–1500 ms` 快捷滑块 + `0–5000 ms` 精细数值输入；`WeaselDeployer /deploy` 超时从固定值调整为按是否加载 `wanxiang-lts-zh-hans.gram` 语法模型自适应放宽（基础 60 s / 含语法模型 120 s）。
+
 ## v0.10.0 — 2026-12-23
 
 - **纯本地离线语音输入（右 Alt 长按）与 Voice HUD**：新增小狼毫激活且非组词态下的纯本地离线语音输入（`sherpa-onnx` + SenseVoiceSmall int8，WinMM 内存录音、解码后清零、不依赖 Windows `Win+H` 或网络代理），仅响应右 Alt 并避开左 Alt 快捷键误触与组合键，长按阈值放宽为 `0–5000 ms`（支持 `Enter` 提交并实时热同步），配备不抢焦点 Firefly 真胶囊 Voice HUD 与控制台一键安装及 `typeriary voice status|install|check` 命令。

@@ -455,6 +455,31 @@
     .doctor-check-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px; }
     .doctor-check-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .doctor-action { min-height: 28px; padding: 2px 10px; font-size: .84rem; }
+    .voice-hold-wrap { display: grid; gap: 8px; }
+    .voice-hold-wrap:not([hidden]) { animation: panelIn 180ms var(--ease-out); }
+    .voice-hold-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+    .voice-preset {
+      min-height: 28px;
+      padding: 3px 11px;
+      border-radius: var(--r-pill);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-field);
+      color: var(--text-secondary);
+      font-size: .82rem;
+      font-variant-numeric: tabular-nums;
+      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .voice-preset:is(:hover,:focus-visible):enabled { border-color: var(--border-strong); color: var(--text-primary); }
+    .voice-preset.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent-text);
+      font-weight: 600;
+    }
+    .voice-hold-inputs { display: flex; align-items: center; gap: 10px; }
+    .voice-hold-inputs input[type="range"] { flex: 1 1 auto; min-width: 120px; accent-color: var(--accent); cursor: pointer; }
+    .voice-hold-inputs input[type="number"] { width: 92px; text-align: right; font-variant-numeric: tabular-nums; }
+    .voice-hold-unit { flex: 0 0 auto; }
     .setting-divider { height: 1px; background: var(--border-subtle); margin-block: 4px; }
     #memories { display: grid; gap: 8px; }
     #memories li { padding: 14px; background: var(--bg-app); border: 1px solid var(--border-subtle); border-radius: var(--r-card); }
@@ -529,11 +554,13 @@
       .nav-divider { display: none; }
       nav button { flex: 1 0 auto; flex-direction: column; gap: 3px; padding: 6px 4px; font-size: .86rem; white-space: nowrap; }
       .onboarding-steps { grid-template-columns: minmax(0, 1fr); }
+      .voice-hold-inputs { flex-wrap: wrap; }
     }
     @media (forced-colors: active) {
       .sidebar { border-color: CanvasText; }
       nav button[aria-selected=true] { outline: 2px solid Highlight; }
       .theme-card[aria-pressed="true"] { border-color: Highlight; }
+      .voice-preset.active { outline: 2px solid Highlight; border-color: Highlight; }
     }
     @media (max-width: 460px) {
       #memory-tabs { width: 100%; }
@@ -942,7 +969,20 @@
             <label class="switch-row"><span>识别微信对话标题</span><input class="toggle-switch" type="checkbox" id="capture-wechat" disabled></label>
             <p id="capture-message" class="message small" role="status"></p>
             <label class="switch-row"><span>小狼毫激活时长按右 Alt 语音输入<span class="small muted">纯本地离线 SenseVoice 识别，不依赖 Windows Win+H 与网络代理；未在组词时纯长按右 Alt 录音，松开自动上屏并接入记忆与实时翻译</span></span><input class="toggle-switch" type="checkbox" id="voice-input-enabled"></label>
-            <div class="field" id="voice-hold-wrap" hidden><label for="voice-hold-ms">长按触发阈值（0–5000 毫秒，0 为按下即触发）</label><input id="voice-hold-ms" type="number" min="0" max="5000" step="1" class="mono"></div>
+            <div class="field voice-hold-wrap" id="voice-hold-wrap" hidden>
+              <label for="voice-hold-ms">长按触发阈值（右 Alt，0–5000 毫秒）</label>
+              <div class="voice-hold-presets" role="group" aria-label="常用手感预设">
+                <button type="button" class="voice-preset" data-voice-hold="0" aria-pressed="false">即按即录 0ms</button>
+                <button type="button" class="voice-preset" data-voice-hold="200" aria-pressed="false">灵敏 200ms</button>
+                <button type="button" class="voice-preset" data-voice-hold="350" aria-pressed="false">平衡 350ms</button>
+                <button type="button" class="voice-preset" data-voice-hold="600" aria-pressed="false">防误触 600ms</button>
+              </div>
+              <div class="voice-hold-inputs">
+                <input id="voice-hold-range" type="range" min="0" max="1500" step="10" aria-label="长按触发阈值滑块">
+                <input id="voice-hold-ms" type="number" min="0" max="5000" step="1" class="mono">
+                <span class="small muted voice-hold-unit">ms</span>
+              </div>
+            </div>
             <div class="row" id="voice-actions">
               <button type="button" id="voice-install-model">一键安装离线语音模型</button>
             </div>
@@ -1843,8 +1883,13 @@
       el('register-peers').checked = saved.register_peers;
       el('capture-wechat').checked = !saved.disable_wechat;
       const voice = saved.voice_input || { enabled: true, hold_ms: 350 };
+      const voiceHoldMs = voice.hold_ms ?? 350;
       el('voice-input-enabled').checked = Boolean(voice.enabled);
-      if (document.activeElement !== el('voice-hold-ms')) el('voice-hold-ms').value = String(voice.hold_ms ?? 350);
+      const editingVoiceHold = document.activeElement === el('voice-hold-ms') || document.activeElement === el('voice-hold-range');
+      if (!editingVoiceHold) {
+        el('voice-hold-ms').value = String(voiceHoldMs);
+        syncVoiceHoldControls(voiceHoldMs);
+      }
       el('voice-hold-wrap').hidden = !voice.enabled;
       if (!el('recall-hud-enabled').dataset.busy) el('recall-hud-enabled').checked = saved.recall_hud_enabled;
       if (!el('minimize-to-tray').dataset.busy) el('minimize-to-tray').checked = saved.minimize_to_tray;
@@ -2199,9 +2244,38 @@
       message('fuzzy-message');
     }
     listen('voice-input-enabled', 'change', () => saveVoiceInputConfig());
+    listen('voice-hold-range', 'input', () => {
+      const val = Number(el('voice-hold-range').value);
+      el('voice-hold-ms').value = String(val);
+      syncVoiceHoldControls(val);
+    });
+    listen('voice-hold-range', 'change', () => saveVoiceInputConfig());
+    listen('voice-hold-ms', 'input', () => {
+      const raw = el('voice-hold-ms').value.trim();
+      const val = Number(raw);
+      if (raw !== '' && Number.isInteger(val) && val >= 0 && val <= 5000) {
+        syncVoiceHoldControls(val);
+      }
+    });
     listen('voice-hold-ms', 'change', () => saveVoiceInputConfig());
     listen('voice-hold-ms', 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); el('voice-hold-ms').blur(); } });
+    for (const btn of document.querySelectorAll('[data-voice-hold]')) {
+      btn.addEventListener('click', () => {
+        const val = Number(btn.dataset.voiceHold);
+        el('voice-hold-ms').value = String(val);
+        syncVoiceHoldControls(val);
+        saveVoiceInputConfig();
+      });
+    }
     listen('voice-install-model', 'click', () => startVoiceInstall());
+    function syncVoiceHoldControls(holdMs) {
+      el('voice-hold-range').value = String(Math.max(0, Math.min(1500, holdMs)));
+      for (const btn of document.querySelectorAll('[data-voice-hold]')) {
+        const active = Number(btn.dataset.voiceHold) === holdMs;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+    }
     function renderVoice(status, job) {
       if (status) voiceStatus = status;
       if (job) {
@@ -2270,6 +2344,14 @@
         message('voice-message', error.message, true);
       }
     }
+    function setVoiceHoldDisabled(disabled) {
+      el('voice-input-enabled').disabled = disabled;
+      el('voice-hold-ms').disabled = disabled;
+      el('voice-hold-range').disabled = disabled;
+      for (const btn of document.querySelectorAll('[data-voice-hold]')) {
+        btn.disabled = disabled;
+      }
+    }
     async function saveVoiceInputConfig() {
       const enabled = el('voice-input-enabled').checked;
       const rawHold = el('voice-hold-ms').value.trim();
@@ -2279,8 +2361,7 @@
         message('voice-message', '长按触发阈值须为 0–5000 之间的整数毫秒。', true);
         return;
       }
-      el('voice-input-enabled').disabled = true;
-      el('voice-hold-ms').disabled = true;
+      setVoiceHoldDisabled(true);
       try {
         const saved = await api('/api/config', { voice_input: { enabled, hold_ms: holdMs } });
         stateRequest++;
@@ -2290,8 +2371,7 @@
         if (config?.voice_input) renderConfig(config);
         message('voice-message', error.message, true);
       } finally {
-        el('voice-input-enabled').disabled = false;
-        el('voice-hold-ms').disabled = false;
+        setVoiceHoldDisabled(false);
       }
     }
     for (const btn of el('rime-theme-segmented').querySelectorAll('button[data-mode]')) {

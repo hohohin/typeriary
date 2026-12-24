@@ -882,6 +882,10 @@ impl SurfaceCache {
         self.surface.as_mut()
     }
 
+    pub(crate) fn current(&self) -> Option<&DibSurface> {
+        self.surface.as_ref()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.surface = None;
         self.key = None;
@@ -1169,6 +1173,10 @@ impl DibSurface {
     }
 
     pub(crate) fn commit_layered(&self, window: HWND, origin: POINT) {
+        self.commit_layered_alpha(window, origin, 255);
+    }
+
+    pub(crate) fn commit_layered_alpha(&self, window: HWND, origin: POINT, alpha: u8) {
         let size = SIZE {
             cx: self.width,
             cy: self.height,
@@ -1177,7 +1185,7 @@ impl DibSurface {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = unsafe {

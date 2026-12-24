@@ -49,8 +49,9 @@ use windows::{
 };
 
 use super::{
-    CLASS, MENU_CLASS, TICK_ACTIVE_MS, TICK_IDLE_MS, TIMER_ID, TOOLTIP_CLASS, TOOLTIP_DELAY,
-    WM_DRAFT_CHANGED, WM_MOUSELEAVE, WM_THEME_REFRESH, client_area_animations_enabled,
+    CLASS, FADE_IN_START_ALPHA, FadeAnim, MENU_CLASS, TICK_ACTIVE_MS, TICK_IDLE_MS, TIMER_ID,
+    TOOLTIP_CLASS, TOOLTIP_DELAY, WM_DRAFT_CHANGED, WM_MOUSELEAVE, WM_THEME_REFRESH,
+    client_area_animations_enabled,
     placement::{
         WeaselFallback, clamp_position, drag_position, monitor_dpi, place_window, work_area,
     },
@@ -84,6 +85,9 @@ pub(super) struct Hud {
     pub timer_mode: Cell<TimerMode>,
     pub animations_enabled: Cell<bool>,
     pub last_pulse_paint: Cell<Option<Instant>>,
+    pub fade_anim: Cell<Option<FadeAnim>>,
+    pub alpha: Cell<u8>,
+    pub fading_out: Cell<bool>,
 }
 
 pub(super) fn hud_loop(shared: Arc<Shared>, ready: SyncSender<Result<usize>>) {
@@ -195,7 +199,11 @@ pub(super) unsafe extern "system" fn window_proc(
     };
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_NCHITTEST => LRESULT(if hud.fading_out.get() {
+            HTTRANSPARENT as isize
+        } else {
+            HTCLIENT as isize
+        }),
         WM_ERASEBKGND => LRESULT(1),
         WM_SHOWWINDOW if wp.0 == 0 => {
             hud.reset_panel(window);
@@ -403,10 +411,16 @@ impl Hud {
             timer_mode: Cell::new(TimerMode::Stopped),
             animations_enabled: Cell::new(client_area_animations_enabled()),
             last_pulse_paint: Cell::new(None),
+            fade_anim: Cell::new(None),
+            alpha: Cell::new(0),
+            fading_out: Cell::new(false),
         }
     }
 
     pub(super) fn desired_timer_mode(&self) -> TimerMode {
+        if self.fading_out.get() || self.fade_anim.get().is_some() {
+            return TimerMode::Active;
+        }
         let panel = self.panel.borrow();
         if panel.rect.is_none() {
             return TimerMode::Stopped;
@@ -599,8 +613,33 @@ impl Hud {
         };
         drop(cache);
         drop(weasel_fallback);
+        let was_fading_out = self.fading_out.replace(false);
+        let was_hidden = panel.rect.is_none();
+        let prev_alpha = self.alpha.get();
+        if was_hidden || was_fading_out {
+            let start_alpha = if was_fading_out {
+                prev_alpha
+            } else {
+                prev_alpha.max(FADE_IN_START_ALPHA)
+            };
+            if let Some(anim) = FadeAnim::fade_in(start_alpha, Instant::now(), animations_enabled) {
+                self.fade_anim.set(Some(anim));
+                self.alpha.set(anim.start_alpha());
+            } else {
+                self.fade_anim.set(None);
+                self.alpha.set(255);
+            }
+        } else if let Some(anim) = self.fade_anim.get() {
+            let (next_alpha, finished) = anim.sample(Instant::now());
+            self.alpha.set(next_alpha);
+            if finished {
+                self.fade_anim.set(None);
+                self.alpha.set(255);
+            }
+        }
+        let alpha_changed = self.alpha.get() != prev_alpha;
         let moved = panel.rect != Some(bounds);
-        let show = panel.rect.is_none();
+        let show = was_hidden;
         let reorder = weasel.is_some() && panel.weasel_hwnd != weasel;
         let primary_changed = old_primary_width != panel.primary_extra_dip
             || panel
@@ -644,12 +683,14 @@ impl Hud {
         }
         if repaint {
             self.repaint_bar(window);
+        } else if alpha_changed {
+            self.commit_cached_bar_alpha(window, bounds);
         }
         // commit_layered already moved/resized via UpdateLayeredWindow when repaint && moved.
         if (show || reorder || (!repaint && moved))
             && position_window(window, bounds, weasel, show).is_err()
         {
-            self.hide(window);
+            self.finish_hide(window);
             return;
         }
         if reposition_menu && !close_menu {
@@ -692,18 +733,88 @@ impl Hud {
                 self.animations_enabled.get(),
             );
             let _ = unsafe { GdiFlush() };
-            surface.commit_layered(
+            surface.commit_layered_alpha(
                 window,
                 POINT {
                     x: bounds.left,
                     y: bounds.top,
                 },
+                self.alpha.get(),
             );
         }
         unsafe { ReleaseDC(None, screen) };
     }
 
+    fn commit_cached_bar_alpha(&self, window: HWND, bounds: RECT) {
+        let cache = self.render_cache.borrow();
+        if let Some(surface) = cache.bar_surface.current() {
+            surface.commit_layered_alpha(
+                window,
+                POINT {
+                    x: bounds.left,
+                    y: bounds.top,
+                },
+                self.alpha.get(),
+            );
+        }
+    }
+
     fn hide(&self, window: HWND) {
+        if self.fading_out.get() {
+            self.advance_fade_out(window);
+            return;
+        }
+        let has_surface = self.render_cache.borrow().bar_surface.current().is_some();
+        let can_fade = self.animations_enabled.get()
+            && has_surface
+            && self.panel.borrow().rect.is_some()
+            && self.alpha.get() > 0
+            && unsafe { IsWindowVisible(window) }.as_bool();
+        if can_fade {
+            self.hide_menu();
+            self.hide_tooltip();
+            release_capture(window);
+            {
+                let mut panel = self.panel.borrow_mut();
+                panel.view = None;
+                panel.pressed = None;
+                panel.drag = None;
+                panel.scroll_drag = None;
+                panel.hovered = None;
+                panel.hover_since = None;
+            }
+            if let Some(anim) = FadeAnim::fade_out(self.alpha.get(), Instant::now(), true) {
+                self.fading_out.set(true);
+                self.fade_anim.set(Some(anim));
+                self.sync_timer(window);
+                return;
+            }
+        }
+        self.finish_hide(window);
+    }
+
+    fn advance_fade_out(&self, window: HWND) {
+        let Some(anim) = self.fade_anim.get() else {
+            self.finish_hide(window);
+            return;
+        };
+        let bounds = self.panel.borrow().rect;
+        let Some(bounds) = bounds else {
+            self.finish_hide(window);
+            return;
+        };
+        let (next_alpha, finished) = anim.sample(Instant::now());
+        self.alpha.set(next_alpha);
+        let has_surface = self.render_cache.borrow().bar_surface.current().is_some();
+        if !has_surface || finished || next_alpha == 0 {
+            self.finish_hide(window);
+            return;
+        }
+        self.commit_cached_bar_alpha(window, bounds);
+        self.sync_timer(window);
+    }
+
+    fn finish_hide(&self, window: HWND) {
         if self.reset_panel(window) || unsafe { IsWindowVisible(window) }.as_bool() {
             let _ = unsafe { ShowWindow(window, SW_HIDE) };
         }
@@ -712,6 +823,9 @@ impl Hud {
 
     fn reset_panel(&self, window: HWND) -> bool {
         self.hide_menu();
+        self.fade_anim.set(None);
+        self.fading_out.set(false);
+        self.alpha.set(0);
         let visible = self.panel.take().rect.is_some();
         self.hide_tooltip();
         self.render_cache.borrow_mut().bar_surface.clear();

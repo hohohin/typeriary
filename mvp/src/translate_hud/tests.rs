@@ -50,7 +50,8 @@ use crate::{
 };
 
 use super::{
-    ACTION_ROW_HEIGHT, BODY_FLAGS, CLASS, DIVIDER_GAP, FADE_H, ICON_GAP, ICON_SIZE,
+    ACTION_ROW_HEIGHT, BODY_FLAGS, CLASS, DIVIDER_GAP, FADE_H, FADE_IN_START_ALPHA, FadeAnim,
+    ICON_GAP, ICON_SIZE,
     MENU_CLASS, MIN_CARD_WIDTH, PAD_X, PAD_Y, POD_MARGIN, POD_PAD, PRIMARY_GAP, RESIZE_ANIM_MS,
     SCROLLBAR_W, STATUS_GAP, STATUS_W, TOOLTIP_CLASS, TOOLTIP_DELAY, TranslateCoordinator,
     TranslatePauseScope, TranslatePauseSnapshot, TranslatePauseState, WM_MOUSELEAVE,
@@ -2711,6 +2712,34 @@ fn cubic_ease_out_and_reduced_motion_gate_resize_animations() {
     );
     assert_eq!(done.0, 480);
     assert!(!panel.is_animating());
+}
+
+#[test]
+fn fade_anim_supports_easing_reversal_and_reduced_motion() {
+    let t0 = Instant::now();
+
+    assert!(FadeAnim::fade_in(FADE_IN_START_ALPHA, t0, false).is_none());
+    assert!(FadeAnim::fade_in(255, t0, true).is_none());
+    assert!(FadeAnim::fade_out(255, t0, false).is_none());
+    assert!(FadeAnim::fade_out(0, t0, true).is_none());
+
+    let fade_in = FadeAnim::fade_in(FADE_IN_START_ALPHA, t0, true).unwrap();
+    assert_eq!(fade_in.start_alpha(), FADE_IN_START_ALPHA);
+    let (mid_alpha, done) = fade_in.sample(t0 + Duration::from_millis(55));
+    assert!(!done);
+    assert!(mid_alpha > 200 && mid_alpha < 255);
+    let (end_alpha, done) = fade_in.sample(t0 + Duration::from_millis(140));
+    assert!(done);
+    assert_eq!(end_alpha, 255);
+
+    // Mid-fade reversal scales duration proportionally rather than resetting to full length.
+    let reverse = FadeAnim::fade_out(128, t0, true).unwrap();
+    let (rev_mid, rev_done) = reverse.sample(t0 + Duration::from_millis(25));
+    assert!(!rev_done);
+    assert!(rev_mid < 128 && rev_mid > 0);
+    let (rev_end, rev_done) = reverse.sample(t0 + Duration::from_millis(60));
+    assert!(rev_done);
+    assert_eq!(rev_end, 0);
 }
 
 #[test]
