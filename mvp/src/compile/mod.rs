@@ -1,3 +1,7 @@
+pub mod budget;
+pub mod schedule;
+pub mod summary;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -8,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use typeriary_poc_privacy_gateway::{
     compiler::{Perspective, PreparedCompilation, SessionDiff},
-    gateway::{InferenceBackend, OpenAiCompatBackend},
+    gateway::{ApiParamMode, InferenceBackend, OpenAiCompatBackend},
     ingest::{self, CapturedCommit},
     queue::Queue,
     scrubber::RuleSource,
@@ -17,12 +21,17 @@ use typeriary_poc_privacy_gateway::{
 use zeroize::Zeroizing;
 
 use crate::config::GuiConfig;
+use crate::net_util::verify_public_https_endpoint;
 use crate::{
-    store::{MemoryStore, StoredCompilation, StoredFocusDwell},
+    store::{CompilationProvenance, MemoryStore, StoredCompilation, StoredFocusDwell},
     unix_time_ms,
 };
 
-const MAX_COMPILE_SESSION_BYTES: usize = 120_000;
+pub use budget::{
+    CompileBudgetExceeded, PROMPT_VERSION_PHASE1, PROMPT_VERSION_PHASE2, TokenBudget,
+    check_phase1_budget, estimate_prepared_input_tokens, estimate_tokens_conservative,
+};
+
 const MAX_COMPILE_DWELL_BYTES: usize = 16 * 1024;
 const DWELL_OMITTED_NOTE: &str = "\n- …（部分停留记录已省略）";
 pub const DAY_MS: u64 = 86_400_000;
@@ -50,6 +59,21 @@ pub struct CompileSettings<'a> {
     pub register_peers: bool,
     pub custom_prompt: Option<&'a str>,
     pub lease_ms: Option<i64>,
+}
+
+/// Optional provenance, budget, and tokenizer context for RFC-001 §7.1 & §8.4 compilation.
+#[derive(Default)]
+pub struct CompileExecutionContext<'a> {
+    pub budget: Option<TokenBudget>,
+    pub tokenizer: Option<&'a budget::TokenizerFn<'a>>,
+    pub backend_kind: Option<&'a str>,
+    pub service_identity: Option<&'a str>,
+    pub model_id: Option<&'a str>,
+    pub prompt_version: Option<&'a str>,
+    pub tz_name: Option<&'a str>,
+    pub project_filter: Option<&'a str>,
+    pub privacy_revision: Option<u64>,
+    pub expected_destructive_revision: Option<u64>,
 }
 
 impl CompileRange {
@@ -108,7 +132,7 @@ impl CompileRange {
 }
 
 #[cfg(any(test, not(windows)))]
-fn local_day_start_ms(now_ms: u64, utc_offset_ms: i64) -> u64 {
+pub(crate) fn local_day_start_ms(now_ms: u64, utc_offset_ms: i64) -> u64 {
     let day = i128::from(DAY_MS);
     let offset = i128::from(utc_offset_ms);
     let local_ms = i128::from(now_ms) + offset;
@@ -117,9 +141,36 @@ fn local_day_start_ms(now_ms: u64, utc_offset_ms: i64) -> u64 {
     u64::try_from(utc_midnight.max(0)).unwrap_or(0)
 }
 
+/// Computes local day start (Unix ms) using an explicit UTC offset in milliseconds.
+pub fn local_day_start_for_offset(now_ms: u64, utc_offset_ms: i64) -> u64 {
+    let day = i128::from(DAY_MS);
+    let offset = i128::from(utc_offset_ms);
+    let local_ms = i128::from(now_ms) + offset;
+    let local_midnight = local_ms - local_ms.rem_euclid(day);
+    let utc_midnight = local_midnight - offset;
+    u64::try_from(utc_midnight.max(0)).unwrap_or(0)
+}
+
+/// Formats `YYYY-MM-DD` for `now_ms` using an explicit UTC offset (Howard Hinnant's civil_from_days).
+pub fn local_date_for_offset(now_ms: u64, utc_offset_ms: i64) -> String {
+    let local_ms = i128::from(now_ms) + i128::from(utc_offset_ms);
+    let days = local_ms.div_euclid(i128::from(DAY_MS)) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 /// Computes exact local midnight in Unix milliseconds, accounting for DST transitions on Windows.
 #[cfg(windows)]
-fn local_midnight_ms(now_ms: u64) -> u64 {
+pub fn local_midnight_ms(now_ms: u64) -> u64 {
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct FileTime {
@@ -192,47 +243,115 @@ fn local_midnight_ms(now_ms: u64) -> u64 {
 }
 
 #[cfg(not(windows))]
-fn local_midnight_ms(now_ms: u64) -> u64 {
-    local_day_start_ms(now_ms, 0)
+pub fn local_midnight_ms(now_ms: u64) -> u64 {
+    local_day_start_for_offset(now_ms, 0)
+}
+
+/// Formats `YYYY-MM-DD` in the machine's local timezone (Windows) or UTC (non-Windows).
+#[cfg(windows)]
+pub fn local_date_label(now_ms: u64) -> String {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            tz: *const std::ffi::c_void,
+            utc: *const SystemTime,
+            local: *mut SystemTime,
+        ) -> i32;
+    }
+
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let Some(ft_ticks) = now_ms
+        .checked_mul(10_000)
+        .and_then(|t| t.checked_add(EPOCH_DIFF_100NS))
+    else {
+        return local_date_for_offset(now_ms, 0);
+    };
+    let ft = FileTime {
+        low: ft_ticks as u32,
+        high: (ft_ticks >> 32) as u32,
+    };
+    let mut utc = SystemTime::default();
+    let mut local = SystemTime::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return local_date_for_offset(now_ms, 0);
+        }
+    }
+    format!("{:04}-{:02}-{:02}", local.year, local.month, local.day)
+}
+
+#[cfg(not(windows))]
+pub fn local_date_label(now_ms: u64) -> String {
+    local_date_for_offset(now_ms, 0)
+}
+
+/// Resolves local midnight using an explicit offset when provided (for deterministic tests),
+/// otherwise the system's local timezone.
+pub fn resolve_local_midnight_ms(now_ms: u64, tz_offset_ms: Option<i64>) -> u64 {
+    match tz_offset_ms {
+        Some(offset) => local_day_start_for_offset(now_ms, offset),
+        None => local_midnight_ms(now_ms),
+    }
+}
+
+/// Formats `YYYY-MM-DD` using an explicit offset when provided, otherwise the system local timezone.
+pub fn resolve_local_date_label(now_ms: u64, tz_offset_ms: Option<i64>) -> String {
+    match tz_offset_ms {
+        Some(offset) => local_date_for_offset(now_ms, offset),
+        None => local_date_label(now_ms),
+    }
 }
 
 pub fn custom_api_backend(config: &GuiConfig) -> Result<Box<dyn InferenceBackend>> {
+    let verified = verify_public_https_endpoint(&config.remote_api.endpoint)?;
+    let api_key = match (
+        config.remote_api.api_key.as_deref(),
+        config.remote_api.api_key_origin.as_deref(),
+    ) {
+        (Some(key), Some(bound)) if bound == verified.origin => Some(key),
+        _ => None,
+    };
+    let resolver = verified.resolver()?;
     let timeout = Duration::from_secs(config.timeout_secs);
     Ok(Box::new(
-        OpenAiCompatBackend::new(
-            &config.api_endpoint,
-            config.api_key.as_deref(),
-            &config.api_model,
+        OpenAiCompatBackend::new_with_resolver(
+            &verified.base_url,
+            api_key,
+            &config.remote_api.model,
             timeout,
             None,
+            resolver,
+            None,
         )?
-        .with_prompts(config.prompts.clone()),
+        .with_prompts(config.prompts.clone())
+        .with_param_mode(ApiParamMode::RemoteStrict),
     ))
 }
 
-fn select_commits_within_budget(
-    commits: Vec<CapturedCommit>,
-    max_bytes: usize,
-) -> Vec<CapturedCommit> {
-    let mut selected = Vec::new();
-    let mut bytes = 0;
-    for commit in commits.into_iter().rev() {
-        let size = commit.text.len()
-            + commit.process_name.len()
-            + commit.window_title.len()
-            + commit.peer_name.as_deref().map_or(0, str::len)
-            + 32;
-        if !selected.is_empty() && bytes + size > max_bytes {
-            break;
-        }
-        bytes += size;
-        selected.push(commit);
-    }
-    selected.reverse();
-    selected
-}
-
-fn format_focus_dwells(dwells: &[StoredFocusDwell]) -> String {
+pub(crate) fn format_focus_dwells(dwells: &[StoredFocusDwell]) -> String {
     let mut groups = BTreeMap::new();
     for dwell in dwells {
         let app = dwell.app.as_str();
@@ -290,6 +409,49 @@ pub fn compile_memories_in_range(
     options: CompileSettings<'_>,
     audit: impl FnOnce(&[SessionDiff]) -> Result<()>,
 ) -> Result<StoredCompilation> {
+    compile_memories_in_range_with_budget(
+        store,
+        vault,
+        queue,
+        backend,
+        options,
+        &CompileExecutionContext::default(),
+        audit,
+    )
+}
+
+/// Compiles memories in range using an ephemeral in-memory inner runner queue.
+/// Use this entry point when the caller persists job records in `QueueV2` (`queue-v2.sqlite3`)
+/// so no secondary `queue-internal-compat.sqlite3` database is ever created (RFC-001 §8.3).
+pub fn compile_memories_in_range_with_v2_budget(
+    store: &MemoryStore,
+    vault: &mut Vault,
+    backend: &dyn InferenceBackend,
+    options: CompileSettings<'_>,
+    exec: &CompileExecutionContext<'_>,
+    audit: impl FnOnce(&[SessionDiff]) -> Result<()>,
+) -> Result<StoredCompilation> {
+    let mut internal_queue = Queue::in_memory()?;
+    compile_memories_in_range_with_budget(
+        store,
+        vault,
+        &mut internal_queue,
+        backend,
+        options,
+        exec,
+        audit,
+    )
+}
+
+pub fn compile_memories_in_range_with_budget(
+    store: &MemoryStore,
+    vault: &mut Vault,
+    queue: &mut Queue,
+    backend: &dyn InferenceBackend,
+    options: CompileSettings<'_>,
+    exec: &CompileExecutionContext<'_>,
+    audit: impl FnOnce(&[SessionDiff]) -> Result<()>,
+) -> Result<StoredCompilation> {
     let CompileSettings {
         perspective,
         range,
@@ -297,14 +459,25 @@ pub fn compile_memories_in_range(
         custom_prompt,
         lease_ms,
     } = options;
-    let commits: Vec<CapturedCommit> = store
-        .active_commits_in_range(range.since_ms, range.until_ms, None)?
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    let commits = select_commits_within_budget(commits, MAX_COMPILE_SESSION_BYTES);
-    ensure!(!commits.is_empty(), "no active memories to compile");
+    let revisions = store.revisions()?;
+    let expected_destructive_revision = exec
+        .expected_destructive_revision
+        .unwrap_or(revisions.destructive_revision);
+    let privacy_revision = match exec.privacy_revision {
+        Some(rev) => rev,
+        None => vault.privacy_revision()?,
+    };
+
+    let stored_commits = store.active_commits_in_range(range.since_ms, range.until_ms, None)?;
+    ensure!(!stored_commits.is_empty(), "no active memories to compile");
+    let source_commit_ids: Vec<i64> = stored_commits.iter().map(|c| c.id).collect();
+    let range_start_ms = stored_commits.first().map(|c| c.timestamp_ms);
+    let range_end_ms = stored_commits.last().map(|c| c.timestamp_ms);
+    let commits: Vec<CapturedCommit> = stored_commits.into_iter().map(Into::into).collect();
+
     let dwells = store.focus_dwells_in_range(range.since_ms, range.until_ms, None)?;
+    let source_dwell_ids: Vec<i64> = dwells.iter().map(|d| d.id).collect();
+
     let peers: BTreeSet<_> = commits
         .iter()
         .filter_map(|c| c.peer_name.as_deref())
@@ -356,6 +529,14 @@ pub fn compile_memories_in_range(
         diff.append(&mut anonymous_diff);
         diff.sort_by_key(|row| (row.session_index, row.hit.start_byte));
     }
+
+    // RFC-001 §7.1: enforce actual-slot hard token budget AFTER PrivacyGateway redaction.
+    // Never silently truncate early commits and never bypass the hard cap.
+    let token_budget = exec
+        .budget
+        .unwrap_or_else(TokenBudget::conservative_default);
+    check_phase1_budget(&prepared, &commits, &token_budget, exec.tokenizer)?;
+
     audit(&diff)?;
     // Discard stale RETRY_WAIT jobs from prior outages so recovering runs only this interactive compile.
     let _ = queue.cancel_retry_wait();
@@ -372,7 +553,34 @@ pub fn compile_memories_in_range(
         let reason = job.last_error.as_deref().unwrap_or("result is not ready");
         bail!("compilation job {id} is {:?} ({reason})", job.state);
     };
-    store.save_compilation(unix_time_ms(), commits.len(), &report)
+
+    let provenance = CompilationProvenance {
+        range_start_ms: range.since_ms.or(range_start_ms),
+        range_end_ms: range.until_ms.or(range_end_ms),
+        tz_name: exec.tz_name.map(str::to_owned),
+        project_filter: exec.project_filter.map(str::to_owned),
+        is_complete: true,
+        backend_kind: exec.backend_kind.unwrap_or("unknown").to_owned(),
+        service_identity: exec.service_identity.map(str::to_owned),
+        model_id: exec.model_id.map(str::to_owned),
+        prompt_version: Some(
+            exec.prompt_version
+                .unwrap_or(PROMPT_VERSION_PHASE1)
+                .to_owned(),
+        ),
+        privacy_revision: Some(privacy_revision),
+        source_revision: Some(revisions.source_revision),
+        source_commit_ids,
+        source_dwell_ids,
+        parent_summary_ids: Vec::new(),
+    };
+    store.save_compilation_with_provenance(
+        unix_time_ms(),
+        commits.len(),
+        &report,
+        &provenance,
+        Some(expected_destructive_revision),
+    )
 }
 
 #[cfg(test)]
@@ -394,35 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_all_commits_in_order_when_they_fit() {
-        let commits = vec![commit(1, "a"), commit(2, "b")];
-        assert_eq!(select_commits_within_budget(commits.clone(), 84), commits);
-    }
-
-    #[test]
-    fn keeps_only_the_newest_contiguous_commits_in_order() {
-        let commits = vec![
-            commit(1, "a"),
-            commit(2, "older"),
-            commit(3, "c"),
-            commit(4, "d"),
-        ];
-        assert_eq!(
-            select_commits_within_budget(commits.clone(), 126),
-            commits[2..]
-        );
-    }
-
-    #[test]
-    fn keeps_the_newest_commit_even_if_it_exceeds_the_budget() {
-        let latest = commit(2, "latest");
-        assert_eq!(
-            select_commits_within_budget(vec![commit(1, "a"), latest.clone()], 1),
-            [latest]
-        );
-    }
-
-    #[test]
     fn local_day_and_rolling_windows_include_now_and_saturate_at_epoch() {
         const HOUR_MS: u64 = 3_600_000;
         let now = DAY_MS * 10 + 123;
@@ -441,15 +620,35 @@ mod tests {
             (CompileWindow::Today, now, 0, 10 * DAY_MS),
             (CompileWindow::Today, DAY_MS, 0, DAY_MS),
             // UTC+8: 00:00:00.123 UTC is 08:00:00.123 local, so local midnight was 8h earlier.
-            (CompileWindow::Today, now, 8 * HOUR_MS as i64, 10 * DAY_MS - 8 * HOUR_MS),
+            (
+                CompileWindow::Today,
+                now,
+                8 * HOUR_MS as i64,
+                10 * DAY_MS - 8 * HOUR_MS,
+            ),
             // UTC+8: 23:00:00 UTC on day 9 is 07:00:00 local on day 10 -> same local day!
-            (CompileWindow::Today, 10 * DAY_MS - HOUR_MS, 8 * HOUR_MS as i64, 10 * DAY_MS - 8 * HOUR_MS),
+            (
+                CompileWindow::Today,
+                10 * DAY_MS - HOUR_MS,
+                8 * HOUR_MS as i64,
+                10 * DAY_MS - 8 * HOUR_MS,
+            ),
             // UTC-5: 01:00:00 UTC on day 10 is 20:00:00 local on day 9 -> local midnight at 05:00 UTC day 9.
-            (CompileWindow::Today, 10 * DAY_MS + HOUR_MS, -5 * HOUR_MS as i64, 9 * DAY_MS + 5 * HOUR_MS),
+            (
+                CompileWindow::Today,
+                10 * DAY_MS + HOUR_MS,
+                -5 * HOUR_MS as i64,
+                9 * DAY_MS + 5 * HOUR_MS,
+            ),
             // Saturation at Unix epoch for positive and negative offsets.
             (CompileWindow::Today, HOUR_MS, 8 * HOUR_MS as i64, 0),
             (CompileWindow::Today, HOUR_MS, -5 * HOUR_MS as i64, 0),
-            (CompileWindow::Last7Days, now, 8 * HOUR_MS as i64, 3 * DAY_MS + 123),
+            (
+                CompileWindow::Last7Days,
+                now,
+                8 * HOUR_MS as i64,
+                3 * DAY_MS + 123,
+            ),
             (CompileWindow::Last7Days, 42, -5 * HOUR_MS as i64, 0),
         ] {
             assert_eq!(
@@ -490,7 +689,8 @@ mod tests {
     }
 
     #[test]
-    fn unregistered_and_secret_peers_without_dwells_are_masked_and_never_stored_in_vault() -> Result<()> {
+    fn unregistered_and_secret_peers_without_dwells_are_masked_and_never_stored_in_vault()
+    -> Result<()> {
         use typeriary_poc_privacy_gateway::gateway::MockBackend;
 
         // Case 1: register_peers = false without dwells masks peers as [SECRET] and leaves vault empty.
@@ -514,8 +714,9 @@ mod tests {
                 ..Default::default()
             },
             |diff| {
-                assert!(diff.iter().any(|d| d.hit.original_span == "合成测试人"
-                    && d.hit.masked_token == "[SECRET]"));
+                assert!(diff.iter().any(
+                    |d| d.hit.original_span == "合成测试人" && d.hit.masked_token == "[SECRET]"
+                ));
                 Ok(())
             },
         )?;
@@ -714,6 +915,14 @@ mod tests {
         assert_eq!(report.commit_count, 1);
         assert!(report.report_markdown.contains("Inside"));
         assert!(!report.report_markdown.contains("Outside"));
+        assert!(report.is_complete);
+        assert_eq!(report.range_start_ms, Some(2));
+        assert_eq!(report.range_end_ms, Some(2));
+        assert_eq!(
+            report.prompt_version.as_deref(),
+            Some(PROMPT_VERSION_PHASE1)
+        );
+        assert_eq!(report.source_commit_ids_json.as_deref(), Some("[2]"));
         assert_eq!(vault.list_entities()?.len(), 1);
         assert!(
             compile_memories_in_range(
@@ -739,7 +948,59 @@ mod tests {
     }
 
     #[test]
-    fn peer_matching_existing_project_and_custom_prompt_are_protected_without_crashing() -> Result<()> {
+    fn phase1_never_silently_truncates_early_commits_when_over_budget() -> Result<()> {
+        use typeriary_poc_privacy_gateway::gateway::MockBackend;
+
+        let dir = crate::test_support::ScratchDir::new()?;
+        let mut store = MemoryStore::open(dir.path())?;
+        for i in 0..8u64 {
+            let mut c = commit(
+                1_000 + i * 100,
+                &format!("第{i}条重要决策记录：{}", "背景信息".repeat(40)),
+            );
+            c.peer_name = Some("张总".into());
+            store.insert_commit(&c.into())?;
+        }
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut queue = Queue::in_memory()?;
+        let backend = MockBackend::default();
+        let low_budget = TokenBudget::new(2_048, 512, 128);
+        let exec = CompileExecutionContext {
+            budget: Some(low_budget),
+            backend_kind: Some("builtin_local"),
+            model_id: Some("qwen3.5-9b"),
+            ..Default::default()
+        };
+        let err = compile_memories_in_range_with_budget(
+            &store,
+            &mut vault,
+            &mut queue,
+            &backend,
+            CompileSettings {
+                perspective: Perspective::Weekly,
+                range: CompileRange::all(),
+                register_peers: true,
+                ..Default::default()
+            },
+            &exec,
+            |_| panic!("over-budget compile must fail before audit or LLM enqueue"),
+        )
+        .unwrap_err();
+        let exceeded = err
+            .downcast_ref::<CompileBudgetExceeded>()
+            .expect("expected CompileBudgetExceeded");
+        assert_eq!(exceeded.effective_ctx, 2_048);
+        assert!(exceeded.required_tokens > exceeded.allowed_input_tokens);
+        assert_eq!(exceeded.reason, "input_exceeds_context_budget");
+        assert!(exceeded.suggested_since_ms.is_some());
+        assert!(exceeded.suggested_until_ms.is_some());
+        assert!(store.list_compilations(None, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn peer_matching_existing_project_and_custom_prompt_are_protected_without_crashing()
+    -> Result<()> {
         use typeriary_poc_privacy_gateway::gateway::{BackendResult, MockBackend};
         struct PromptCapture(std::sync::Mutex<Option<String>>);
         impl InferenceBackend for PromptCapture {
@@ -791,6 +1052,74 @@ mod tests {
         // Rehydrated report must keep 星辰平台 intact (not clobbered by STRONG_PASSWORD_TOKEN on [PROJ_1]-hotfix2).
         assert!(report.report_markdown.contains("星辰平台-hotfix2"));
         assert!(report.report_markdown.contains("张总"));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_api_backend_rejects_non_public_and_http_endpoints_and_reads_real_privacy_revision()
+    -> Result<()> {
+        use crate::config::{ConfigUpdate, RemoteApiUpdate};
+        use typeriary_poc_privacy_gateway::gateway::MockBackend;
+
+        for bad_url in [
+            "http://93.184.216.34/v1",
+            "https://127.0.0.1:8080/v1",
+            "https://10.0.0.1/v1",
+            "https://192.168.1.5/v1",
+            "https://169.254.169.254/v1",
+            "https://localhost/v1",
+        ] {
+            let mut cfg = GuiConfig::default();
+            cfg.remote_api.endpoint = bad_url.into();
+            cfg.remote_api.model = "remote-test".into();
+            assert!(
+                custom_api_backend(&cfg).is_err(),
+                "expected custom_api_backend to reject {bad_url}"
+            );
+        }
+
+        // Valid public IP literal HTTPS endpoint constructs pinned RemoteStrict backend.
+        let valid_cfg = GuiConfig::default().updated(ConfigUpdate {
+            remote_api: Some(RemoteApiUpdate {
+                endpoint: Some("https://93.184.216.34/v1".into()),
+                model: Some("remote-test".into()),
+                api_key: Some("sk-remote-fixture".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(custom_api_backend(&valid_cfg).is_ok());
+
+        // Real vault privacy_revision is recorded when caller passes None.
+        let dir = crate::test_support::ScratchDir::new()?;
+        let mut store = MemoryStore::open(dir.path())?;
+        store.insert_commit(&commit(1_000, "复盘记录").into())?;
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        vault.register(EntityKind::Person, "甲", &[])?;
+        vault.register(EntityKind::Project, "乙", &[])?;
+        let expected_priv = vault.privacy_revision()?;
+        assert!(expected_priv >= 3);
+
+        let backend = MockBackend::default();
+        let report = compile_memories_in_range_with_v2_budget(
+            &store,
+            &mut vault,
+            &backend,
+            CompileSettings {
+                perspective: Perspective::Daily,
+                range: CompileRange::all(),
+                register_peers: false,
+                ..Default::default()
+            },
+            &CompileExecutionContext {
+                backend_kind: Some("builtin_local"),
+                model_id: Some("qwen3.5-9b"),
+                ..Default::default()
+            },
+            |_| Ok(()),
+        )?;
+        assert_eq!(report.privacy_revision, Some(expected_priv));
+        assert!(!dir.path().join("queue-internal-compat.sqlite3").exists());
         Ok(())
     }
 }

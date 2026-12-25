@@ -160,8 +160,8 @@ impl Vault {
         }
         db.execute_batch("PRAGMA secure_delete = ON;")?;
         let schema_ready: bool = db.query_row(
-            "SELECT COUNT(*) = 3 FROM sqlite_schema
-             WHERE type = 'table' AND name IN ('vault_key_check', 'entity_counters', 'entities')",
+            "SELECT COUNT(*) = 4 FROM sqlite_schema
+             WHERE type = 'table' AND name IN ('vault_key_check', 'entity_counters', 'entities', 'vault_meta')",
             [],
             |row| row.get(0),
         )?;
@@ -178,11 +178,18 @@ impl Vault {
             );
             CREATE TABLE IF NOT EXISTS entities (
                 token TEXT PRIMARY KEY, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS vault_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                privacy_revision INTEGER NOT NULL CHECK (privacy_revision >= 1)
+            );
+            INSERT OR IGNORE INTO vault_meta VALUES (1, 1);",
         )?;
         if !Self::authenticate(&tx, &cipher)? {
             let has_entities: bool =
-                tx.query_row("SELECT EXISTS(SELECT 1 FROM entities)", [], |row| row.get(0))?;
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM entities)", [], |row| {
+                    row.get(0)
+                })?;
             ensure!(
                 !has_entities,
                 "missing vault key check for existing encrypted entities"
@@ -207,7 +214,10 @@ impl Vault {
         let canonical = canonical.trim();
         let aliases: Vec<&str> = aliases.iter().map(|alias| alias.trim()).collect();
         for name in std::iter::once(canonical).chain(aliases.iter().copied()) {
-            ensure!(!name.is_empty(), "entity names and aliases must be nonempty");
+            ensure!(
+                !name.is_empty(),
+                "entity names and aliases must be nonempty"
+            );
             ensure!(
                 !TOKEN.is_match(name),
                 "entity names cannot contain reserved tokens"
@@ -269,8 +279,22 @@ impl Vault {
              ON CONFLICT(token) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext",
             params![token, nonce, ciphertext],
         )?;
+        tx.execute(
+            "UPDATE vault_meta SET privacy_revision = privacy_revision + 1 WHERE id = 1",
+            [],
+        )?;
         tx.commit()?;
         Ok(token)
+    }
+
+    /// Returns the monotonic privacy revision, initialized to 1 and incremented on register/forget.
+    pub fn privacy_revision(&self) -> Result<u64> {
+        let rev: i64 = self.db.query_row(
+            "SELECT privacy_revision FROM vault_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        u64::try_from(rev).map_err(|_| anyhow!("invalid negative privacy_revision"))
     }
 
     pub fn list_entities(&self) -> Result<Vec<VaultEntity>> {
@@ -298,6 +322,10 @@ impl Vault {
             return Ok(false);
         };
         tx.execute("DELETE FROM entities WHERE token = ?1", [&entity.token])?;
+        tx.execute(
+            "UPDATE vault_meta SET privacy_revision = privacy_revision + 1 WHERE id = 1",
+            [],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -480,7 +508,8 @@ mod tests {
         vault.register(EntityKind::Person, "张", &[])?;
         vault.register(EntityKind::Project, "核心项目X", &[])?;
 
-        let input = "alice morgan and AL checked Already, Alert, Algorithm; 张与张三负责核心项目X的验收。";
+        let input =
+            "alice morgan and AL checked Already, Alert, Algorithm; 张与张三负责核心项目X的验收。";
         let scrubbed = vault.protect(input)?;
         assert_eq!(
             scrubbed.text,
@@ -501,6 +530,33 @@ mod tests {
             .err()
             .expect("missing key check with existing entities must fail");
         assert!(err.to_string().contains("vault key check"));
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_revision_is_monotonic_across_register_forget_and_legacy_upgrade() -> Result<()> {
+        let key = Vault::generate_key();
+        let mut vault = Vault::in_memory(&key)?;
+        assert_eq!(vault.privacy_revision()?, 1);
+
+        let token = vault.register(EntityKind::Person, "Alice", &[])?;
+        assert_eq!(vault.privacy_revision()?, 2);
+
+        vault.register(EntityKind::Person, "Alice", &["Al"])?;
+        assert_eq!(vault.privacy_revision()?, 3);
+
+        assert!(!vault.forget("NonExistent")?);
+        assert_eq!(vault.privacy_revision()?, 3);
+
+        assert!(vault.forget(&token)?);
+        assert_eq!(vault.privacy_revision()?, 4);
+
+        // Simulate a legacy vault DB without vault_meta table.
+        let legacy_db = Connection::open_in_memory()?;
+        let legacy = Vault::initialize(legacy_db, &key)?;
+        legacy.db.execute("DROP TABLE vault_meta", [])?;
+        let upgraded = Vault::initialize(legacy.db, &key)?;
+        assert_eq!(upgraded.privacy_revision()?, 1);
         Ok(())
     }
 }

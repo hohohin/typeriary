@@ -284,9 +284,100 @@ function Invoke-RimeUninstallIfPresent([string]$Directory) {
     }
 }
 
+function Stop-ManagedLlamaServer([string]$DataDir = (Join-Path $env:USERPROFILE '.typeriary')) {
+    if ([string]::IsNullOrWhiteSpace($DataDir)) { return $false }
+    $statePath = Join-Path $DataDir 'llm\runtime-state.json'
+    if (![IO.File]::Exists($statePath)) { return $false }
+
+    $state = $null
+    try {
+        $raw = [IO.File]::ReadAllText($statePath, [Text.Encoding]::UTF8)
+        $state = $raw | ConvertFrom-Json
+    } catch {
+        Write-Warning "Skipped managed llama-server stop: failed to parse runtime-state.json ($($_.Exception.Message))"
+        return $false
+    }
+    if ($null -eq $state) { return $false }
+
+    $procId = 0
+    try { $procId = [int]$state.pid } catch { return $false }
+    if ($procId -le 0) { return $false }
+
+    $recordedExeRaw = [string]$state.exe_path
+    if ([string]::IsNullOrWhiteSpace($recordedExeRaw)) { return $false }
+    $recordedExe = $null
+    try { $recordedExe = [IO.Path]::GetFullPath($recordedExeRaw).Replace('/', '\') } catch { return $false }
+
+    # Collect allowed managed <llm_root>\runtime\ roots (default + configured builtin.llm_root if present).
+    $runtimeRoots = [Collections.Generic.List[string]]::new()
+    try {
+        $defaultRoot = [IO.Path]::GetFullPath((Join-Path $DataDir 'llm\runtime')).Replace('/', '\').TrimEnd('\') + '\'
+        $runtimeRoots.Add($defaultRoot)
+    } catch { }
+    $configPath = Join-Path $DataDir 'config.json'
+    if ([IO.File]::Exists($configPath)) {
+        try {
+            $cfg = [IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($null -ne $cfg -and $null -ne $cfg.builtin -and ![string]::IsNullOrWhiteSpace([string]$cfg.builtin.llm_root)) {
+                $customRoot = [IO.Path]::GetFullPath((Join-Path ([string]$cfg.builtin.llm_root) 'runtime')).Replace('/', '\').TrimEnd('\') + '\'
+                if (-not ($runtimeRoots | Where-Object { $_ -ieq $customRoot })) {
+                    $runtimeRoots.Add($customRoot)
+                }
+            }
+        } catch { }
+    }
+
+    $underManagedRoot = $false
+    foreach ($root in $runtimeRoots) {
+        if ($recordedExe.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+            $underManagedRoot = $true
+            break
+        }
+    }
+    if (!$underManagedRoot) { return $false }
+    if ([IO.Path]::GetFileName($recordedExe) -ine 'llama-server.exe') { return $false }
+
+    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if ($null -eq $proc) { return $false }
+
+    $actualExeRaw = $null
+    try { $actualExeRaw = $proc.MainModule.FileName } catch { }
+    if ([string]::IsNullOrWhiteSpace($actualExeRaw)) { return $false }
+    $actualExe = $null
+    try { $actualExe = [IO.Path]::GetFullPath($actualExeRaw).Replace('/', '\') } catch { return $false }
+    if ($actualExe -ine $recordedExe) { return $false }
+
+    # Verify process creation time (FILETIME 100ns ticks) if recorded in state.
+    if ($null -ne $state.process_creation_time) {
+        $expectedCt = [int64]0
+        try { $expectedCt = [int64]$state.process_creation_time } catch { return $false }
+        if ($expectedCt -gt 0) {
+            $actualCt = [int64]0
+            try { $actualCt = $proc.StartTime.ToFileTimeUtc() } catch { return $false }
+            if ($actualCt -ne $expectedCt) { return $false }
+        }
+    }
+
+    try {
+        if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+            $null = $proc.CloseMainWindow()
+            $null = $proc.WaitForExit(3000)
+        }
+        if (!$proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $null = $proc.WaitForExit(5000)
+        }
+        return $true
+    } catch {
+        Write-Warning "Failed to stop managed llama-server ($($proc.Id)): $($_.Exception.Message)"
+        return $false
+    }
+}
+
 function Set-Installation([string]$Source, [bool]$Remove) {
     if ($Remove) { Invoke-RimeUninstallIfPresent $InstallDir }
     Stop-InstalledProcesses $InstallDir
+    $null = Stop-ManagedLlamaServer
     if (!$Remove) { $null = [IO.Directory]::CreateDirectory($InstallDir) }
     $incoming = @{}
     $saved = @{}

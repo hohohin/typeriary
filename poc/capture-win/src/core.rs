@@ -121,10 +121,7 @@ pub struct CapturedCommit {
 }
 
 pub enum InputSample {
-    Editable {
-        control_id: u64,
-        text: String,
-    },
+    Editable { control_id: u64, text: String },
     OtherFocus,
     Unavailable,
 }

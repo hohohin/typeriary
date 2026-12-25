@@ -1,6 +1,6 @@
 # Rime Named Pipe v1
 
-Windows 采集后台监听本机 `\\.\pipe\typeriary-rime-v1`。Weasel 的 `typeriary_capture.lua` 产生输入事件；`typeriary_corrector.lua` 负责候选纠错；`typeriary_context.lua` 负责按当前输入语境对候选词做纯本地重排。管道使用字节流、全双工 `PIPE_ACCESS_DUPLEX`、overlapped I/O 和 `PIPE_REJECT_REMOTE_CLIENTS`，由 4 个 worker 实例接收连接。
+Windows 采集后台监听本机 `\\.\pipe\typeriary-rime-v1`。Weasel 的 `typeriary_capture.lua` 产生输入事件；`typeriary_corrector.lua` 负责候选纠错；`typeriary_context.lua` 负责按当前输入语境对候选词做纯本地重排。管道使用字节流、全双工 `PIPE_ACCESS_DUPLEX`、overlapped I/O 和 `PIPE_REJECT_REMOTE_CLIENTS`，由 8 个 worker 实例接收连接。
 
 ## 帧与操作
 
@@ -22,14 +22,15 @@ Windows 采集后台监听本机 `\\.\pipe\typeriary-rime-v1`。Weasel 的 `type
 | `paste` | 空串或省略 | Ctrl+V 或 Shift+Insert 提示服务端在本机检查前台焦点后读取 Unicode 纯文本剪贴板。粘贴内容不经过管道。 |
 | `backspace` | 空串或省略 | 弹出末尾一个 Unicode 标量。 |
 | `composing` | 仅允许 `"0"` 或 `"1"` | `update_notifier` 边沿报告小狼毫 `is_composing()` 组词态：`"1"` 进入候选组词期间抑制 `Edit::Uia` 行内预编辑串并挂起翻译防抖/思考精翻，`"0"` 退出后保留 220 ms UIA 沉降窗口再恢复。后台同时以可见 `Weasel` 候选窗作兜底检测。 |
-| `enter` | 空串或省略 | 普通回车将非空白草稿生成为 `EnterCommit`。 |
-| `clear` | 空串或省略 | 丢弃当前草稿并清空语境重排前文。 |
-| `cancel` | 空串或省略 | 丢弃当前草稿并清空语境重排前文。 |
+| `enter` | 空串或省略 | 普通回车将非空白草稿生成为 `EnterCommit`，并立即清空当前窗口下所有活动及暂存草稿（绝不转入挂起态）。 |
+| `clear` | 空串或省略 | 丢弃当前草稿、清空同窗口所有暂存草稿与语境重排前文（`Ctrl+A` 后编辑、微信/IM `Alt+S` 或 `Ctrl+Enter` 发送快捷键均触发 `clear`）。 |
+| `cancel` | 空串或省略 | 丢弃当前草稿、清空同窗口所有暂存草稿与语境重排前文。 |
+| `resync` | 空串或省略 | 光标移动（`Home`/`End`/方向键）、`Delete`、`Ctrl+Z`/`Ctrl+Y` 或非全选 `Ctrl+X` 在非组词态触发：若当前控件 UIA 可读则以输入框真实文本对齐草稿并刷新翻译，否则（如微信盲打输入框）立即清空盲打草稿、销毁同窗口残留暂存并隐藏翻译条，防止错位拼接污染。 |
 | `context` | 空串或省略 | 只读查询当前输入语境的本地候选提权词表；不影响草稿。配合 `reply: true` 使用。 |
 
-`MAX_DRAFT_BYTES` 为 32 KiB。达到上限时只追加能容纳的完整 UTF-8 字符。切换窗口、焦点或联系人时，翻译条立即隐藏。服务端按前台 HWND、PID、焦点 HWND 和联系人在内存中暂存最多 16 份未发送草稿，30 分钟后过期。切回只建立焦点基线。继续编辑时优先采用可读输入框的实时文本，控件不可读时恢复匹配作用域的草稿。已观测到空输入框、提交、取消、清空或隐私拒检时销毁相应草稿。
+`MAX_DRAFT_BYTES` 为 32 KiB。达到上限时只追加能容纳的完整 UTF-8 字符。切换窗口、焦点或联系人时，翻译条立即隐藏。服务端按前台 HWND、PID、焦点 HWND 和联系人在内存中暂存最多 16 份未发送草稿，30 分钟后过期。切回只建立焦点基线。继续编辑时优先采用可读输入框的实时文本；当 UIA 不可读（盲打控件）时**禁止复活已挂起的旧草稿**（直接清理同窗口旧暂存），避免跨消息或跨联系人串台。已观测到空输入框、提交（含 `enter`/`clear`/`cancel` 终态全窗口清空）、宿主窗口鼠标点击重定位（盲打模式，排除 Typeriary 自身进程）或隐私拒检时销毁相应草稿。
 
-Ctrl+A 后粘贴依次产生 `clear` 和 `paste`。服务端将剪贴板中的 CRLF 统一为 LF，只接受 CR、LF、TAB 和非控制字符。宿主已经反映本次上屏或粘贴时保留一份文本。右键粘贴、Win+V 和批量插入通过同一可编辑控件的 UIA 文本变化同步，消息范围限 4096 个 UTF-8 字节和 20 个 LF。首次聚焦的文本只用于后续编辑，不触发翻译。服务端忽略自身发送译文时产生的粘贴提示和 UIA 变化。
+Ctrl+A 后粘贴依次产生 `clear` 和 `paste`。服务端将剪贴板中的 CRLF 统一为 LF，只接受 CR、LF、TAB 和非控制字符。宿主已经反映本次上屏或粘贴时保留一份文本，且 Rime 沉降窗过后会持续以可读 UIA 文本作为真值纠偏草稿。右键粘贴、Win+V 和批量插入通过同一可编辑控件的 UIA 文本变化同步，消息范围限 4096 个 UTF-8 字节和 20 个 LF。首次聚焦的文本只用于后续编辑，不触发翻译。服务端忽略自身发送译文时产生的粘贴提示和 UIA 变化。
 
 ## 双向应答及顺序
 

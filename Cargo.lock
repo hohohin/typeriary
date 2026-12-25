@@ -2564,13 +2564,14 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "typeriary"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "hex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tao",
  "tiny_http",
  "typeriary-poc-capture-win",
@@ -2585,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "typeriary-poc-capture-win"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "regex",
  "serde",
@@ -2595,14 +2596,14 @@ dependencies = [
 
 [[package]]
 name = "typeriary-poc-hud-win"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "typeriary-poc-privacy-gateway"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -2619,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "typeriary-poc-wechat-ocr"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",

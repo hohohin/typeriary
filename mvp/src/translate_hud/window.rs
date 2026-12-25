@@ -32,13 +32,12 @@ use windows::{
                 CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
                 GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
                 HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible,
-                KillTimer, LoadCursorW,
-                MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-                SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
-                WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-                WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-                WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
+                KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
+                SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW,
+                WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+                WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
                 WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
                 WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
                 WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -213,8 +212,7 @@ pub(super) unsafe extern "system" fn window_proc(
             let palette = ThemePalette::for_shared(&hud.shared);
             hud.palette.set(palette);
             hud.native_border.set(false);
-            hud.animations_enabled
-                .set(client_area_animations_enabled());
+            hud.animations_enabled.set(client_area_animations_enabled());
             hud.repaint_bar(window);
             let menu = hud.menu_window.get();
             if !menu.is_invalid() && hud.panel.borrow().menu.is_some() {
@@ -430,8 +428,11 @@ impl Hud {
                 v.status_kind,
                 StatusKind::Loading
                     | StatusKind::Thinking
+                    | StatusKind::Waking
+                    | StatusKind::Busy
                     | StatusKind::Streaming
                     | StatusKind::Sending
+                    | StatusKind::Paused
             )
         });
         let tooltip_pending = panel.hover_since.is_some() && self.tip.borrow().is_none();
@@ -646,11 +647,10 @@ impl Hud {
                 .view
                 .as_ref()
                 .is_some_and(|old| old.main_button != view.main_button);
-        let pulsing = view.status_kind == StatusKind::Thinking && animations_enabled;
-        let other_dirty = panel.view.as_ref() != Some(&view)
-            || primary_changed
-            || moved
-            || panel.dpi != dpi;
+        let pulsing = matches!(view.status_kind, StatusKind::Thinking | StatusKind::Waking)
+            && animations_enabled;
+        let other_dirty =
+            panel.view.as_ref() != Some(&view) || primary_changed || moved || panel.dpi != dpi;
         let pulse_due = pulsing
             && self
                 .last_pulse_paint

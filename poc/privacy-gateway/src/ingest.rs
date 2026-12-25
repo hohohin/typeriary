@@ -90,9 +90,7 @@ pub fn should_coalesce_draft(
     next_text: &str,
     next_ts_ms: u64,
 ) -> bool {
-    if prev_reason != "IdleTimeout"
-        || next_ts_ms < prev_ts_ms
-        || next_ts_ms - prev_ts_ms > 120_000
+    if prev_reason != "IdleTimeout" || next_ts_ms < prev_ts_ms || next_ts_ms - prev_ts_ms > 120_000
     {
         return false;
     }

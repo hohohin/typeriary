@@ -155,9 +155,7 @@ mod tests {
 
             let classic = render_rgba_with_palette(size, CLASSIC_BLUE_ICON_PALETTE);
             assert!(
-                classic
-                    .chunks_exact(4)
-                    .any(|p| p[2] > p[0] && p[3] == 255),
+                classic.chunks_exact(4).any(|p| p[2] > p[0] && p[3] == 255),
                 "{size}px classic blue plate"
             );
             assert!(

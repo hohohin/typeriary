@@ -13,7 +13,9 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, ERROR_ACCESS_DENIED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{
+            COLORREF, ERROR_ACCESS_DENIED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        },
         Graphics::{
             Dwm::{
                 DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -22,9 +24,7 @@ use windows::{
             Gdi::{self, HBRUSH, HFONT, HGDIOBJ, HPEN},
         },
         System::{
-            Console::*,
-            LibraryLoader::GetModuleHandleW,
-            SystemServices::SS_LEFTNOWORDWRAP,
+            Console::*, LibraryLoader::GetModuleHandleW, SystemServices::SS_LEFTNOWORDWRAP,
             Threading::GetCurrentThreadId,
         },
         UI::{
@@ -853,11 +853,7 @@ impl Panel {
         self.begin_fade_and_show(source, self.window.0)
     }
 
-    fn begin_fade_and_show(
-        &self,
-        source: layout::AnchorSource,
-        focus_hwnd: HWND,
-    ) -> RunResult {
+    fn begin_fade_and_show(&self, source: layout::AnchorSource, focus_hwnd: HWND) -> RunResult {
         let animate = animations_enabled();
         if animate {
             let _ = unsafe {
@@ -865,7 +861,8 @@ impl Panel {
             };
             self.state.borrow_mut().fade_start = Some(Instant::now());
         } else {
-            let _ = unsafe { SetLayeredWindowAttributes(self.window.0, COLORREF(0), 255, LWA_ALPHA) };
+            let _ =
+                unsafe { SetLayeredWindowAttributes(self.window.0, COLORREF(0), 255, LWA_ALPHA) };
             self.state.borrow_mut().fade_start = None;
         }
         if let Err(err) = show_without_activation(self.window.0) {
@@ -907,8 +904,8 @@ impl Panel {
         } else {
             RECALL_SIZE_DIP
         };
-        let placement =
-            layout::place_recall_sized(anchor, work, size_dip).ok_or("Monitor work area is empty")?;
+        let placement = layout::place_recall_sized(anchor, work, size_dip)
+            .ok_or("Monitor work area is empty")?;
         position(self.window.0, placement.rect)?;
         let dpi = work.dpi;
         let (heading_font, body_font, meta_font, theme, old_fonts) = {
@@ -1239,9 +1236,8 @@ unsafe extern "system" fn list_subclass_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let parent = unsafe { GetParent(hwnd) }.ok();
-    let panel = parent.and_then(|p| unsafe {
-        (GetWindowLongPtrW(p, GWLP_USERDATA) as *const Panel).as_ref()
-    });
+    let panel = parent
+        .and_then(|p| unsafe { (GetWindowLongPtrW(p, GWLP_USERDATA) as *const Panel).as_ref() });
     let orig = panel.and_then(|p| p.list_orig_proc);
     if let Some(panel) = panel {
         match message {
@@ -1254,7 +1250,10 @@ unsafe extern "system" fn list_subclass_proc(
                 };
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
                 let hit = if let Some(orig_fn) = orig {
-                    unsafe { CallWindowProcW(Some(orig_fn), hwnd, LB_ITEMFROMPOINT, WPARAM(0), lparam) }.0
+                    unsafe {
+                        CallWindowProcW(Some(orig_fn), hwnd, LB_ITEMFROMPOINT, WPARAM(0), lparam)
+                    }
+                    .0
                 } else {
                     -1
                 };
@@ -1896,7 +1895,8 @@ fn draw_highlighted_line(
             unsafe {
                 let old_pen = Gdi::SelectObject(dc, null_pen);
                 let old_brush = Gdi::SelectObject(dc, HGDIOBJ(hl_brush.0));
-                let _ = Gdi::RoundRect(dc, pill_left, pill_top, pill_right, pill_bottom, hl_r, hl_r);
+                let _ =
+                    Gdi::RoundRect(dc, pill_left, pill_top, pill_right, pill_bottom, hl_r, hl_r);
                 Gdi::SelectObject(dc, old_brush);
                 Gdi::SelectObject(dc, old_pen);
             }
@@ -1913,10 +1913,7 @@ fn draw_highlighted_line(
             Gdi::DT_SINGLELINE | Gdi::DT_VCENTER | Gdi::DT_NOPREFIX
         };
         unsafe {
-            Gdi::SetTextColor(
-                dc,
-                colorref(if matched { style.hl_fg } else { style.fg }),
-            );
+            Gdi::SetTextColor(dc, colorref(if matched { style.hl_fg } else { style.fg }));
             Gdi::DrawTextW(dc, &mut w, &mut seg_rect, flags);
         }
         x += seg_w;
@@ -1935,10 +1932,11 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
     let dc = draw.hDC;
     let dpi = state.dpi;
 
-    let entry_and_terms = state
-        .session
-        .as_ref()
-        .and_then(|s| s.results.get(item_idx).map(|e| (e, s.query_terms.as_slice())));
+    let entry_and_terms = state.session.as_ref().and_then(|s| {
+        s.results
+            .get(item_idx)
+            .map(|e| (e, s.query_terms.as_slice()))
+    });
 
     if hc {
         let bg = unsafe {
@@ -2150,7 +2148,17 @@ fn draw_list_item(draw: &DRAWITEMSTRUCT, state: &PanelState) {
     }
 
     unsafe {
-        let _ = Gdi::BitBlt(dc, rect.left, rect.top, w, h, Some(mem_dc), 0, 0, Gdi::SRCCOPY);
+        let _ = Gdi::BitBlt(
+            dc,
+            rect.left,
+            rect.top,
+            w,
+            h,
+            Some(mem_dc),
+            0,
+            0,
+            Gdi::SRCCOPY,
+        );
     }
 }
 
@@ -2461,7 +2469,13 @@ mod tests {
 
     #[test]
     fn row_formatting_collapses_newlines_and_omits_dangling_separator() {
-        let no_peer = Memory::new("", "Notes", "editor.exe", Status::Memory, "第一行\r\n  第二行\t内容");
+        let no_peer = Memory::new(
+            "",
+            "Notes",
+            "editor.exe",
+            Status::Memory,
+            "第一行\r\n  第二行\t内容",
+        );
         assert_eq!(primary_row_text(&no_peer), "第一行 第二行 内容");
         assert_eq!(format_row_meta(&no_peer), "Notes");
 
@@ -2594,8 +2608,8 @@ mod tests {
                 theme: Arc::new(HudTheme::default),
                 on_open_console: None,
             };
-            let result = run_daemon_with_host("Alt+Ctrl+Shift+F22", host)
-                .map_err(|error| error.to_string());
+            let result =
+                run_daemon_with_host("Alt+Ctrl+Shift+F22", host).map_err(|error| error.to_string());
             let _ = finished_tx.send(result);
         });
 

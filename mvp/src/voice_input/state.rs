@@ -252,9 +252,7 @@ impl AltHoldMachine {
     #[allow(dead_code)]
     pub fn active_elapsed(&self, now: Instant) -> Option<Duration> {
         match self.state {
-            HoldState::Active { started_at, .. } => {
-                Some(now.saturating_duration_since(started_at))
-            }
+            HoldState::Active { started_at, .. } => Some(now.saturating_duration_since(started_at)),
             _ => None,
         }
     }
@@ -356,7 +354,10 @@ impl VoiceHudPhase {
     }
 
     pub fn is_error(self) -> bool {
-        matches!(self, Self::ModelMissing | Self::MicError | Self::InjectError)
+        matches!(
+            self,
+            Self::ModelMissing | Self::MicError | Self::InjectError
+        )
     }
 }
 
@@ -520,7 +521,11 @@ mod tests {
     #[test]
     fn combo_keys_and_modifiers_cancel_alt_hold() {
         let t0 = Instant::now();
-        for combo_vk in [0x09u16 /* Tab */, 0x73 /* F4 */, 0x20 /* Space */] {
+        for combo_vk in [
+            0x09u16, /* Tab */
+            0x73,    /* F4 */
+            0x20,    /* Space */
+        ] {
             let mut m = AltHoldMachine::new();
             m.on_alt_down(VK_RMENU_CODE, 1, false, false, t0);
             assert_eq!(
@@ -834,7 +839,13 @@ mod tests {
             reply: reply_tx,
         })
         .unwrap();
-        assert_eq!(reply_rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap(), "ok");
+        assert_eq!(
+            reply_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap(),
+            "ok"
+        );
         assert_eq!(warms.load(Ordering::SeqCst), 2);
 
         tx.send(AsrJob::Shutdown).unwrap();

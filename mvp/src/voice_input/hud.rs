@@ -8,7 +8,7 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            DT_LEFT, DT_SINGLELINE, DT_VCENTER, GetDC, GdiFlush, HDC, MONITOR_DEFAULTTONEAREST,
+            DT_LEFT, DT_SINGLELINE, DT_VCENTER, GdiFlush, GetDC, HDC, MONITOR_DEFAULTTONEAREST,
             MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, SetBkMode,
             SetTextColor, TRANSPARENT,
         },
@@ -24,8 +24,8 @@ use windows::{
                 HTCLIENT, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
                 MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
                 SW_HIDE, SetTimer, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW,
-                TranslateMessage, UnregisterClassW, WM_CLOSE, WM_CREATE, WM_DESTROY,
-                WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+                TranslateMessage, UnregisterClassW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+                WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
                 WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
                 WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
@@ -224,10 +224,8 @@ fn sync_hud_timers(hwnd: HWND, ui: &mut HudUiState, snapshot: &HudSnapshot) {
         snapshot.phase,
         VoiceHudPhase::Listening | VoiceHudPhase::Transcribing
     );
-    let want_tick = continuous_phase
-        || ui.fade_anim.is_some()
-        || ui.fading_out
-        || ui.width_anim.is_animating();
+    let want_tick =
+        continuous_phase || ui.fade_anim.is_some() || ui.fading_out || ui.width_anim.is_animating();
     if want_tick && !ui.tick_timer_on {
         if unsafe { SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None) } != 0 {
             ui.tick_timer_on = true;
@@ -253,12 +251,7 @@ fn sync_hud_timers(hwnd: HWND, ui: &mut HudUiState, snapshot: &HudSnapshot) {
     }
 }
 
-unsafe extern "system" fn voice_hud_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn voice_hud_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CREATE {
         let create = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
@@ -487,8 +480,12 @@ fn update_voice_hud(hwnd: HWND, ui: &mut HudUiState, snapshot: &HudSnapshot, for
         (target_bounds, dpi)
     };
 
-    let needs_paint =
-        force_repaint || was_hidden || was_fading_out || continuous_phase || width_moving || dpi_changed;
+    let needs_paint = force_repaint
+        || was_hidden
+        || was_fading_out
+        || continuous_phase
+        || width_moving
+        || dpi_changed;
     if needs_paint {
         let screen = unsafe { GetDC(None) };
         if screen.is_invalid() {
@@ -555,11 +552,7 @@ fn measure_voice_hud(
     let bars_w = ((WAVEFORM_BARS as f32) * BAR_WIDTH_DIP
         + (WAVEFORM_BARS.saturating_sub(1) as f32) * BAR_GAP_DIP)
         * (dpi as f32 / 96.0);
-    let pod_w = px(POD_PAD_DIP) * 2
-        + px(BADGE_SIZE_DIP)
-        + px(6)
-        + bars_w.ceil() as i32
-        + px(4);
+    let pod_w = px(POD_PAD_DIP) * 2 + px(BADGE_SIZE_DIP) + px(6) + bars_w.ceil() as i32 + px(4);
     let mut text_w = text_width(dc, label);
     if let Some(template) = width_template {
         text_w = text_w.max(text_width(dc, template));
@@ -583,8 +576,7 @@ fn place_voice_hud(
     let mut target_rect = RECT::default();
     let has_target = unsafe { GetWindowRect(target_hwnd, &mut target_rect) }.is_ok();
     let caret = if has_target {
-        gui_thread_info(snapshot.target)
-            .and_then(|info| caret_rect(info, target_rect, target_hwnd))
+        gui_thread_info(snapshot.target).and_then(|info| caret_rect(info, target_rect, target_hwnd))
     } else {
         None
     };
@@ -609,7 +601,10 @@ fn place_voice_hud(
     }
     let size = if let Some(w) = override_width {
         (
-            w.clamp(scaled(HUD_MIN_WIDTH_DIP, dpi), scaled(HUD_MAX_WIDTH_DIP, dpi)),
+            w.clamp(
+                scaled(HUD_MIN_WIDTH_DIP, dpi),
+                scaled(HUD_MAX_WIDTH_DIP, dpi),
+            ),
             scaled(HUD_HEIGHT_DIP, dpi),
         )
     } else {
@@ -650,7 +645,16 @@ pub(crate) fn paint_voice_hud(
     palette: ThemePalette,
     countdown_warning: bool,
 ) {
-    paint_voice_hud_cached(surface, phase, label, bars, dpi, palette, countdown_warning, None);
+    paint_voice_hud_cached(
+        surface,
+        phase,
+        label,
+        bars,
+        dpi,
+        palette,
+        countdown_warning,
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -816,18 +820,14 @@ mod tests {
     #[test]
     fn voice_hud_renders_capsule_across_dpis_states_and_palettes() {
         let palettes = [
-            ThemePalette::from_hud_rgb(
-                crate::theme::ThemeRegistry::builtins_only().hud_rgb_for(
-                    crate::theme::DEFAULT_UI_THEME,
-                    crate::theme::UiColorMode::Light,
-                ),
-            ),
-            ThemePalette::from_hud_rgb(
-                crate::theme::ThemeRegistry::builtins_only().hud_rgb_for(
-                    crate::theme::DEFAULT_UI_THEME,
-                    crate::theme::UiColorMode::Dark,
-                ),
-            ),
+            ThemePalette::from_hud_rgb(crate::theme::ThemeRegistry::builtins_only().hud_rgb_for(
+                crate::theme::DEFAULT_UI_THEME,
+                crate::theme::UiColorMode::Light,
+            )),
+            ThemePalette::from_hud_rgb(crate::theme::ThemeRegistry::builtins_only().hud_rgb_for(
+                crate::theme::DEFAULT_UI_THEME,
+                crate::theme::UiColorMode::Dark,
+            )),
             ThemePalette::high_contrast(
                 crate::translate_hud::rgb(0, 0, 0),
                 crate::translate_hud::rgb(255, 255, 255),
@@ -878,7 +878,10 @@ mod tests {
         let caret = rect(300, 500, 302, 520);
         let size = (200, 38);
         let bar = default_placement(target, Some(caret), work, size, 8, 110);
-        let obstacles = [bar, rect(bar.left, bar.top + 46, bar.right, bar.bottom + 46)];
+        let obstacles = [
+            bar,
+            rect(bar.left, bar.top + 46, bar.right, bar.bottom + 46),
+        ];
         let placed = avoid_obstacles(bar, &obstacles, Some(caret), work, 8);
         assert!(placed.left >= work.left && placed.right <= work.right);
         assert!(placed.top >= work.top && placed.bottom <= work.bottom);

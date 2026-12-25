@@ -468,10 +468,9 @@ impl Worker {
 
     fn clear_focus_for_access(&mut self, window: Window, access: Access) {
         if access != Access::Unavailable
-            || self
-                .focus
-                .as_ref()
-                .is_some_and(|focus| focus.window.hwnd != window.hwnd || focus.window.pid != window.pid)
+            || self.focus.as_ref().is_some_and(|focus| {
+                focus.window.hwnd != window.hwnd || focus.window.pid != window.pid
+            })
         {
             self.clear_focus();
         }
@@ -603,8 +602,7 @@ impl Worker {
         let previous = same_focus.then(|| self.focus.as_ref().unwrap());
         let current_name = if editable
             && !same_focus
-            && (control_type == UIA_EditControlTypeId
-                || control_type == UIA_DocumentControlTypeId)
+            && (control_type == UIA_EditControlTypeId || control_type == UIA_DocumentControlTypeId)
         {
             self.read_placeholder_data(window, &element, || unsafe { element.CurrentName() })?
                 .map(|name| name.to_string())

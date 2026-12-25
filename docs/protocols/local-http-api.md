@@ -12,86 +12,91 @@ default-src 'none'; script-src 'nonce-<nonce>'; style-src 'nonce-<nonce>'; img-s
 
 所有请求在令牌校验前先校验 `Host` 与 `Origin` 请求头：必须携带恰好一个合法 `Host`（`127.0.0.1:<port>` 或 `localhost:<port>`，`localhost` 不区分 ASCII 大小写），以及可选的单个合法 `Origin`（`http://127.0.0.1:<port>` 或 `http://localhost:<port>`）；缺失 `Host`、值非法或出现重复头时直接返回 **403**。`GET /?token=` 与请求头 `X-Typeriary-Token` 均采用恒定时间字节比较，校验失败返回 **401**。
 
-JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，仅提供分析/翻译 API Key 的存在标记和掩码提示。普通 JSON 响应过滤已保存凭据，翻译测试也过滤本次覆盖的凭据；流式预览保留可能是密钥前缀的末尾片段。检索结果、报告和本机实体数据仍可能含个人原文。常规 JSON 请求体上限为 64 KiB（`POST /api/compilations/edit` 上限为 512 KiB）。服务将耗时测试/流式接口（`POST /api/translate/test`、`/api/translate/test/stream`、`/api/test-connection`，并发上限 8）与常规控制面接口（并发上限 32）隔离计数，避免慢请求饿死解锁/配置/状态接口；`GET /api/state` 中的 Ollama 探测结果带 3 秒 TTL 缓存（配置更改 `ollama_base_url` 或安装完成时立即失效）。常规成功状态为 200，错误对象含 `error`；常见错误为 400 参数错误、401 令牌错误、403 来源/Host 非法或口令错误、404 未匹配方法/路径或记录不存在、413 请求体超限、423 记忆库已锁定、429 错密冷却中、503 并发请求已满。
+JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，仅提供 `external_local` / `remote_api` API Key 的存在标记、掩码提示与绑定来源。常规 JSON 请求体上限为 64 KiB（`POST /api/compilations/edit` 上限为 512 KiB）。服务将耗时测试/流式/探测/卸载接口（`POST /api/translate/test`、`/api/translate/test/stream`、`/api/test-connection`、`/api/llm/discover`、`/api/llm/unload`）与常规控制面接口隔离并发配额，且**绝不在网络等待期间持有 `privacy_lock`、`controls` 或配置写锁**。常规成功状态为 200；常见错误为 `400` 参数错误、`401` 令牌错误、`403` 来源/Host 非法或口令错误、`404` 未匹配方法/路径或记录不存在、`409` 配置版本重叠冲突、`413` 请求体超限、`423` 记忆库已锁定、`429` 错密冷却中、`503` 并发请求已满。
+
+> **协议变更**：模型准备与安装统一由 `GET/POST /api/llm/setup` 提供（支持 `"install"` 与 `"cancel"`，本地 GGUF 离线导入通过 CLI `typeriary llm import` 执行）；原 `translate.{provider_mode,local_model,api_endpoint,api_model,api_key,clear_api_key}` 与未知 `mode`（如旧 `custom_api` 等非三态值）写入一律返回 HTTP `400`。
 
 ## 状态与模型
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/state` | 无请求体。返回 `data_dir`、`daemon_running`、`daemon_error`、`translate_pause`、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`ollama`、`setup_job`、`compile_job` 与 `latest_compilation`；Windows 还提供 `rime`、`rime_setup_job`、`voice`、`voice_setup_job`。 |
-| `GET /api/themes` | 返回 `active_theme`、`color_mode`、`themes_dir`、`themes`（内置 3 套 + `themes/*.json` 合规扩展主题）与 `custom_css_rules`。 |
-| `POST /api/themes/reload` | 重新扫描 `<data_dir>/themes/*.json`，通过安全 CSS 颜色校验后刷新服务端注册表与原生窗口/浮窗，返回最新主题列表与 `custom_css_rules`。 |
-| `POST /api/config` | JSON 为部分 `ConfigUpdate`，成功保存后返回当前公开配置。支持 `ui_theme`、`ui_color_mode`、`window_bounds` 与 `onboarding_dismissed`（隐私锁锁定时仅允许这 4 个字段，其余字段返回 423）；主题变更即时热更新桌面窗口、托盘、图标与双浮窗且不重启采集后台。例如 `{"translate":{"enabled":false}}` 永久停用实时翻译。显式保存 `{"translate":{"enabled":true}}` 同时清除本次运行的全部翻译暂停状态。`mode` 可选 `local_ollama` / `custom_api`；`api_key` 与 `translate.api_key` 为写入字段，同级的 `clear_api_key: true` 显式清除。读取配置使用 `GET /api/state` 的 `config` 或 `GET /api/config`。 |
+| `GET /api/state` | 无请求体。返回 `data_dir`、`config_revision`、`routing_revision`、`daemon_running`、`daemon_error`、`translate_pause`（含 `compile_paused` 与未锁定的 `compile_pause_reason`）、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`local_llm`（含 `installed_backends` 与可选 `runtime.fallback` 回退通知）、`external_local`、`active_local_target`、`setup_job`、`compile_job`（解锁态省略重型 `trace` 正文仅保留 `has_trace`；兼容回退需下载时含 `fallback_download_required`）、`trace_report_ids`（仅解锁态，当前运行内存中保留智能体轨迹的报告 ID 列表）、`latest_compilation`、`daily_review_status`（锁定时仅保留非敏感状态摘要）、`daily_review_impact_warning`（锁定时为 `false`）；Windows 另提供 `rime`、`rime_setup_job`、`voice`、`voice_setup_job`。 |
+| `GET /api/themes` | 返回 `active_theme`、`color_mode`、`themes_dir`、`themes` 与 `custom_css_rules`。 |
+| `POST /api/themes/reload` | 重新扫描 `<data_dir>/themes/*.json`，通过安全 CSS 颜色校验后刷新服务端注册表与原生窗口/浮窗。 |
+| `GET /api/config` | 返回当前 `PublicConfig`（包含 `config_revision` 与 `routing_revision`）。 |
+| `POST /api/config` | JSON 为部分 `ConfigUpdate`，可选传 `expected_revision`（整数）。采用 `GuiConfig::update_serialized`：无关字段变化时自动合并；**若本次触及字段自 `expected_revision` 以来已被其他进程修改，则返回 HTTP `409` 冲突**。`mode` 仅接受 `builtin_local` / `external_local` / `remote_api`；拒绝已移除的 `translate.*` 独立 API 字段（`400`）。`builtin.idle_minutes` 可取 `5`/`10`/`30`/`60`/`null`（缺省 `10`）。锁定时仅拦截记忆域字段 `LOCKED_MEMORY_CONFIG_DENYLIST`（`prompts`、`daily_review`、`analysis_think`、`register_peers`、`retention_days`、`clear_retention_days`）返回 `423`，其余非记忆设置正常可写。Phase 2 切换 `mode` 至 `remote_api` 且 `daily_review.enabled && target == follow_main` 时返回 `daily_review_impact_warning: true`。 |
 | `POST /api/daemon` | `{"action":"start"}` 或 `{"action":"stop"}`，返回 `daemon_running`、`daemon_error`。 |
-| `POST /api/test-connection` | JSON 为临时模型配置覆盖，省略 `mode` 时测试 `custom_api`。返回 `ok`、`latency_ms`、`message`；连接失败也可为 HTTP 200，检查 `ok`。 |
-| `POST /api/translate/resume` | 可发送空请求体或 `{}`。清除本次运行的全局暂停和所有已静音对话框，返回 `{"translate_pause":{"session_paused":false,"muted_dialog_count":0}}`。磁盘上的实时翻译开关由 `/api/config` 管理。 |
-| `POST /api/translate/test` | `{"text":"示例","translate":{}}`，两项均可省略，`{}` 使用默认样句与已保存的设置。`translate` 为临时翻译配置覆盖。返回 `ok`、`translated`、`ttft_ms`、`latency_ms`、`message`。测试会将待译文本交给所选后端。 |
-| `POST /api/translate/test/stream` | 同上。返回 `application/x-ndjson`。`event:"delta"` 携带累计 `translated` 预览及两个计时字段；`event:"done"` 携带最终结果。每行解析一次，用最新预览替换已有显示。 |
-| `GET /api/ollama/setup` | 读取安装/拉取任务状态。 |
-| `POST /api/ollama/setup` | `{}` 使用已保存设置，或传 `model`、`base_url`。启动本机准备任务，返回任务状态；轮询同一路径的 GET 查看进度。 |
-
-`POST /api/config` 接受 `translate.think_delay_ms`，默认 `600` 毫秒，范围 `200..=5000`。启用 `translate.think` 并使用本地 Ollama 时，实时翻译先给出快翻结果。精翻从最后一次编辑起计时，快翻完成且停顿达到设定时长后自动开始。精翻完成前仍可发送完整的快翻译文。
-
-状态中的 `translate_pause.session_paused` 表示是否已暂停至下次重开，`translate_pause.muted_dialog_count` 是单独静音的对话框数。两者均只保存在内存中。翻译条的「永久停用实时翻译」会将 `config.translate.enabled` 保存为 `false`，可在 GUI 中重新勾选并保存。
+| `POST /api/llm/discover` | 仅在用户主动触发时探测已保存地址、本机监听端口与常用端口（8080/8000/1234），不附带密钥或草稿，禁止局域网扫描；返回 `{"candidates":[...]}` 并更新 20 秒展示缓存（不隐式切换）。 |
+| `POST /api/test-connection` | 验证用户指定的目标（省略 `mode` 时默认 `remote_api`），遵守本机/公网 HTTPS（IP 固定 + `RemoteStrict`）校验；`external_local` 执行严格模型存在性校验、未加载显存唤醒确认门控（`requires_wake_confirm` / `allow_wake`）以及真实 1-token `POST /v1/chat/completions` 推理探测（严禁隐式替换单模型），返回 `ok`、`latency_ms`、`inference_ms`、`requires_wake_confirm`、`message`。 |
+| `GET /api/llm/setup` | 可选查询参数 `task_id`。返回安装/取消任务状态。 |
+| `POST /api/llm/setup` | `action` 支持 `"install"` 与 `"cancel"`（按 `task_id` 去重/取消）；可选 `preset`、`backend`（`cuda-13.5` / `cuda-12.4` / `vulkan` / `cpu`；`cancel` 传入则返回 `400`）、`llm_root`、`mirror_url`。完成后提交配置前重新核验未锁定且路由未漂移；本地 GGUF 离线导入使用 `typeriary llm import --path <gguf-path>`。 |
+| `POST /api/llm/unload` | `{"target":"builtin"|"external_local","model_id?":"...","authorize_once?":bool}`。`builtin` 停止经核验的受管实例；`external_local` **严禁使用 20 秒展示缓存**，必须直读实时 Strata 状态，仅在绑定服务身份授权且全部客户端空闲时发出 `POST /v1/unload`。 |
+| `POST /api/llm/remove` | `{"filename":"..."}`。仅允许删除 `<llm_root>/models/` 下已确认且未在使用的受管 GGUF 文件，不接受任意路径。 |
+| `POST /api/translate/resume` | 清除本次运行的会话暂停和已静音对话框；**无法清除活跃的 `compile_paused` 复盘租约**。 |
+| `POST /api/translate/test` | `{"text":"示例","translate":{}}`。仅使用已确认的本机目标（`VerifiedLocalTarget`），禁止覆盖目标/凭据；复盘中拒绝请求。返回 `ok`、`translated`、`ttft_ms`、`latency_ms`、`message`。 |
+| `POST /api/translate/test/stream` | 同上，返回 `application/x-ndjson`（`event:"delta"` / `event:"done"`；若兼容回退后端尚未安装，`done` 含 `fallback_download_required` 结构化提示）。 |
 
 ## 记忆库隐私锁
 
-隐私锁默认关闭。开启后，桌面控制台启动或隐藏到托盘都会上锁。记忆检索、复盘和隐私词表共用当前服务会话的解锁状态。锁定期间，桌面检索浮窗暂停，采集继续运行。
+隐私锁默认关闭，**仅保护历史记忆查看与记忆库治理**（记忆库页、Recall HUD 及基于历史共现词的 Rime 语境重排），不阻断实时翻译、离线语音、模型管理、输入法管理、健康自检或非记忆设置。开启后，桌面控制台启动或隐藏到托盘都会上锁。记忆检索、复盘和隐私词表共用当前服务会话的解锁状态。锁定期间，桌面检索浮窗暂停，采集、实时翻译、离线语音与已启用的第二期自动复盘继续运行。
 
-以下接口都要求会话令牌，成功时返回 `{"enabled":bool,"unlocked":bool,"locked":bool}`。其中 `unlocked` 表示已通过口令校验，`locked` 等于 `enabled && !unlocked`。关闭隐私锁时三个字段均为 `false`。公开配置中的 `config.privacy_lock_enabled` 仅表示开关是否开启。
+以下接口都要求会话令牌，成功时返回 `{"enabled":bool,"unlocked":bool,"locked":bool}`：
 
 | 方法和路径 | 请求与效果 |
 | --- | --- |
 | `GET /api/privacy-lock` | 查询当前会话状态。 |
-| `POST /api/privacy-lock/enable` | 传入字符串字段 `password`，长度为 4 至 128 个 Unicode 字符，至少含一个非控制字符。保存后立即解锁，重复开启返回 400。 |
-| `POST /api/privacy-lock/unlock` | 传入 `password`。校验成功后解锁并清除失败计数。隐私锁关闭时返回当前状态。 |
-| `POST /api/privacy-lock/lock` | 发送空请求体或 `{}`，立即锁定已开启的隐私锁。 |
-| `POST /api/privacy-lock/change` | 传入 `current_password` 和 `new_password`。验证当前密码后，用新盐保存新密码的哈希并解锁。隐私锁关闭时返回 400。 |
-| `POST /api/privacy-lock/disable` | 传入 `password`。验证通过后持久化关闭，清除已保存的口令校验材料。隐私锁关闭时返回 400。 |
+| `POST /api/privacy-lock/enable` | 传入 `password`（4–128 Unicode 字符，含非控制字符）。保存后立即解锁，重复开启返回 `400`。 |
+| `POST /api/privacy-lock/unlock` | 传入 `password`。校验成功后解锁并清除失败计数。 |
+| `POST /api/privacy-lock/lock` | 立即锁定已开启的隐私锁。 |
+| `POST /api/privacy-lock/change` | 传入 `current_password` 和 `new_password`。验证当前密码后更新哈希并解锁。 |
+| `POST /api/privacy-lock/disable` | 传入 `password`。验证通过后关闭并清除口令校验材料。 |
 
-密码错误返回 **403**。解锁、改密和关闭共用失败计数。第 5 次连续失败后冷却 5 秒，冷却期间的校验请求返回 **429**。冷却结束后继续输错，等待时间依次为 10、20、30 秒，此后上限为 30 秒。连续失败次数与冷却截止时间（`locked_until_unix_ms`，重启加载时剩余时长上限为 30 秒）原子持久化至数据目录的 `privacy-lock-state.json`，跨重启保留冷却状态；成功校验或以关闭隐私锁启动时会清理该状态文件。
+密码错误返回 **403**；连续 5 次失败触发指数冷却（5s → 10s → 20s → 30s 上限），冷却期返回 **429**，状态持久化至 `privacy-lock-state.json`。
 
-锁定期间，`GET /api/recall`、`GET /api/compilations`、`GET /api/vault`、`GET|POST /api/compile`，以及对 `/api/commits/delete`、`/api/commits/purge`、`/api/import-ndjson`、`/api/compilations/edit`、`/api/vault/register`、`/api/vault/forget`、`/api/daemon`、`/api/test-connection`、`/api/translate/test`、`/api/translate/test/stream`、`/api/translate/resume`、`/api/ollama/setup` 与全部 `/api/rime/*` 的 POST 请求，均返回 **423** 和 `{"error":"记忆库已锁定，请先输入密码解锁","locked":true}`；此外 `/api/ollama/setup` 后台完成回调写回配置前也会再次核验未处于锁定态。向 `POST /api/config` 提交更新时采用**严格白名单**：仅允许 `ui_theme`、`ui_color_mode`、`window_bounds`、`onboarding_dismissed` 四个外观/窗口字段，包含任一其他键（含值为 `null`）均整笔返回 **423**。隐私锁口令变更（enable/disable/change）落盘前会合并翻译悬浮条内存态字段，防止覆盖未刷盘的 HUD 状态。
+锁定期间，仅以下记忆域请求返回 **423**（`{"error":"记忆库已锁定，请先输入密码解锁","locked":true}`）：
+- `GET`: `/api/recall`、`/api/compilations`、`/api/compile`、`/api/vault`。
+- `POST`: `/api/commits/delete`、`/api/commits/purge`、`/api/import-ndjson`、`/api/compile`、`/api/compile/cancel`、`/api/compilations/edit`、`/api/daily-review/catch-up`、`/api/vault/register`、`/api/vault/forget`。
+- `POST /api/config` 仅拦截 `LOCKED_MEMORY_CONFIG_DENYLIST` 六键（`prompts`、`daily_review`、`analysis_think`、`register_peers`、`retention_days`、`clear_retention_days`），含任一上述键整笔返回 **423**；其余非记忆字段正常放行。
 
-`GET /api/state` 始终提供 `privacy_lock` 状态。锁定时，`stats` 与 `latest_compilation` 为 `null`，`compile_job` 仅保留真实的 `running` 以及对应的 `running` 或 `idle` 阶段。其 `perspective`、`error`、`report` 均为 `null`，`audit` 为空数组。公开配置同时隐藏自定义 Prompt。口令只通过专用路由的 JSON 请求体提交，校验材料保存在本机配置中。
+`GET /api/state` 锁定时将 `stats`、`latest_compilation` 裁剪为 `null`，隐藏 `prompts`、`daily_review`、`daily_review_impact_warning` 与 `compile_pause_reason`，并将 `compile_job`、`daily_review_status` 裁剪为不含敏感详情的摘要；`local_llm`、`external_local`、`active_local_target`、`setup_job` 与 `daemon_error` 等非记忆状态正常返回。
 
-## 输入法部署（Windows）
+## 输入法与离线语音部署（Windows）
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
 | `GET /api/rime/setup` | 返回部署任务状态和 `rime` 检测结果（含 `grammar_installed`、`grammar_size_bytes`）。 |
 | `POST /api/rime/install` | 启动 Weasel 安装流程。 |
 | `POST /api/rime/install-ice` | 安装/更新雾凇拼音；支持 Git 失败回退 ZIP 与 `TYPERIARY_RIME_ICE_URL` 离线源。 |
-| `POST /api/rime/install-grammar` | 下载并挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram`）后重新部署；支持 `TYPERIARY_RIME_GRAMMAR_URL` 指向本地或自定义 HTTP(S) 文件。 |
-| `POST /api/rime/deploy` | 部署 Typeriary 插件、横排样式、`default.custom.yaml` 切英文原码上屏补丁、`typeriary_context` 前文语境重排滤镜、粤语混输词表及条件语法补丁。允许空请求体（含 `Transfer-Encoding: chunked` 空体）、`{}` 或 `{"extra_schemas":["rime_ice"]}`。 |
-| `POST /api/rime/uninstall` | 从 Rime 用户配置中移除 Typeriary 插件、`default.custom.yaml` 切英文补丁、`typeriary_context` 滤镜、托管粤语词表及其余补丁（保留用户自有词库与下载的 `.gram` 文件）。 |
-| `GET /api/voice/setup` | 返回离线语音安装任务状态和 `voice` 检测结果（`ready`、`runtime_installed`、`model_installed`、`runtime_size_bytes`、`model_size_bytes`、`voice_dir`、`engine_name`）。 |
-| `POST /api/voice/install` | 受隐私锁 `423` 门控。下载并校验安装 `sherpa-onnx` v2.0.4 运行时与 SenseVoiceSmall int8 模型到 `<data_dir>/voice/`；支持 `TYPERIARY_VOICE_RUNTIME_URL` 与 `TYPERIARY_VOICE_MODEL_URL` 指向本地目录、`.tar.bz2`/`.tar` 或自定义 HTTPS 源。 |
+| `POST /api/rime/install-grammar` | 下载并挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram`）后重新部署；支持 `TYPERIARY_RIME_GRAMMAR_URL`。 |
+| `POST /api/rime/deploy` | 部署 Typeriary 插件、横排样式、`default.custom.yaml`、`typeriary_context` 滤镜、粤语混输词表及条件语法补丁。 |
+| `POST /api/rime/uninstall` | 移除 Typeriary 托管插件与补丁（保留用户自有词库与 `.gram` 文件）。 |
+| `GET /api/voice/setup` | 返回离线语音安装任务状态和 `voice` 检测结果。 |
+| `POST /api/voice/install` | 安装 `sherpa-onnx` 运行时与 SenseVoiceSmall int8 模型到 `<data_dir>/voice/`。 |
 
-Rime 的 POST 路由均返回安装管理器的任务状态。安装、更新、卸载路由无需指定本地文件字段，轮询 `GET /api/rime/setup` 获取结果。
-
-## 编译、检索与导入
+## 编译、每日复盘、检索与导入
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `POST /api/compile` | `{"perspective":"daily"}` 启动异步任务，亦可选 `weekly`、`handoff`；`{}` 取默认视角。返回任务快照。 |
-| `GET /api/compile` | 查询 `running`、`phase`、`perspective`、`error`、`report`、`audit`。本地审计中凭据命中原文显示为 `[credential hidden]`。 |
-| `POST /api/compilations/edit` | 持久化修改已保存报告的 Markdown：`{"id":1,"edited_markdown":"..."}` 保存用户修订版，`{"id":1,"edited_markdown":null}` 清除修订恢复原稿。返回更新后的 `StoredCompilation` 对象并同步刷新内存中的 `compile_job.report`；`id <= 0` 返回 400，未找到返回 404，请求体上限 512 KiB。 |
-| `GET /api/recall` | 可选查询参数 `q`、`peer`、`app`、正整数 `limit`（默认 20）。未传 `paginated` 时保持向后兼容，直接返回提交对象数组；传入 `paginated=1`（或 `true`）及可选非负整数 `offset`（默认 0）时，返回 `{"items":[...],"total":usize,"offset":usize,"limit":usize}`（无筛选走 `active_commits_page`，有筛选走 `recall_page`）。缺少搜索条件时按时间倒序返回最近的有效记录。 |
-| `POST /api/import-ndjson` | `{"path":"D:\\TyperiaryData\\capture.ndjson"}` 指向服务进程可读的本地文件。返回 `parsed`、`inserted`、`duplicates`、`superseded`、`active_commits`。 |
+| `POST /api/compile` | `{"perspective":"daily"|"weekly"|"handoff","range?":"today"|"yesterday"|"last_7_days"|"all","since_ms?":u64,"until_ms?":u64}`。**拒绝客户端传入 `execution_source` 字段（HTTP `400`）**，执行来源固定由服务端标记。返回含 `job_id` 的任务快照。 |
+| `GET /api/compile` | 423 门控。查询 `running`、`phase`、`job_id`、`perspective`、`error`、`report`、`audit`（凭据掩码为 `[credential hidden]`）、Phase 2 分段进度（`chunk_index`、`chunk_total`、`coverage_gaps`）、`started_at_ms`、`completed_at_ms`、`has_trace` 与**仅保留在当次运行内存中的** `trace`（含多步 `steps[]` 的 `system_prompt` / 脱敏 `user_payload` / 流式 `thinking` / `raw_output` / `ttft_ms` / `duration_ms`，以及不含 `[SECRET]` 的 `entity_map`）。支持可选查询参数 `?report_id=<i64>` 或 `?job_id=<str>` 回查内存 FIFO 环形历史（上限 16 条，未命中返回 `404`）。删除单条记忆、过期清理或遗忘假名实体时同步擦除内存中已完成任务的 `trace` 与 `audit`。 |
+| `POST /api/compile/cancel` | `{"job_id":"..."}`。按 `job_id` 幂等取消；未知 ID 返回 `404`，旧 ID 不影响新任务。进入 `cancelling` 后停止新分段与重试，收尾完成后才释放复盘租约并恢复翻译。 |
+| `POST /api/daily-review/catch-up` | 423 门控。解锁状态下手动触发当期缺失/跳过每日复盘的补做（服务端以 `ManualGui` 来源执行，拒绝客户端伪造 `execution_source` 返回 `400`）。 |
+| `POST /api/compilations/edit` | `{"id":1,"edited_markdown":"..."}` 或 `{"id":1,"edited_markdown":null}` 恢复原稿。请求体上限 512 KiB。 |
+| `GET /api/recall` | 支持 `q`、`peer`、`app`、`limit`（默认 20）；传入 `paginated=1` 与 `offset` 时返回分页对象 `{"items":[...],"total":usize,"offset":usize,"limit":usize}`。 |
+| `POST /api/import-ndjson` | `{"path":"D:\\TyperiaryData\\capture.ndjson"}`。返回 `parsed`、`inserted`、`duplicates`、`superseded`、`active_commits`。 |
 
 ## 诊断、词表与记忆治理
 
-下列为本机诊断、假名词表与记忆治理控制面接口，使用与其他 `/api/*` 相同的会话鉴权与锁定态 423 门控（`GET /api/doctor` 除外）。
+以下接口使用与其他 `/api/*` 相同的会话鉴权，其中记忆域与词表接口在隐私锁锁定时返回 **423**（`GET /api/doctor` 不受隐私锁限制）：
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET /api/doctor` | 读取环境、后端、数据目录和密钥状态诊断。 |
+| `GET /api/doctor` | 读取环境、硬件、内置/外部模型后端、数据目录和密钥状态诊断（不受隐私锁限制）。 |
 | `GET /api/vault` | 读取本机假名映射列表。 |
-| `POST /api/vault/register` | 登记人员或项目的规范名、别名。 |
-| `POST /api/vault/forget` | 通过选择值遗忘指定实体映射。 |
-| `POST /api/commits/delete` | 删除指定 ID 的提交。 |
-| `POST /api/commits/purge` | 按保留时间清理过期提交。 |
-| `GET /api/compilations` | 读取已保存的编译报告列表。 |
+| `POST /api/vault/register` | 登记人员或项目的规范名、别名（递增 `vault_meta.privacy_revision` 并使受影响队列任务失效）。 |
+| `POST /api/vault/forget` | 遗忘指定实体映射（递增 `vault_meta.privacy_revision` 并使受影响队列任务失效）。 |
+| `POST /api/commits/delete` | 删除指定 ID 的提交（递增 `store_revisions` 并使受影响队列任务失效）。 |
+| `POST /api/commits/purge` | 按保留时间清理过期提交并联动清理/失效 `queue-v2.sqlite3`。 |
+| `GET /api/compilations` | 读取已保存的编译报告列表（含 §8.4 溯源与覆盖字段）。 |
 
 协议依据为 [请求分派与响应](../../mvp/src/gui_server.rs)、[配置类型](../../mvp/src/config.rs) 和 [存储结构](storage-schema.md)。

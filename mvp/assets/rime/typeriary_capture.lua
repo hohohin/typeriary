@@ -75,11 +75,16 @@ function M.init(env)
 end
 
 local function handle_key_inner(key, env)
-  if key:alt() or key:super()
-      or env.engine.context:is_composing() then return 2 end
+  if env.engine.context:is_composing() then return 2 end
   local code = key.keycode
   -- Modifier presses can occur between selecting and replacing the text.
   if code >= 0xffe1 and code <= 0xffee then return 2 end
+  if key:alt() and (code == 0x73 or code == 0x53) then
+    select_all = false
+    send("clear")
+    return 2
+  end
+  if key:alt() or key:super() then return 2 end
   if (key:ctrl() and (code == 0x76 or code == 0x56))
       or (key:shift() and code == 0xff63) then
     if select_all then
@@ -95,6 +100,14 @@ local function handle_key_inner(key, env)
     elseif (code == 0x78 or code == 0x58) and select_all then
       select_all = false
       send("clear")
+    elseif code == 0xff0d or code == 0xff8d then
+      select_all = false
+      send("clear")
+    elseif code == 0x7a or code == 0x5a
+        or code == 0x79 or code == 0x59
+        or code == 0x78 or code == 0x58 then
+      select_all = false
+      send("resync")
     else
       select_all = false
     end
@@ -121,6 +134,9 @@ local function handle_key_inner(key, env)
     send("cancel")
   elseif code == 0xff08 then
     send("backspace")
+  elseif code == 0xffff or (code >= 0xff50 and code <= 0xff57) then
+    select_all = false
+    send("resync")
   elseif code >= 0x20 and code <= 0x7e then
     send("ascii", string.char(code))
   end

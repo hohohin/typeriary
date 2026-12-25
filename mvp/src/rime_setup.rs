@@ -8,10 +8,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-#[cfg(windows)]
-use crate::rime_pipe::RimeTelemetry;
 #[cfg(test)]
 use crate::config::RimeThemeMode;
+#[cfg(windows)]
+use crate::rime_pipe::RimeTelemetry;
 use crate::{
     config::{RimeFuzzyConfig, atomic_write},
     rime::{
@@ -645,7 +645,8 @@ pub fn deploy_plugin_with_fuzzy_to(
         let (yaml, _) = patch_schema_fuzzy_yaml(&yaml, &schema, fuzzy);
         let (yaml, _) = patch_schema_corrector_yaml(&yaml, &schema, fuzzy.smart_corrector);
         let (yaml, _) = patch_schema_punct_yaml(&yaml, fuzzy.direct_punct);
-        let (yaml, _) = patch_schema_grammar_yaml(&yaml, &schema, fuzzy.grammar_model && grammar_ready);
+        let (yaml, _) =
+            patch_schema_grammar_yaml(&yaml, &schema, fuzzy.grammar_model && grammar_ready);
         let (yaml, _) = patch_schema_cantonese_yaml(&yaml, &schema, fuzzy.cantonese_mix);
         let (yaml, _) = patch_schema_context_yaml(&yaml, &schema, fuzzy.context_rerank);
         if previous.as_deref() != Some(yaml.as_str()) {
@@ -693,7 +694,9 @@ pub fn deploy_plugin_with_fuzzy_to(
         match fs::remove_file(&cantonese_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("remove {CANTONESE_DICT_FILE}")),
+            Err(error) => {
+                return Err(error).with_context(|| format!("remove {CANTONESE_DICT_FILE}"));
+            }
         }
     }
     let mut updated_schemas = Vec::new();
@@ -841,7 +844,7 @@ pub use windows_setup::{RimeInstallManager, RimeSetupAction, deploy_plugin, unin
 #[cfg(windows)]
 mod windows_setup {
     use super::*;
-    use crate::ollama::{
+    use crate::net_util::{
         apply_windows_proxy, is_loopback, parse_windows_proxy_server, quiet_command,
         windows_proxy_server,
     };
@@ -1117,7 +1120,9 @@ mod windows_setup {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(manual_install("winget 安装小狼毫超时（超过 5 分钟）".into()));
+                    return Err(manual_install(
+                        "winget 安装小狼毫超时（超过 5 分钟）".into(),
+                    ));
                 }
                 thread::sleep(Duration::from_millis(150));
             };
@@ -1190,7 +1195,9 @@ mod windows_setup {
         if let Some((scheme, _)) = source.split_once("://")
             && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         {
-            let uri: ureq::http::Uri = source.parse().with_context(|| format!("{label}源的 HTTP 地址无效"))?;
+            let uri: ureq::http::Uri = source
+                .parse()
+                .with_context(|| format!("{label}源的 HTTP 地址无效"))?;
             let host = uri.host().with_context(|| format!("{label}源缺少主机名"))?;
             ensure!(
                 !uri.authority()
@@ -1208,11 +1215,7 @@ mod windows_setup {
         let path = Path::new(source).components().as_path();
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("无法访问{label}本地文件 {}", path.display()))?;
-        ensure!(
-            !is_link(&meta),
-            "{label}本地源是链接：{}",
-            path.display()
-        );
+        ensure!(!is_link(&meta), "{label}本地源是链接：{}", path.display());
         ensure!(
             meta.is_file() && meta.len() > 0,
             "{label}本地源必须是非空常规文件：{}",
@@ -1252,7 +1255,9 @@ mod windows_setup {
                 "{label}大小超过上限（{expected} > {max_bytes} 字节）"
             );
         }
-        let parent = dest.parent().with_context(|| format!("{label}路径缺少父目录"))?;
+        let parent = dest
+            .parent()
+            .with_context(|| format!("{label}路径缺少父目录"))?;
         check_destination(parent)?;
         fs::create_dir_all(parent)?;
         check_destination(dest)?;
@@ -1311,7 +1316,8 @@ mod windows_setup {
                 "{label}下载不完整（收到 {written} / {expected} 字节）"
             );
         }
-        file.sync_all().with_context(|| format!("刷新{label}文件失败"))?;
+        file.sync_all()
+            .with_context(|| format!("刷新{label}文件失败"))?;
         drop(file);
         fs::rename(&temp, dest).with_context(|| format!("替换{label}文件失败"))?;
         guard.disarm();
@@ -1401,7 +1407,12 @@ mod windows_setup {
     }
 
     fn install_grammar(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
-        install_asset(&WANXIANG_GRAMMAR_SPEC, "TYPERIARY_RIME_GRAMMAR_URL", log, fuzzy)
+        install_asset(
+            &WANXIANG_GRAMMAR_SPEC,
+            "TYPERIARY_RIME_GRAMMAR_URL",
+            log,
+            fuzzy,
+        )
     }
 
     fn install_ice_source(
@@ -1730,7 +1741,8 @@ mod windows_setup {
         }
 
         #[test]
-        fn asset_installers_support_local_file_and_loopback_http_with_truncation_cleanup() -> Result<()> {
+        fn asset_installers_support_local_file_and_loopback_http_with_truncation_cleanup()
+        -> Result<()> {
             let dir = crate::test_support::ScratchDir::new()?;
             let user_dir = dir.path().join("user");
             fs::create_dir(&user_dir)?;
@@ -1815,7 +1827,10 @@ mod windows_setup {
                 "http://user@127.0.0.1:8080/a.gram",
                 "http://example.com/a.gram",
             ] {
-                assert!(resolve_asset_source(&WANXIANG_GRAMMAR_SPEC, Some(invalid)).is_err(), "{invalid}");
+                assert!(
+                    resolve_asset_source(&WANXIANG_GRAMMAR_SPEC, Some(invalid)).is_err(),
+                    "{invalid}"
+                );
             }
             for valid in [
                 "http://127.0.0.1:8080/a.gram",
@@ -2109,9 +2124,8 @@ mod tests {
         let schema = dir.path().join("rime_ice.custom.yaml");
         let original =
             "# user settings\r\npatch:\r\n  \"engine/processors/@next\": lua_processor@custom\r\n";
-        let legacy_schema = format!(
-            "{original}  \"predictor/db\": predict-zhs.db {PREDICT_PATCH_MARKER}\r\n"
-        );
+        let legacy_schema =
+            format!("{original}  \"predictor/db\": predict-zhs.db {PREDICT_PATCH_MARKER}\r\n");
         fs::write(
             dir.path().join("default.yaml"),
             "schema_list: [{schema: rime_ice}, {schema: luna_pinyin}]\n",

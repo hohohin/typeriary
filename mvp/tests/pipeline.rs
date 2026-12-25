@@ -102,18 +102,19 @@ fn imports_multiple_apps_and_saves_rehydrated_daily_and_handoff_reports() -> Res
     let mut queue = Queue::open(&queue_path)?;
     let backend = InspectingMock::default();
     for perspective in [Perspective::Daily, Perspective::Handoff] {
-        let report = compile_memories_in_range(
-            &store,
-            &mut vault,
-            &mut queue,
-            &backend,
-            CompileSettings {
-                perspective,
-                range: CompileRange::all(),
-                register_peers: true,
-                ..Default::default()
-            },
-            |diff| {
+        let report =
+            compile_memories_in_range(
+                &store,
+                &mut vault,
+                &mut queue,
+                &backend,
+                CompileSettings {
+                    perspective,
+                    range: CompileRange::all(),
+                    register_peers: true,
+                    ..Default::default()
+                },
+                |diff| {
                     assert!(diff.iter().any(|entry| entry.hit.original_span == "张三"
                         && entry.hit.masked_token == "[P1]"));
                     assert!(diff.iter().any(|entry| entry.hit.original_span == "李四"
@@ -266,9 +267,25 @@ fn cli_json_storage_config_vault_and_diagnostics() -> Result<()> {
         json_command(&data, &["vault", "forget", "水星", "--json"])?,
         false
     );
-    let patch = serde_json::json!({"api_key":SECRET,"mode":"custom_api","api_model":"fixture","api_endpoint":"http://127.0.0.1:1","retention_days":7});
+    let rejected_key = cli(&data)
+        .args([
+            "config",
+            "set",
+            &serde_json::json!({"api_key":SECRET,"mode":"remote_api"}).to_string(),
+        ])
+        .output()?;
+    assert!(!rejected_key.status.success());
+    let rejected_err = String::from_utf8(rejected_key.stderr)?;
+    assert!(rejected_err.contains("api_key") && !rejected_err.contains(SECRET));
+    let patch = serde_json::json!({"mode":"remote_api","remote_api":{"model":"fixture","endpoint":"https://example.invalid/v1"},"retention_days":7});
     let public = json_command(&data, &["config", "set", &patch.to_string(), "--json"])?;
-    assert_eq!(public["has_api_key"], true);
+    assert_eq!(public["mode"], "remote_api");
+    assert_eq!(public["remote_api"]["model"], "fixture");
+    assert_eq!(
+        public["remote_api"]["endpoint"],
+        "https://example.invalid/v1"
+    );
+    assert_eq!(public["remote_api"]["has_api_key"], false);
     assert!(public.get("api_key").is_none() && !public.to_string().contains(SECRET));
     assert_eq!(public, json_command(&data, &["config", "show", "--json"])?);
     let bad = cli(&data)
@@ -343,79 +360,80 @@ fn configured_cli_backends_receive_masked_sessions_and_prompt_overrides() -> Res
     use std::time::Duration;
     use tiny_http::{Response, Server};
 
-    for mode in ["local_ollama", "custom_api"] {
+    // Legacy modes must be rejected by v2 config validation.
+    for legacy_mode in ["legacy_unknown_mode", "custom_api"] {
         let data = ScratchDir::new()?;
-        import_fixture(&data)?;
-        let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-        let endpoint = format!("http://{}", mock.server_addr());
-        let config = json!({"mode":mode,"api_endpoint":endpoint,"ollama_base_url":endpoint,"api_key":"test-api-key",
-            "analysis_think":true,"translate":{"think":false},
-            "api_model":"fixture","local_model":"fixture","timeout_secs":3,"prompts":{"daily":"Highlight decisions."}});
-        json_command(&data, &["config", "set", &config.to_string(), "--json"])?;
-        let worker = std::thread::spawn(move || -> Result<()> {
-            let next = || {
-                mock.recv_timeout(Duration::from_secs(8))?
-                    .ok_or_else(|| anyhow::anyhow!("missing backend request"))
-            };
-            let health = next()?;
-            assert_eq!(
-                health.url(),
-                if mode == "custom_api" {
-                    "/models"
-                } else {
-                    "/api/tags"
-                }
-            );
-            health.respond(Response::from_string("{}"))?;
-            let mut chat = next()?;
-            assert_eq!(
-                chat.url(),
-                if mode == "custom_api" {
-                    "/chat/completions"
-                } else {
-                    "/api/chat"
-                }
-            );
-            let payload: Value = serde_json::from_reader(chat.as_reader())?;
-            assert_eq!(payload["model"], "fixture");
-            if mode == "local_ollama" {
-                assert_eq!(payload["think"], true);
-            } else {
-                assert!(payload.get("think").is_none());
-            }
-            assert!(
-                payload["messages"][0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("Highlight decisions.")
-            );
-            assert_protected(payload["messages"][1]["content"].as_str().unwrap());
-            let report = json!({"perspective":"daily","main_work":["configured report"],"problems":[],"side_tracks":[]});
-            let message = json!({"content":report.to_string()});
-            let result = if mode == "custom_api" {
-                json!({"choices":[{"message":message}]})
-            } else {
-                json!({"message":message})
-            };
-            chat.respond(Response::from_string(result.to_string()))?;
-            Ok(())
-        });
-        let output = cli(&data)
-            .args([
-                "compile",
-                "--use-config",
-                "--register-peers",
-                "--format",
-                "json",
-            ])
+        let rejected = cli(&data)
+            .args(["config", "set", &json!({"mode": legacy_mode}).to_string()])
             .output()?;
-        worker.join().unwrap()?;
-        assert_success(&output);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout)?["main_work"][0],
-            "configured report"
+        assert!(
+            !rejected.status.success(),
+            "expected legacy mode {legacy_mode} to be rejected"
         );
     }
+
+    let data = ScratchDir::new()?;
+    import_fixture(&data)?;
+    let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+    let endpoint = format!("http://{}/v1", mock.server_addr());
+    let config = json!({
+        "mode": "external_local",
+        "external_local": {
+            "base_url": endpoint,
+            "model": "fixture",
+        },
+        "analysis_think": true,
+        "translate": { "think": false },
+        "timeout_secs": 3,
+        "prompts": { "daily": "Highlight decisions." }
+    });
+    json_command(&data, &["config", "set", &config.to_string(), "--json"])?;
+    let worker = std::thread::spawn(move || -> Result<()> {
+        let next = || {
+            mock.recv_timeout(Duration::from_secs(8))?
+                .ok_or_else(|| anyhow::anyhow!("missing backend request"))
+        };
+        let health = next()?;
+        assert_eq!(health.url(), "/v1/models");
+        health.respond(Response::from_string("{}"))?;
+        let mut chat = next()?;
+        assert_eq!(chat.url(), "/v1/chat/completions");
+        let payload: Value = serde_json::from_reader(chat.as_reader())?;
+        assert_eq!(payload["model"], "fixture");
+        assert!(payload.get("think").is_none());
+        assert!(
+            payload["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("Highlight decisions.")
+        );
+        assert_protected(payload["messages"][1]["content"].as_str().unwrap());
+        let report = json!({
+            "perspective": "daily",
+            "main_work": ["configured report"],
+            "problems": [],
+            "side_tracks": []
+        });
+        let message = json!({"content": report.to_string()});
+        let result = json!({"choices": [{"message": message, "finish_reason": "stop"}]});
+        chat.respond(Response::from_string(result.to_string()))?;
+        Ok(())
+    });
+    let output = cli(&data)
+        .args([
+            "compile",
+            "--use-config",
+            "--register-peers",
+            "--format",
+            "json",
+        ])
+        .output()?;
+    worker.join().unwrap()?;
+    assert_success(&output);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["main_work"][0],
+        "configured report"
+    );
     Ok(())
 }
 

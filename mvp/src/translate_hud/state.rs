@@ -22,8 +22,8 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_LWIN, VK_MENU,
-            VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
+            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN,
+            VK_RWIN, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{IsIconic, PostMessageW, WM_CLOSE},
     },
@@ -31,6 +31,7 @@ use windows::Win32::{
 
 use crate::{
     config::{GuiConfig, TranslateEnterMode, TranslateTarget},
+    inference::coordination::CompileCoordinator,
     rime::{RecentRimeDeduper, RimeContext, next_session_id},
     rime_pipe::{
         AnchorRect, Apartment, ForegroundInspector, RimeContextSources, RimeTranslateBridge,
@@ -39,13 +40,24 @@ use crate::{
     },
     store::NewCommit,
     translate::{
-        StreamControl, StreamError, StreamResult, TranslationCache, TranslationEvent,
-        is_pure_digits, local_translation_model, provider_tag, resolve_cached_full_translation,
-        resolve_target_language, should_translate_for_target, translate_with_agent_draft,
-        translation_agent, warmup_translation_model,
+        LocalTargetResolution, StreamControl, StreamError, StreamResult, TranslationCache,
+        TranslationEvent, ensure_verified_local_target_for_translation,
+        has_local_translation_target, is_pure_digits, provider_tag,
+        resolve_cached_full_translation, resolve_local_target, resolve_target_language,
+        should_translate_for_target, translate_with_agent_and_target,
+        translate_with_agent_draft_and_target, translation_agent_for_target,
     },
     unix_time_ms,
 };
+
+#[cfg(test)]
+use crate::inference::routing::VerifiedLocalTarget;
+
+const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const BUSY_WAIT_HINT_THRESHOLD: Duration = Duration::from_secs(1);
+const COMPILE_NOTICE_DURATION: Duration = Duration::from_millis(3000);
+const COMPILE_PAUSE_HINT: &str = "复盘中，翻译已暂停";
+const COMPILE_PAUSE_INTERCEPT_HINT: &str = "复盘中，翻译已暂停（已保留原文）";
 
 use super::{
     TOOL_COUNT, TranslatePauseSnapshot, WM_DRAFT_CHANGED, WM_THEME_REFRESH, hwnd,
@@ -132,6 +144,7 @@ impl TranslatePauseState {
         TranslatePauseSnapshot {
             session_paused: self.session_paused,
             muted_dialog_count: self.muted_scopes.len(),
+            compile_paused: false,
         }
     }
 }
@@ -165,6 +178,10 @@ pub struct TranslateCoordinator {
 
 pub(super) struct Shared {
     pub pause: Arc<Mutex<TranslatePauseState>>,
+    pub compile_coordinator: Mutex<Option<CompileCoordinator>>,
+    pub data_dir: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    pub test_target: Mutex<Option<VerifiedLocalTarget>>,
     pub config: Arc<Mutex<GuiConfig>>,
     pub commit_tx: Sender<NewCommit>,
     pub deduper: Arc<Mutex<RecentRimeDeduper>>,
@@ -173,7 +190,6 @@ pub(super) struct Shared {
     pub adapters_path: Option<PathBuf>,
     pub theme_data_dir: Mutex<Option<PathBuf>>,
     pub theme_registry: Mutex<Option<Arc<Mutex<crate::theme::ThemeRegistry>>>>,
-    pub privacy_locked: Arc<AtomicBool>,
     pub hud_window: AtomicUsize,
     pub hud_dirty: AtomicBool,
     pub state: Mutex<State>,
@@ -185,14 +201,23 @@ pub(super) struct Shared {
     pub reset_composer: Mutex<Option<(RimeContext, Option<usize>)>>,
 }
 
+#[derive(Clone)]
+pub(super) struct Notice {
+    pub generation: u64,
+    pub session: u64,
+    pub target: FocusTarget,
+    pub text: String,
+    pub expires_at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub generation: u64,
     pub draft: Option<Draft>,
+    pub notice: Option<Notice>,
     pub temporary_position: Option<(i32, i32)>,
     pub active_request: Option<Arc<DraftRequest>>,
     pub cache: TranslationCache,
-    pub was_privacy_locked: bool,
     pub composing: bool,
 }
 
@@ -204,15 +229,9 @@ pub(super) struct DraftRequest {
 }
 
 impl DraftRequest {
-    pub(super) fn new(config: &GuiConfig) -> (Arc<Self>, Receiver<DraftResult>) {
+    pub(super) fn new(agent: ureq::Agent) -> (Arc<Self>, Receiver<DraftResult>) {
         let (finished, receive) = mpsc::channel();
-        (
-            Arc::new(Self {
-                agent: translation_agent(config),
-                finished,
-            }),
-            receive,
-        )
+        (Arc::new(Self { agent, finished }), receive)
     }
 }
 
@@ -233,6 +252,7 @@ pub(super) struct Draft {
     pub created_at: Instant,
     // None requests an immediate translation after a language, model or thinking-mode change.
     pub edited_at: Option<Instant>,
+    pub busy_since: Option<Instant>,
     pub status: Translation,
     pub pending_auto_send: Option<u64>,
     pub sending: Option<SendKind>,
@@ -368,9 +388,12 @@ pub(super) enum RefinePhase {
 #[derive(Clone)]
 pub(super) enum Translation {
     Debouncing,
+    Waking,
     Thinking,
     Translating(String),
     Refining { base: String, phase: RefinePhase },
+    Busy,
+    Offline(String),
     Ready(String),
     Failed(String),
 }
@@ -425,6 +448,14 @@ impl TranslateCoordinator {
         *self.shared.theme_registry.lock().unwrap() = Some(registry);
     }
 
+    pub fn set_compile_coordinator(&self, coordinator: CompileCoordinator) {
+        *self.shared.compile_coordinator.lock().unwrap() = Some(coordinator);
+    }
+
+    pub fn set_data_dir(&self, data_dir: PathBuf) {
+        *self.shared.data_dir.lock().unwrap() = Some(data_dir);
+    }
+
     pub fn set_theme_data_dir(&self, data_dir: PathBuf) {
         *self.shared.theme_data_dir.lock().unwrap() = Some(data_dir);
         self.refresh_theme();
@@ -474,7 +505,6 @@ impl TranslateCoordinator {
             sources,
             blocked_processes,
             adapters_path,
-            None,
             on_enter_mode_change,
             on_think_change,
             on_pin_change,
@@ -491,18 +521,18 @@ impl TranslateCoordinator {
         sources: RimeContextSources,
         blocked_processes: Vec<String>,
         adapters_path: Option<PathBuf>,
-        privacy_locked: Option<Arc<AtomicBool>>,
         on_enter_mode_change: Option<ModeChange>,
         on_think_change: Option<ThinkChange>,
         on_pin_change: Option<PinChange>,
         on_enabled_change: Option<EnabledChange>,
     ) -> Result<Self> {
-        let privacy_locked = privacy_locked.unwrap_or_else(|| {
-            Arc::new(AtomicBool::new(config.lock().unwrap().privacy_lock.enabled))
-        });
         let (actions, receive) = mpsc::channel();
         let shared = Arc::new(Shared {
             pause,
+            compile_coordinator: Mutex::new(None),
+            data_dir: Mutex::new(None),
+            #[cfg(test)]
+            test_target: Mutex::new(None),
             config,
             commit_tx,
             deduper,
@@ -511,7 +541,6 @@ impl TranslateCoordinator {
             adapters_path,
             theme_data_dir: Mutex::new(None),
             theme_registry: Mutex::new(None),
-            privacy_locked,
             hud_window: AtomicUsize::new(0),
             hud_dirty: AtomicBool::new(false),
             state: Mutex::new(State::default()),
@@ -559,27 +588,9 @@ impl TranslateCoordinator {
                 .name("RIME translation actions".into())
                 .spawn(move || action_loop(&shared, window, receive, callbacks))?,
         );
-        let config = coordinator.shared.config.lock().unwrap();
-        if config.translate.enabled {
-            let warmup_config = config.clone();
-            let _ = thread::Builder::new()
-                .name("Translation warmup".into())
-                .spawn(move || warmup_translation_model(&warmup_config));
-        }
-        drop(config);
+        // RFC §4.1: automatic warmup on startup/poll/config-save is removed.
+        // Local runtimes are woken strictly on demand or by explicit user action.
         Ok(coordinator)
-    }
-
-    pub fn set_privacy_locked(&self, locked: bool) {
-        let prev = self.shared.privacy_locked.swap(locked, Ordering::AcqRel);
-        if locked && !prev {
-            let mut state = self.shared.state.lock().unwrap();
-            state.cache.clear();
-            state.was_privacy_locked = true;
-            self.shared.wake.notify_one();
-            drop(state);
-            self.refresh_hud();
-        }
     }
 }
 
@@ -621,10 +632,43 @@ impl State {
         }
     }
 
+    pub(super) fn set_notice(&mut self, target: FocusTarget, text: &str, duration: Duration) {
+        self.generation += 1;
+        let session = self.draft.as_ref().map_or(self.generation, |d| d.session);
+        self.notice = Some(Notice {
+            generation: self.generation,
+            session,
+            target,
+            text: text.to_owned(),
+            expires_at: Instant::now() + duration,
+        });
+    }
+
     pub(super) fn clear_draft(&mut self) {
         self.cancel_request();
         self.draft = None;
         self.temporary_position = None;
+    }
+
+    pub(super) fn clear_draft_for_compile_pause(
+        &mut self,
+        target: Option<FocusTarget>,
+        hint: Option<&str>,
+    ) {
+        let fallback_target = self.draft.as_ref().map(|d| d.target);
+        self.cancel_request();
+        self.generation += 1;
+        self.draft = None;
+        self.temporary_position = None;
+        if let (Some(target), Some(text)) = (target.or(fallback_target), hint) {
+            self.notice = Some(Notice {
+                generation: self.generation,
+                session: self.generation,
+                target,
+                text: text.to_owned(),
+                expires_at: Instant::now() + COMPILE_NOTICE_DURATION,
+            });
+        }
     }
 
     #[cfg(test)]
@@ -704,19 +748,20 @@ impl State {
             settings: Settings::read(config),
             created_at: now,
             edited_at: Some(now),
+            busy_since: None,
             status,
             pending_auto_send: None,
             sending: None,
             send_error: None,
             closed,
         });
+        self.notice = None;
     }
 
-    pub(super) fn sync_cache_policy(&mut self, translate_enabled: bool, privacy_locked: bool) {
-        if !translate_enabled || (privacy_locked && !self.was_privacy_locked) {
+    pub(super) fn sync_cache_policy(&mut self, translate_enabled: bool) {
+        if !translate_enabled {
             self.cache.clear();
         }
-        self.was_privacy_locked = privacy_locked;
     }
 
     pub(super) fn set_composing(&mut self, composing: bool) -> bool {
@@ -761,14 +806,8 @@ impl State {
         true
     }
 
-    #[cfg(test)]
     pub(super) fn refresh(&mut self, config: &GuiConfig) -> bool {
-        let was_locked = self.was_privacy_locked;
-        self.refresh_with_lock(config, was_locked)
-    }
-
-    pub(super) fn refresh_with_lock(&mut self, config: &GuiConfig, privacy_locked: bool) -> bool {
-        self.sync_cache_policy(config.translate.enabled, privacy_locked);
+        self.sync_cache_policy(config.translate.enabled);
         let Some(draft) = &mut self.draft else {
             return false;
         };
@@ -795,9 +834,7 @@ impl State {
             draft.generation = self.generation;
             draft.edited_at = None;
             draft.status = match (&mut draft.status, same_base, settings.think) {
-                (Translation::Ready(base), true, true)
-                    if local_translation_model(config).is_some() =>
-                {
+                (Translation::Ready(base), true, true) if has_local_translation_target(config) => {
                     Translation::Refining {
                         base: std::mem::take(base),
                         phase: RefinePhase::Waiting,
@@ -810,6 +847,7 @@ impl State {
             };
             draft.pending_auto_send = None;
             draft.send_error = None;
+            draft.busy_since = None;
         }
         draft.settings = settings;
         if config.translate.enter_mode != TranslateEnterMode::Translation {
@@ -826,14 +864,13 @@ impl Shared {
     pub(super) fn notify_hud(&self) {
         let window = self.hud_window.load(Ordering::Acquire);
         if window != 0 && !self.hud_dirty.swap(true, Ordering::AcqRel) {
-            let _ = unsafe {
-                PostMessageW(Some(hwnd(window)), WM_DRAFT_CHANGED, WPARAM(0), LPARAM(0))
-            };
+            let _ =
+                unsafe { PostMessageW(Some(hwnd(window)), WM_DRAFT_CHANGED, WPARAM(0), LPARAM(0)) };
         }
     }
 
     pub(super) fn refresh_settings(&self, state: &mut State, config: &GuiConfig) {
-        if state.refresh_with_lock(config, self.privacy_locked.load(Ordering::Acquire)) {
+        if state.refresh(config) {
             self.wake.notify_one();
         }
     }
@@ -926,7 +963,7 @@ impl Shared {
         let mut config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         self.refresh_settings(&mut state, &config);
-        if local_translation_model(&config).is_some()
+        if has_local_translation_target(&config)
             && state
                 .draft
                 .as_ref()
@@ -961,16 +998,14 @@ impl Shared {
     pub(super) fn finish_drag(&self, drag: Drag, position: (i32, i32)) {
         let mut config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
-        if !state
-            .draft
-            .as_ref()
-            .is_some_and(|d| {
-                d.session == drag.session
-                    && !d.closed
-                    && self.draft_focus_valid(d, Instant::now())
-            })
-            || config.translate.pinned_position != drag.pinned_position
-        {
+        let now = Instant::now();
+        let valid = state.draft.as_mut().is_some_and(|d| {
+            d.session == drag.session
+                && !d.closed
+                && self.draft_focus_valid(d, now)
+                && self.adopt_late_peer(d, now)
+        });
+        if !valid || config.translate.pinned_position != drag.pinned_position {
             return;
         }
         if drag.pinned_position.is_some() {
@@ -1012,11 +1047,82 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    pub(super) fn is_paused(&self, target: FocusTarget, context: &RimeContext) -> bool {
-        self.pause
+    pub(super) fn is_compile_paused(&self) -> bool {
+        self.compile_coordinator
             .lock()
             .unwrap()
-            .is_paused_for(target.window, target.control, context)
+            .as_ref()
+            .is_some_and(CompileCoordinator::is_translation_paused_by_compile_fast)
+    }
+
+    pub(super) fn is_compile_paused_uncached(&self) -> bool {
+        self.compile_coordinator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(CompileCoordinator::is_translation_paused_by_compile)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn resolve_target(&self, config: &GuiConfig) -> LocalTargetResolution {
+        #[cfg(test)]
+        if let Some(target) = self.test_target.lock().unwrap().clone() {
+            return LocalTargetResolution::Ready {
+                target,
+                sleeping: false,
+            };
+        }
+        let data_dir = self.data_dir.lock().unwrap().clone();
+        match data_dir {
+            Some(dir) => resolve_local_target(config, &dir),
+            None => LocalTargetResolution::NotConfigured,
+        }
+    }
+
+    pub(super) fn resolve_target_for_translation(
+        &self,
+        config: &GuiConfig,
+        generation: u64,
+    ) -> LocalTargetResolution {
+        #[cfg(test)]
+        if let Some(target) = self.test_target.lock().unwrap().clone() {
+            return LocalTargetResolution::Ready {
+                target,
+                sleeping: false,
+            };
+        }
+        if self.stopped.load(Ordering::Acquire) || self.is_compile_paused_uncached() {
+            return LocalTargetResolution::NotConfigured;
+        }
+        let data_dir = self.data_dir.lock().unwrap().clone();
+        match data_dir {
+            Some(dir) => ensure_verified_local_target_for_translation(config, &dir, || {
+                let mut state = self.state.lock().unwrap();
+                if self.stopped.load(Ordering::Acquire) || self.is_compile_paused_uncached() {
+                    return;
+                }
+                if let Some(draft) = state
+                    .draft
+                    .as_mut()
+                    .filter(|d| d.generation == generation && !d.closed)
+                {
+                    draft.busy_since = None;
+                    draft.status = Translation::Waking;
+                    drop(state);
+                    self.notify_hud();
+                }
+            }),
+            None => LocalTargetResolution::NotConfigured,
+        }
+    }
+
+    pub(super) fn is_paused(&self, target: FocusTarget, context: &RimeContext) -> bool {
+        self.is_compile_paused()
+            || self
+                .pause
+                .lock()
+                .unwrap()
+                .is_paused_for(target.window, target.control, context)
     }
 
     pub(super) fn dismiss(&self, generation: u64) {
@@ -1053,13 +1159,10 @@ impl Shared {
             }
         }
         let live_peer = self.sources.peer_name(draft.target.window, now);
-        if let Some(saved_peer) = draft.context.peer_name.as_deref() {
-            if live_peer.as_deref().is_some_and(|p| p != saved_peer)
-                || (fresh_uia && live_peer.is_none())
-            {
-                return false;
-            }
-        } else if live_peer.is_some() {
+        if let Some(saved_peer) = draft.context.peer_name.as_deref()
+            && (live_peer.as_deref().is_some_and(|p| p != saved_peer)
+                || (fresh_uia && live_peer.is_none()))
+        {
             return false;
         }
         if draft.context.peer_name.is_none() && live_peer.is_none() {
@@ -1070,6 +1173,19 @@ impl Shared {
             {
                 return false;
             }
+        }
+        true
+    }
+
+    /// Adopts a late-arriving peer name (e.g. WeChat OCR finishing after typing began)
+    /// and verifies the adopted scope is not paused/muted.
+    fn adopt_late_peer(&self, draft: &mut Draft, now: Instant) -> bool {
+        if draft.context.peer_name.is_none()
+            && let Some(peer) = self.sources.peer_name(draft.target.window, now)
+        {
+            draft.context.peer_name = Some(peer);
+            draft.dialog_title = None;
+            return !self.is_paused(draft.target, &draft.context);
         }
         true
     }
@@ -1093,6 +1209,13 @@ impl Shared {
         request: &Arc<DraftRequest>,
         event: TranslationEvent<'_>,
     ) -> StreamControl {
+        if self.is_compile_paused() {
+            let mut state = self.state.lock().unwrap();
+            state.clear_draft_for_compile_pause(None, Some(COMPILE_PAUSE_HINT));
+            drop(state);
+            self.notify_hud();
+            return StreamControl::Cancel;
+        }
         let mut state = self.state.lock().unwrap();
         if self.stopped.load(Ordering::Acquire)
             || !state
@@ -1106,12 +1229,14 @@ impl Shared {
         let composing = state.composing;
         let Some(draft) = state
             .draft
-            .as_ref()
+            .as_mut()
             .filter(|d| d.generation == generation && !d.closed)
         else {
             return StreamControl::Cancel;
         };
-        if !self.draft_focus_valid(draft, now) || !self.draft_still_nonempty(draft, composing, now)
+        if !self.draft_focus_valid(draft, now)
+            || !self.adopt_late_peer(draft, now)
+            || !self.draft_still_nonempty(draft, composing, now)
         {
             state.clear_draft();
             return StreamControl::Cancel;
@@ -1135,23 +1260,53 @@ impl Shared {
         let config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         self.refresh_settings(&mut state, &config);
+        if self.stopped.load(Ordering::Acquire) {
+            state.notice = None;
+            return None;
+        }
         let now = Instant::now();
-        let composing = state.composing;
-        let draft = state.draft.as_ref()?;
-        if self.is_paused(draft.target, &draft.context)
-            || !self.draft_focus_valid(draft, now)
-            || !self.draft_still_nonempty(draft, composing, now)
-        {
-            state.clear_draft();
-            self.wake.notify_one();
-            return None;
+        let compile_paused = self.is_compile_paused();
+        if state.draft.is_some() {
+            if compile_paused {
+                let target = state.draft.as_ref().unwrap().target;
+                state.clear_draft_for_compile_pause(Some(target), Some(COMPILE_PAUSE_HINT));
+                self.wake.notify_one();
+            } else {
+                let composing = state.composing;
+                let keep = {
+                    let draft = state.draft.as_mut().unwrap();
+                    self.draft_focus_valid(draft, now)
+                        && self.adopt_late_peer(draft, now)
+                        && !self.pause.lock().unwrap().is_paused_for(
+                            draft.target.window,
+                            draft.target.control,
+                            &draft.context,
+                        )
+                        && self.draft_still_nonempty(draft, composing, now)
+                };
+                if !keep {
+                    state.clear_draft();
+                    self.wake.notify_one();
+                    return None;
+                }
+                let draft = state.draft.as_ref().unwrap();
+                if draft.closed {
+                    return None;
+                }
+                let mut view = View::from_draft(draft, &config, state.temporary_position);
+                view.full_cached =
+                    view.split_send() && draft.cached_full(&state.cache, &config).is_some();
+                return Some(view);
+            }
         }
-        if draft.closed || self.stopped.load(Ordering::Acquire) {
-            return None;
+        if let Some(notice) = state.notice.as_ref() {
+            if now >= notice.expires_at || !notice.target.has_focus() || !compile_paused {
+                state.notice = None;
+                return None;
+            }
+            return Some(View::from_notice(notice, &config, state.temporary_position));
         }
-        let mut view = View::from_draft(draft, &config, state.temporary_position);
-        view.full_cached = view.split_send() && draft.cached_full(&state.cache, &config).is_some();
-        Some(view)
+        None
     }
 }
 
@@ -1187,10 +1342,7 @@ impl RimeTranslateBridge for TranslateCoordinator {
     ) {
         let config = self.shared.config.lock().unwrap();
         let mut state = self.shared.state.lock().unwrap();
-        state.sync_cache_policy(
-            config.translate.enabled,
-            self.shared.privacy_locked.load(Ordering::Acquire),
-        );
+        state.sync_cache_policy(config.translate.enabled);
         let now = Instant::now();
         let target = FocusTarget::capture(window, anchor);
         let focus = (target.control != 0).then_some(target.control);
@@ -1200,13 +1352,28 @@ impl RimeTranslateBridge for TranslateCoordinator {
         } else {
             None
         };
-        if config.translate.enabled
+        let compile_paused = self.shared.is_compile_paused();
+        if compile_paused {
+            let had_draft = state.draft.is_some();
+            if had_draft {
+                state.clear_draft_for_compile_pause(Some(target), Some(COMPILE_PAUSE_HINT));
+            } else {
+                state.clear_draft();
+                if config.translate.enabled {
+                    state.set_notice(target, COMPILE_PAUSE_HINT, COMPILE_NOTICE_DURATION);
+                }
+            }
+        } else if config.translate.enabled
             && should_translate_for_target(&payload.text, config.translate.target)
             && payload
                 .full_text
                 .as_deref()
                 .is_none_or(|t| t.chars().any(crate::rime::effective_char))
-            && !self.shared.is_paused(target, context)
+            && !self.shared.pause.lock().unwrap().is_paused_for(
+                target.window,
+                target.control,
+                context,
+            )
         {
             state.set_draft_with_scope(
                 target,
@@ -1290,9 +1457,9 @@ impl RimeTranslateBridge for TranslateCoordinator {
                 current.can_intercept_enter()
                     && should_translate_for_target(&current.original, config.translate.target)
                     && !current.status.sendable_text().is_some_and(is_pure_digits)
-                    && current.full_original().is_some_and(|full| {
-                        full == draft.replace("\r\n", "\n").replace('\r', "\n")
-                    })
+                    && current
+                        .full_original()
+                        .is_some_and(|full| full == draft.replace("\r\n", "\n").replace('\r', "\n"))
                     && self.shared.draft_focus_valid(current, now)
                     && self
                         .shared
@@ -1313,6 +1480,16 @@ impl RimeTranslateBridge for TranslateCoordinator {
         let mut state = self.shared.state.lock().unwrap();
         let now = Instant::now();
         let target = FocusTarget::capture(window, anchor);
+        if self.shared.is_compile_paused() {
+            // RFC §5.1: Enter was already intercepted just as compile pause started.
+            // Keep original text in input and notify user — NEVER auto-send original or translation!
+            state.clear_draft_for_compile_pause(Some(target), Some(COMPILE_PAUSE_INTERCEPT_HINT));
+            self.shared.wake.notify_one();
+            drop(state);
+            drop(config);
+            self.refresh_hud();
+            return;
+        }
         if !is_translatable_uia_buffer(&original)
             || !should_translate_for_target(&original, config.translate.target)
             || self.shared.is_paused(target, &context)
@@ -1369,7 +1546,19 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
         if shared.stopped.load(Ordering::Acquire) {
             return;
         }
-        state.refresh_with_lock(&config, shared.privacy_locked.load(Ordering::Acquire));
+        state.refresh(&config);
+        if shared.is_compile_paused() {
+            if state.draft.is_some() {
+                state.clear_draft_for_compile_pause(None, Some(COMPILE_PAUSE_HINT));
+                drop(state);
+                drop(config);
+                shared.notify_hud();
+                continue;
+            }
+            drop(config);
+            drop(shared.wake.wait(state).unwrap());
+            continue;
+        }
         let composing = state.composing;
         let work = state
             .draft
@@ -1382,6 +1571,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             .and_then(|draft| {
                 let delay = match draft.status {
                     Translation::Debouncing => draft.settings.debounce_ms,
+                    Translation::Busy => BUSY_RETRY_INTERVAL.as_millis() as u64,
                     Translation::Refining {
                         phase: RefinePhase::Waiting,
                         ..
@@ -1395,10 +1585,19 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             drop(shared.wake.wait(state).unwrap());
             continue;
         };
+        let is_busy_retry = matches!(draft.status, Translation::Busy);
         let fast_cached = matches!(draft.status, Translation::Debouncing)
             && draft.edited_at.is_some()
             && draft.cached_preview(&state.cache, &config);
-        if let Some(edited_at) = draft.edited_at
+        if is_busy_retry {
+            let wait_from = draft.busy_since.unwrap_or_else(Instant::now);
+            let wait = BUSY_RETRY_INTERVAL.saturating_sub(wait_from.elapsed());
+            if !wait.is_zero() {
+                drop(config);
+                drop(shared.wake.wait_timeout(state, wait).unwrap());
+                continue;
+            }
+        } else if let Some(edited_at) = draft.edited_at
             && !fast_cached
             && let wait = Duration::from_millis(delay).saturating_sub(edited_at.elapsed())
             && !wait.is_zero()
@@ -1428,7 +1627,14 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             if shared.stopped.load(Ordering::Acquire) {
                 return;
             }
-            state.refresh_with_lock(&config, shared.privacy_locked.load(Ordering::Acquire));
+            if shared.is_compile_paused() {
+                state.clear_draft_for_compile_pause(None, Some(COMPILE_PAUSE_HINT));
+                drop(state);
+                drop(config);
+                shared.notify_hud();
+                continue;
+            }
+            state.refresh(&config);
             if weasel_open {
                 drop(config);
                 drop(
@@ -1443,17 +1649,22 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                 continue;
             }
         }
-        let draft = state.draft.as_ref().unwrap();
         let now = Instant::now();
-        if !shared.draft_focus_valid(draft, now)
-            || !shared.draft_still_nonempty(draft, state.composing, now)
-        {
+        let composing = state.composing;
+        let valid = {
+            let draft = state.draft.as_mut().unwrap();
+            shared.draft_focus_valid(draft, now)
+                && shared.adopt_late_peer(draft, now)
+                && shared.draft_still_nonempty(draft, composing, now)
+        };
+        if !valid {
             state.clear_draft();
             drop(state);
             drop(config);
             shared.notify_hud();
             continue;
         }
+        let draft = state.draft.as_ref().unwrap();
         let generation = draft.generation;
         let original = draft.original.clone();
         let language = draft.settings.language;
@@ -1462,7 +1673,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             _ => None,
         };
         let refining = refine_draft.is_some();
-        let can_refine = draft.settings.think && local_translation_model(&config).is_some();
+        let can_refine = draft.settings.think && has_local_translation_target(&config);
         let edited = draft.edited_at.is_some();
         let fast_tag = draft.settings.base_provider;
         let refined = if can_refine && (refining || edited) {
@@ -1487,33 +1698,126 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
         let result = if let Some(translated) = cached {
             Ok(translated)
         } else {
-            state.draft.as_mut().unwrap().status = if refining {
-                state.draft.as_mut().unwrap().status.clone()
-            } else {
-                Translation::Translating(String::new())
+            let resolve_cfg = config.clone();
+            drop(state);
+            drop(config);
+            // Resolve, live-verify, and construct the pinned agent WITHOUT holding state/config locks (RFC §2.2).
+            let resolution = shared.resolve_target_for_translation(&resolve_cfg, generation);
+            let ready_with_agent = match resolution {
+                LocalTargetResolution::Ready { target, sleeping } => {
+                    let agent_res = translation_agent_for_target(&target, refining);
+                    Ok((target, sleeping, agent_res))
+                }
+                other => Err(other),
             };
+            config = shared.config.lock().unwrap();
+            state = shared.state.lock().unwrap();
+            if shared.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if shared.is_compile_paused() {
+                state.clear_draft_for_compile_pause(None, Some(COMPILE_PAUSE_HINT));
+                drop(state);
+                drop(config);
+                shared.notify_hud();
+                continue;
+            }
+            state.refresh(&config);
+            if state.draft.as_ref().map(|d| d.generation) != Some(generation)
+                || state.draft.as_ref().is_some_and(|d| d.closed)
+            {
+                continue;
+            }
+            let (target, sleeping, agent_res) = match ready_with_agent {
+                Ok(ready) => ready,
+                Err(LocalTargetResolution::Busy) => {
+                    let draft = state.draft.as_mut().unwrap();
+                    draft.busy_since = Some(Instant::now());
+                    draft.status = Translation::Busy;
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
+                Err(LocalTargetResolution::BuiltinOffline) => {
+                    let draft = state.draft.as_mut().unwrap();
+                    draft.pending_auto_send = None;
+                    draft.busy_since = None;
+                    draft.status = Translation::Offline("内置本机模型未启动".into());
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
+                Err(LocalTargetResolution::ExternalOffline(msg)) => {
+                    let draft = state.draft.as_mut().unwrap();
+                    draft.pending_auto_send = None;
+                    draft.busy_since = None;
+                    draft.status = Translation::Offline(msg);
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
+                Err(LocalTargetResolution::NotConfigured) => {
+                    state.clear_draft();
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
+                Err(LocalTargetResolution::Blocked(msg)) => {
+                    let draft = state.draft.as_mut().unwrap();
+                    draft.pending_auto_send = None;
+                    draft.busy_since = None;
+                    draft.status = Translation::Failed(msg);
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
+                Err(LocalTargetResolution::Ready { .. }) => unreachable!(),
+            };
+
             let tag = if refining {
                 provider_tag(&config, true)
             } else {
                 fast_tag
             };
-            let mut request_config = config.clone();
-            request_config.translate.think = refining;
-            let (request, receive) = DraftRequest::new(&request_config);
+            let agent = match agent_res {
+                Ok(a) => a,
+                Err(err) => {
+                    let draft = state.draft.as_mut().unwrap();
+                    draft.pending_auto_send = None;
+                    draft.busy_since = None;
+                    draft.status = Translation::Offline(err.to_string());
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
+            };
+            let draft_mut = state.draft.as_mut().unwrap();
+            draft_mut.busy_since = None;
+            draft_mut.status = if refining {
+                draft_mut.status.clone()
+            } else if sleeping {
+                Translation::Waking
+            } else {
+                Translation::Translating(String::new())
+            };
+            let (request, receive) = DraftRequest::new(agent);
             state.active_request = Some(Arc::clone(&request));
+            let is_builtin = target.is_builtin();
+            let req_lang = language;
+            let req_think = refining;
             drop(state);
             drop(config);
             shared.notify_hud();
-            let is_ollama = matches!(
-                request_config.translate.provider_mode,
-                crate::config::TranslateProviderMode::LocalOllama
-            ) || (matches!(
-                request_config.translate.provider_mode,
-                crate::config::TranslateProviderMode::FollowMain
-            ) && request_config.mode == crate::config::BackendMode::LocalOllama);
-            if is_ollama && let Some(prev) = prev_worker_done.take() {
-                // Briefly wait for a cancelled local Ollama stream to unwind so rapid typing
-                // does not pile up queued generations on OLLAMA_NUM_PARALLEL=1.
+
+            if is_builtin && let Some(prev) = prev_worker_done.take() {
+                // Briefly wait for a cancelled local built-in stream to unwind so rapid typing
+                // does not pile up queued generations on --parallel 1.
                 let (lock, cv) = &*prev;
                 let guard = lock.lock().unwrap();
                 if !*guard {
@@ -1527,9 +1831,11 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             let worker = thread::Builder::new()
                 .name("RIME translation stream".into())
                 .spawn(move || {
-                    let result = translate_with_agent_draft(
+                    let result = translate_with_agent_draft_and_target(
                         &request.agent,
-                        &request_config,
+                        &target,
+                        req_lang,
+                        req_think,
                         &source,
                         refine_draft.as_deref(),
                         |partial| {
@@ -1545,24 +1851,52 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                     cv.notify_all();
                 });
             let result = match worker {
-                Ok(_) => receive.recv().unwrap_or(Err(StreamError::Cancelled)),
+                Ok(_) => {
+                    // Wait up to 1s first so we can show "本机模型忙碌" if queue wait > 1s (RFC §5.2).
+                    match receive.recv_timeout(BUSY_WAIT_HINT_THRESHOLD) {
+                        Ok(res) => res,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(d) =
+                                shared.state.lock().unwrap().draft.as_mut().filter(|d| {
+                                    d.generation == generation
+                                        && matches!(
+                                            d.status,
+                                            Translation::Translating(ref s) if s.is_empty()
+                                        )
+                                })
+                            {
+                                d.status = Translation::Busy;
+                                shared.notify_hud();
+                            }
+                            receive.recv().unwrap_or(Err(StreamError::Cancelled))
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => Err(StreamError::Cancelled),
+                    }
+                }
                 Err(error) => {
                     *done_signal.0.lock().unwrap() = true;
                     Err(StreamError::Failed(error.into()))
                 }
             };
-            if is_ollama && matches!(result, Err(StreamError::Cancelled)) {
+            if is_builtin && matches!(result, Err(StreamError::Cancelled)) {
                 prev_worker_done = Some(done_signal);
             }
             config = shared.config.lock().unwrap();
             state = shared.state.lock().unwrap();
-            state.refresh_with_lock(&config, shared.privacy_locked.load(Ordering::Acquire));
+            if shared.is_compile_paused() {
+                state.clear_draft_for_compile_pause(None, Some(COMPILE_PAUSE_HINT));
+                drop(state);
+                drop(config);
+                shared.notify_hud();
+                continue;
+            }
+            state.refresh(&config);
             if state.active_request.take().is_none() {
                 continue;
             }
             match result {
                 Ok(res) => {
-                    if config.translate.enabled {
+                    if config.translate.enabled && !shared.is_compile_paused() {
                         state
                             .cache
                             .insert(language, tag, original, res.translated.clone());
@@ -1570,25 +1904,58 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                     Ok(res.translated)
                 }
                 Err(StreamError::Cancelled) => continue,
+                Err(StreamError::Busy(_)) => {
+                    if let Some(draft) = state
+                        .draft
+                        .as_mut()
+                        .filter(|d| d.generation == generation && !d.closed)
+                    {
+                        draft.busy_since = Some(Instant::now());
+                        draft.status = Translation::Busy;
+                    }
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
+                Err(StreamError::Offline(error)) => {
+                    if let Some(draft) = state
+                        .draft
+                        .as_mut()
+                        .filter(|d| d.generation == generation && !d.closed)
+                    {
+                        draft.pending_auto_send = None;
+                        draft.busy_since = None;
+                        draft.status = Translation::Offline(error.to_string());
+                    }
+                    drop(state);
+                    drop(config);
+                    shared.notify_hud();
+                    continue;
+                }
                 Err(StreamError::Failed(error)) => Err(error),
             }
         };
 
         let now = Instant::now();
         let composing = state.composing;
-        let Some(draft) = state
+        if state
             .draft
             .as_ref()
-            .filter(|d| d.generation == generation && !d.closed)
-        else {
+            .is_none_or(|d| d.generation != generation || d.closed)
+        {
             continue;
-        };
+        }
         if shared.stopped.load(Ordering::Acquire) {
             return;
         }
-        if !shared.draft_focus_valid(draft, now)
-            || !shared.draft_still_nonempty(draft, composing, now)
-        {
+        let valid = {
+            let draft = state.draft.as_mut().unwrap();
+            shared.draft_focus_valid(draft, now)
+                && shared.adopt_late_peer(draft, now)
+                && shared.draft_still_nonempty(draft, composing, now)
+        };
+        if !valid {
             state.clear_draft();
             drop(state);
             drop(config);
@@ -1718,11 +2085,22 @@ fn send_draft(
     };
     if !permitted
         || !config.translate.enabled
+        || shared.is_compile_paused()
         || !draft.settings.same_base(settings)
         || draft.settings.think != settings.think
         || !shared.draft_focus_valid(draft, Instant::now())
     {
-        draft.sending = None;
+        if shared.is_compile_paused() {
+            let target = draft.target;
+            let hint = if kind == SendKind::Automatic {
+                COMPILE_PAUSE_INTERCEPT_HINT
+            } else {
+                COMPILE_PAUSE_HINT
+            };
+            state.clear_draft_for_compile_pause(Some(target), Some(hint));
+        } else {
+            draft.sending = None;
+        }
         shared.wake.notify_one();
         drop(state);
         drop(config);
@@ -1742,6 +2120,7 @@ fn send_draft(
     drop(config);
 
     let still_current = || {
+        ensure!(!shared.is_compile_paused(), "{COMPILE_PAUSE_HINT}");
         let config = shared.config.lock().unwrap();
         let state = shared.state.lock().unwrap();
         ensure!(
@@ -1799,17 +2178,29 @@ fn send_draft(
                 if let Some(cached) = cached {
                     cached
                 } else {
-                    let agent = crate::translate::translation_agent(&config_for_send);
+                    let target =
+                        match shared.resolve_target_for_translation(&config_for_send, generation) {
+                            LocalTargetResolution::Ready { target, .. } => target,
+                            LocalTargetResolution::Busy => bail!("本机模型忙碌"),
+                            LocalTargetResolution::BuiltinOffline => bail!("内置本机模型未启动"),
+                            LocalTargetResolution::ExternalOffline(msg) => bail!("{msg}"),
+                            LocalTargetResolution::NotConfigured => bail!("未配置本机翻译模型"),
+                            LocalTargetResolution::Blocked(msg) => bail!("{msg}"),
+                        };
+                    let agent = translation_agent_for_target(&target, settings.think)?;
                     *shared.action_agent.lock().unwrap() = Some(agent.clone());
-                    let res = crate::translate::translate_with_agent(
+                    let res = translate_with_agent_and_target(
                         &agent,
-                        &config_for_send,
+                        &target,
+                        settings.language,
+                        settings.think,
                         original,
                         |_| {
-                            if shared.stopped.load(Ordering::Acquire) {
-                                crate::translate::StreamControl::Cancel
+                            if shared.stopped.load(Ordering::Acquire) || shared.is_compile_paused()
+                            {
+                                StreamControl::Cancel
                             } else {
-                                crate::translate::StreamControl::Continue
+                                StreamControl::Continue
                             }
                         },
                     );
@@ -1817,12 +2208,14 @@ fn send_draft(
                     let stream = res.map_err(|err| anyhow!("{err}"))?;
                     let output = stream.translated;
                     still_current()?;
-                    shared.state.lock().unwrap().cache.insert(
-                        settings.language,
-                        provider_tag(&config_for_send, settings.think),
-                        original.to_owned(),
-                        output.clone(),
-                    );
+                    if !shared.is_compile_paused() {
+                        shared.state.lock().unwrap().cache.insert(
+                            settings.language,
+                            provider_tag(&config_for_send, settings.think),
+                            original.to_owned(),
+                            output.clone(),
+                        );
+                    }
                     output
                 }
             } else {
@@ -1903,6 +2296,15 @@ fn send_draft(
             }
             Ok(()) => state.clear_draft(),
             Err(_) if pasted => state.clear_draft(),
+            Err(_) if shared.is_compile_paused() => {
+                let target = draft.target;
+                let hint = if kind == SendKind::Automatic {
+                    COMPILE_PAUSE_INTERCEPT_HINT
+                } else {
+                    COMPILE_PAUSE_HINT
+                };
+                state.clear_draft_for_compile_pause(Some(target), Some(hint));
+            }
             Err(error) => {
                 current.sending = None;
                 current.send_error = Some(error.to_string());
@@ -1957,13 +2359,17 @@ impl FocusTarget {
     }
 
     pub(super) fn same_focus(self, other: Self) -> bool {
-        self.window == other.window && self.control == other.control
+        self.window == other.window
+            && (self.control == 0 || other.control == 0 || self.control == other.control)
     }
 
     pub(super) fn has_focus(self) -> bool {
         foreground_window() == self.window
             && (self.window.0 == 0 || !unsafe { IsIconic(hwnd(self.window.0 as usize)) }.as_bool())
-            && (self.control == 0 || Self::capture(self.window, None).control == self.control)
+            && (self.control == 0 || {
+                let live_control = Self::capture(self.window, None).control;
+                live_control == self.control || live_control == 0
+            })
     }
 }
 
@@ -2016,14 +2422,17 @@ fn keystroke(key: VIRTUAL_KEY, ctrl: bool) -> Result<()> {
 #[cfg(test)]
 pub(super) fn resolve_send_translation(
     cached: Option<String>,
-    config: &GuiConfig,
+    target: &VerifiedLocalTarget,
+    language: TranslateTarget,
+    think: bool,
     original: &str,
     store: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
     if let Some(cached) = cached {
         return Ok(cached);
     }
-    let translated = crate::translate::translate_text(config, original)?;
+    let translated =
+        crate::translate::translate_text_with_target(target, language, think, original)?;
     store(&translated)?;
     Ok(translated)
 }
@@ -2065,8 +2474,12 @@ fn paste_translation(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StatusKind {
     Loading,
+    Waking,
     Thinking,
     Streaming,
+    Busy,
+    Offline,
+    Paused,
     Ready,
     Sending,
     Failed,
@@ -2161,6 +2574,10 @@ impl View {
     pub(super) fn layout_text(&self) -> &str {
         match self.status_kind {
             StatusKind::Thinking if self.body.is_empty() => "思考中…",
+            StatusKind::Waking if self.body.is_empty() => "正在唤醒本机模型…",
+            StatusKind::Busy if self.body.is_empty() => "本机模型忙碌",
+            StatusKind::Offline if self.body.is_empty() => "本机服务离线",
+            StatusKind::Paused if self.body.is_empty() => &self.status_label,
             StatusKind::Loading if self.body.is_empty() => "翻译中…",
             StatusKind::Sending => &self.status_label,
             _ => &self.body,
@@ -2208,6 +2625,37 @@ impl View {
         }
     }
 
+    pub(super) fn from_notice(
+        notice: &Notice,
+        config: &GuiConfig,
+        temporary_position: Option<(i32, i32)>,
+    ) -> Self {
+        Self {
+            session: notice.session,
+            pinned_position: config.translate.pinned_position,
+            temporary_position,
+            generation: notice.generation,
+            target: notice.target,
+            status_kind: StatusKind::Paused,
+            status_label: notice.text.clone(),
+            direction: String::new(),
+            body: String::new(),
+            original_cjk_chars: 0,
+            original_other_chars: 0,
+            original_has_newline: false,
+            mode: config.translate.enter_mode,
+            think_supported: has_local_translation_target(config),
+            think_enabled: false,
+            send_enabled: false,
+            main_button: Button::Copy,
+            full_cached: false,
+            sending: false,
+            scope_label: "",
+            selection: false,
+            multiline: false,
+        }
+    }
+
     pub(super) fn from_draft(
         draft: &Draft,
         config: &GuiConfig,
@@ -2215,9 +2663,12 @@ impl View {
     ) -> Self {
         let (_, direction) = resolve_target_language(&draft.original, draft.settings.language);
         let mode = config.translate.enter_mode;
-        let think_supported = local_translation_model(config).is_some();
+        let think_supported = has_local_translation_target(config);
         let (mut status_kind, mut status_label, mut body) = match &draft.status {
             Translation::Debouncing => (StatusKind::Loading, "翻译中…", ""),
+            Translation::Waking => (StatusKind::Waking, "正在唤醒本机模型…", ""),
+            Translation::Busy => (StatusKind::Busy, "本机模型忙碌", ""),
+            Translation::Offline(msg) => (StatusKind::Offline, "本机服务离线", msg.as_str()),
             Translation::Thinking => (StatusKind::Thinking, "思考中…", ""),
             Translation::Translating(text) if text.is_empty() => {
                 (StatusKind::Loading, "翻译中…", "")
@@ -2291,7 +2742,7 @@ pub(super) fn tooltip_for(view: &View, target: HoverTarget) -> String {
         HoverTarget::Scrollbar => return String::new(),
         HoverTarget::Status => {
             let think = if !view.think_supported {
-                "仅Ollama"
+                "需本机模型"
             } else if view.think_enabled {
                 "开"
             } else {
@@ -2308,7 +2759,7 @@ pub(super) fn tooltip_for(view: &View, target: HoverTarget) -> String {
             );
         }
         HoverTarget::Button(Button::Think) if !view.think_supported => {
-            "思考模式：仅本地 Ollama 可用"
+            "思考模式：需先选择已验证的本机模型"
         }
         HoverTarget::Button(Button::Think) if view.think_enabled => "思考模式：开启（点击关闭）",
         HoverTarget::Button(Button::Think) => "思考模式：关闭（点击开启）",

@@ -127,12 +127,7 @@ pub(super) fn fallback_max_width(zone: RECT, work: RECT, dpi: u32) -> i32 {
     }
 }
 
-pub(super) fn fallback_left_placement(
-    zone: RECT,
-    work: RECT,
-    size: (i32, i32),
-    gap: i32,
-) -> RECT {
+pub(super) fn fallback_left_placement(zone: RECT, work: RECT, size: (i32, i32), gap: i32) -> RECT {
     let left_x = zone.left.saturating_sub(gap).saturating_sub(size.0);
     if left_x >= work.left {
         return clamp_position((left_x, zone.top), size, work);
@@ -456,9 +451,7 @@ pub(super) fn place_window(
         work_area(monitor)?
     };
     let dpi = monitor_dpi(bar, monitor);
-    let max_width_px = if using_weasel_fallback
-        && let Some(zone) = fallback_zone
-    {
+    let max_width_px = if using_weasel_fallback && let Some(zone) = fallback_zone {
         fallback_max_width(zone, work, dpi)
     } else {
         work.right - work.left

@@ -82,11 +82,7 @@ pub fn place_recall(anchor: Rect, work: WorkArea) -> Option<Placement> {
 }
 
 /// Places a Recall HUD surface with a custom DIP size (e.g. compact locked-state banner).
-pub fn place_recall_sized(
-    anchor: Rect,
-    work: WorkArea,
-    size_dip: (i32, i32),
-) -> Option<Placement> {
+pub fn place_recall_sized(anchor: Rect, work: WorkArea, size_dip: (i32, i32)) -> Option<Placement> {
     let (width, height) = fitted_size(work, size_dip)?;
     let gap = i64::from(scale(8, work.dpi));
     let bounds = work.rect;

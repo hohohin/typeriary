@@ -35,10 +35,10 @@ use windows::{
                 TF_PROFILETYPE_INPUTPROCESSOR,
             },
             WindowsAndMessaging::{
-                FindWindowW, GetWindowRect, GetWindowThreadProcessId, MSG, PM_REMOVE,
-                PeekMessageW, PostMessageW, PostThreadMessageW, SPI_GETTHREADLOCALINPUTSETTINGS,
-                SystemParametersInfoW, TranslateMessage, DispatchMessageW, WM_APP, WM_CLOSE,
-                WM_QUIT,
+                DispatchMessageW, FindWindowW, GetWindowRect, GetWindowThreadProcessId, MSG,
+                PM_REMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+                SPI_GETTHREADLOCALINPUTSETTINGS, SystemParametersInfoW, TranslateMessage, WM_APP,
+                WM_CLOSE, WM_QUIT,
             },
         },
     },
@@ -172,9 +172,8 @@ impl Shared {
     pub(super) fn post_hud(&self, msg: u32, wp: usize, lp: isize) {
         let raw = self.hud_hwnd.load(Ordering::Acquire);
         if raw != 0 {
-            let _ = unsafe {
-                PostMessageW(Some(HWND(raw as usize as _)), msg, WPARAM(wp), LPARAM(lp))
-            };
+            let _ =
+                unsafe { PostMessageW(Some(HWND(raw as usize as _)), msg, WPARAM(wp), LPARAM(lp)) };
         }
     }
 
@@ -364,7 +363,9 @@ impl VoiceCoordinator {
                     Some(worker_thread),
                     Some(asr_thread),
                 );
-                Err(anyhow!("voice key hook thread exited before initialization"))
+                Err(anyhow!(
+                    "voice key hook thread exited before initialization"
+                ))
             }
         }
     }
@@ -662,12 +663,7 @@ struct ActiveSession {
     recorder: MicRecorder,
 }
 
-fn window_allowed(
-    shared: &Shared,
-    window: WindowKey,
-    now: Instant,
-    self_integrity: u32,
-) -> bool {
+fn window_allowed(shared: &Shared, window: WindowKey, now: Instant, self_integrity: u32) -> bool {
     if window.0 == 0 || window.1 == 0 || window.1 == std::process::id() {
         return false;
     }

@@ -22,17 +22,15 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{
-                GetCapture, VK_A, VK_ESCAPE, VK_RETURN, VK_V,
-            },
+            Input::KeyboardAndMouse::{GetCapture, VK_A, VK_ESCAPE, VK_RETURN, VK_V},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, EnumThreadWindows, GW_HWNDPREV, GWL_EXSTYLE,
                 GetClassInfoW, GetClassNameW, GetWindow, GetWindowLongPtrW,
                 GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, IsWindow, IsWindowVisible,
-                MA_NOACTIVATE, SW_HIDE, SendMessageW, ShowWindow, WINDOW_EX_STYLE,
-                WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-                WM_MOUSEWHEEL, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+                MA_NOACTIVATE, SW_HIDE, SendMessageW, ShowWindow, WINDOW_EX_STYLE, WM_KEYDOWN,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
             },
         },
     },
@@ -40,26 +38,36 @@ use windows::{
 };
 
 use crate::{
-    config::{GuiConfig, TranslateEnterMode, TranslateProviderMode, TranslateTarget},
+    config::{
+        BackendMode, BuiltinPreset, ConfigUpdate, ExternalLocalUpdate, GuiConfig, LastLocalTarget,
+        TranslateEnterMode, TranslateTarget,
+    },
+    inference::{
+        coordination::CompileCoordinator,
+        routing::{ExecutionSource, VerifiedLocalTarget},
+    },
     rime::RimeContext,
     rime_pipe::{
         AnchorRect, RimeContextSources, RimeTranslateBridge, TranslatePayload, TranslateScopeKind,
         WindowKey, foreground_window,
     },
-    translate::{StreamError, provider_tag, translate_with_agent_draft},
+    test_support::ScratchDir,
+    translate::{
+        StreamError, provider_tag, translate_with_agent_draft_and_target,
+        translation_agent_for_target,
+    },
 };
 
 use super::{
     ACTION_ROW_HEIGHT, BODY_FLAGS, CLASS, DIVIDER_GAP, FADE_H, FADE_IN_START_ALPHA, FadeAnim,
-    ICON_GAP, ICON_SIZE,
-    MENU_CLASS, MIN_CARD_WIDTH, PAD_X, PAD_Y, POD_MARGIN, POD_PAD, PRIMARY_GAP, RESIZE_ANIM_MS,
-    SCROLLBAR_W, STATUS_GAP, STATUS_W, TOOLTIP_CLASS, TOOLTIP_DELAY, TranslateCoordinator,
-    TranslatePauseScope, TranslatePauseSnapshot, TranslatePauseState, WM_MOUSELEAVE,
-    ease_out_cubic, hwnd,
+    ICON_GAP, ICON_SIZE, MENU_CLASS, MIN_CARD_WIDTH, PAD_X, PAD_Y, POD_MARGIN, POD_PAD,
+    PRIMARY_GAP, RESIZE_ANIM_MS, SCROLLBAR_W, STATUS_GAP, STATUS_W, TOOLTIP_CLASS, TOOLTIP_DELAY,
+    TranslateCoordinator, TranslatePauseScope, TranslatePauseSnapshot, TranslatePauseState,
+    WM_MOUSELEAVE, ease_out_cubic, hwnd,
     placement::{
         WeaselFallback, WeaselWindow, avoid_obstacles, clamp_position, default_placement,
-        drag_position, fallback_left_placement, fallback_max_width, overlap_area,
-        placement_anchor, precise_input, weasel_candidate_windows, work_area,
+        drag_position, fallback_left_placement, fallback_max_width, overlap_area, placement_anchor,
+        precise_input, weasel_candidate_windows, work_area,
     },
     rect, scaled,
     state::{
@@ -101,9 +109,8 @@ fn placement_prefers_caret_then_uia_then_weasel_fallback_then_window() {
         Some(scaled_line)
     );
     let zone = rect(200, 202, 320, 280);
-    let place = |c, u, w| {
-        default_placement(target, placement_anchor(c, u, w), work, (340, 90), 8, 110)
-    };
+    let place =
+        |c, u, w| default_placement(target, placement_anchor(c, u, w), work, (340, 90), 8, 110);
     assert_eq!(
         place(Some(caret), Some(control), Some(zone)),
         rect(450, 282, 790, 372)
@@ -229,11 +236,28 @@ fn pinned_position_clamps_on_negative_coordinates_and_after_monitor_removal() {
     assert_eq!(clamp_position((400, 500), size, tiny), tiny);
 }
 
+fn mock_local_target(server: &Server) -> VerifiedLocalTarget {
+    let url = format!("http://{}/v1", server.server_addr());
+    VerifiedLocalTarget::from_builtin_lease(
+        BuiltinPreset::Qwen35_9B,
+        &url,
+        "qwen3.5-9b",
+        "test-builtin-gen-1",
+        "test-token",
+        32_768,
+        1,
+    )
+    .expect("verified mock loopback target")
+}
+
 fn test_coordinator(config: GuiConfig) -> (TranslateCoordinator, Receiver<Action>) {
     let (actions, queued) = mpsc::channel();
     let shared = Arc::new(Shared {
         config: Arc::new(Mutex::new(config)),
         pause: Arc::default(),
+        compile_coordinator: Mutex::new(None),
+        data_dir: Mutex::new(None),
+        test_target: Mutex::new(None),
         commit_tx: mpsc::channel().0,
         deduper: Default::default(),
         sources: Default::default(),
@@ -241,7 +265,6 @@ fn test_coordinator(config: GuiConfig) -> (TranslateCoordinator, Receiver<Action
         adapters_path: None,
         theme_data_dir: Mutex::new(None),
         theme_registry: Mutex::new(None),
-        privacy_locked: Arc::default(),
         hud_window: AtomicUsize::new(0),
         hud_dirty: false.into(),
         state: Default::default(),
@@ -596,7 +619,10 @@ fn card_fits_text_dpi_scrollbar_and_work_area() {
             (px(PAD_X), px(520) - px(PAD_X))
         );
         assert_eq!(card.body.bottom + px(PAD_Y), card.divider.top);
-        assert_eq!(card.bounds.bottom - card.divider.bottom, px(ACTION_ROW_HEIGHT));
+        assert_eq!(
+            card.bounds.bottom - card.divider.bottom,
+            px(ACTION_ROW_HEIGHT)
+        );
         assert!(card.scrollbar.is_none());
         assert!(card.status.right > card.status.left + px(STATUS_W));
 
@@ -636,7 +662,10 @@ fn card_fits_text_dpi_scrollbar_and_work_area() {
             layout.bounds.bottom - layout.toolbar_pod.bottom,
             layout.bounds.right - layout.toolbar_pod.right
         );
-        assert_eq!(layout.bounds.bottom - layout.toolbar_pod.bottom, px(POD_MARGIN));
+        assert_eq!(
+            layout.bounds.bottom - layout.toolbar_pod.bottom,
+            px(POD_MARGIN)
+        );
 
         for layout in [&bar, &layout] {
             assert_eq!(
@@ -843,8 +872,7 @@ fn dib_renders_distinct_button_states_and_keeps_actions_fixed_while_scrolling() 
         assert_ne!(disabled, off);
         assert_ne!(disabled, on);
         assert!(
-            disabled.contains(&palette.pod_bg)
-                && disabled.contains(&palette.pod_btn_disabled_text)
+            disabled.contains(&palette.pod_bg) && disabled.contains(&palette.pod_btn_disabled_text)
         );
     }
 }
@@ -854,8 +882,7 @@ fn scrolling_fades_only_edges_with_more_text_and_leaves_the_thumb_track_clear() 
     let p = ThemePalette::DARK;
     let mut raw = DibSurface::new(520, 148);
     let mut painted = DibSurface::new(520, 148);
-    let mut panel =
-        measured_panel(raw.dc, &"密集的译文 Mixed text 0123456789\n".repeat(24), 96);
+    let mut panel = measured_panel(raw.dc, &"密集的译文 Mixed text 0123456789\n".repeat(24), 96);
     for offset in [0, panel.metrics.line_height / 2, panel.max_scroll()] {
         panel.scroll_y = offset;
         let layout = panel.layout().unwrap();
@@ -1035,15 +1062,12 @@ fn painting_restores_gdi_selections_and_releases_the_back_buffer() {
         );
         return;
     }
-    use windows::Win32::System::Threading::{
-        GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
-    };
+    use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
     let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
     let mut surface = DibSurface::new(520, 148);
     let dc = surface.dc;
     let originals = || {
-        [OBJ_PEN, OBJ_BRUSH, OBJ_FONT, OBJ_BITMAP]
-            .map(|kind| unsafe { GetCurrentObject(dc, kind) })
+        [OBJ_PEN, OBJ_BRUSH, OBJ_FONT, OBJ_BITMAP].map(|kind| unsafe { GetCurrentObject(dc, kind) })
     };
     let before = originals();
     let panel = measured_panel(dc, &"测试\n".repeat(40), 96);
@@ -1278,10 +1302,8 @@ fn send_scope_controls_keys_memory_and_enter_interception() {
 #[test]
 fn full_send_cache_hits_skip_http_and_selection_cancel_restores_cached_line() -> Result<()> {
     let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-    let mut config = GuiConfig {
-        ollama_base_url: format!("http://{}", backend.server_addr()),
-        ..GuiConfig::default()
-    };
+    let local_target = mock_local_target(&backend);
+    let mut config = GuiConfig::default();
     config.translate.think = true;
     let (_, _, window, context) = pause_fixture();
     let full = "第一行\n第二行";
@@ -1312,7 +1334,7 @@ fn full_send_cache_hits_skip_http_and_selection_cancel_restores_cached_line() ->
             .unwrap()
             .cached_full(&state.cache, &config);
         assert_eq!(
-            resolve_send_translation(cached, &config, full, |_| {
+            resolve_send_translation(cached, &local_target, lang, true, full, |_| {
                 panic!("a full cache hit must not call the model or cache a new result")
             })?,
             expected
@@ -1364,8 +1386,8 @@ fn send_hit_testing_follows_the_draft_state() {
             Translation::Failed("翻译失败".into()),
             Translation::Ready("Hello".into()),
         ] {
-            let enabled = mode == TranslateEnterMode::Translation
-                || matches!(status, Translation::Ready(_));
+            let enabled =
+                mode == TranslateEnterMode::Translation || matches!(status, Translation::Ready(_));
             draft.status = status;
             let view = View::from_draft(draft, &config, None);
             panel.view = Some(view);
@@ -1419,7 +1441,6 @@ fn tooltips_describe_every_status_and_action() {
 
 #[test]
 fn think_icon_hit_and_tooltips_follow_the_effective_provider() {
-    use crate::config::BackendMode;
     let dc = DibSurface::new(460, 120);
     let mut panel = measured_panel(dc.dc, "Hi", 96);
     let area = panel.layout().unwrap().think;
@@ -1430,7 +1451,6 @@ fn think_icon_hit_and_tooltips_follow_the_effective_provider() {
     let target = HoverTarget::Button(Button::Think);
     let mut config = GuiConfig::default();
     config.translate.enabled = true;
-    config.local_model = "fixture".into();
     let mut state = State::default();
     state.set_draft(
         panel.view.as_ref().unwrap().target,
@@ -1444,42 +1464,54 @@ fn think_icon_hit_and_tooltips_follow_the_effective_provider() {
         &input("你好"),
         &config,
     );
-    for (main, provider, enabled, supported, status, tip) in [
+    for (main, ext_url, ext_model, last_local, enabled, supported, status, tip) in [
         (
-            BackendMode::CustomApi,
-            TranslateProviderMode::LocalOllama,
+            BackendMode::BuiltinLocal,
+            "",
+            "",
+            None,
             false,
             true,
             "关",
             "思考模式：关闭（点击开启）",
         ),
         (
-            BackendMode::LocalOllama,
-            TranslateProviderMode::FollowMain,
+            BackendMode::ExternalLocal,
+            "http://127.0.0.1:8080/v1",
+            "strata-9b",
+            None,
             true,
             true,
             "开",
             "思考模式：开启（点击关闭）",
         ),
         (
-            BackendMode::CustomApi,
-            TranslateProviderMode::FollowMain,
+            BackendMode::RemoteApi,
+            "",
+            "",
+            Some(LastLocalTarget::Builtin {
+                preset: BuiltinPreset::Qwen35_9B,
+            }),
             true,
-            false,
-            "仅Ollama",
-            "思考模式：仅本地 Ollama 可用",
+            true,
+            "开",
+            "思考模式：开启（点击关闭）",
         ),
         (
-            BackendMode::LocalOllama,
-            TranslateProviderMode::CustomApi,
+            BackendMode::RemoteApi,
+            "",
+            "",
+            None,
             true,
             false,
-            "仅Ollama",
-            "思考模式：仅本地 Ollama 可用",
+            "需本机模型",
+            "思考模式：需先选择已验证的本机模型",
         ),
     ] {
         config.mode = main;
-        config.translate.provider_mode = provider;
+        config.external_local.base_url = ext_url.into();
+        config.external_local.model = ext_model.into();
+        config.last_local_target = last_local;
         config.translate.think = enabled;
         let view = View::from_draft(state.draft.as_ref().unwrap(), &config, None);
         assert_eq!(
@@ -1497,6 +1529,24 @@ fn think_icon_hit_and_tooltips_follow_the_effective_provider() {
     }
 }
 
+fn sse_content(chunk: &str, finish: Option<&str>) -> String {
+    let mut choice = serde_json::json!({"delta": {"content": chunk}});
+    if let Some(reason) = finish {
+        choice["finish_reason"] = serde_json::json!(reason);
+    }
+    let frame = serde_json::json!({"choices": [choice]});
+    if finish.is_some() {
+        format!("data: {frame}\n\ndata: [DONE]\n")
+    } else {
+        format!("data: {frame}\n\n")
+    }
+}
+
+fn sse_response(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(body)
+        .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap())
+}
+
 struct RefinementFixture {
     bar: TranslateCoordinator,
     actions: Receiver<Action>,
@@ -1508,15 +1558,13 @@ struct RefinementFixture {
 impl RefinementFixture {
     fn new(delay: u64) -> Result<Self> {
         let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-        let mut config = GuiConfig {
-            ollama_base_url: format!("http://{}", backend.server_addr()),
-            ..Default::default()
-        };
+        let mut config = GuiConfig::default();
         config.translate.enabled = true;
         config.translate.think = true;
         config.translate.think_delay_ms = delay;
         config.translate.debounce_ms = 0;
         let (mut bar, actions) = test_coordinator(config);
+        *bar.shared.test_target.lock().unwrap() = Some(mock_local_target(&backend));
         let window = foreground_window();
         let context = RimeContext {
             window_id: window.0,
@@ -1539,16 +1587,17 @@ impl RefinementFixture {
     }
 
     fn fast_reply(&self) -> Result<()> {
-        receive_chat(&self.backend, "你好", None)?.respond(Response::from_string(
-            r#"{"message":{"content":"Hello"},"done":true}"#,
-        ))?;
+        receive_chat(&self.backend, "你好", None)?
+            .respond(sse_response(sse_content("Hello", Some("stop"))))?;
         Ok(())
     }
 
     fn thinking_stream(&self) -> Result<Box<dyn Write + Send>> {
         let mut writer = receive_chat(&self.backend, "你好", Some("Hello"))?.into_writer();
-        writer.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
-        writer.write_all(b"{\"message\":{\"content\":\"<notes>tone\"}}\n")?;
+        writer.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )?;
+        writer.write_all(sse_content("<notes>tone", None).as_bytes())?;
         writer.flush()?;
         Ok(writer)
     }
@@ -1569,29 +1618,19 @@ impl RefinementFixture {
 }
 
 fn receive_chat(backend: &Server, original: &str, draft: Option<&str>) -> Result<Request> {
-    let receive = || {
-        backend
-            .recv_timeout(Duration::from_secs(5))?
-            .context("missing Ollama request")
-    };
-    let mut chat = receive()?;
-    if chat.url() == "/api/ps" {
-        chat.respond(Response::from_string("{}"))?;
-        chat = receive()?;
-    }
-    assert_eq!(chat.url(), "/api/chat");
+    let mut chat = backend
+        .recv_timeout(Duration::from_secs(5))?
+        .context("missing /v1/chat/completions request")?;
+    assert_eq!(chat.url(), "/v1/chat/completions");
     let body: serde_json::Value = serde_json::from_reader(chat.as_reader())?;
-    assert_eq!(body["think"], false);
-    assert_eq!(
-        body["options"]["num_predict"],
-        if draft.is_some() { 512 } else { 256 }
-    );
-    let user =
-        draft.map(|draft| format!("Source text:\n{original}\n\nDraft translation:\n{draft}"));
-    assert_eq!(
-        body["messages"][1]["content"],
-        user.as_deref().unwrap_or(original)
-    );
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    assert_eq!(body["max_tokens"], if draft.is_some() { 1024 } else { 256 });
+    let user = if let Some(draft) = draft {
+        format!("<source>\n{original}\n</source>\n\n<draft>\n{draft}\n</draft>")
+    } else {
+        format!("<source>\n{original}\n</source>")
+    };
+    assert_eq!(body["messages"][1]["content"], user);
     Ok(chat)
 }
 
@@ -1621,15 +1660,13 @@ fn fast_translation_stays_visible_until_refinement_streams_and_is_cached() -> Re
     let thinking = f.view("思考精翻中…", "Hello")?;
     assert_eq!(thinking.status_kind, StatusKind::Thinking);
     assert!(thinking.send_enabled);
-    stream.write_all(b"{\"message\":{\"content\":\"</notes>\\n<translation>Good\"}}\n")?;
+    stream.write_all(sse_content("</notes>\n<translation>Good", None).as_bytes())?;
     stream.flush()?;
     assert_eq!(
         f.view("精翻中…", "Good")?.status_kind,
         StatusKind::Streaming
     );
-    stream.write_all(
-        b"{\"message\":{\"content\":\" morning!</translation>extra\"},\"done\":true}\n",
-    )?;
+    stream.write_all(sse_content(" morning!</translation>extra", Some("stop")).as_bytes())?;
     stream.flush()?;
     f.view("就绪", "Good morning!")?;
     f.bar
@@ -1654,19 +1691,14 @@ fn editing_while_thinking_disconnects_and_starts_a_new_fast_request() -> Result<
     let new_chat = receive_chat(&f.backend, "再见", None)?;
     let until = Instant::now() + Duration::from_secs(2);
     while old_stream
-        .write_all(b"{\"message\":{\"content\":\"more\"}}\n")
+        .write_all(sse_content("more", None).as_bytes())
         .and_then(|_| old_stream.flush())
         .is_ok()
     {
-        ensure!(
-            Instant::now() < until,
-            "old Ollama stream is still connected"
-        );
+        ensure!(Instant::now() < until, "old /v1 stream is still connected");
         thread::sleep(Duration::from_millis(5));
     }
-    new_chat.respond(Response::from_string(
-        r#"{"message":{"content":"Goodbye"},"done":true}"#,
-    ))?;
+    new_chat.respond(sse_response(sse_content("Goodbye", Some("stop"))))?;
     f.view("待精翻", "Goodbye")?;
     Ok(())
 }
@@ -1675,9 +1707,8 @@ fn editing_while_thinking_disconnects_and_starts_a_new_fast_request() -> Result<
 fn truncated_refinement_falls_back_to_the_complete_fast_translation() -> Result<()> {
     let f = RefinementFixture::new(200)?;
     f.fast_reply()?;
-    receive_chat(&f.backend, "你好", Some("Hello"))?.respond(Response::from_string(
-        r#"{"message":{"content":"Good mor"},"done":true,"done_reason":"length"}"#,
-    ))?;
+    receive_chat(&f.backend, "你好", Some("Hello"))?
+        .respond(sse_response(sse_content("Good mor", Some("length"))))?;
     let view = f.view("就绪", "Hello")?;
     assert_eq!(view.status_kind, StatusKind::Ready);
     assert!(view.send_enabled);
@@ -1739,17 +1770,13 @@ fn composing_freezes_active_translation_and_refinement_without_clearing_ready() 
 #[test]
 fn composing_prevents_translation_requests_until_selection_completes() -> Result<()> {
     let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-    let mut config = GuiConfig {
-        ollama_base_url: format!("http://{}", backend.server_addr()),
-        ..Default::default()
-    };
+    let mut config = GuiConfig::default();
     config.translate.enabled = true;
     config.translate.think = true;
-    // Start with a generous thinking delay so slow parallel CI scheduling during the fast
-    // round-trip can never race ahead of set_composing(true).
     config.translate.think_delay_ms = 5000;
     config.translate.debounce_ms = 0;
     let (mut bar, _actions) = test_coordinator(config);
+    *bar.shared.test_target.lock().unwrap() = Some(mock_local_target(&backend));
     let window = foreground_window();
     let context = RimeContext {
         window_id: window.0,
@@ -1767,9 +1794,8 @@ fn composing_prevents_translation_requests_until_selection_completes() -> Result
     assert!(backend.try_recv()?.is_none());
 
     bar.set_composing(false);
-    receive_chat(&backend, "你好", None)?.respond(Response::from_string(
-        r#"{"message":{"content":"Hello"},"done":true}"#,
-    ))?;
+    receive_chat(&backend, "你好", None)?
+        .respond(sse_response(sse_content("Hello", Some("stop"))))?;
     let until = Instant::now() + Duration::from_secs(5);
     while !bar
         .shared
@@ -1788,9 +1814,8 @@ fn composing_prevents_translation_requests_until_selection_completes() -> Result
     assert!(backend.try_recv()?.is_none());
 
     bar.set_composing(false);
-    receive_chat(&backend, "你好", Some("Hello"))?.respond(Response::from_string(
-        r#"{"message":{"content":"Good morning!"},"done":true}"#,
-    ))?;
+    receive_chat(&backend, "你好", Some("Hello"))?
+        .respond(sse_response(sse_content("Good morning!", Some("stop"))))?;
     let until = Instant::now() + Duration::from_secs(5);
     while !bar
         .shared
@@ -1812,7 +1837,7 @@ fn sending_during_refinement_queues_the_complete_base_for_either_send_path() -> 
         let f = RefinementFixture::new(200)?;
         f.fast_reply()?;
         let mut stream = f.thinking_stream()?;
-        stream.write_all(b"{\"message\":{\"content\":\"</notes><translation>Good mor\"}}\n")?;
+        stream.write_all(sse_content("</notes><translation>Good mor", None).as_bytes())?;
         stream.flush()?;
         let view = f.view("精翻中…", "Good mor")?;
         f.bar.shared.config.lock().unwrap().translate.enter_mode = mode;
@@ -1843,9 +1868,7 @@ fn pending_enter_sends_the_fast_result_without_starting_refinement() -> Result<(
     f.bar.shared.config.lock().unwrap().translate.enter_mode = TranslateEnterMode::Translation;
     f.bar
         .request_send_translation(f.window, f.context.clone(), "你好".into(), None);
-    fast.respond(Response::from_string(
-        r#"{"message":{"content":"Hello"},"done":true}"#,
-    ))?;
+    fast.respond(sse_response(sse_content("Hello", Some("stop"))))?;
     assert!(matches!(
         f.actions.recv_timeout(Duration::from_secs(3))?,
         Action::Send(_, SendKind::Automatic)
@@ -1860,14 +1883,12 @@ fn pending_enter_sends_the_fast_result_without_starting_refinement() -> Result<(
 #[test]
 fn think_toggle_notifies_and_retranslates_the_same_draft() -> Result<()> {
     let backend = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
-    let mut config = GuiConfig {
-        ollama_base_url: format!("http://{}", backend.server_addr()),
-        ..Default::default()
-    };
+    let mut config = GuiConfig::default();
+    config.mode = BackendMode::RemoteApi;
     config.translate.enabled = true;
     config.translate.debounce_ms = 0;
-    config.translate.provider_mode = TranslateProviderMode::CustomApi;
     let (mut bar, actions) = test_coordinator(config);
+    *bar.shared.test_target.lock().unwrap() = Some(mock_local_target(&backend));
     let window = foreground_window();
     let context = RimeContext {
         window_id: window.0,
@@ -1883,8 +1904,7 @@ fn think_toggle_notifies_and_retranslates_the_same_draft() -> Result<()> {
     assert!(matches!(actions.try_recv(), Err(mpsc::TryRecvError::Empty)));
     {
         let mut config = bar.shared.config.lock().unwrap();
-        config.translate.provider_mode = TranslateProviderMode::LocalOllama;
-        config.translate.local_model = "fixture".into();
+        config.mode = BackendMode::BuiltinLocal;
     }
     bar.on_draft_changed(window, &context, &input("你好"), None);
     let shared = Arc::clone(&bar.shared);
@@ -1915,14 +1935,14 @@ fn think_toggle_notifies_and_retranslates_the_same_draft() -> Result<()> {
         }
         let chat = receive_chat(&backend, "你好", enabled.then_some("Hello 0"))?;
         let reply = format!("Hello {index}");
-        chat.respond(Response::from_string(
-            serde_json::json!({"message":{"content":reply}, "done":true}).to_string(),
-        ))?;
+        chat.respond(sse_response(sse_content(&reply, Some("stop"))))?;
         let until = Instant::now() + timeout;
         loop {
-            if bar.shared.view().is_some_and(|v| {
-                v.status_kind == StatusKind::Ready && v.display_text() == reply
-            }) {
+            if bar
+                .shared
+                .view()
+                .is_some_and(|v| v.status_kind == StatusKind::Ready && v.display_text() == reply)
+            {
                 break;
             }
             ensure!(Instant::now() < until, "expected the new translation");
@@ -2387,7 +2407,14 @@ fn pause_menu_handles_hover_selection_placement_and_draft_changes() -> Result<()
     unsafe { SendMessageW(popup.0, WM_LBUTTONUP, None, Some(lp1)) };
     assert!(visible());
     // Esc dismisses the pause menu.
-    unsafe { SendMessageW(popup.0, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), None) };
+    unsafe {
+        SendMessageW(
+            popup.0,
+            WM_KEYDOWN,
+            Some(WPARAM(VK_ESCAPE.0 as usize)),
+            None,
+        )
+    };
     assert!(!visible());
     // Clicking outside any item row dismisses the pause menu.
     hud.toggle_menu(bar.0);
@@ -2452,10 +2479,18 @@ fn status_distinguishes_thinking_streaming_pending_sending_and_error() {
 fn editing_and_switching_providers_invalidate_pending_sends() -> Result<()> {
     use std::io::Read;
     let backend = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", backend.local_addr()?);
+    let local_target = VerifiedLocalTarget::from_builtin_lease(
+        BuiltinPreset::Qwen35_9B,
+        &url,
+        "qwen3.5-9b",
+        "test-gen-1",
+        "tok",
+        32_768,
+        1,
+    )?;
     let mut config = GuiConfig::default();
-    config.mode = crate::config::BackendMode::CustomApi;
-    config.api_endpoint = format!("http://{}", backend.local_addr()?);
-    config.api_model = "test".into();
+    config.mode = BackendMode::BuiltinLocal;
     config.translate.enabled = true;
     config.translate.enter_mode = TranslateEnterMode::Translation;
     let target = FocusTarget {
@@ -2478,14 +2513,17 @@ fn editing_and_switching_providers_invalidate_pending_sends() -> Result<()> {
     draft.pending_auto_send = Some(first);
     draft.closed = true;
     draft.status = Translation::Translating(String::new());
-    let (request, receive) = DraftRequest::new(&config);
+    let agent = translation_agent_for_target(&local_target, false)?;
+    let (request, receive) = DraftRequest::new(agent);
     state.active_request = Some(Arc::clone(&request));
     thread::scope(|scope| -> Result<()> {
-        let request_config = &config;
+        let req_target = &local_target;
         scope.spawn(move || {
-            let result = translate_with_agent_draft(
+            let result = translate_with_agent_draft_and_target(
                 &request.agent,
-                request_config,
+                req_target,
+                TranslateTarget::AutoZhEn,
+                false,
                 "你好",
                 None,
                 |_| panic!("server has not sent any translation"),
@@ -2512,7 +2550,15 @@ fn editing_and_switching_providers_invalidate_pending_sends() -> Result<()> {
     draft.pending_auto_send = Some(draft.generation);
     draft.status = Translation::Ready("Hello!".to_owned());
     let edited = draft.generation;
-    config.translate.provider_mode = TranslateProviderMode::LocalOllama;
+    config = config.updated(ConfigUpdate {
+        mode: Some(BackendMode::ExternalLocal),
+        external_local: Some(ExternalLocalUpdate {
+            base_url: Some("http://127.0.0.1:18080/v1".into()),
+            model: Some("strata-9b".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
     state.refresh(&config);
     let draft = state.draft.unwrap();
     assert_ne!(draft.generation, edited);
@@ -2529,24 +2575,6 @@ fn translation_cache_clears_when_disabled_or_privacy_lock_activates() {
     let tag = provider_tag(&config, false);
     {
         let mut state = bar.shared.state.lock().unwrap();
-        state
-            .cache
-            .insert(TranslateTarget::English, tag, "你好".into(), "Hello".into());
-        assert!(!state.cache.is_empty());
-        state.refresh_with_lock(&config, true);
-        assert!(state.cache.is_empty());
-
-        state
-            .cache
-            .insert(TranslateTarget::English, tag, "再见".into(), "Bye".into());
-        assert!(!state.cache.is_empty());
-    }
-    bar.set_privacy_locked(false);
-    bar.set_privacy_locked(true);
-    assert!(bar.shared.state.lock().unwrap().cache.is_empty());
-
-    {
-        let mut state = bar.shared.state.lock().unwrap();
         state.cache.insert(
             TranslateTarget::English,
             tag,
@@ -2556,7 +2584,7 @@ fn translation_cache_clears_when_disabled_or_privacy_lock_activates() {
         assert!(!state.cache.is_empty());
         let mut disabled = config;
         disabled.translate.enabled = false;
-        state.refresh_with_lock(&disabled, false);
+        state.refresh(&disabled);
         assert!(state.cache.is_empty());
     }
 }
@@ -3052,8 +3080,8 @@ fn numeric_and_punct_drafts_do_not_trigger_translation() {
 }
 
 #[test]
-fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_streams()
--> Result<()> {
+fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_streams() -> Result<()>
+{
     let window = foreground_window();
     let context = RimeContext {
         window_id: window.0,
@@ -3071,14 +3099,27 @@ fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_st
     let (bar, _) = test_coordinator(config.clone());
 
     bar.on_draft_changed(window, &context, &input("一二三"), None);
-    bar.shared.state.lock().unwrap().draft.as_mut().unwrap().status =
-        Translation::Ready("12345".into());
+    bar.shared
+        .state
+        .lock()
+        .unwrap()
+        .draft
+        .as_mut()
+        .unwrap()
+        .status = Translation::Ready("12345".into());
     assert!(!bar.should_intercept_enter(window, &context, "一二三"));
     assert!(bar.shared.view().is_none());
     assert!(bar.shared.state.lock().unwrap().draft.is_none());
 
     bar.on_draft_changed(window, &context, &input("一二三"), None);
-    bar.shared.state.lock().unwrap().draft.as_mut().unwrap().status = Translation::Refining {
+    bar.shared
+        .state
+        .lock()
+        .unwrap()
+        .draft
+        .as_mut()
+        .unwrap()
+        .status = Translation::Refining {
         base: " １２３ ４５６ ".into(),
         phase: RefinePhase::Waiting,
     };
@@ -3108,16 +3149,14 @@ fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_st
     // 3. Fast-only live translation returning pure digits clears draft and suppresses auto-send.
     {
         let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-        let mut config = GuiConfig {
-            ollama_base_url: format!("http://{}", backend.server_addr()),
-            ..Default::default()
-        };
+        let mut config = GuiConfig::default();
         config.translate.enabled = true;
         config.translate.enter_mode = TranslateEnterMode::Translation;
         config.translate.target = TranslateTarget::English;
         config.translate.think = false;
         config.translate.debounce_ms = 0;
         let (mut bar, actions) = test_coordinator(config);
+        *bar.shared.test_target.lock().unwrap() = Some(mock_local_target(&backend));
         bar.on_draft_changed(window, &context, &input("一二三"), None);
         let generation = bar
             .shared
@@ -3139,9 +3178,8 @@ fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_st
         let shared = bar.shared.clone();
         bar.workers
             .push(thread::spawn(move || translation_loop(&shared)));
-        receive_chat(&backend, "一二三", None)?.respond(Response::from_string(
-            r#"{"message":{"content":"123"},"done":true}"#,
-        ))?;
+        receive_chat(&backend, "一二三", None)?
+            .respond(sse_response(sse_content("123", Some("stop"))))?;
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             if bar.shared.state.lock().unwrap().draft.is_none() {
@@ -3160,25 +3198,22 @@ fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_st
     // 4. Two-stage refinement returning pure digits clears the draft.
     {
         let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-        let mut config = GuiConfig {
-            ollama_base_url: format!("http://{}", backend.server_addr()),
-            ..Default::default()
-        };
+        let mut config = GuiConfig::default();
         config.translate.enabled = true;
         config.translate.target = TranslateTarget::English;
         config.translate.think = true;
         config.translate.think_delay_ms = 0;
         config.translate.debounce_ms = 0;
         let (mut bar, _) = test_coordinator(config);
+        *bar.shared.test_target.lock().unwrap() = Some(mock_local_target(&backend));
         bar.on_draft_changed(window, &context, &input("一二三"), None);
         let shared = bar.shared.clone();
         bar.workers
             .push(thread::spawn(move || translation_loop(&shared)));
-        receive_chat(&backend, "一二三", None)?.respond(Response::from_string(
-            r#"{"message":{"content":"one two three"},"done":true}"#,
-        ))?;
-        receive_chat(&backend, "一二三", Some("one two three"))?.respond(Response::from_string(
-            r#"{"message":{"content":"<translation>123</translation>"},"done":true}"#,
+        receive_chat(&backend, "一二三", None)?
+            .respond(sse_response(sse_content("one two three", Some("stop"))))?;
+        receive_chat(&backend, "一二三", Some("one two three"))?.respond(sse_response(
+            sse_content("<translation>123</translation>", Some("stop")),
         ))?;
         let until = Instant::now() + Duration::from_secs(3);
         loop {
@@ -3197,22 +3232,23 @@ fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_st
     // 5. Streaming digit-prefixed sentence does NOT close mid-stream and finishes Ready.
     {
         let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-        let mut config = GuiConfig {
-            ollama_base_url: format!("http://{}", backend.server_addr()),
-            ..Default::default()
-        };
+        let mut config = GuiConfig::default();
         config.translate.enabled = true;
         config.translate.target = TranslateTarget::English;
         config.translate.think = false;
         config.translate.debounce_ms = 0;
         let (mut bar, _) = test_coordinator(config);
+        *bar.shared.test_target.lock().unwrap() = Some(mock_local_target(&backend));
         bar.on_draft_changed(window, &context, &input("3点开会"), None);
         let shared = bar.shared.clone();
         bar.workers
             .push(thread::spawn(move || translation_loop(&shared)));
         let mut writer = receive_chat(&backend, "3点开会", None)?.into_writer();
-        write!(writer, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
-        writeln!(writer, "{{\"message\":{{\"content\":\"3\"}}}}")?;
+        write!(
+            writer,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )?;
+        writer.write_all(sse_content("3", None).as_bytes())?;
         writer.flush()?;
         let until = Instant::now() + Duration::from_secs(3);
         loop {
@@ -3227,10 +3263,7 @@ fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_st
             );
             thread::sleep(Duration::from_millis(5));
         }
-        writeln!(
-            writer,
-            "{{\"message\":{{\"content\":\" PM meeting\"}},\"done\":true}}"
-        )?;
+        writer.write_all(sse_content(" PM meeting", Some("stop")).as_bytes())?;
         writer.flush()?;
         drop(writer);
         let until = Instant::now() + Duration::from_secs(3);
@@ -3249,4 +3282,384 @@ fn pure_digit_translation_fallback_closes_bar_without_breaking_digit_prefixed_st
         }
     }
     Ok(())
+}
+
+#[test]
+fn compile_lease_pauses_all_paths_and_cannot_be_cleared_by_resume_or_enabled() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let coord = CompileCoordinator::new(dir.path());
+    let (bar, actions, window, context) = pause_fixture();
+    bar.set_compile_coordinator(coord.clone());
+
+    // Acquire exclusive compile lease.
+    let guard = coord.acquire("compile-1", ExecutionSource::ManualGui)?;
+    assert!(bar.shared.is_compile_paused());
+
+    // Calling resume_all or setting translate.enabled = true MUST NOT clear compile pause!
+    bar.shared.pause.lock().unwrap().resume_all();
+    bar.shared.config.lock().unwrap().translate.enabled = true;
+    assert!(bar.shared.is_compile_paused());
+
+    // New drafts are rejected and not queued; Enter is never intercepted.
+    bar.on_draft_changed(window, &context, &input("复盘期间输入"), None);
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+    assert!(!bar.should_intercept_enter(window, &context, "复盘期间输入"));
+
+    // Transient HUD notice says "复盘中，翻译已暂停".
+    let notice = bar.shared.view().expect("compile pause notice view");
+    assert_eq!(notice.status_kind, StatusKind::Paused);
+    assert_eq!(notice.status_label, "复盘中，翻译已暂停");
+
+    // Mid-intercepted Enter when compile starts: keep original text, notify user, NEVER send!
+    bar.request_send_translation(window, context.clone(), "已拦截文本".into(), None);
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+    assert!(actions.try_recv().is_err());
+    let intercept_notice = bar.shared.view().expect("intercept notice view");
+    assert_eq!(intercept_notice.status_kind, StatusKind::Paused);
+    assert!(intercept_notice.status_label.contains("已保留原文"));
+
+    // After compile lease ends, pause clears, paused drafts are NOT replayed,
+    // and user flags (session_paused / enabled) are re-read cleanly!
+    drop(guard);
+    assert!(!bar.shared.is_compile_paused());
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+    assert!(bar.shared.view().is_none());
+
+    // Session pause still applies if set while compile ran.
+    bar.shared.pause.lock().unwrap().pause_session();
+    bar.on_draft_changed(window, &context, &input("仍暂停"), None);
+    assert!(!bar.should_intercept_enter(window, &context, "仍暂停"));
+
+    bar.shared.pause.lock().unwrap().resume_all();
+    bar.on_draft_changed(window, &context, &input("恢复后新输入"), None);
+    assert!(bar.should_intercept_enter(window, &context, "恢复后新输入"));
+    Ok(())
+}
+
+#[test]
+fn status_views_distinguish_busy_waking_offline_and_paused() {
+    let config = GuiConfig::default();
+    let target = FocusTarget {
+        window: (0, 0),
+        control: 0,
+        anchor: None,
+        anchor_window: None,
+    };
+    let context = RimeContext {
+        window_id: 0,
+        process_id: 0,
+        app: "test".into(),
+        window_title: String::new(),
+        peer_name: None,
+    };
+    let mut state = State::default();
+    state.set_draft(target, context, &input("你好"), &config);
+    let draft = state.draft.as_mut().unwrap();
+
+    for (status, expected_kind, expected_label) in [
+        (Translation::Busy, StatusKind::Busy, "本机模型忙碌"),
+        (Translation::Waking, StatusKind::Waking, "正在唤醒本机模型…"),
+        (
+            Translation::Offline("connection refused".into()),
+            StatusKind::Offline,
+            "本机服务离线",
+        ),
+    ] {
+        draft.status = status;
+        let view = View::from_draft(draft, &config, None);
+        assert_eq!(view.status_kind, expected_kind);
+        assert_eq!(view.status_label, expected_label);
+    }
+}
+
+#[test]
+fn resolve_target_for_translation_respects_compile_pause() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let coord = CompileCoordinator::new(dir.path());
+    let (bar, _, _, _) = pause_fixture();
+    bar.set_data_dir(dir.path().to_path_buf());
+    bar.set_compile_coordinator(coord.clone());
+    let cfg = GuiConfig::default();
+
+    // Missing files -> BuiltinOffline (never starts or downloads).
+    assert!(matches!(
+        bar.shared.resolve_target_for_translation(&cfg, 1),
+        crate::translate::LocalTargetResolution::BuiltinOffline
+    ));
+
+    // Active compile lease -> NotConfigured.
+    let guard = coord.acquire("compile-wake-guard", ExecutionSource::ManualGui)?;
+    assert!(matches!(
+        bar.shared.resolve_target_for_translation(&cfg, 1),
+        crate::translate::LocalTargetResolution::NotConfigured
+    ));
+    drop(guard);
+    Ok(())
+}
+
+#[test]
+fn fast_compile_pause_reflects_in_process_transitions_immediately() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let coord = CompileCoordinator::new(dir.path());
+    let (bar, _, _, _) = pause_fixture();
+    bar.set_compile_coordinator(coord.clone());
+
+    assert!(!bar.shared.is_compile_paused());
+    assert!(!bar.shared.is_compile_paused_uncached());
+
+    let mut guard = coord.acquire("fast-pause-1", ExecutionSource::ManualGui)?;
+    assert!(bar.shared.is_compile_paused());
+    assert!(bar.shared.is_compile_paused_uncached());
+
+    guard.set_phase(crate::inference::coordination::CompilePhase::Running)?;
+    assert!(bar.shared.is_compile_paused());
+
+    guard.release()?;
+    assert!(!bar.shared.is_compile_paused());
+    assert!(!bar.shared.is_compile_paused_uncached());
+
+    // Simulate an out-of-process external lease file write while fast cache is warm (false).
+    let raw_lease = serde_json::json!({
+        "last_generation": 10,
+        "active": {
+            "job_id": "external-cli-job",
+            "lease_generation": 10,
+            "source": "cli",
+            "phase": "running",
+            "owner_pid": std::process::id(),
+            "owner_create_time": crate::net_util::current_process_create_time(),
+            "started_at_ms": 1,
+            "heartbeat_at_ms": 1,
+            "cancel_requested": false
+        }
+    });
+    std::fs::write(coord.lease_path(), serde_json::to_vec(&raw_lease)?)?;
+    // Pre-flight uncached check sees the external lease immediately with zero TTL lag.
+    assert!(bar.shared.is_compile_paused_uncached());
+    // Fast cache still holds `false` until its 120ms TTL expires.
+    assert!(!bar.shared.is_compile_paused());
+    thread::sleep(Duration::from_millis(140));
+    assert!(bar.shared.is_compile_paused());
+
+    std::fs::remove_file(coord.lease_path())?;
+    assert!(!bar.shared.is_compile_paused_uncached());
+    Ok(())
+}
+
+#[test]
+fn translation_agent_build_runs_outside_hud_locks() -> Result<()> {
+    let backend = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.target = TranslateTarget::English;
+    config.translate.think = false;
+    config.translate.debounce_ms = 0;
+    let (mut bar, _) = test_coordinator(config);
+    *bar.shared.test_target.lock().unwrap() = Some(mock_local_target(&backend));
+    let window = foreground_window();
+    let context = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "test".into(),
+        window_title: String::new(),
+        peer_name: None,
+    };
+    bar.on_draft_changed(window, &context, &input("你好"), None);
+
+    let shared = bar.shared.clone();
+    bar.workers
+        .push(thread::spawn(move || translation_loop(&shared)));
+
+    // Wait for the request to reach the mock server (so agent construction finished).
+    let req = receive_chat(&backend, "你好", None)?;
+    // HUD view() must remain immediately responsive while translation is in flight.
+    let started = Instant::now();
+    let view = bar.shared.view().expect("in-flight draft view");
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "HUD view() stalled for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(view.status_kind, StatusKind::Loading);
+
+    req.respond(sse_response(sse_content("Hello", Some("stop"))))?;
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(view) = bar.shared.view()
+            && view.status_kind == StatusKind::Ready
+            && view.display_text() == "Hello"
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < until,
+            "expected translation to finish Ready"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn late_wechat_peer_arrival_adopts_without_hiding_then_peer_switch_clears() {
+    use typeriary_poc_capture_win::core::{Access, ContextSnapshot};
+
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.target = TranslateTarget::English;
+    let (bar, _) = test_coordinator(config);
+    let window = foreground_window();
+    let sources = bar.shared.sources.clone();
+    let anon_ctx = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "wechat.exe".into(),
+        window_title: "WeChat".into(),
+        peer_name: None,
+    };
+
+    // Start typing before WeChat OCR returns the peer name.
+    bar.on_draft_changed(window, &anon_ctx, &input("你好"), None);
+    {
+        let mut state = bar.shared.state.lock().unwrap();
+        state.draft.as_mut().unwrap().dialog_title = Some("WeChat".into());
+    }
+    assert!(bar.shared.view().is_some());
+
+    // OCR finishes late: Shared::view() must adopt "张三" and clear dialog_title without hiding.
+    sources.publish_wechat(window, Some("张三".into()));
+    assert!(bar.shared.view().is_some());
+    {
+        let state = bar.shared.state.lock().unwrap();
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.context.peer_name.as_deref(), Some("张三"));
+        assert_eq!(draft.dialog_title, None);
+    }
+
+    // Switching to a different peer clears immediately.
+    sources.publish_wechat(window, Some("李四".into()));
+    assert!(bar.shared.view().is_none());
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+
+    // Muted late-arriving peer is immediately hidden upon adoption.
+    sources.publish_wechat(window, None);
+    bar.shared
+        .pause
+        .lock()
+        .unwrap()
+        .mute_scope(TranslatePauseScope {
+            window_id: window.0,
+            process_id: window.1,
+            control_id: 0,
+            peer_name: Some("静音会话".into()),
+            app: "wechat.exe".into(),
+        });
+    bar.on_draft_changed(window, &anon_ctx, &input("再见"), None);
+    assert!(bar.shared.view().is_some());
+    sources.publish_wechat(window, Some("静音会话".into()));
+    assert!(bar.shared.view().is_none());
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+
+    // After adoption, dropping peer to None with fresh Normal UIA still clears immediately.
+    bar.shared.pause.lock().unwrap().resume_all();
+    sources.publish_wechat(window, Some("张三".into()));
+    let peer_ctx = RimeContext {
+        peer_name: Some("张三".into()),
+        ..anon_ctx
+    };
+    bar.on_draft_changed(window, &peer_ctx, &input("你好"), None);
+    assert!(bar.shared.view().is_some());
+    sources.publish_wechat(window, None);
+    sources.publish_uia(
+        &ContextSnapshot {
+            window_id: window.0,
+            process_id: window.1,
+            process_name: "wechat.exe".into(),
+            window_title: "WeChat".into(),
+            access: Access::Normal,
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_none());
+}
+
+#[test]
+fn unavailable_uia_keeps_view_alive_past_control_ttl_while_password_hides() {
+    use typeriary_poc_capture_win::core::{Access, ContextSnapshot};
+
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.target = TranslateTarget::English;
+    let (bar, _) = test_coordinator(config);
+    let window = foreground_window();
+    let sources = bar.shared.sources.clone();
+    let ctx = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "custom.exe".into(),
+        window_title: "Custom".into(),
+        peer_name: None,
+    };
+
+    // Seed draft with a saved UIA control id that has aged out of focused_control (> 500ms).
+    bar.on_draft_changed(window, &ctx, &input("你好"), None);
+    bar.shared
+        .state
+        .lock()
+        .unwrap()
+        .draft
+        .as_mut()
+        .unwrap()
+        .uia_control = Some(42);
+
+    // Fresh Access::Unavailable snapshot must NOT masquerade as fresh UIA and kill the view.
+    sources.publish_uia(
+        &ContextSnapshot {
+            window_id: window.0,
+            process_id: window.1,
+            process_name: "custom.exe".into(),
+            window_title: "Custom".into(),
+            access: Access::Unavailable,
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_some());
+
+    // Hard privacy denial (BlockedPassword) still immediately hides the view.
+    sources.publish_uia(
+        &ContextSnapshot {
+            window_id: window.0,
+            process_id: window.1,
+            process_name: "custom.exe".into(),
+            window_title: "Custom".into(),
+            access: Access::BlockedPassword,
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert!(bar.shared.view().is_none());
+    assert!(bar.shared.state.lock().unwrap().draft.is_none());
+}
+
+#[test]
+fn focus_target_same_focus_tolerates_zero_control_and_separates_distinct_controls() {
+    let window = (10, 20);
+    let make = |control| FocusTarget {
+        window,
+        control,
+        anchor: None,
+        anchor_window: None,
+    };
+    assert!(make(100).same_focus(make(100)));
+    assert!(make(100).same_focus(make(0)));
+    assert!(make(0).same_focus(make(100)));
+    assert!(!make(100).same_focus(make(200)));
+    assert!(!make(100).same_focus(FocusTarget {
+        window: (10, 21),
+        control: 0,
+        anchor: None,
+        anchor_window: None,
+    }));
 }

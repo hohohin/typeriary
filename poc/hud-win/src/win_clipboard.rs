@@ -477,7 +477,12 @@ impl RestoreScheduler {
         if !self.worker_active {
             thread::sleep(delay);
             let mut started = false;
-            let _ = restore_if_owned(owner, &mut snapshot, &mut started, Duration::from_millis(500));
+            let _ = restore_if_owned(
+                owner,
+                &mut snapshot,
+                &mut started,
+                Duration::from_millis(500),
+            );
             return;
         }
         let key = owner.0 as usize;
@@ -622,9 +627,13 @@ impl Data {
             let name = String::from_utf16_lossy(&name[..length]);
             // Provider-owned OLE formats reference original provider state and cannot be replayed.
             if name.is_empty()
-                || ["DataObject", "Ole Private Data", "OleClipboardPersistOnFlush"]
-                    .iter()
-                    .any(|skipped| name.eq_ignore_ascii_case(skipped))
+                || [
+                    "DataObject",
+                    "Ole Private Data",
+                    "OleClipboardPersistOnFlush",
+                ]
+                .iter()
+                .any(|skipped| name.eq_ignore_ascii_case(skipped))
             {
                 return Ok(None);
             }
@@ -806,6 +815,10 @@ mod tests {
         assert_eq!(actual, expected);
 
         // Missing/0-byte global data is also skipped gracefully without error.
-        assert!(Data::snapshot_with(unicode_fmt, |_| None).unwrap().is_none());
+        assert!(
+            Data::snapshot_with(unicode_fmt, |_| None)
+                .unwrap()
+                .is_none()
+        );
     }
 }

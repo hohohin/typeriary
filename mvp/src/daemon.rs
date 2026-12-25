@@ -12,6 +12,7 @@ use std::{
 use anyhow::Result;
 
 use crate::config::{GuiConfig, TranslateEnterMode};
+use crate::inference::coordination::CompileCoordinator;
 #[cfg(windows)]
 use crate::{
     rime_context::ContextReranker,
@@ -26,6 +27,7 @@ use typeriary_poc_hud_win::win_hud::HudWakeHandle;
 pub struct TranslatePauseSnapshot {
     pub session_paused: bool,
     pub muted_dialog_count: usize,
+    pub compile_paused: bool,
 }
 
 pub type PinChangeCallback = Arc<dyn Fn(Option<(i32, i32)>) + Send + Sync>;
@@ -47,7 +49,6 @@ pub struct DaemonOptions {
 }
 
 pub struct DaemonController {
-    #[cfg(windows)]
     data_dir: PathBuf,
     privacy_locked: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -72,10 +73,7 @@ pub struct DaemonController {
 
 impl DaemonController {
     pub fn new(data_dir: &Path) -> Self {
-        #[cfg(not(windows))]
-        let _ = data_dir;
         Self {
-            #[cfg(windows)]
             data_dir: data_dir.to_owned(),
             privacy_locked: Arc::default(),
             #[cfg(windows)]
@@ -163,19 +161,7 @@ impl DaemonController {
     }
 
     pub(crate) fn set_privacy_locked(&self, locked: bool) {
-        #[cfg(windows)]
-        let coordinator = self
-            .translate_coordinator
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade);
-        #[cfg(windows)]
-        if let Some(coordinator) = coordinator {
-            coordinator.set_privacy_locked(locked);
-        } else {
-            self.privacy_locked.store(locked, Ordering::Release);
-        }
+        self.privacy_locked.store(locked, Ordering::Release);
         #[cfg(windows)]
         if let Some(reranker) = self
             .context_reranker
@@ -186,8 +172,6 @@ impl DaemonController {
         {
             reranker.set_privacy_locked(locked);
         }
-        #[cfg(not(windows))]
-        self.privacy_locked.store(locked, Ordering::Release);
         // Keep RegisterHotKey active while locked; notify Recall HUD to clear any cached memories
         // and close an open unlocked panel immediately.
         #[cfg(windows)]
@@ -273,14 +257,29 @@ impl DaemonController {
         self.translate_config.lock().unwrap()
     }
 
-    pub(crate) fn translate_pause_snapshot(&self) -> TranslatePauseSnapshot {
-        #[cfg(windows)]
-        return self.translate_pause.lock().unwrap().snapshot();
-        #[cfg(not(windows))]
-        TranslatePauseSnapshot::default()
+    pub fn compile_coordinator(&self) -> CompileCoordinator {
+        CompileCoordinator::new(&self.data_dir)
     }
 
-    pub(crate) fn resume_translate_pause(&self) {
+    pub fn translate_pause_snapshot(&self) -> TranslatePauseSnapshot {
+        let compile_paused = self
+            .compile_coordinator()
+            .is_translation_paused_by_compile();
+        #[cfg(windows)]
+        {
+            let mut snap = self.translate_pause.lock().unwrap().snapshot();
+            snap.compile_paused = compile_paused;
+            snap
+        }
+        #[cfg(not(windows))]
+        TranslatePauseSnapshot {
+            compile_paused,
+            ..TranslatePauseSnapshot::default()
+        }
+    }
+
+    /// Clears ONLY user/session/dialog pauses; NEVER clears an active compile lease (RFC §5.1).
+    pub fn resume_translate_pause(&self) {
         #[cfg(windows)]
         self.translate_pause.lock().unwrap().resume_all();
     }
@@ -305,6 +304,11 @@ impl DaemonController {
 
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_error_for_test(&self, error: impl Into<String>) {
+        *self.last_error.lock().unwrap() = Some(error.into());
     }
 
     #[cfg(windows)]
@@ -718,7 +722,6 @@ mod windows {
             };
             let rime_voice = voice.clone();
             let rime_reranker = Arc::clone(&context_reranker);
-            let rime_privacy_locked = Arc::clone(&health.privacy_locked);
             let rime_coordinator_slot = health.translate_coordinator;
             let rime_data_dir = data_dir.to_owned();
             let rime = spawn_capture(
@@ -736,13 +739,14 @@ mod windows {
                         rime_voice.sources.clone(),
                         rime_blocked.clone(),
                         options.adapters_path.clone(),
-                        Some(rime_privacy_locked),
                         options.on_enter_mode_change,
                         options.on_think_change,
                         options.on_pin_change,
                         options.on_enabled_change,
                     )?);
                     translate.set_theme_registry(Arc::clone(&health.theme_registry));
+                    translate.set_compile_coordinator(CompileCoordinator::new(&rime_data_dir));
+                    translate.set_data_dir(rime_data_dir.clone());
                     translate.set_theme_data_dir(rime_data_dir);
                     if let Some(slot) = &rime_coordinator_slot {
                         *slot.lock().unwrap() = Some(Arc::downgrade(&translate));
@@ -771,9 +775,7 @@ mod windows {
                 &stop,
                 send.clone(),
                 auxiliary.clone(),
-                move |stop, send| {
-                    capture_uia(stop, send, dwell_tx, gui, uia_voice, adapters)
-                },
+                move |stop, send| capture_uia(stop, send, dwell_tx, gui, uia_voice, adapters),
             )?;
             let wechat = if disable_wechat {
                 None
@@ -1107,9 +1109,10 @@ mod windows {
                 if voice.sources.ignores_event(event.observed_at)
                     || event.context.access != Access::Unavailable
                 {
-                    voice
-                        .sources
-                        .publish_uia_non_editable((event.context.window_id, event.context.process_id));
+                    voice.sources.publish_uia_non_editable((
+                        event.context.window_id,
+                        event.context.process_id,
+                    ));
                 }
                 // Reset the bulk-input baseline while keys are being injected or on transient glitches.
                 event.input = InputSample::Unavailable;
@@ -1826,18 +1829,16 @@ mod windows {
 
         #[test]
         fn merge_config_into_options_dedups_blocks_and_preserves_explicit_flags() {
-            let config = GuiConfig {
-                blocked_processes: vec![
-                    "notes.exe".into(),
-                    "Keep.exe".into(),
-                    "  ".into(),
-                    "vault.exe".into(),
-                ],
-                adapters_path: Some("  custom/adapters.json  ".into()),
-                disable_wechat: true,
-                retention_days: Some(14),
-                ..Default::default()
-            };
+            let mut config = GuiConfig::default();
+            config.blocked_processes = vec![
+                "notes.exe".into(),
+                "Keep.exe".into(),
+                "  ".into(),
+                "vault.exe".into(),
+            ];
+            config.adapters_path = Some("  custom/adapters.json  ".into());
+            config.disable_wechat = true;
+            config.retention_days = Some(14);
             let mut options = DaemonOptions {
                 blocked_processes: vec!["Notes.EXE".into(), "cli.exe".into()],
                 adapters_path: None,
@@ -1864,12 +1865,10 @@ mod windows {
                 retention_days: Some(3),
                 ..Default::default()
             };
-            let quiet_config = GuiConfig {
-                adapters_path: Some("gui-adapters.json".into()),
-                disable_wechat: false,
-                retention_days: Some(30),
-                ..Default::default()
-            };
+            let mut quiet_config = GuiConfig::default();
+            quiet_config.adapters_path = Some("gui-adapters.json".into());
+            quiet_config.disable_wechat = false;
+            quiet_config.retention_days = Some(30);
             merge_config_into_options(&quiet_config, &mut explicit);
             assert_eq!(
                 explicit.adapters_path,
@@ -1880,11 +1879,46 @@ mod windows {
         }
 
         #[test]
+        fn translate_pause_snapshot_reports_compile_paused_and_ignores_resume() -> Result<()> {
+            let dir = crate::test_support::ScratchDir::new()?;
+            let controller = DaemonController::new(dir.path());
+            let initial = controller.translate_pause_snapshot();
+            assert!(!initial.compile_paused);
+            assert!(!initial.session_paused);
+            assert_eq!(initial.muted_dialog_count, 0);
+
+            controller.translate_pause.lock().unwrap().pause_session();
+            let guard = controller.compile_coordinator().acquire(
+                "daemon-compile-1",
+                crate::inference::routing::ExecutionSource::ManualGui,
+            )?;
+            let during = controller.translate_pause_snapshot();
+            assert!(during.compile_paused);
+            assert!(during.session_paused);
+
+            // resume_translate_pause MUST clear session_paused while keeping compile_paused = true.
+            controller.resume_translate_pause();
+            let after_resume = controller.translate_pause_snapshot();
+            assert!(after_resume.compile_paused);
+            assert!(!after_resume.session_paused);
+
+            drop(guard);
+            let after_release = controller.translate_pause_snapshot();
+            assert!(!after_release.compile_paused);
+            assert!(!after_release.session_paused);
+            Ok(())
+        }
+
+        #[test]
         fn focus_dwell_closes_at_last_seen_across_sleep_gap() {
             let start = Instant::now();
             let mut tracker = FocusDwellTracker::default();
             let event = editable(start);
-            assert!(tracker.observe(start, 1_000, Duration::ZERO, &event).is_none());
+            assert!(
+                tracker
+                    .observe(start, 1_000, Duration::ZERO, &event)
+                    .is_none()
+            );
             let before_sleep = start + Duration::from_secs(10);
             assert!(
                 tracker

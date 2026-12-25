@@ -71,8 +71,8 @@ pub struct WeChatWatchRecord {
 }
 
 fn is_transient_header_status(name: &str) -> bool {
-    let trimmed = name
-        .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '…' | '。'));
+    let trimmed =
+        name.trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '…' | '。'));
     matches!(trimmed, "对方正在输入" | "对方正在讲话")
         || trimmed.eq_ignore_ascii_case("typing")
         || trimmed.eq_ignore_ascii_case("speaking")
@@ -322,7 +322,10 @@ mod tests {
                 .peer_name
         };
 
-        assert_eq!(sample(&mut tracker, &header, "张三").as_deref(), Some("张三"));
+        assert_eq!(
+            sample(&mut tracker, &header, "张三").as_deref(),
+            Some("张三")
+        );
         header.pixels[0] ^= 1;
         assert_eq!(
             sample(&mut tracker, &header, "对方正在输入...").as_deref(),
@@ -334,12 +337,12 @@ mod tests {
             Some("张三")
         );
         header.pixels[0] ^= 4;
-        assert_eq!(
-            sample(&mut tracker, &header, "  ").as_deref(),
-            Some("张三")
-        );
+        assert_eq!(sample(&mut tracker, &header, "  ").as_deref(), Some("张三"));
         header.pixels[0] ^= 8;
-        assert_eq!(sample(&mut tracker, &header, "李四").as_deref(), Some("李四"));
+        assert_eq!(
+            sample(&mut tracker, &header, "李四").as_deref(),
+            Some("李四")
+        );
     }
 
     #[test]

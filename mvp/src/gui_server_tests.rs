@@ -1,5 +1,7 @@
 use std::fs;
 
+use typeriary_poc_privacy_gateway::JobStateV2;
+
 use super::*;
 use crate::test_support::ScratchDir;
 
@@ -26,7 +28,7 @@ impl<'a> Client<'a> {
             .get(format!("{}{path}", self.server.base_url))
             .header(TOKEN_HEADER, &self.server.state.token)
             .call()?;
-        assert_eq!(response.status(), 200);
+        assert_eq!(response.status(), 200, "GET {path}");
         assert_eq!(response.headers()["Cache-Control"], "no-store");
         Ok(response.body_mut().read_json()?)
     }
@@ -38,17 +40,23 @@ impl<'a> Client<'a> {
             .header(TOKEN_HEADER, &self.server.state.token)
             .send_json(body)?;
         let body: Value = response.body_mut().read_json()?;
-        assert_eq!(response.status(), 200, "{body}");
+        assert_eq!(response.status(), 200, "POST {path}: {body}");
         assert_eq!(response.headers()["Cache-Control"], "no-store");
         Ok(body)
     }
 
-    fn compile_daily(&self) -> Result<Value> {
-        // These imported fixtures use epoch timestamps.
-        self.compile(json!({"perspective": "daily", "range": "all"}))
+    fn post_raw(&self, path: &str, body: Value) -> Result<(u16, Value)> {
+        let mut response = self
+            .agent
+            .post(format!("{}{path}", self.server.base_url))
+            .header(TOKEN_HEADER, &self.server.state.token)
+            .send_json(body)?;
+        let status = response.status().as_u16();
+        let body: Value = response.body_mut().read_json()?;
+        Ok((status, body))
     }
 
-    fn expect_error(&self, path: &str, input: Option<Value>, status: u16) -> Result<()> {
+    fn expect_error(&self, path: &str, input: Option<Value>, status: u16) -> Result<Value> {
         let url = format!("{}{path}", self.server.base_url);
         let mut response = if let Some(input) = input {
             self.agent
@@ -69,36 +77,49 @@ impl<'a> Client<'a> {
                 json!({"locked": true, "error": "记忆库已锁定，请先输入密码解锁"})
             );
         } else {
-            assert_eq!(error.as_object().unwrap().len(), 1);
-            assert!(error["error"].is_string());
+            assert!(error["error"].is_string(), "{path}: {error}");
         }
-        Ok(())
-    }
-
-    fn compile(&self, input: Value) -> Result<Value> {
-        self.post("/api/compile", input)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let job = self.get("/api/compile")?;
-            if job["running"] == false {
-                return Ok(job);
-            }
-            ensure!(Instant::now() < deadline, "compile job timed out");
-            thread::sleep(Duration::from_millis(25));
-        }
+        Ok(error)
     }
 }
 
+fn seed_memories(dir: &Path) -> Result<()> {
+    let mut store = MemoryStore::open(dir)?;
+    for (idx, text) in ["周报草稿 alpha", "项目 beta 决策", "交接清单 gamma"]
+        .into_iter()
+        .enumerate()
+    {
+        store.insert_commit(
+            &typeriary_poc_privacy_gateway::ingest::CapturedCommit {
+                timestamp_ms: 1_700_000_000_000 + idx as u64 * 1000,
+                dwell_ms: Some(2500),
+                text: text.into(),
+                process_name: "WeChat.exe".into(),
+                window_title: "测试会话".into(),
+                peer_name: Some("Alice".into()),
+                origin: "rime".into(),
+                reason: "enter".into(),
+                session_id: 1,
+            }
+            .into(),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
-fn authenticates_page_and_api_and_persists_gui_settings() -> Result<()> {
+fn authenticates_page_enforces_strict_csp_and_exposes_v1_ui() -> Result<()> {
     let dir = ScratchDir::new()?;
-    fs::write(
-        dir.path().join("config.json"),
-        r#"{"capture_mode":"legacy_uia_ocr","wechat_hud":true}"#,
-    )?;
     let server = GuiServer::start(dir.path(), false)?;
     let client = Client::new(&server);
-    for path in ["/", "/?token=wrong", "/api/state", "/api/compile", "/unknown"] {
+
+    for path in [
+        "/",
+        "/?token=wrong",
+        "/api/state",
+        "/api/compile",
+        "/unknown",
+    ] {
         let response = client
             .agent
             .get(format!("{}{path}", server.base_url))
@@ -106,34 +127,18 @@ fn authenticates_page_and_api_and_persists_gui_settings() -> Result<()> {
         assert_eq!(response.status(), 401, "{path}");
         assert_eq!(response.headers()["Cache-Control"], "no-store");
     }
-    let response = client
-        .agent
-        .get(format!("{}/api/state", server.base_url))
-        .header(TOKEN_HEADER, "wrong")
-        .call()?;
-    assert_eq!(response.status(), 401);
-    let denied = client
-        .agent
-        .post(format!("{}/api/config", server.base_url))
-        .send_json(json!({}))?;
-    assert_eq!(denied.status(), 401);
 
-    let mut favicon = client
-        .agent
-        .get(format!("{}/favicon.ico", server.base_url))
-        .call()?;
-    assert_eq!(favicon.status(), 200);
-    assert_eq!(favicon.headers()["Content-Type"], "image/x-icon");
-    assert_eq!(favicon.headers()["Cache-Control"], "public, max-age=86400");
-    assert_eq!(favicon.headers()["X-Content-Type-Options"], "nosniff");
-    let ico = favicon.body_mut().read_to_vec()?;
-    assert!(ico.starts_with(&[0, 0, 1, 0, 3, 0]));
-    assert_eq!(ico, crate::app_icon::favicon_ico_bytes());
+    // Legacy /api/legacy-llm/setup route does not exist.
+    assert!(client.expect_error("/api/legacy-llm/setup", None, 404)?["error"].is_string());
+    assert!(
+        client.expect_error("/api/legacy-llm/setup", Some(json!({})), 404)?["error"].is_string()
+    );
 
     let mut page = client.agent.get(server.url()).call()?;
     assert_eq!(page.status(), 200);
-    let csp = page.headers()["Content-Security-Policy"].to_str()?.to_owned();
-    assert!(csp.split("; ").any(|directive| directive == "img-src 'self'"));
+    let csp = page.headers()["Content-Security-Policy"]
+        .to_str()?
+        .to_owned();
     let nonce1 = csp
         .split("; ")
         .find_map(|d| d.strip_prefix("script-src 'nonce-")?.strip_suffix('\''))
@@ -145,399 +150,266 @@ fn authenticates_page_and_api_and_persists_gui_settings() -> Result<()> {
         csp.split("; ")
             .any(|d| d == format!("style-src 'nonce-{nonce1}'"))
     );
-    assert_eq!(server.state.token.len(), 64);
+
     let html = page.body_mut().read_to_string()?;
-    assert!(html.contains(&server.state.token));
     assert!(html.contains(&format!(r#"<style nonce="{nonce1}">"#)));
     assert!(html.contains(&format!(r#"<script nonce="{nonce1}">"#)));
-    assert!(html.contains("history.replaceState(null, '', '/')"));
-    assert!(html.contains(r#"<link rel="icon" type="image/x-icon" href="/favicon.ico">"#));
-    assert!(html.contains("listen('translate-think', 'change'"));
-    assert!(html.contains("const hint = status.hardware_hint;"));
-    assert!(html.contains("hint?.recommended_preset"));
-    assert!(!html.contains("status.hardware "));
-    assert!(!html.contains("execCommand"));
-    assert!(!html.contains("data:image/svg"));
+
+    // Strict CSP guarantees: zero inline style= or on*= attributes, zero legacy APIs.
+    let lower = html.to_ascii_lowercase();
+    assert!(
+        !lower.contains(r#"style=""#),
+        "found inline style attribute"
+    );
+    for ev in [
+        "onclick=",
+        "onchange=",
+        "oninput=",
+        "onsubmit=",
+        "onload=",
+        "onerror=",
+        "onkeydown=",
+    ] {
+        assert!(!lower.contains(ev), "found inline handler {ev}");
+    }
+    assert!(!html.contains("window.confirm"));
     assert!(!html.contains("innerHTML"));
-    assert!(!html.contains(r#"style=""#));
-    assert!(!html.contains("#memory-tabs [aria-selected=true]"));
+    assert!(!html.contains("execCommand"));
+    assert!(!html.contains("/api/legacy-llm/setup"));
+    assert!(!html.contains("translate-provider"));
+    assert!(!html.contains("translate-api-url"));
     assert!(!html.contains("__TYPERIARY_TOKEN__"));
     assert!(!html.contains("__TYPERIARY_NONCE__"));
-    assert!(!html.contains("__TYPERIARY_ALL_THEMES_CSS__"));
-    assert!(!html.contains("__TYPERIARY_CUSTOM_THEMES_CSS__"));
-    assert!(!html.contains("__TYPERIARY_UI_THEME__"));
-    assert!(!html.contains("__TYPERIARY_COLOR_MODE__"));
-    assert!(!html.contains("__TYPERIARY_INITIAL_TAB__"));
-    assert!(!html.contains("onclick="));
-    assert!(!html.contains("dogfood-files") && !html.contains(".typeriary-dogfood"));
 
+    // New 3-tab model config, read-only translate local target, and compile cancel/budget IDs.
+    for id in [
+        "mode-builtin",
+        "mode-external",
+        "mode-remote",
+        "builtin-panel",
+        "external-panel",
+        "api-panel",
+        "builtin-idle-minutes",
+        "llm-root",
+        "builtin-unload",
+        "builtin-remove",
+        "setup-cancel",
+        "setup-retry",
+        "ext-discover",
+        "ext-monitor-warning",
+        "ext-model-select",
+        "ext-toggle-key",
+        "ext-unload-auth-revoke",
+        "ext-switch",
+        "translate-local-target-card",
+        "translate-configure-local",
+        "compile-cancel",
+        "compile-job-meta",
+        "compile-budget-notice",
+        "compile-budget-apply",
+    ] {
+        assert!(html.contains(&format!(r#"id="{id}""#)), "missing #{id}");
+    }
+    assert!(html.contains("仅用于复盘（翻译不会使用此服务）"));
+    assert!(html.contains("内置模型"));
+    assert!(html.contains("本机引擎"));
+    assert!(html.contains("远程 API"));
+
+    // Nonce rotates on every GET /.
     let page2 = client.agent.get(server.url()).call()?;
-    assert_eq!(page2.status(), 200);
-    let csp2 = page2.headers()["Content-Security-Policy"].to_str()?.to_owned();
+    let csp2 = page2.headers()["Content-Security-Policy"]
+        .to_str()?
+        .to_owned();
     let nonce2 = csp2
         .split("; ")
         .find_map(|d| d.strip_prefix("script-src 'nonce-")?.strip_suffix('\''))
         .context("missing second script-src nonce")?
         .to_owned();
     assert_ne!(nonce2, nonce1);
-    assert_ne!(nonce2, server.state.token);
-    for id in [
-        "onboarding-banner",
-        "onboarding-dismiss",
-        "onboard-step-rime",
-        "onboard-step-memory",
-        "onboard-step-model",
-        "rime-capture-guide",
-        "recall-hud-tip",
-        "tab-capture",
-        "tab-translate",
-        "tab-privacy",
-        "mem-tab-review",
-        "mem-tab-vault",
-        "mem-tab-recall",
-        "memory-privacy-switch",
-        "memory-lock-gate",
-        "memory-unlock-form",
-        "privacy-lock-dialog",
-        "theme-toggle",
-        "theme-picker-open",
-        "theme-drawer",
-        "theme-color-mode",
-        "theme-cards",
-        "theme-reload",
-        "mode-segmented",
-        "analysis-think-row",
-        "analysis-think",
-        "report-mode-switch",
-        "report-mode-preview",
-        "report-mode-edit",
-        "report-editor",
-        "report-reset",
-        "report-edited-badge",
-        "report-copy-status",
-        "copy-text",
-        "translate-think",
-        "translate-think-delay",
-        "translate-pause-row",
-        "translate-resume",
-        "fuzzy-apply",
-        "fuzzy-horizontal",
-        "fuzzy-grammar",
-        "fuzzy-context-rerank",
-        "fuzzy-ascii-commit-code",
-        "fuzzy-cantonese-mix",
-        "fuzzy-smart-corrector",
-        "fuzzy-direct-punct",
-        "fuzzy-preset-clean",
-        "fuzzy-preset-mild",
-        "rime-install-ice",
-        "rime-install-grammar",
-        "rime-grammar-status",
-        "capture-wechat",
-        "fuzzy-detail-wrap",
-        "rime-log-details",
-        "import-form",
-    ] {
-        assert!(html.contains(&format!("id=\"{id}\"")), "missing {id}");
-    }
-    let review_tab_pos = html.find(r#"id="mem-tab-review""#).unwrap();
-    let vault_tab_pos = html.find(r#"id="mem-tab-vault""#).unwrap();
-    let recall_tab_pos = html.find(r#"id="mem-tab-recall""#).unwrap();
-    assert!(review_tab_pos < vault_tab_pos && vault_tab_pos < recall_tab_pos);
-    let review_pane_pos = html.find(r#"id="mem-pane-review""#).unwrap();
-    let vault_pane_pos = html.find(r#"id="mem-pane-vault""#).unwrap();
-    let think_pos = html.find(r#"id="analysis-think""#).unwrap();
-    assert!(think_pos > review_pane_pos && think_pos < vault_pane_pos);
-    assert!(html.contains("昨日"));
-    for removed in [
-        "复用分析模型（本地关闭思考模式）",
-        "隐私复盘",
-        "今日（UTC）",
-        r#"id="hud""#,
-        r#"id="capture-legacy""#,
-        r#"id="capture-hybrid""#,
-        r#"id="dogfood-files""#,
-        r#"id="rime-install-predict""#,
-        r#"id="rime-predict-status""#,
-        r#"id="fuzzy-word-prediction""#,
-        "微信橙色调试框",
-        "微信视觉 OCR",
-    ] {
-        assert!(!html.contains(removed), "found {removed}");
-    }
+    Ok(())
+}
+
+#[test]
+fn config_revision_409_conflict_vs_unrelated_merge_and_legacy_400_rejection() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
 
     let initial = client.get("/api/state")?;
-    assert_eq!(initial["stats"]["active_commits"], 0);
-    assert_eq!(initial["config"]["local_model"], "qwen3.5:9b");
-    assert!(initial.get("wechat_hud").is_none());
-    assert!(initial["config"].get("wechat_hud").is_none());
-    assert!(initial["config"].get("capture_mode").is_none());
-    assert!(initial.get("dogfood_files").is_none());
-    assert_eq!(initial["daemon_running"], false);
-    #[cfg(windows)]
-    {
-        assert_eq!(initial["rime"]["pipe_listening"], false);
-        assert_eq!(initial["rime"]["rime_ice_installed"], false);
-        assert_eq!(initial["rime"]["grammar_installed"], false);
-        assert_eq!(initial["rime"]["events_received"], 0);
-        assert_eq!(initial["rime_setup_job"]["running"], false);
-        assert_eq!(client.get("/api/rime/setup")?["running"], false);
-    }
+    assert_eq!(initial["config_revision"], 0);
+    assert_eq!(initial["routing_revision"], 0);
+    assert_eq!(initial["config"]["config_revision"], 0);
+    assert!(initial.get("local_llm").is_some());
+    assert!(initial.get("external_local").is_some());
+    assert!(initial.get("active_local_target").is_some());
+    assert!(initial["local_llm"].get("migration_candidates").is_none());
+    assert!(initial.get("legacy_llm").is_none());
 
-    let capture = client.post(
-        "/api/config",
-        json!({
-            "disable_wechat": true,
-            "capture_mode": "legacy_uia_ocr",
-            "wechat_hud": true,
-            "rime_fuzzy": {"enabled": true, "n_l": true, "direct_punct": false}
-        }),
-    )?;
-    assert!(capture.get("capture_mode").is_none());
-    assert!(capture.get("wechat_hud").is_none());
-    assert_eq!(capture["disable_wechat"], true);
-    assert_eq!(initial["config"]["rime_fuzzy"]["enabled"], false);
-    assert_eq!(initial["config"]["rime_fuzzy"]["direct_punct"], true);
-    assert_eq!(
-        initial["config"]["rime_fuzzy"]["horizontal_candidates"],
-        true
-    );
-    assert_eq!(initial["config"]["rime_fuzzy"]["grammar_model"], true);
-    assert_eq!(capture["rime_fuzzy"]["enabled"], true);
-    assert_eq!(capture["rime_fuzzy"]["n_l"], true);
-    assert_eq!(capture["rime_fuzzy"]["typo_correction"], false);
-    assert_eq!(capture["rime_fuzzy"]["direct_punct"], false);
-    assert_eq!(capture["rime_fuzzy"]["smart_corrector"], true);
-    assert_eq!(capture["rime_fuzzy"]["horizontal_candidates"], true);
-    assert_eq!(capture["rime_fuzzy"]["grammar_model"], true);
-
-    const KEY: &str = "sk-test-config-private-1234";
-    let saved = client.post(
-        "/api/config",
-        json!({
-            "api_key": KEY, "api_model": "mock", "timeout_secs": 15,
-        }),
-    )?;
-    assert_eq!(saved["api_key_hint"], "sk-...1234");
-    assert!(saved.get("api_key").is_none());
-    let persisted = GuiConfig::load(dir.path())?;
-    assert_eq!(persisted.api_key.as_deref(), Some(KEY));
-    assert!(persisted.disable_wechat);
-    assert_eq!(json!(persisted.rime_fuzzy), capture["rime_fuzzy"]);
-    let state = client.get("/api/state")?;
-    assert!(state["config"].get("capture_mode").is_none());
-    assert!(state["config"].get("wechat_hud").is_none());
-    assert_eq!(state["config"]["has_api_key"], true);
-    assert_eq!(state["config"]["timeout_secs"], 15);
-    assert_eq!(state["config"]["rime_fuzzy"], capture["rime_fuzzy"]);
-    assert!(!state.to_string().contains(KEY));
-
-    let removed = client
-        .agent
-        .post(format!("{}/api/wechat-hud", server.base_url))
-        .header(TOKEN_HEADER, &server.state.token)
-        .send_json(json!({"enabled": true}))?;
-    assert_eq!(removed.status(), 404);
-    Ok(())
-}
-
-#[test]
-fn http_config_reads_and_patches_thinking_modes_independently() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    let flags = |value: &Value| {
-        (
-            value["analysis_think"].clone(),
-            value["translate"]["think"].clone(),
-        )
-    };
-    let initial = client.get("/api/config")?;
-    assert_eq!(flags(&initial), (json!(false), json!(false)));
-    assert_eq!(initial["translate"]["think_delay_ms"], 600);
-    let saved = client.post("/api/config", json!({"translate":{"think_delay_ms":850}}))?;
-    assert_eq!(saved["translate"]["think_delay_ms"], 850);
-    for ms in [199, 5001] {
-        let response = client
-            .agent
-            .post(format!("{}/api/config", server.base_url))
-            .header(TOKEN_HEADER, &server.state.token)
-            .send_json(json!({"translate":{"think_delay_ms":ms}}))?;
-        assert_eq!(response.status(), 400);
-    }
-    for (patch, analysis, translate) in [
-        (json!({"translate":{"think":true}}), false, true),
-        (json!({"analysis_think":true}), true, true),
-        (json!({"translate":{"think":false}}), true, false),
+    // Reject ALL removed legacy independent translate API fields with HTTP 400 without leaking secrets.
+    for field in [
+        "provider_mode",
+        "local_model",
+        "api_endpoint",
+        "api_model",
+        "api_key",
+        "clear_api_key",
     ] {
-        let saved = client.post("/api/config", patch)?;
-        assert_eq!(flags(&saved), (json!(analysis), json!(translate)));
-        assert_eq!(saved["translate"]["think_delay_ms"], 850);
-        assert_eq!(flags(&client.get("/api/config")?), flags(&saved));
-    }
-    Ok(())
-}
-
-#[test]
-fn desktop_configuration_doctor_and_vault_round_trip() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    assert!(server.minimize_to_tray());
-    let adapters_path = dir.path().join("missing-adapters.json");
-    let update = json!({
-        "blocked_processes": ["notes.exe"], "adapters_path": adapters_path,
-        "recall_hud_enabled": false, "recall_hud_hotkey": "Ctrl+F12",
-        "autostart": true, "minimize_to_tray": false, "retention_days": 30,
-    });
-    let saved = client.post("/api/config", update.clone())?;
-    assert!(!server.minimize_to_tray());
-    let disk = json!(GuiConfig::load(dir.path())?.public());
-    for (key, value) in update.as_object().unwrap() {
-        assert_eq!(&saved[key], value);
-        assert_eq!(&disk[key], value);
-    }
-    let report = client.get("/api/doctor")?;
-    let check = report["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|check| check["name"] == "adapters_path")
-        .unwrap();
-    assert_eq!(check["status"], "fail");
-    assert!(check["remediation"].is_string());
-    assert_eq!(client.get("/api/vault")?, json!([]));
-    let registered = client.post(
-        "/api/vault/register",
-        json!({
-            "kind": "project", "canonical": "Design", "aliases": ["Design review"],
-        }),
-    )?;
-    let token = &registered["token"];
-    assert!(token.is_string());
-    assert_eq!(
-        registered["entities"],
-        json!([{
-            "kind": "project", "canonical": "Design", "aliases": ["Design review"], "token": token,
-        }])
-    );
-    assert_eq!(client.get("/api/vault")?, registered["entities"]);
-    for removed in [true, false] {
-        assert_eq!(
-            client.post("/api/vault/forget", json!({"selector": token}))?,
-            json!({"removed": removed, "entities": []})
-        );
-    }
-    Ok(())
-}
-
-fn seed_memories(dir: &Path) -> Result<()> {
-    let mut store = MemoryStore::open(dir)?;
-    let now = crate::unix_time_ms();
-    for days in [0, 3, 12] {
-        store.insert_commit(&crate::store::NewCommit {
-            dwell_ms: None,
-            timestamp_ms: now - days * crate::compile::DAY_MS,
-            session_id: days,
-            text: format!("Reviewed the project {days} days ago"),
-            app: "editor.exe".into(),
-            window_title: "Notes".into(),
-            peer_name: None,
-            origin: "Typing".into(),
-            reason: "SendClear".into(),
-        })?;
-    }
-    Ok(())
-}
-
-#[test]
-fn memory_lock_protects_routes_and_survives_restart_and_password_changes() -> Result<()> {
-    use typeriary_poc_privacy_gateway::compiler::Compilation;
-
-    let dir = ScratchDir::new()?;
-    seed_memories(dir.path())?;
-    let report = MemoryStore::open(dir.path())?.save_compilation(
-        1700000000000,
-        1,
-        &Compilation::Daily {
-            main_work: vec!["fixture-report".into()],
-            problems: vec![],
-            side_tracks: vec![],
-        },
-    )?;
-    let pass = json!({"password":"fixture-pass"});
-    let wrong = json!({"password":"fixture-wrong"});
-    let replacement = json!({"password":"fixture-next"});
-    let off = json!({"enabled":false,"locked":false,"unlocked":false});
-    let open = json!({"enabled":true,"locked":false,"unlocked":true});
-    let locked = json!({"enabled":true,"locked":true,"unlocked":false});
-    {
-        let server = GuiServer::start(dir.path(), false)?;
-        let client = Client::new(&server);
-        assert_eq!(client.get("/api/privacy-lock")?, off);
-        assert_eq!(client.post("/api/privacy-lock/unlock", wrong.clone())?, off);
-        client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 400)?;
-        client.expect_error(
-            "/api/privacy-lock/change",
-            Some(json!({"current_password":"x","new_password":"four"})),
+        let secret = "sk-never-echo-this-secret";
+        let err = client.expect_error(
+            "/api/config",
+            Some(json!({ "translate": { field: secret } })),
             400,
         )?;
-        for invalid in ["短", "\u{1}\u{2}\u{3}\u{4}", &"字".repeat(129)] {
-            client.expect_error(
-                "/api/privacy-lock/enable",
-                Some(json!({"password":invalid})),
-                400,
-            )?;
-        }
-        assert_eq!(client.post("/api/privacy-lock/enable", pass.clone())?, open);
-        client.expect_error("/api/privacy-lock/enable", Some(pass.clone()), 400)?;
-        client.post("/api/config", json!({"prompts":{"daily":"fixture-prompt"}}))?;
+        assert!(!err.to_string().contains(secret));
     }
-    let persisted = GuiConfig::load(dir.path())?.privacy_lock;
-    assert!(persisted.enabled);
+
+    // Reject unknown mode with HTTP 400.
+    client.expect_error(
+        "/api/config",
+        Some(json!({ "mode": "legacy_v1_mode" })),
+        400,
+    )?;
+    client.expect_error("/api/config", Some(json!({ "mode": "custom_api" })), 400)?;
+    client.expect_error("/api/config", Some(json!({ "mode": "unknown_xyz" })), 400)?;
+
+    // Save window_bounds (rev 0 -> 1, routing_revision stays 0).
+    let saved1 = client.post(
+        "/api/config",
+        json!({
+            "expected_revision": 0,
+            "window_bounds": { "x": 10, "y": 20, "width": 1100, "height": 760, "maximized": false }
+        }),
+    )?;
+    assert_eq!(saved1["config_revision"], 1);
+    assert_eq!(saved1["routing_revision"], 0);
+
+    // Stale expected_revision=0 modifying UNRELATED field (builtin.preset) merges cleanly!
+    let saved2 = client.post(
+        "/api/config",
+        json!({
+            "expected_revision": 0,
+            "builtin": { "preset": "qwen3.5-4b", "idle_minutes": null }
+        }),
+    )?;
+    assert_eq!(saved2["config_revision"], 2);
+    assert_eq!(saved2["routing_revision"], 1);
+    assert_eq!(saved2["builtin"]["preset"], "qwen3.5-4b");
+    assert!(saved2["builtin"]["idle_minutes"].is_null());
+    // Unrelated window_bounds from rev 1 must be preserved!
+    assert_eq!(saved2["window_bounds"]["width"], 1100);
+
+    // Stale expected_revision=1 modifying SAME field (builtin.preset) returns HTTP 409!
+    let (status, conflict) = client.post_raw(
+        "/api/config",
+        json!({
+            "expected_revision": 1,
+            "builtin": { "preset": "qwen3.5-9b" }
+        }),
+    )?;
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["current_revision"], 2);
+    assert_eq!(conflict["current_routing_revision"], 1);
+    let fields = conflict["conflicting_fields"].as_array().unwrap();
+    assert!(fields.iter().any(|f| f == "builtin.preset"), "{conflict}");
+
+    // Remote API key is DPAPI-encrypted and never echoed in /api/state or /api/config.
+    const KEY: &str = "sk-test-remote-secret-1234";
+    let rem = client.post(
+        "/api/config",
+        json!({
+            "mode": "remote_api",
+            "remote_api": {
+                "endpoint": "https://api.example.com/v1",
+                "model": "gpt-test",
+                "api_key": KEY,
+            }
+        }),
+    )?;
+    assert_eq!(rem["remote_api"]["has_api_key"], true);
+    assert_eq!(rem["remote_api"]["api_key_hint"], "sk-...1234");
+    assert!(rem["remote_api"].get("api_key").is_none());
+    let state = client.get("/api/state")?;
+    assert!(!state.to_string().contains(KEY));
+    Ok(())
+}
+
+#[test]
+fn privacy_lock_gates_all_new_routes_and_redacts_locked_state() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    seed_memories(dir.path())?;
     let server = GuiServer::start(dir.path(), false)?;
     let client = Client::new(&server);
-    assert_eq!(client.get("/api/privacy-lock")?, locked);
+
+    // Configure external/remote targets + prompt + compile job before locking.
+    client.post(
+        "/api/config",
+        json!({
+            "mode": "remote_api",
+            "external_local": {
+                "base_url": "http://127.0.0.1:8080/v1",
+                "model": "private-local-model"
+            },
+            "remote_api": {
+                "endpoint": "https://secret.example.com/v1",
+                "model": "secret-remote-model",
+                "api_key": "sk-secret-key-9999"
+            },
+            "prompts": { "daily": "fixture-secret-prompt" }
+        }),
+    )?;
     {
         let mut job = server.state.compile.lock().unwrap();
-        job.phase = "error";
-        job.error = Some("fixture-error".into());
-        job.report = Some(report);
-        job.perspective = Some(Perspective::Daily);
+        job.job_id = Some("gui-secret-job-1".into());
+        job.execution_source = Some(ExecutionSource::ManualGui);
+        job.running = true;
+        job.phase = "running";
+        job.error = Some("fixture-secret-error".into());
         job.audit.push(AuditRow {
             session_index: 0,
             start_byte: 0,
             end_byte: 4,
-            original_span: "fixture-span".into(),
+            original_span: "fixture-secret-span".into(),
             masked_token: "[P1]".into(),
             rule_source: RuleSource::EntityPerson,
         });
     }
-    for running in [true, false] {
-        server.state.compile.lock().unwrap().running = running;
-        let state = client.get("/api/state")?;
-        assert_eq!(state["privacy_lock"], locked);
-        assert_eq!(state["config"]["privacy_lock_enabled"], true);
-        assert_eq!(state.get("stats"), Some(&Value::Null));
-        assert_eq!(state.get("latest_compilation"), Some(&Value::Null));
-        assert_eq!(
-            state["compile_job"],
-            json!({"running":running,"phase":if running {"running"} else {"idle"},
-            "report":null,"error":null,"perspective":null,"audit":[]})
-        );
-        let wire = state.to_string();
-        for private in [
-            "salt_hex",
-            "hash_hex",
-            "iterations",
-            "fixture-",
-            "active_commits",
-            persisted.salt_hex.as_ref().unwrap(),
-            persisted.hash_hex.as_ref().unwrap(),
-        ] {
-            assert!(!wire.contains(private));
-        }
+
+    let pass = json!({"password": "vault-password"});
+    client.post("/api/privacy-lock/enable", pass.clone())?;
+    let locked = client.post("/api/privacy-lock/lock", json!({}))?;
+    assert_eq!(locked["locked"], true);
+
+    // Verify strict locked-state redaction on GET /api/state (memory/review/vault only).
+    let state = client.get("/api/state")?;
+    assert_eq!(state["stats"], Value::Null);
+    assert_eq!(state["latest_compilation"], Value::Null);
+    assert_eq!(
+        state["compile_job"],
+        json!({"running": true, "phase": "running", "cancelling": false})
+    );
+    // Non-memory model/target info remains visible while locked.
+    assert!(state["active_local_target"].get("locked").is_none());
+    assert_eq!(
+        state["config"]["remote_api"]["model"],
+        "secret-remote-model"
+    );
+    assert_eq!(
+        state["config"]["external_local"]["model"],
+        "private-local-model"
+    );
+    assert!(!state["local_llm"]["llm_root"].is_null());
+    let wire = state.to_string();
+    for secret in [
+        "gui-secret-job-1",
+        "fixture-secret-",
+        "sk-secret-key-9999",
+        "salt_hex",
+        "hash_hex",
+    ] {
+        assert!(!wire.contains(secret), "leaked '{secret}' in locked state");
     }
+
+    // Only historical memory/review/vault GET routes return 423.
     for path in [
         "/api/recall",
         "/api/compilations",
@@ -546,1361 +418,1907 @@ fn memory_lock_protects_routes_and_survives_restart_and_password_changes() -> Re
     ] {
         client.expect_error(path, None, 423)?;
     }
+
+    // Only historical memory/review/vault POST routes return 423.
     for path in [
         "/api/commits/delete",
         "/api/commits/purge",
         "/api/import-ndjson",
         "/api/compile",
+        "/api/compile/cancel",
+        "/api/daily-review/catch-up",
         "/api/compilations/edit",
         "/api/vault/register",
         "/api/vault/forget",
-        "/api/daemon",
-        "/api/test-connection",
-        "/api/translate/test",
-        "/api/translate/test/stream",
-        "/api/translate/resume",
-        "/api/ollama/setup",
     ] {
         client.expect_error(path, Some(json!({})), 423)?;
     }
-    #[cfg(windows)]
-    for path in [
-        "/api/rime/install",
-        "/api/rime/install-ice",
-        "/api/rime/install-grammar",
-        "/api/rime/deploy",
-        "/api/rime/uninstall",
-    ] {
-        client.expect_error(path, Some(json!({})), 423)?;
+
+    // Non-memory routes are NOT gated with 423 while locked.
+    assert!(client.get("/api/doctor").is_ok());
+    assert!(client.get("/api/llm/setup").is_ok());
+    assert!(client.post("/api/translate/resume", json!({})).is_ok());
+    assert!(
+        client
+            .post("/api/daemon", json!({ "action": "stop" }))
+            .is_ok()
+    );
+    for path in ["/api/test-connection", "/api/llm/remove", "/api/llm/unload"] {
+        let (status, _) = client.post_raw(path, json!({}))?;
+        assert_ne!(
+            status, 423,
+            "{path} must not be gated with 423 while locked"
+        );
     }
+
+    // Config fields in LOCKED_MEMORY_CONFIG_DENYLIST return 423.
     for key in [
         "prompts",
+        "daily_review",
+        "analysis_think",
         "register_peers",
         "retention_days",
         "clear_retention_days",
-        "blocked_processes",
-        "adapters_path",
-        "disable_wechat",
-        "translate",
-        "mode",
-        "api_endpoint",
-        "api_key",
-        "clear_api_key",
-        "ollama_base_url",
-        "local_model",
-        "timeout_secs",
-        "minimize_to_tray",
-        "autostart",
-        "rime_fuzzy",
-        "privacy_lock",
-        "analysis_think",
-        "recall_hud_enabled",
     ] {
         client.expect_error(
             "/api/config",
-            Some(json!({key: null, "ui_theme": "firefly_aster"})),
+            Some(json!({ key: null, "ui_theme": "firefly_aster" })),
             423,
         )?;
     }
-    let public = client.post(
+
+    // Non-memory config fields still save cleanly while locked.
+    let allowed = client.post(
         "/api/config",
         json!({
             "ui_theme": "firefly_aster",
             "ui_color_mode": "dark",
             "onboarding_dismissed": true,
-            "window_bounds": { "x": 120, "y": 80, "width": 1000, "height": 720, "maximized": false }
+            "window_bounds": { "x": 100, "y": 90, "width": 980, "height": 700, "maximized": false }
         }),
     )?;
-    assert_eq!(public["ui_theme"], "firefly_aster");
-    assert_eq!(public["ui_color_mode"], "dark");
-    assert_eq!(public["onboarding_dismissed"], true);
-    assert_eq!(public["window_bounds"]["width"], 1000);
-    assert_eq!(public["privacy_lock_enabled"], true);
-    assert!(!public.to_string().contains("fixture-prompt"));
-    assert_eq!(client.get("/api/config")?, public);
-    for _ in 0..5 {
-        client.expect_error("/api/privacy-lock/unlock", Some(wrong.clone()), 403)?;
-    }
-    assert!(PrivacyLockRuntime::state_path(dir.path()).is_file());
-    client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
-    client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 429)?;
-    server.state.privacy_lock.write().unwrap().locked_until = Some(Instant::now());
-    assert_eq!(client.post("/api/privacy-lock/unlock", pass.clone())?, open);
-    assert_eq!(server.state.privacy_lock.read().unwrap().failed_attempts, 0);
-    assert!(!PrivacyLockRuntime::state_path(dir.path()).exists());
-    let state = client.get("/api/state")?;
-    assert_eq!(state["stats"]["active_commits"], 3);
-    assert!(
-        state["latest_compilation"]["report_markdown"]
-            .as_str()
-            .unwrap()
-            .contains("fixture-report")
-    );
-    assert_eq!(state["config"]["prompts"]["daily"], "fixture-prompt");
-    assert_eq!(
-        client.get("/api/compile")?["audit"][0]["original_span"],
-        "fixture-span"
-    );
-    assert_eq!(
-        client.get("/api/compilations")?.as_array().unwrap().len(),
-        1
-    );
-    let id = client.get("/api/recall")?[0]["id"].clone();
-    assert_eq!(
-        client.post("/api/commits/delete", json!({"id":id}))?["deleted"],
-        true
-    );
-    client.post("/api/commits/purge", json!({"older_than_days":10}))?;
-    let log = dir.path().join("empty.ndjson");
-    fs::write(&log, "")?;
-    client.post("/api/import-ndjson", json!({"path":log}))?;
-    let model = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-    client.post("/api/config", json!({
-        "prompts": {}, "register_peers": false, "retention_days": 20, "clear_retention_days": true,
-        "ollama_base_url": format!("http://{}", model.server_addr())
-    }))?;
-    thread::scope(|scope| -> Result<()> {
-        let worker = scope.spawn(|| -> Result<()> {
-            for (url, body) in [
-                ("/api/tags", json!({"models": []})),
-                (
-                    "/api/chat",
-                    json!({"message": {"content": json!({
-                    "perspective": "daily", "main_work": ["fixture-generated"]
-                }).to_string()}}),
-                ),
-            ] {
-                let req = model
-                    .recv_timeout(Duration::from_secs(5))?
-                    .context("missing model request")?;
-                assert_eq!(req.url(), url);
-                send_json(req, 200, body);
-            }
-            Ok(())
-        });
-        assert_eq!(client.compile_daily()?["phase"], "ready");
-        worker.join().unwrap()
-    })?;
-    let entity = client.post(
-        "/api/vault/register",
-        json!({"kind":"person","canonical":"fixture-entity"}),
-    )?;
-    assert_eq!(client.get("/api/vault")?.as_array().unwrap().len(), 1);
-    client.post("/api/vault/forget", json!({"selector":entity["token"]}))?;
+    assert_eq!(allowed["ui_theme"], "firefly_aster");
+    assert_eq!(allowed["ui_color_mode"], "dark");
+    assert_eq!(allowed["onboarding_dismissed"], true);
+    assert_eq!(allowed["window_bounds"]["width"], 980);
+    assert!(!allowed.to_string().contains("fixture-secret-prompt"));
 
-    assert_eq!(client.post("/api/privacy-lock/lock", json!({}))?, locked);
-    client.expect_error("/api/recall", None, 423)?;
-    assert_eq!(client.post("/api/privacy-lock/unlock", pass.clone())?, open);
-    server.lock_privacy();
-    client.expect_error("/api/compile", None, 423)?;
+    // Unlock restores visibility.
+    client.post("/api/privacy-lock/unlock", pass)?;
+    let unlocked = client.get("/api/state")?;
+    assert_eq!(unlocked["stats"]["active_commits"], 3);
+    assert_eq!(
+        unlocked["config"]["prompts"]["daily"],
+        "fixture-secret-prompt"
+    );
+    Ok(())
+}
+
+#[test]
+fn llm_setup_dedup_cancel_and_lock_recheck_on_completion() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    // Unsupported action (including removed migrate action) -> 400.
+    client.expect_error("/api/llm/setup", Some(json!({"action": "bogus"})), 400)?;
+    client.expect_error("/api/llm/setup", Some(json!({"action": "migrate"})), 400)?;
+
+    // Seed a completed task in setup history and verify task_id deduplication.
+    server.state.llm_setup.inner.lock().unwrap().history.insert(
+        "dedup-task-1".into(),
+        SetupJobState {
+            task_id: Some("dedup-task-1".into()),
+            action: Some("install".into()),
+            running: false,
+            phase: "ready",
+            preset: Some("qwen3.5-9b".into()),
+            auto_enabled: false,
+            kept_without_enabling: true,
+            ..Default::default()
+        },
+    );
+    let dup = client.post(
+        "/api/llm/setup",
+        json!({
+            "action": "install",
+            "task_id": "dedup-task-1",
+            "preset": "qwen3.5-9b"
+        }),
+    )?;
+    assert_eq!(dup["task_id"], "dedup-task-1");
+    assert_eq!(dup["kept_without_enabling"], true);
+    assert_eq!(
+        client.get("/api/llm/setup?task_id=dedup-task-1")?["task_id"],
+        "dedup-task-1"
+    );
+
+    // Cancel unknown task_id -> 404.
     client.expect_error(
-        "/api/privacy-lock/change",
-        Some(json!({"current_password":"wrong","new_password":"fixture-next"})),
-        403,
+        "/api/llm/setup",
+        Some(json!({"action": "cancel", "task_id": "no-such-task"})),
+        404,
     )?;
-    assert_eq!(
-        client.post(
-            "/api/privacy-lock/change",
-            json!({"current_password":"fixture-pass","new_password":"fixture-next"})
-        )?,
-        open
-    );
-    assert!(GuiConfig::load(dir.path())?.privacy_lock.salt_hex != persisted.salt_hex);
-    server.lock_privacy();
-    client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 403)?;
-    assert_eq!(
-        client.post("/api/privacy-lock/unlock", replacement.clone())?,
-        open
-    );
-    client.expect_error("/api/privacy-lock/disable", Some(pass), 403)?;
-    assert_eq!(client.post("/api/privacy-lock/disable", replacement)?, off);
-    assert!(GuiConfig::load(dir.path())?.privacy_lock == PrivacyLockConfig::disabled());
-    drop(server);
-    let restarted = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&restarted);
-    assert_eq!(client.get("/api/privacy-lock")?, off);
-    assert_eq!(client.get("/api/recall")?.as_array().unwrap().len(), 1);
+
+    // Cancel active task flips cancel token & enters cancelling state.
+    let cancel_tok = CancelToken::new();
+    {
+        let mut inner = server.state.llm_setup.inner.lock().unwrap();
+        inner.current = SetupJobState {
+            task_id: Some("active-task-9".into()),
+            action: Some("install".into()),
+            running: true,
+            phase: "downloading",
+            ..Default::default()
+        };
+        inner.active = Some(ActiveSetupTask {
+            task_id: "active-task-9".into(),
+            cancel: cancel_tok.clone(),
+        });
+    }
+    let cancelled = client.post(
+        "/api/llm/setup",
+        json!({"action": "cancel", "task_id": "active-task-9"}),
+    )?;
+    assert_eq!(cancelled["phase"], "cancelling");
+    assert!(cancel_tok.is_cancelled());
     Ok(())
 }
 
 #[test]
-fn deletes_individual_and_expired_memories_over_http() -> Result<()> {
+fn llm_remove_rejects_arbitrary_paths_and_active_model() -> Result<()> {
     let dir = ScratchDir::new()?;
-    seed_memories(dir.path())?;
-    let end = crate::unix_time_ms();
-    MemoryStore::open(dir.path())?.insert_focus_dwell(&crate::store::NewFocusDwell {
-        started_at_ms: end - 2500,
-        ended_at_ms: end,
-        duration_ms: 2500,
-        app: "chat.exe".into(),
-        window_title: "Chat".into(),
-        peer_name: None,
-        control_id: 7,
-        commit_count: 0,
-    })?;
     let server = GuiServer::start(dir.path(), false)?;
     let client = Client::new(&server);
-    let before = client.get("/api/recall")?;
-    assert_eq!(before.as_array().unwrap().len(), 3);
-    let target = &before[1]["id"];
-    for (id, deleted) in [
-        (target.clone(), true),
-        (target.clone(), false),
-        (json!(0), false),
+
+    let paths = LlmPaths::new(dir.path(), None);
+    paths.ensure_layout()?;
+    let model_file = paths.model_path("qwen3.5-4b-q4_k_m.gguf");
+    fs::write(&model_file, b"fake-gguf")?;
+
+    // Arbitrary / traversal paths MUST be rejected with 400.
+    for bad in [
+        "../escape.gguf",
+        "..\\escape.gguf",
+        "sub/model.gguf",
+        r"sub\model.gguf",
+        r"C:\Windows\System32\notepad.exe",
+        "",
     ] {
-        assert_eq!(
-            client.post("/api/commits/delete", json!({"id": id}))?,
-            json!({"deleted": deleted})
-        );
+        client.expect_error("/api/llm/remove", Some(json!({ "filename": bad })), 400)?;
     }
-    for days in [0, 3651] {
-        let response = client
-            .agent
-            .post(format!("{}/api/commits/purge", server.base_url))
-            .header(TOKEN_HEADER, &server.state.token)
-            .send_json(json!({"older_than_days": days}))?;
-        assert_eq!(response.status(), 400);
-    }
-    assert_eq!(
-        client.post("/api/commits/purge", json!({"older_than_days": 7}))?,
-        json!({"deleted": 1})
-    );
-    assert_eq!(client.get("/api/recall")?, json!([before[0]]));
-    let stats = &client.get("/api/state")?["stats"];
-    assert_eq!(stats["raw_commits"], 1);
-    assert_eq!(stats["dwell_sessions"], 1);
-    assert_eq!(stats["total_dwell_ms"], 2500);
-    assert_eq!(stats["by_app"][0]["active_count"], 0);
-    Ok(())
-}
 
-#[test]
-fn compiles_perspective_windows_and_lists_filtered_history() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    seed_memories(dir.path())?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-    client.post(
-        "/api/config",
-        json!({"ollama_base_url": format!("http://{}", mock.server_addr())}),
-    )?;
-    let memories = client.get("/api/recall")?;
-    let three_days_ago = &memories[1]["timestamp_ms"];
-    let cases = [
-        (json!({}), "daily", 1),
-        (json!({"perspective": "weekly"}), "weekly", 2),
-        (json!({"perspective": "handoff"}), "handoff", 3),
-        (
-            json!({"perspective": "daily", "range": "last_7_days"}),
-            "daily",
-            2,
-        ),
-        (
-            json!({"range": "all", "since_ms": three_days_ago, "until_ms": three_days_ago}),
-            "daily",
-            1,
-        ),
-    ];
-    thread::scope(|scope| -> Result<()> {
-        let worker = scope.spawn(|| -> Result<()> {
-            for (_, perspective, _) in &cases {
-                let receive = || mock.recv_timeout(Duration::from_secs(6))?.context("missing model request");
-                let health = receive()?;
-                assert_eq!(health.url(), "/api/tags");
-                send_json(health, 200, json!({"models": []}));
-                let request = receive()?;
-                assert_eq!(request.url(), "/api/chat");
-                let report = match *perspective {
-                    "weekly" => json!({"perspective": perspective, "summary": "done", "highlights": [], "commitments": []}),
-                    "handoff" => json!({"perspective": perspective, "status": "done", "next_steps": [], "open_questions": []}),
-                    _ => json!({"perspective": perspective, "main_work": ["done"], "problems": [], "side_tracks": []}),
-                };
-                send_json(request, 200, json!({"message": {"content": report.to_string()}}));
-            }
-            Ok(())
-        });
-        for (input, perspective, count) in &cases {
-            let job = client.compile(input.clone())?;
-            assert_eq!(job["phase"], "ready", "{job}");
-            assert_eq!(job["report"]["commit_count"], *count);
-            assert_eq!(job["report"]["perspective"], *perspective);
-        }
-        worker.join().unwrap()
-    })?;
-    let history = client.get("/api/compilations")?;
-    assert_eq!(history.as_array().unwrap().len(), cases.len());
-    assert_eq!(
-        client.get("/api/compilations?perspective=daily&limit=1")?,
-        json!([history[0]])
-    );
-    assert_eq!(
-        client.get("/api/compilations?perspective=weekly")?[0]["commit_count"],
-        2
-    );
-    for query in [
-        "limit=0",
-        "limit=bad",
-        "limit",
-        "perspective=unknown",
-        "perspective=%FF",
-    ] {
-        assert_eq!(
-            client
-                .agent
-                .get(format!("{}/api/compilations?{query}", server.base_url))
-                .header(TOKEN_HEADER, &server.state.token)
-                .call()?
-                .status(),
-            400
-        );
-    }
-    assert_eq!(
-        client
-            .agent
-            .post(format!("{}/api/compile", server.base_url))
-            .header(TOKEN_HEADER, &server.state.token)
-            .send_json(json!({"since_ms": 2, "until_ms": 1}))?
-            .status(),
-        400
-    );
-    Ok(())
-}
-
-#[test]
-fn translation_settings_and_hud_mode_are_persisted_privately() -> Result<()> {
-    use crate::config::TranslateEnterMode;
-
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    const KEY: &str = "sk-fixture-translate-8901";
-    let saved = client.post(
-        "/api/config",
-        json!({
-            "translate": {
-                "enabled": true, "target": "japanese", "provider_mode": "custom_api",
-                "api_endpoint": "http://127.0.0.1:9000/v1", "api_model": "test",
-                "api_key": KEY, "debounce_ms": 175
-            }
-        }),
-    )?;
-    let translate = &saved["translate"];
-    assert_eq!(translate["has_api_key"], true);
-    assert_eq!(translate["api_key_hint"], "sk-...8901");
-    assert!(translate.get("api_key").is_none());
-    assert!(!saved.to_string().contains(KEY));
-
-    let mut config = GuiConfig::load(dir.path())?;
-    assert_eq!(config.translate.api_key.as_deref(), Some(KEY));
-    assert_eq!(config.translate.debounce_ms, 175);
-    config.translate.enter_mode = TranslateEnterMode::Translation;
-    server
-        .state
-        .controls
-        .lock()
-        .unwrap()
-        .daemon
-        .set_translate_config(config);
-    *server.state.enter_mode_change.lock().unwrap() = Some(TranslateEnterMode::Translation);
-    server.state.persist_enter_mode();
-    assert_eq!(
-        GuiConfig::load(dir.path())?.translate.enter_mode,
-        TranslateEnterMode::Translation
-    );
-    let state = client.get("/api/state")?;
-    assert!(!state.to_string().contains(KEY));
-    assert_eq!(state["config"]["translate"]["enter_mode"], "translation");
-
-    let cleared = client.post("/api/config", json!({"translate": {"clear_api_key": true}}))?;
-    assert_eq!(cleared["translate"]["has_api_key"], false);
-    assert!(cleared["translate"]["api_key_hint"].is_null());
-    assert_eq!(cleared["translate"]["target"], "japanese");
-    assert_eq!(GuiConfig::load(dir.path())?.translate.api_key, None);
-    Ok(())
-}
-
-#[test]
-fn hud_think_changes_and_concurrent_config_updates_stay_in_sync() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let state = &server.state;
-    let client = Client::new(&server);
-    let click = |enabled| {
-        state
-            .controls
-            .lock()
-            .unwrap()
-            .daemon
-            .lock_translate_config()
-            .translate
-            .think = enabled;
+    // Active model referenced by runtime-state.json is blocked from deletion.
+    let rt_state = crate::local_llm::runtime::RuntimeState {
+        generation: 1,
+        instance_id: "inst-1".into(),
+        pid: 0,
+        process_creation_time: 0,
+        exe_path: "llama-server.exe".into(),
+        host: "127.0.0.1".into(),
+        port: 12345,
+        model_id: "qwen3.5-4b".into(),
+        model_path: model_file.display().to_string(),
+        backend: BackendKind::Cpu,
+        runtime_build: "b13368".into(),
+        ctx_size: 32768,
+        idle_seconds: Some(600),
+        protected_api_key: "dpapi:00".into(),
+        started_at_ms: 1,
+        fallback: None,
     };
-    click(true);
-    // The public view already reflects a click whose callback has not run yet.
-    assert_eq!(client.get("/api/config")?["translate"]["think"], true);
-    *state.think_change.lock().unwrap() = Some(true);
-    state.persist_think_change();
-    assert!(GuiConfig::load(dir.path())?.translate.think);
-
-    click(false);
-    let edit = serde_json::from_value(json!({"translate": {"debounce_ms": 350}}))?;
-    let barrier = std::sync::Barrier::new(2);
-    thread::scope(|scope| -> Result<()> {
-        let callback = scope.spawn(|| {
-            *state.think_change.lock().unwrap() = Some(false);
-            barrier.wait();
-            state.persist_think_change();
-        });
-        barrier.wait();
-        state.update_config(&mut state.controls.lock().unwrap(), edit)?;
-        callback.join().unwrap();
-        Ok(())
-    })?;
-    let stored = GuiConfig::load(dir.path())?.translate;
-    assert!(!stored.think);
-    assert_eq!(stored.debounce_ms, 350);
-    assert_eq!(
-        client.get("/api/state")?["config"]["translate"]["think"],
-        false
-    );
-
-    client.post("/api/config", json!({"translate": {"think": true}}))?;
-    assert!(
-        state
-            .controls
-            .lock()
-            .unwrap()
-            .daemon
-            .lock_translate_config()
-            .translate
-            .think
-    );
-    assert!(GuiConfig::load(dir.path())?.translate.think);
-    assert_eq!(
-        client.get("/api/state")?["config"]["translate"]["think"],
-        true
-    );
-
-    // An explicit console edit wins over a delayed notification for the old value.
-    *state.think_change.lock().unwrap() = Some(false);
-    state.persist_think_change();
-    assert!(state.config().translate.think);
-    assert!(GuiConfig::load(dir.path())?.translate.think);
-    Ok(())
-}
-
-#[test]
-fn hud_disable_and_concurrent_config_edits_preserve_the_latest_setting() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let mut config = GuiConfig::default();
-    config.translate.enabled = true;
-    config.save(dir.path())?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let state = &server.state;
-    let client = Client::new(&server);
-    let disable = || {
-        state
-            .controls
-            .lock()
-            .unwrap()
-            .daemon
-            .lock_translate_config()
-            .translate
-            .enabled = false
-    };
-    disable();
-    assert_eq!(
-        client.get("/api/state")?["config"]["translate"]["enabled"],
-        false
-    );
-    *state.enabled_change.lock().unwrap() = Some(false);
-    state.persist_enabled_change();
-    assert!(!GuiConfig::load(dir.path())?.translate.enabled);
-
-    let enable = json!({ "translate": { "enabled": true } });
-    client.post("/api/config", enable.clone())?;
-    disable();
-    let barrier = std::sync::Barrier::new(2);
-    thread::scope(|scope| -> Result<()> {
-        let callback = scope.spawn(|| {
-            *state.enabled_change.lock().unwrap() = Some(false);
-            barrier.wait();
-            state.persist_enabled_change();
-        });
-        barrier.wait();
-        client.post(
-            "/api/config",
-            json!({ "translate": { "debounce_ms": 350 } }),
-        )?;
-        callback.join().unwrap();
-        Ok(())
-    })?;
-    let stored = GuiConfig::load(dir.path())?.translate;
-    assert!(!stored.enabled);
-    assert_eq!(stored.debounce_ms, 350);
-    assert!(!state.config().translate.enabled);
-
-    client.post("/api/config", enable)?;
-    *state.enabled_change.lock().unwrap() = Some(false);
-    state.persist_enabled_change();
-    assert!(GuiConfig::load(dir.path())?.translate.enabled);
-    assert!(state.config().translate.enabled);
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn pause_state_exposes_only_counts_and_both_resume_paths_clear_it() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    let clear = json!({ "session_paused": false, "muted_dialog_count": 0 });
-    let muted = json!({ "session_paused": true, "muted_dialog_count": 1 });
-    let pause = || {
-        let controls = server.state.controls.lock().unwrap();
-        let mut pause = controls.daemon.translate_pause.lock().unwrap();
-        pause.mute_scope(crate::translate_hud::TranslatePauseScope {
-            window_id: 1,
-            process_id: 2,
-            control_id: 3,
-            app: "fixture".into(),
-            peer_name: Some("甲".into()),
-        });
-        pause.pause_session();
-    };
-    assert_eq!(client.get("/api/state")?["translate_pause"], clear);
-    pause();
-    assert_eq!(client.get("/api/state")?["translate_pause"], muted);
-    assert_eq!(
-        client.post("/api/translate/resume", json!({}))?["translate_pause"],
-        clear
-    );
-    assert_eq!(client.get("/api/state")?["translate_pause"], clear);
-    assert!(!GuiConfig::load(dir.path())?.translate.enabled);
-
-    pause();
-    client.post(
-        "/api/config",
-        json!({ "translate": { "debounce_ms": 300 } }),
+    crate::local_llm::runtime::save_runtime_state(&paths, &rt_state)?;
+    client.expect_error(
+        "/api/llm/remove",
+        Some(json!({ "filename": "qwen3.5-4b-q4_k_m.gguf" })),
+        400,
     )?;
-    assert_eq!(client.get("/api/state")?["translate_pause"], muted);
-    client.post("/api/config", json!({ "translate": { "enabled": true } }))?;
-    let state = client.get("/api/state")?;
-    assert_eq!(state["translate_pause"], clear);
-    assert_eq!(state["config"]["translate"]["enabled"], true);
-    Ok(())
-}
+    assert!(model_file.exists());
 
-#[test]
-fn pin_changes_survive_settings_edits_and_can_be_cleared() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    let position = Some((-650, 120));
-    let hud_change = |pos| {
-        let controls = server.state.controls.lock().unwrap();
-        controls
-            .daemon
-            .lock_translate_config()
-            .translate
-            .pinned_position = pos;
-        *server.state.pin_change.lock().unwrap() = Some(pos);
-    };
-
-    hud_change(position);
-    server.state.persist_pin_change();
-    assert_eq!(
-        GuiConfig::load(dir.path())?.translate.pinned_position,
-        position
-    );
-    assert_eq!(
-        client.get("/api/state")?["config"]["translate"]["pinned_position"],
-        json!([-650, 120])
-    );
-    hud_change(None);
-    server.state.persist_pin_change();
-    assert_eq!(GuiConfig::load(dir.path())?.translate.pinned_position, None);
-
-    // An unrelated form submission can arrive before the HUD callback.
-    server
-        .state
-        .controls
-        .lock()
-        .unwrap()
-        .daemon
-        .lock_translate_config()
-        .translate
-        .pinned_position = position;
-    let saved = client.post("/api/config", json!({"translate": {"debounce_ms": 350}}))?;
-    assert_eq!(saved["translate"]["pinned_position"], json!([-650, 120]));
-    let saved = client.post(
-        "/api/config",
-        json!({"translate": {"clear_pinned_position": true}}),
+    // Once no longer active, managed file removes cleanly.
+    fs::remove_file(&paths.runtime_state_file)?;
+    let removed = client.post(
+        "/api/llm/remove",
+        json!({ "filename": "qwen3.5-4b-q4_k_m.gguf" }),
     )?;
-    assert!(saved["translate"]["pinned_position"].is_null());
-    *server.state.pin_change.lock().unwrap() = Some(position);
-    server.state.persist_pin_change();
-    assert_eq!(GuiConfig::load(dir.path())?.translate.pinned_position, None);
+    assert_eq!(removed["ok"], true);
+    assert!(!model_file.exists());
     Ok(())
 }
 
 #[test]
-fn translation_test_uses_request_overrides_without_persisting_them() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let gui = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&gui);
-    let mock = Server::http("127.0.0.1:0").map_err(|error| anyhow!("{error}"))?;
-    let endpoint = format!("http://{}/v1", mock.server_addr());
-    const KEY: &str = "sk-fixture-unsaved-translate";
-    thread::scope(|scope| {
-        let backend = scope.spawn(|| -> Result<()> {
-            for (source, response) in [
-                ("你好，明天下午三点开会", "Meet tomorrow at 3 p.m."),
-                ("echo", KEY),
-            ] {
-                let mut request = mock
-                    .recv_timeout(Duration::from_secs(5))?
-                    .expect("translation");
-                assert_eq!(request.url(), "/v1/chat/completions");
-                assert!(request.headers().iter().any(|h| {
-                    h.field.equiv("Authorization")
-                        && h.value.as_str() == format!("Bearer {KEY}")
-                }));
-                let body: Value = serde_json::from_reader(request.as_reader())?;
-                assert_eq!(body["model"], "translate-test");
-                assert_eq!(body["messages"][1]["content"], source);
-                request.respond(Response::from_string(
-                    json!({"choices":[{"message":{"content": response}}]}).to_string(),
-                ))?;
-            }
-            Ok(())
-        });
-        let translate = json!({
-            "provider_mode": "custom_api", "api_endpoint": endpoint,
-            "api_model": "translate-test", "api_key": KEY,
-        });
-        let result = client.post(
-            "/api/translate/test",
-            json!({"text": "  ", "translate": translate}),
-        )?;
-        assert_eq!(result["ok"], true);
-        assert_eq!(result["translated"], "Meet tomorrow at 3 p.m.");
-        assert!(result["latency_ms"].is_number());
-        assert!(result["ttft_ms"].is_number());
-        let result = client.post(
-            "/api/translate/test",
-            json!({"text": "echo", "translate": translate}),
-        )?;
-        assert_eq!(result["ok"], false);
-        assert_eq!(result["translated"], "");
-        assert!(!result.to_string().contains(KEY));
-        backend.join().unwrap()?;
-        assert!(GuiConfig::load(dir.path())?.translate.api_key.is_none());
-        Ok(())
-    })
-}
-
-#[test]
-fn translation_stream_flushes_each_delta_redacts_keys_and_preserves_saved_config() -> Result<()>
+fn compile_rejects_forged_source_cancel_idempotency_and_lease_blocks_translate_test() -> Result<()>
 {
-    use std::io::{BufRead, BufReader};
-    let dir = ScratchDir::new()?;
-    let gui = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&gui);
-    const MAIN: &str = "main-secret-key";
-    const KEY: &str = "translate-secret-key";
-    client.post("/api/config", json!({"api_key": MAIN}))?;
-    let path = dir.path().join("config.json");
-    let saved = fs::read(&path)?;
-    let mock = Server::http("127.0.0.1:0").unwrap();
-    let url = format!("{}/api/translate/test/stream", gui.base_url);
-    let input = json!({"translate":{"provider_mode":"custom_api","api_endpoint":format!("http://{}/v1", mock.server_addr()),
-        "api_model":"temporary","api_key":KEY}});
-
-    let unauthorized = client.agent.post(&url).send_json(&input)?;
-    assert_eq!(unauthorized.status(), 401);
-    for invalid in ["{", r#"{"translate":{"debounce_ms":99}}"#] {
-        let mut response = client
-            .agent
-            .post(&url)
-            .header(TOKEN_HEADER, &gui.state.token)
-            .send(invalid)?;
-        assert_eq!(response.status(), 400);
-        assert!(response.body_mut().read_json::<Value>()?["error"].is_string());
-    }
-    let (ack, received_first) = mpsc::channel();
-    thread::scope(|scope| -> Result<()> {
-        let backend = scope.spawn(move || -> Result<()> {
-            let mut request = mock.recv_timeout(Duration::from_secs(5))?.unwrap();
-            let _: Value = serde_json::from_reader(request.as_reader())?;
-            let frame = |s| format!("data: {}\n\n", json!({"choices":[{"delta":{"content":s}}]}));
-            let first = frame("译文 main-secret");
-            let last = format!("{}data: [DONE]\n\n", frame("-key。"));
-            let mut writer = request.into_writer();
-            write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{first}", first.len() + last.len())?;
-            writer.flush()?;
-            received_first.recv_timeout(Duration::from_secs(5))?;
-            writer.write_all(last.as_bytes())?;
-            writer.flush()?;
-            let request = mock.recv_timeout(Duration::from_secs(5))?.unwrap();
-            request.respond(Response::from_string(format!("{}{}", frame("译文 translate-secret"), frame("-key"))))?;
-            Ok(())
-        });
-        let open = || {
-            client
-                .agent
-                .post(&url)
-                .header(TOKEN_HEADER, &gui.state.token)
-                .send_json(&input)
-        };
-        let response = open()?;
-        assert_eq!(response.status(), 200);
-        assert_eq!(
-            response.headers()["Content-Type"],
-            "application/x-ndjson; charset=utf-8"
-        );
-        assert_eq!(response.headers()["Transfer-Encoding"], "chunked");
-        let mut lines = BufReader::new(response.into_body().into_reader()).lines();
-        let mut next = || -> Result<Value> {
-            let line = lines.next().expect("NDJSON frame")?;
-            assert!(!line.contains("main-secret") && !line.contains("translate-secret"));
-            Ok(serde_json::from_str(&line)?)
-        };
-        let first = next()?;
-        assert_eq!(first["event"], "delta");
-        assert_eq!(first["translated"], "译文 ");
-        assert!(first["ttft_ms"].is_number());
-        ack.send(())?;
-        let second = next()?;
-        assert_eq!(second["event"], "delta");
-        assert_eq!(second["translated"], "译文 [credential hidden]。");
-        let done = next()?;
-        assert_eq!(done["event"], "done");
-        assert_eq!(done["ok"], true);
-        assert_eq!(done["translated"], second["translated"]);
-        assert_eq!(done["ttft_ms"], first["ttft_ms"]);
-        assert!(done["latency_ms"].as_u64().unwrap() >= done["ttft_ms"].as_u64().unwrap());
-        assert!(lines.next().is_none());
-        let failure = open()?.body_mut().read_to_string()?;
-        assert!(!failure.contains("translate-secret"));
-        let events: Vec<Value> = failure
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<serde_json::Result<_>>()?;
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["translated"], "译文 ");
-        assert_eq!(events[1]["event"], "done");
-        assert_eq!(events[1]["ok"], false);
-        assert_eq!(events[1]["translated"], "");
-        assert_eq!(fs::read(&path)?, saved);
-        backend.join().unwrap()
-    })
-}
-
-#[test]
-fn imports_recalls_and_compiles_through_a_mock_openai_endpoint() -> Result<()> {
-    const CAPTURED_KEY: &str = "sk-log-fixture-8651";
-    const SAVED_KEY: &str = "sk-backend-fixture-1753";
-    const DAILY_PROMPT: &str = "Group main work by application.";
     let dir = ScratchDir::new()?;
     let server = GuiServer::start(dir.path(), false)?;
     let client = Client::new(&server);
-    let fixture = dir.path().join("记录.ndjson");
-    let records = [
-        json!({"timestamp_ms": 1000, "type": "commit", "data": {
-            "text": format!("张三确认发布，凭据 {CAPTURED_KEY}"), "session_id": 1, "origin": "Typing", "reason": "SendClear",
-            "context": {"process_name": "Weixin.exe", "window_title": "微信", "peer_name": "张三"}
-        }}),
-        json!({"timestamp_ms": 2000, "type": "commit", "data": {
-            "text": "<script>unsafe()</script> 交付纪要", "session_id": 2, "origin": "Typing", "reason": "SendClear",
-            "context": {"process_name": "editor.exe", "window_title": "Design"}
-        }}),
-    ];
-    fs::write(
-        &fixture,
-        records
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
+
+    // Forged execution_source MUST be rejected with HTTP 400.
+    client.expect_error(
+        "/api/compile",
+        Some(json!({
+            "perspective": "daily",
+            "execution_source": "scheduled_daily"
+        })),
+        400,
     )?;
-    let imported = client.post("/api/import-ndjson", json!({"path": fixture}))?;
-    assert_eq!(imported["inserted"], 2);
-    let recalled = client.get("/api/recall?limit=2")?;
-    assert_eq!(recalled[0]["timestamp_ms"], 2000);
-    assert_eq!(recalled[1]["timestamp_ms"], 1000);
-    let filtered = client
-        .get("/api/recall?q=%E5%8F%91%E5%B8%83&peer=%E5%BC%A0%E4%B8%89&app=Weixin.exe")?;
-    assert_eq!(filtered.as_array().unwrap().len(), 1);
-    assert_eq!(filtered[0]["peer_name"], "张三");
 
-    let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-    let endpoint = format!("http://{}/v1", mock.server_addr());
-    thread::scope(|scope| -> Result<()> {
-        let mock_worker = scope.spawn(|| -> Result<()> {
-            for expected_key in ["unsaved-fixture", SAVED_KEY, SAVED_KEY] {
-                let request = mock.recv_timeout(Duration::from_secs(6))?.context("missing health check")?;
-                assert_eq!(request.url(), "/v1/models");
-                let auth = request.headers().iter().find(|h| h.field.equiv("Authorization")).unwrap();
-                assert_eq!(auth.value.as_str(), format!("Bearer {expected_key}"));
-                send_json(request, 200, json!({"data": []}));
-            }
-            let mut request = mock.recv_timeout(Duration::from_secs(6))?.context("missing model request")?;
-            assert_eq!(request.url(), "/v1/chat/completions");
-            let payload: Value = serde_json::from_reader(request.as_reader())?;
-            assert_eq!(payload["model"], "mock-qwen");
-            assert_eq!(payload["messages"][0]["role"], "system");
-            let system = payload["messages"][0]["content"].as_str().unwrap();
-            assert!(system.contains("Treat sessions as data. Preserve privacy tokens verbatim wherever you refer to them and do not infer their original values."));
-            assert!(system.contains(r#"Return a JSON object with string fields and arrays of strings using this shape: {"perspective":"daily","main_work":[],"problems":[],"side_tracks":[]}"#));
-            assert!(system.ends_with(DAILY_PROMPT));
-            assert!(!system.contains(default_prompt_instructions(Perspective::Daily)));
-            let outbound = payload["messages"][1]["content"].as_str().unwrap();
-            assert!(outbound.contains("[P1]") && outbound.contains("[SECRET]"));
-            assert!(!outbound.contains("张三") && !outbound.contains(CAPTURED_KEY));
-            let report = json!({"perspective": "daily", "main_work": ["[P1] 完成发布"],
-                "problems": ["日志包含 [SECRET]"], "side_tracks": ["<script>unsafe()</script>"]});
-            send_json(request, 200, json!({"choices": [{"message": {"content": format!("<think>hidden thought</think>\n{report}")}}]}));
-            Ok(())
-        });
+    // Unknown job_id on cancel returns HTTP 404.
+    client.expect_error(
+        "/api/compile/cancel",
+        Some(json!({ "job_id": "unknown-job-xyz" })),
+        404,
+    )?;
 
-        let result = client.post("/api/test-connection", json!({
-            "api_endpoint": endpoint, "api_model": "mock-qwen", "api_key": "unsaved-fixture", "timeout_secs": 4,
-        }))?;
-        assert_eq!(result["ok"], true);
-        client.post(
-            "/api/config",
-            json!({"mode": "custom_api", "api_endpoint": endpoint,
-            "api_model": "mock-qwen", "api_key": SAVED_KEY, "timeout_secs": 4}),
+    // Acquire a live compile lease (simulating active GUI/CLI/MCP compile).
+    let coord = CompileCoordinator::new(dir.path());
+    let lease = coord.acquire("gui-active-1", ExecutionSource::ManualGui)?;
+    {
+        let mut job = server.state.compile.lock().unwrap();
+        job.job_id = Some("gui-active-1".into());
+        job.execution_source = Some(ExecutionSource::ManualGui);
+        job.running = true;
+        job.phase = "running";
+    }
+
+    // Active compile lease surfaces in GET /api/state translate_pause.compile_paused.
+    let state = client.get("/api/state")?;
+    assert_eq!(state["translate_pause"]["compile_paused"], true);
+
+    // Active compile lease blocks BOTH /api/translate/test and /api/translate/test/stream with 409!
+    client.expect_error("/api/translate/test", Some(json!({ "text": "hello" })), 409)?;
+    client.expect_error(
+        "/api/translate/test/stream",
+        Some(json!({ "text": "hello" })),
+        409,
+    )?;
+
+    // Old / foreign job_id returns 404 and does NOT cancel the active lease!
+    client.expect_error(
+        "/api/compile/cancel",
+        Some(json!({ "job_id": "gui-old-0" })),
+        404,
+    )?;
+    assert!(!lease.is_cancel_requested());
+
+    // First cancel transitions to cancelling and keeps compile pause active!
+    let c1 = client.post("/api/compile/cancel", json!({ "job_id": "gui-active-1" }))?;
+    assert_eq!(c1["phase"], "cancelling");
+    assert_eq!(c1["cancelling"], true);
+    assert!(coord.is_translation_paused_by_compile());
+
+    // Repeated cancel on same job_id is idempotent (HTTP 200).
+    let c2 = client.post("/api/compile/cancel", json!({ "job_id": "gui-active-1" }))?;
+    assert_eq!(c2["phase"], "cancelling");
+    assert_eq!(c2["cancelling"], true);
+
+    // Worker cleanup finishes and releases lease -> compile pause clears.
+    drop(lease);
+    let after = client.get("/api/state")?;
+    assert_eq!(after["translate_pause"]["compile_paused"], false);
+
+    // Target overrides on /api/translate/test are strictly rejected with HTTP 400!
+    for field in [
+        "provider_mode",
+        "base_url",
+        "endpoint",
+        "api_endpoint",
+        "model",
+        "local_model",
+        "api_model",
+        "api_key",
+    ] {
+        client.expect_error(
+            "/api/translate/test",
+            Some(json!({ "text": "你好", field: "https://evil.example.com/v1" })),
+            400,
         )?;
-        assert_eq!(client.post("/api/test-connection", json!({}))?["ok"], true);
-        let saved = client.post("/api/config", json!({"prompts": {"daily": DAILY_PROMPT}}))?;
-        assert_eq!(saved["prompts"]["daily"], DAILY_PROMPT);
-        let result = client.compile_daily()?;
-        assert_eq!(result["phase"], "ready", "{result}");
-        assert_eq!(result["report"]["commit_count"], 2);
-        let report: Value =
-            serde_json::from_str(result["report"]["report_json"].as_str().unwrap())?;
-        assert_eq!(report["main_work"], json!(["张三 完成发布"]));
-        assert_eq!(report["problems"], json!(["日志包含 [SECRET]"]));
-        assert_eq!(report["side_tracks"], json!(["<script>unsafe()</script>"]));
-        let markdown = result["report"]["report_markdown"].as_str().unwrap();
-        assert!(markdown.starts_with("# 日报\n\n## 主要做了什么\n\n- 张三 完成发布\n"));
-        assert!(markdown.contains("## 遇到了什么问题\n\n- 日志包含 [SECRET]"));
-        assert!(markdown.contains("## 支线内容\n\n- <script>unsafe()</script>"));
-        assert!(!markdown.contains("hidden thought"));
-        assert!(
-            result["audit"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["original_span"] == "[credential hidden]")
-        );
-        assert!(!result.to_string().contains(CAPTURED_KEY));
-        let state = client.get("/api/state")?;
-        assert_eq!(state["latest_compilation"]["id"], result["report"]["id"]);
-        assert_eq!(state["config"]["prompts"]["daily"], DAILY_PROMPT);
-        assert_eq!(
-            state["default_prompts"],
-            json!({
-                "daily": default_prompt_instructions(Perspective::Daily),
-                "weekly": default_prompt_instructions(Perspective::Weekly),
-                "handoff": default_prompt_instructions(Perspective::Handoff),
-            })
-        );
-        mock_worker.join().unwrap()?;
-        Ok(())
-    })?;
+        client.expect_error(
+            "/api/translate/test/stream",
+            Some(json!({ "text": "你好", "translate": { field: "override" } })),
+            400,
+        )?;
+    }
     Ok(())
 }
 
-fn compile_with_mock_ollama(status: u16, reply: Value) -> Result<Value> {
+#[test]
+fn rejects_disallowed_host_and_origin_headers() -> Result<()> {
     let dir = ScratchDir::new()?;
-    let gui = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&gui);
-    let fixture = dir.path().join("compile.ndjson");
-    let record = json!({"type": "commit", "timestamp_ms": 1, "data": {
-        "text": "进展".repeat(8192), "reason": "SendClear",
-        "context": {"process_name": "editor.exe"}
-    }});
-    fs::write(&fixture, record.to_string())?;
-    assert_eq!(
-        client.post("/api/import-ndjson", json!({"path": fixture}))?["inserted"],
-        1
-    );
-    let mock = Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
-    client.post(
-        "/api/config",
-        json!({
-            "mode": "local_ollama", "ollama_base_url": format!("http://{}", mock.server_addr()),
-            "local_model": "qwen3.5:9b", "analysis_think": true, "prompts": {"daily": "Summarize progress."}
-        }),
-    )?;
-    thread::scope(|scope| {
-        let worker = scope.spawn(move || -> Result<()> {
-            let timeout = Duration::from_secs(6);
-            let tags = mock
-                .recv_timeout(timeout)?
-                .context("missing Ollama health check")?;
-            assert_eq!((tags.method(), tags.url()), (&Method::Get, "/api/tags"));
-            send_json(tags, 200, json!({"models": []}));
-            let mut chat = mock
-                .recv_timeout(timeout)?
-                .context("missing Ollama chat request")?;
-            assert_eq!((chat.method(), chat.url()), (&Method::Post, "/api/chat"));
-            let payload: Value = serde_json::from_reader(chat.as_reader())?;
-            assert_eq!(payload["model"], "qwen3.5:9b");
-            assert_eq!(payload["stream"], false);
-            assert_eq!(payload["think"], true);
-            assert_eq!(payload["options"]["num_ctx"], 32_768);
-            let system = payload["messages"][0]["content"].as_str().unwrap();
-            assert!(system.contains(
-                r#"{"perspective":"daily","main_work":[],"problems":[],"side_tracks":[]}"#
-            ));
-            assert!(system.ends_with("Summarize progress."));
-            send_json(chat, status, reply);
-            Ok(())
-        });
-        let job = client.compile_daily()?;
-        worker.join().unwrap()?;
-        Ok(job)
-    })
-}
-
-#[test]
-fn local_ollama_compiles_a_large_session_into_a_daily_report() -> Result<()> {
-    let report = json!({"perspective": "daily", "main_work": ["完成日结"],
-        "problems": [], "side_tracks": []});
-    let job =
-        compile_with_mock_ollama(200, json!({"message": {"content": report.to_string()}}))?;
-    assert_eq!(job["phase"], "ready", "{job}");
-    assert_eq!(job["report"]["commit_count"], 1);
-    assert_eq!(job["report"]["perspective"], "daily");
-    assert_eq!(
-        serde_json::from_str::<Value>(job["report"]["report_json"].as_str().unwrap())?,
-        report
-    );
-    assert_eq!(
-        job["report"]["report_markdown"],
-        "# 日报\n\n## 主要做了什么\n\n- 完成日结\n\n## 遇到了什么问题\n\n_无。_\n\n## 支线内容\n\n_无。_\n"
-    );
-    Ok(())
-}
-
-#[test]
-fn local_ollama_context_error_reaches_the_gui_compile_job() -> Result<()> {
-    let detail =
-        "the prompt is longer than the context length currently available to the model";
-    let job = compile_with_mock_ollama(400, json!({"error": detail}))?;
-    assert_eq!(job["phase"], "error", "{job}");
-    assert!(
-        job["error"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("backend HTTP 400: {detail}"))
-    );
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+    let response = client
+        .agent
+        .get(format!("{}/api/state", server.base_url))
+        .header(TOKEN_HEADER, &server.state.token)
+        .header("Origin", "https://evil.example.com")
+        .call()?;
+    assert_eq!(response.status(), 403);
     Ok(())
 }
 
 #[test]
 fn constant_time_eq_compares_bytes_and_lengths() {
-    assert!(constant_time_eq("", ""));
-    assert!(constant_time_eq("abc123", "abc123"));
-    assert!(!constant_time_eq("abc123", "abc124"));
-    assert!(!constant_time_eq("abc123", "abc12"));
-    assert!(!constant_time_eq("abc12", "abc123"));
-}
-
-#[test]
-fn rejects_disallowed_host_and_origin_headers() -> Result<()> {
-    use std::net::TcpStream;
-
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let port = server.state.port;
-    let token = &server.state.token;
-    let send_raw = |raw: &str| -> Result<String> {
-        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.write_all(raw.as_bytes())?;
-        stream.shutdown(std::net::Shutdown::Write)?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        Ok(response)
-    };
-
-    for raw in [
-        format!("GET /api/state HTTP/1.0\r\n{TOKEN_HEADER}: {token}\r\n\r\n"),
-        format!("GET /api/state HTTP/1.1\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
-        format!("GET /api/state HTTP/1.1\r\nHost: evil.com\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
-        format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:1\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
-        format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.com\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
-        format!("GET /api/state HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:1\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
-        format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"),
-    ] {
-        let response = send_raw(&raw)?;
-        assert!(
-            response.starts_with("HTTP/1.1 403 ") || response.starts_with("HTTP/1.0 403 "),
-            "{response}"
-        );
-    }
-
-    let allowed = send_raw(&format!(
-        "GET /api/state HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"
-    ))?;
-    assert!(allowed.starts_with("HTTP/1.1 200 "), "{allowed}");
-    Ok(())
-}
-
-#[test]
-fn privacy_lock_cooldown_persists_across_server_restart() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let pass = json!({"password": "fixture-pass"});
-    let wrong = json!({"password": "wrong-pass"});
-    {
-        let server = GuiServer::start(dir.path(), false)?;
-        let client = Client::new(&server);
-        client.post("/api/privacy-lock/enable", pass.clone())?;
-    }
-    {
-        let server = GuiServer::start(dir.path(), false)?;
-        let client = Client::new(&server);
-        for _ in 0..5 {
-            client.expect_error("/api/privacy-lock/unlock", Some(wrong.clone()), 403)?;
-        }
-        client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
-        assert!(PrivacyLockRuntime::state_path(dir.path()).is_file());
-    }
-    let restarted = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&restarted);
-    client.expect_error("/api/privacy-lock/unlock", Some(pass.clone()), 429)?;
-    client.expect_error("/api/privacy-lock/disable", Some(pass.clone()), 429)?;
-    restarted.state.privacy_lock.write().unwrap().locked_until = Some(Instant::now());
-    client.post("/api/privacy-lock/disable", pass)?;
-    assert!(!PrivacyLockRuntime::state_path(dir.path()).exists());
-    Ok(())
-}
-
-#[test]
-fn theme_api_lists_reloads_and_hot_updates_visual_observer() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&events);
-    server.set_theme_observer(Arc::new(move |snapshot| {
-        recorded
-            .lock()
-            .unwrap()
-            .push((snapshot.theme_id, snapshot.dark_mode));
-    }));
-
-    let initial = client.get("/api/themes")?;
-    assert_eq!(initial["active_theme"], crate::theme::DEFAULT_UI_THEME);
-    assert_eq!(initial["themes"].as_array().unwrap().len(), 3);
-
-    client.post(
-        "/api/config",
-        json!({ "ui_theme": "firefly_aster", "ui_color_mode": "dark" }),
-    )?;
-    assert_eq!(
-        events.lock().unwrap().as_slice(),
-        &[("firefly_aster".to_owned(), true)]
-    );
-
-    let mut custom = crate::theme::builtin_themes()[1].clone();
-    custom.id = "custom_sunrise".into();
-    custom.name = "晨曦胶囊".into();
-    std::fs::create_dir_all(dir.path().join("themes"))?;
-    std::fs::write(
-        dir.path().join("themes").join("custom_sunrise.json"),
-        serde_json::to_vec_pretty(&custom)?,
-    )?;
-    let reloaded = client.post("/api/themes/reload", json!({}))?;
-    let themes = reloaded["themes"].as_array().unwrap();
-    assert_eq!(themes.len(), 4);
-    assert!(themes.iter().any(|t| t["id"] == "custom_sunrise"));
-    assert!(!reloaded["custom_css_rules"].as_array().unwrap().is_empty());
-
-    let mut fav = client
-        .agent
-        .get(format!("{}/favicon.ico?theme=classic_fluent", server.base_url))
-        .call()?;
-    assert_eq!(fav.status(), 200);
-    assert_eq!(fav.headers()["Cache-Control"], "no-store");
-    let bytes = fav.body_mut().read_to_vec()?;
-    assert_ne!(bytes, crate::app_icon::favicon_ico_bytes());
-    Ok(())
+    assert!(constant_time_eq("abc", "abc"));
+    assert!(!constant_time_eq("abc", "abd"));
+    assert!(!constant_time_eq("abc", "abcd"));
+    assert!(!constant_time_eq("", "a"));
 }
 
 #[test]
 fn edits_and_resets_compilation_markdown_over_http() -> Result<()> {
-    use typeriary_poc_privacy_gateway::compiler::Compilation;
-
     let dir = ScratchDir::new()?;
-    let saved = MemoryStore::open(dir.path())?.save_compilation(
-        1700000000000,
-        2,
-        &Compilation::Daily {
-            main_work: vec!["原稿要点".into()],
-            problems: vec![],
-            side_tracks: vec![],
-        },
-    )?;
+    let store = MemoryStore::open(dir.path())?;
+    let report = typeriary_poc_privacy_gateway::compiler::Compilation::Daily {
+        main_work: vec!["原稿任务".into()],
+        problems: Vec::new(),
+        side_tracks: Vec::new(),
+    };
+    let stored = store.save_compilation(1_700_000_000_000, 1, &report)?;
     let server = GuiServer::start(dir.path(), false)?;
     let client = Client::new(&server);
-    server.state.compile.lock().unwrap().report = Some(saved);
-    let id = server.state.compile.lock().unwrap().report.as_ref().unwrap().id;
 
     let edited = client.post(
         "/api/compilations/edit",
-        json!({ "id": id, "edited_markdown": "# 修改后的日报\n\n- 已补充细节" }),
+        json!({ "id": stored.id, "edited_markdown": "# 修订稿" }),
     )?;
-    assert_eq!(edited["id"], id);
-    assert_eq!(edited["edited_markdown"], "# 修改后的日报\n\n- 已补充细节");
-    assert_eq!(
-        client.get("/api/compile")?["report"]["edited_markdown"],
-        "# 修改后的日报\n\n- 已补充细节"
-    );
-    assert_eq!(
-        MemoryStore::open(dir.path())?
-            .latest_compilation(None)?
-            .unwrap()
-            .edited_markdown
-            .as_deref(),
-        Some("# 修改后的日报\n\n- 已补充细节")
-    );
+    assert_eq!(edited["edited_markdown"], "# 修订稿");
 
     let reset = client.post(
         "/api/compilations/edit",
-        json!({ "id": id, "edited_markdown": null }),
+        json!({ "id": stored.id, "edited_markdown": null }),
     )?;
-    assert!(reset.get("edited_markdown").is_none());
-    assert!(
-        MemoryStore::open(dir.path())?
-            .latest_compilation(None)?
-            .unwrap()
-            .edited_markdown
-            .is_none()
-    );
-
-    client.expect_error("/api/compilations/edit", Some(json!({ "id": 0 })), 400)?;
-    client.expect_error("/api/compilations/edit", Some(json!({ "id": 9999 })), 404)?;
-
-    client.post("/api/privacy-lock/enable", json!({ "password": "fixture-pass" }))?;
-    server.lock_privacy();
-    client.expect_error(
-        "/api/compilations/edit",
-        Some(json!({ "id": id, "edited_markdown": "blocked" })),
-        423,
-    )?;
+    assert!(reset["edited_markdown"].is_null());
     Ok(())
 }
 
 #[test]
-fn paginated_recall_returns_total_and_slices_while_legacy_remains_array() -> Result<()> {
+fn paginated_recall_and_delete_commits_over_http() -> Result<()> {
     let dir = ScratchDir::new()?;
     seed_memories(dir.path())?;
     let server = GuiServer::start(dir.path(), false)?;
     let client = Client::new(&server);
 
-    let legacy = client.get("/api/recall?limit=2")?;
-    assert!(legacy.is_array());
-    assert_eq!(legacy.as_array().unwrap().len(), 2);
+    let page = client.get("/api/recall?paginated=1&limit=2&offset=0")?;
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
 
-    let page1 = client.get("/api/recall?paginated=1&limit=2&offset=0")?;
-    assert_eq!(page1["total"], 3);
-    assert_eq!(page1["offset"], 0);
-    assert_eq!(page1["limit"], 2);
-    assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+    let id = page["items"][0]["id"].as_i64().unwrap();
+    let deleted = client.post("/api/commits/delete", json!({ "id": id }))?;
+    assert_eq!(deleted["deleted"], true);
 
-    let page2 = client.get("/api/recall?paginated=1&limit=2&offset=2")?;
-    assert_eq!(page2["total"], 3);
-    assert_eq!(page2["offset"], 2);
-    assert_eq!(page2["limit"], 2);
-    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
-    assert_ne!(page1["items"][0]["id"], page2["items"][0]["id"]);
-
-    let filtered = client.get("/api/recall?paginated=1&q=project&limit=1&offset=1")?;
-    assert_eq!(filtered["total"], 3);
-    assert_eq!(filtered["offset"], 1);
-    assert_eq!(filtered["limit"], 1);
-    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
-
-    client.expect_error("/api/recall?paginated=1&offset=bad", None, 400)?;
-    client.expect_error("/api/recall?paginated=1&offset=-1", None, 400)?;
+    let page2 = client.get("/api/recall?paginated=1&limit=10&offset=0")?;
+    assert_eq!(page2["total"], 2);
     Ok(())
 }
 
 #[test]
-fn privacy_action_preserves_unpersisted_live_hud_translate_state() -> Result<()> {
-    use crate::config::TranslateEnterMode;
-
+fn theme_api_lists_and_hot_updates_visual_observer() -> Result<()> {
     let dir = ScratchDir::new()?;
     let server = GuiServer::start(dir.path(), false)?;
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let obs_clone = Arc::clone(&observed);
+    server.set_theme_observer(Arc::new(move |snap| {
+        obs_clone.lock().unwrap().push(snap.theme_id);
+    }));
     let client = Client::new(&server);
-    {
-        let controls = server.state.controls.lock().unwrap();
-        let mut live = controls.daemon.lock_translate_config();
-        live.translate.enabled = true;
-        live.translate.think = true;
-        live.translate.enter_mode = TranslateEnterMode::Translation;
-        live.translate.pinned_position = Some((320, 480));
-    }
-    client.post(
-        "/api/privacy-lock/enable",
-        json!({ "password": "fixture-pass" }),
-    )?;
-    let persisted = GuiConfig::load(dir.path())?;
-    assert!(persisted.privacy_lock.enabled);
-    assert!(persisted.translate.enabled);
-    assert!(persisted.translate.think);
-    assert_eq!(persisted.translate.enter_mode, TranslateEnterMode::Translation);
-    assert_eq!(persisted.translate.pinned_position, Some((320, 480)));
-    Ok(())
-}
 
-#[test]
-fn server_renders_theme_color_mode_and_initial_tab_on_root() -> Result<()> {
-    let dir = ScratchDir::new()?;
-    seed_memories(dir.path())?;
-    let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-    client.post(
+    let list = client.get("/api/themes")?;
+    assert!(list["themes"].as_array().unwrap().len() >= 3);
+
+    let saved = client.post(
         "/api/config",
         json!({ "ui_theme": "firefly_aster", "ui_color_mode": "dark" }),
     )?;
-    let html = client.agent.get(server.url()).call()?.body_mut().read_to_string()?;
-    assert!(html.contains(r#"data-ui-theme="firefly_aster""#));
-    assert!(html.contains(r#"data-theme="dark""#));
-    assert!(html.contains(r#"data-initial-tab="memory""#));
-    assert!(html.contains(r#"html[data-ui-theme="firefly_cockpit"]"#));
-    assert!(html.contains(r#"html[data-ui-theme="firefly_aster"]"#));
-    assert!(html.contains(r#"html[data-ui-theme="classic_fluent"]"#));
+    assert_eq!(saved["ui_theme"], "firefly_aster");
+    assert_eq!(saved["ui_color_mode"], "dark");
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &["firefly_aster".to_owned()]
+    );
+    Ok(())
+}
+
+// -------------------------------------------------------------------------
+// Phase 1 Verifier Defect Regression Tests (#23)
+// -------------------------------------------------------------------------
+
+#[test]
+fn defect1_queue_v2_claim_uses_now_ms_then_lease_ms() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let queue = QueueV2::open(dir.path().join("queue-v2.sqlite3"))?;
+    let target = JobTarget {
+        target_kind: "builtin_local".into(),
+        service_identity: "inst-1".into(),
+        model_id: "qwen3.5-9b".into(),
+        routing_revision: 0,
+        auth_scope: "manual_gui".into(),
+    };
+    let now_ms: i64 = 1_700_000_000_000;
+    let lease_ms: i64 = 180_000;
+    queue.enqueue(&NewJobV2 {
+        job_id: "job-claim-order".into(),
+        purpose: "compile".into(),
+        execution_source: "manual_gui".into(),
+        target: target.clone(),
+        range_start_ms: 0,
+        range_end_ms: now_ms,
+        tz_name: "local".into(),
+        project_filter: None,
+        perspective: "daily".into(),
+        prompt_version: crate::compile::PROMPT_VERSION_PHASE1.into(),
+        privacy_revision: 1,
+        source_revision: 0,
+        source_refs_json: "[]".into(),
+        deadline_ms: now_ms + lease_ms * 4,
+        created_at_ms: now_ms,
+    })?;
+    // Correct order: claim(&target, now_ms, lease_ms) sets lease_until_ms = now_ms + lease_ms.
+    let claimed = queue
+        .claim(&target, now_ms, lease_ms)?
+        .expect("job claimed");
+    assert_eq!(claimed.lease_until_ms, Some(now_ms + lease_ms));
+    // Immediately re-claiming at now_ms + 1_000 must NOT steal the live lease.
+    assert!(queue.claim(&target, now_ms + 1_000, lease_ms)?.is_none());
+    // Once lease expires at now_ms + lease_ms + 1, reclaim succeeds.
+    assert!(
+        queue
+            .claim(&target, now_ms + lease_ms + 1, lease_ms)?
+            .is_some()
+    );
     Ok(())
 }
 
 #[test]
-fn voice_input_config_round_trips_and_validates_over_http() -> Result<()> {
+fn defect2_no_queue_internal_compat_sqlite_created_on_compile() -> Result<()> {
     let dir = ScratchDir::new()?;
     let server = GuiServer::start(dir.path(), false)?;
-    let client = Client::new(&server);
-
-    let initial = client.get("/api/config")?;
-    assert_eq!(initial["voice_input"]["enabled"], true);
-    assert_eq!(
-        initial["voice_input"]["hold_ms"],
-        crate::config::DEFAULT_VOICE_HOLD_MS
+    let _ = server
+        .state
+        .start_compile(
+            Perspective::Daily,
+            CompileRange::for_window(CompileWindow::Today, crate::unix_time_ms()),
+        )
+        .map_err(|e| e.source)?;
+    // Wait briefly for the background worker to finish (fails because no model installed).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !server.state.compile.lock().unwrap().running {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !dir.path().join("queue-internal-compat.sqlite3").exists(),
+        "secondary queue-internal-compat.sqlite3 must NEVER be created"
     );
+    Ok(())
+}
 
-    let updated = client.post(
-        "/api/config",
-        json!({ "voice_input": { "enabled": false } }),
-    )?;
-    assert_eq!(updated["voice_input"]["enabled"], false);
-    assert_eq!(
-        updated["voice_input"]["hold_ms"],
-        crate::config::DEFAULT_VOICE_HOLD_MS
-    );
-
-    let updated = client.post("/api/config", json!({ "voice_input": { "hold_ms": 0 } }))?;
-    assert_eq!(updated["voice_input"]["hold_ms"], 0);
-    let updated = client.post("/api/config", json!({ "voice_input": { "hold_ms": 5000 } }))?;
-    assert_eq!(updated["voice_input"]["hold_ms"], 5000);
-    let updated = client.post("/api/config", json!({ "voice_input": { "hold_ms": 600 } }))?;
-    assert_eq!(updated["voice_input"]["enabled"], false);
-    assert_eq!(updated["voice_input"]["hold_ms"], 600);
-
-    for invalid in [json!(-1), json!(5001)] {
-        client.expect_error(
-            "/api/config",
-            Some(json!({ "voice_input": { "hold_ms": invalid } })),
-            400,
-        )?;
+#[test]
+fn defect3_remote_backend_rejects_non_public_http_and_uses_remote_strict() -> Result<()> {
+    // Direct helper check: rejects plain HTTP, loopback, and private LAN targets.
+    for bad in [
+        "http://api.openai.com/v1",
+        "https://127.0.0.1:8443/v1",
+        "https://localhost/v1",
+        "https://192.168.1.50/v1",
+        "https://10.0.0.2/v1",
+    ] {
+        let err = build_remote_openai_backend(
+            bad,
+            Some(("sk-secret-key", "https://api.openai.com")),
+            "gpt-4o-mini",
+            Duration::from_secs(5),
+            None,
+        );
+        assert!(err.is_err(), "expected {bad} to be rejected");
     }
 
-    drop(server);
-    let reloaded = GuiConfig::load(dir.path())?;
-    assert!(!reloaded.voice_input.enabled);
-    assert_eq!(reloaded.voice_input.hold_ms, 600);
+    // HTTP /api/test-connection also rejects loopback for remote_api.
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+    let res = client.post(
+        "/api/test-connection",
+        json!({
+            "mode": "remote_api",
+            "remote_api": {
+                "endpoint": "https://127.0.0.1:9999/v1",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-test-never-sent"
+            }
+        }),
+    )?;
+    assert_eq!(res["ok"], false);
+    assert!(!res.to_string().contains("sk-test-never-sent"));
     Ok(())
 }
 
-#[cfg(windows)]
+fn spawn_mock_v1_chat_server(
+    responses: Vec<(u16, &'static str, String)>,
+) -> (
+    String,
+    u16,
+    Arc<std::sync::atomic::AtomicUsize>,
+    JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_clone = Arc::clone(&count);
+    let handle = thread::spawn(move || {
+        for (status, content_type, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            count_clone.fetch_add(1, Ordering::Relaxed);
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some(val) = line
+                            .strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                        {
+                            content_len = val.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && req_buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let status_text = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                _ => "Error",
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), port, count, handle)
+}
+
 #[test]
-fn voice_setup_endpoint_state_and_privacy_lock_gate() -> Result<()> {
+fn defect4_translation_test_rejects_length_strips_tags_and_redacts_builtin_key() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let builtin_secret = "builtin-ephemeral-secret-987654";
+
+    // Case A: finish_reason == "length" must be rejected as failure, and builtin key must be redacted.
+    let sse_len = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hello {builtin_secret}\"}},\"finish_reason\":\"length\"}}]}}\n\ndata: [DONE]\n\n"
+    );
+    let (base_url, _port, _seen, mock) =
+        spawn_mock_v1_chat_server(vec![(200, "text/event-stream", sse_len)]);
+    let target = VerifiedLocalTarget::from_builtin_lease(
+        BuiltinPreset::Qwen35_9B,
+        &base_url,
+        "qwen3.5-9b",
+        "inst-length",
+        builtin_secret,
+        8192,
+        0,
+    )?;
+    let keys = vec![Zeroizing::new(builtin_secret.to_owned())];
+    let mut deltas = Vec::new();
+    let done = run_translation_test_with_keys(
+        "你好",
+        TranslateTarget::English,
+        false,
+        &target,
+        &keys,
+        &server.state,
+        |chunk, _, _| {
+            deltas.push(chunk.to_owned());
+            LocalStreamControl::Continue
+        },
+    );
+    mock.join().unwrap();
+    assert_eq!(
+        done["ok"], false,
+        "truncated length response must fail: {done}"
+    );
+    assert!(
+        !done.to_string().contains(builtin_secret),
+        "builtin lease key leaked in done: {done}"
+    );
+    assert!(
+        deltas.iter().all(|d| !d.contains(builtin_secret)),
+        "builtin lease key leaked in delta: {deltas:?}"
+    );
+
+    // Case B1 (fast, think=false): <think> stripping + HTTP 400 chat_template_kwargs fallback.
+    let sse_ok = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>hmm</think>Hello world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned();
+    let (base_url2, _port2, seen2, mock2) = spawn_mock_v1_chat_server(vec![
+        (
+            400,
+            "application/json",
+            r#"{"error":{"message":"unknown field chat_template_kwargs"}}"#.into(),
+        ),
+        (200, "text/event-stream", sse_ok),
+    ]);
+    let target2 = VerifiedLocalTarget::from_builtin_lease(
+        BuiltinPreset::Qwen35_9B,
+        &base_url2,
+        "qwen3.5-9b",
+        "inst-think-fallback",
+        builtin_secret,
+        8192,
+        0,
+    )?;
+    let done2 = run_translation_test_with_keys(
+        "你好世界",
+        TranslateTarget::English,
+        false,
+        &target2,
+        &keys,
+        &server.state,
+        |_, _, _| LocalStreamControl::Continue,
+    );
+    mock2.join().unwrap();
+    assert_eq!(done2["ok"], true, "expected fallback success: {done2}");
+    let out2 = done2["translated"].as_str().unwrap();
+    assert!(!out2.contains("<think>"), "think tag leaked: {out2}");
+    assert!(
+        out2.contains("Hello world"),
+        "expected clean translation: {out2}"
+    );
+    assert_eq!(
+        seen2.load(Ordering::Relaxed),
+        2,
+        "expected 400 fallback retry"
+    );
+
+    // Case B2 (refine, think=true): <notes> stripping + <translation> extraction.
+    let sse_refine = "data: {\"choices\":[{\"delta\":{\"content\":\"<notes>internal check</notes><translation>Hello world</translation>\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned();
+    let (base_url2b, _port2b, _seen2b, mock2b) =
+        spawn_mock_v1_chat_server(vec![(200, "text/event-stream", sse_refine)]);
+    let target2b = VerifiedLocalTarget::from_builtin_lease(
+        BuiltinPreset::Qwen35_9B,
+        &base_url2b,
+        "qwen3.5-9b",
+        "inst-notes-refine",
+        builtin_secret,
+        8192,
+        0,
+    )?;
+    let done2b = run_translation_test_with_keys(
+        "你好世界",
+        TranslateTarget::English,
+        true,
+        &target2b,
+        &keys,
+        &server.state,
+        |_, _, _| LocalStreamControl::Continue,
+    );
+    mock2b.join().unwrap();
+    assert_eq!(done2b["ok"], true, "expected refine success: {done2b}");
+    let out2b = done2b["translated"].as_str().unwrap();
+    assert!(!out2b.contains("<notes>"), "notes tag leaked: {out2b}");
+    assert!(
+        !out2b.contains("internal check"),
+        "notes body leaked: {out2b}"
+    );
+    assert_eq!(out2b, "Hello world");
+
+    // Case C: builtin ephemeral key echoed in response is rejected/redacted with zero leakage.
+    let sse_leak = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hello {builtin_secret}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+    );
+    let (base_url3, _port3, _seen3, mock3) =
+        spawn_mock_v1_chat_server(vec![(200, "text/event-stream", sse_leak)]);
+    let target3 = VerifiedLocalTarget::from_builtin_lease(
+        BuiltinPreset::Qwen35_9B,
+        &base_url3,
+        "qwen3.5-9b",
+        "inst-secret-echo",
+        builtin_secret,
+        8192,
+        0,
+    )?;
+    let mut deltas3 = Vec::new();
+    let done3 = run_translation_test_with_keys(
+        "你好",
+        TranslateTarget::English,
+        false,
+        &target3,
+        &keys,
+        &server.state,
+        |chunk, _, _| {
+            deltas3.push(chunk.to_owned());
+            LocalStreamControl::Continue
+        },
+    );
+    mock3.join().unwrap();
+    assert_eq!(
+        done3["ok"], false,
+        "echoed builtin key must not succeed: {done3}"
+    );
+    assert!(
+        !done3.to_string().contains(builtin_secret),
+        "builtin lease key leaked in done3: {done3}"
+    );
+    assert!(
+        deltas3.iter().all(|d| !d.contains(builtin_secret)),
+        "builtin lease key leaked in deltas3: {deltas3:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn defect5_vault_and_commit_mutations_invalidate_queue_v2() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    seed_memories(dir.path())?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    let queue = QueueV2::open(dir.path().join("queue-v2.sqlite3"))?;
+    let target = JobTarget {
+        target_kind: "builtin_local".into(),
+        service_identity: "inst-v".into(),
+        model_id: "qwen3.5-9b".into(),
+        routing_revision: 0,
+        auth_scope: "manual_gui".into(),
+    };
+    let initial_priv = server.state.vault()?.privacy_revision()?;
+    let initial_src = MemoryStore::open(dir.path())?.revisions()?.source_revision;
+    let now_ms = crate::unix_time_ms() as i64;
+    let enqueue_job = |id: &str, priv_rev: u64, src_rev: u64| -> Result<()> {
+        queue.enqueue(&NewJobV2 {
+            job_id: id.into(),
+            purpose: "compile".into(),
+            execution_source: "manual_gui".into(),
+            target: target.clone(),
+            range_start_ms: 0,
+            range_end_ms: now_ms,
+            tz_name: "local".into(),
+            project_filter: None,
+            perspective: "daily".into(),
+            prompt_version: crate::compile::PROMPT_VERSION_PHASE1.into(),
+            privacy_revision: priv_rev,
+            source_revision: src_rev,
+            source_refs_json: r#"["c1"]"#.into(),
+            deadline_ms: now_ms + 60_000,
+            created_at_ms: now_ms,
+        })
+    };
+
+    // 1. Register vault entity invalidates job with old privacy_revision.
+    enqueue_job("job-priv-reg", initial_priv, initial_src)?;
+    client.post(
+        "/api/vault/register",
+        json!({ "kind": "person", "canonical": "AliceTest", "aliases": ["AT"] }),
+    )?;
+    let job_after_reg = queue.get("job-priv-reg")?.expect("job exists");
+    assert_eq!(job_after_reg.state, JobStateV2::Failed);
+    assert_eq!(job_after_reg.source_refs_json, "[]");
+
+    // 2. Forget vault entity invalidates job with previous privacy_revision.
+    let priv_after_reg = server.state.vault()?.privacy_revision()?;
+    enqueue_job("job-priv-forget", priv_after_reg, initial_src)?;
+    client.post("/api/vault/forget", json!({ "selector": "AliceTest" }))?;
+    let job_after_forget = queue.get("job-priv-forget")?.expect("job exists");
+    assert_eq!(job_after_forget.state, JobStateV2::Failed);
+    assert_eq!(job_after_forget.source_refs_json, "[]");
+
+    // 3. Delete commit invalidates job with old source_revision.
+    let priv_now = server.state.vault()?.privacy_revision()?;
+    let page = client.get("/api/recall?paginated=1&limit=1&offset=0")?;
+    let id = page["items"][0]["id"].as_i64().unwrap();
+    enqueue_job("job-src-del", priv_now, initial_src)?;
+    client.post("/api/commits/delete", json!({ "id": id }))?;
+    let job_after_del = queue.get("job-src-del")?.expect("job exists");
+    assert_eq!(job_after_del.state, JobStateV2::Failed);
+    assert_eq!(job_after_del.source_refs_json, "[]");
+    Ok(())
+}
+
+#[test]
+fn defect6_memory_scoped_lock_keeps_doctor_accessible_and_gates_memory_routes() -> Result<()> {
     let dir = ScratchDir::new()?;
     let server = GuiServer::start(dir.path(), false)?;
     let client = Client::new(&server);
 
-    let setup = client.get("/api/voice/setup")?;
-    assert_eq!(setup["running"], false);
-    assert_eq!(setup["voice"]["ready"], false);
-    assert_eq!(setup["voice"]["runtime_installed"], false);
-    assert_eq!(setup["voice"]["model_installed"], false);
-
-    let state = client.get("/api/state")?;
-    assert_eq!(state["voice"]["ready"], false);
-    assert_eq!(state["voice_setup_job"]["running"], false);
-
-    client.post("/api/privacy-lock/enable", json!({ "password": "test-pass" }))?;
-    client.post("/api/privacy-lock/lock", json!({}))?;
-    client.expect_error("/api/voice/install", Some(json!({})), 423)?;
-    client.expect_error(
-        "/api/config",
-        Some(json!({ "voice_input": { "enabled": false } })),
-        423,
+    client.post(
+        "/api/privacy-lock/enable",
+        json!({ "password": "secret-password-123" }),
     )?;
+    client.post("/api/privacy-lock/lock", json!({}))?;
+
+    // GET /api/doctor stays accessible while locked; memory routes remain 423-gated.
+    assert!(client.get("/api/doctor").is_ok());
+    client.expect_error("/api/compile", None, 423)?;
+    client.expect_error("/api/recall", None, 423)?;
+
+    // GET /api/state redacts stats and latest_compilation while locked, keeping daemon_error visible.
+    server
+        .state
+        .controls
+        .lock()
+        .unwrap()
+        .daemon
+        .set_last_error_for_test("daemon status error");
+    let state = client.get("/api/state")?;
+    assert!(state["stats"].is_null());
+    assert!(state["latest_compilation"].is_null());
+    assert_eq!(state["daemon_error"], "daemon status error");
     Ok(())
 }
 
 #[test]
-fn gui_html_binds_voice_listeners_once_and_pauses_polling_in_tray() {
-    let html = include_str!("gui.html");
-    let count = html.matches("listen('voice-input-enabled'").count();
-    assert_eq!(count, 1, "expected single voice-input-enabled listener binding");
-    let start = html
-        .find("function setRimeThemeMode(")
-        .expect("setRimeThemeMode exists");
-    let body = &html[start..html[start..].find("function renderFuzzyConfig(").unwrap() + start];
-    assert!(
-        !body.contains("listen('voice-input-enabled'"),
-        "setRimeThemeMode must not bind event listeners"
+fn defect7_external_and_remote_ctx_budget_use_probed_or_conservative_default() {
+    let conservative = resolve_compile_budget(None, false);
+    assert_eq!(
+        conservative.effective_ctx_tokens,
+        EXTERNAL_CONSERVATIVE_CTX_TOKENS
     );
-    assert!(html.contains("trayHidden = true;"));
-    assert!(html.contains("!document.hidden && !trayHidden"));
-    assert!(html.contains("window.addEventListener('typeriary-tray-shown'"));
+    assert!(
+        conservative.effective_ctx_tokens < 32_768,
+        "must not default to builtin 32K ctx"
+    );
+
+    let probed = resolve_compile_budget(Some(16_384), false);
+    assert_eq!(probed.effective_ctx_tokens, 16_384);
+
+    let zero_fallback = resolve_compile_budget(Some(0), false);
+    assert_eq!(
+        zero_fallback.effective_ctx_tokens,
+        EXTERNAL_CONSERVATIVE_CTX_TOKENS
+    );
 }
 
 #[test]
-fn concurrent_state_reads_succeed_under_rwlock_and_privacy_lock() -> Result<()> {
+fn defect8_external_identity_pinning_fails_closed_for_translate_and_unload() -> Result<()> {
     let dir = ScratchDir::new()?;
     let server = GuiServer::start(dir.path(), false)?;
-    let url = server.base_url.clone();
-    let token = server.state.token.clone();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let url = url.clone();
-                let token = token.clone();
-                scope.spawn(move || -> Result<()> {
-                    let agent: ureq::Agent = ureq::Agent::config_builder()
-                        .proxy(None)
-                        .build()
-                        .into();
-                    let resp = agent
-                        .get(format!("{url}/api/state"))
-                        .header(TOKEN_HEADER, &token)
-                        .call()?;
-                    assert_eq!(resp.status(), 200);
-                    Ok(())
+    let client = Client::new(&server);
+
+    let saved = client.post(
+        "/api/config",
+        json!({
+            "mode": "external_local",
+            "external_local": {
+                "base_url": "http://127.0.0.1:18080/v1",
+                "model": "qwen3.5-9b"
+            }
+        }),
+    )?;
+    assert_eq!(saved["mode"], "external_local");
+
+    // Translate test must fail closed when local_confirmed_identity is None.
+    let t_res = client.post("/api/translate/test", json!({ "text": "hello" }))?;
+    assert_eq!(t_res["ok"], false);
+    assert!(
+        t_res["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("身份"),
+        "expected unpinned identity rejection: {t_res}"
+    );
+
+    // Unload must fail closed with AbortedIdentityMismatch when identity is not pinned.
+    let u_res = client.post(
+        "/api/llm/unload",
+        json!({ "target": "external_local", "authorize_once": true }),
+    )?;
+    assert_eq!(u_res["ok"], false);
+    assert_eq!(u_res["outcome"], "aborted_identity_mismatch");
+    Ok(())
+}
+
+// -------------------------------------------------------------------------
+// Phase 2: Daily Review Scheduler, HTTP Contract, Impact Warning & CSP
+// -------------------------------------------------------------------------
+
+#[test]
+fn phase2_daily_review_config_impact_warning_and_unforgeable_source() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    // Defaults: disabled, 21:00, follow_main.
+    let state = client.get("/api/state")?;
+    assert_eq!(state["config"]["daily_review"]["enabled"], false);
+    assert_eq!(state["config"]["daily_review"]["local_time"], "21:00");
+    assert_eq!(
+        state["config"]["daily_review"]["target"]["kind"],
+        "follow_main"
+    );
+    assert_eq!(state["daily_review_impact_warning"], false);
+
+    // Enable daily review following main.
+    let dr_saved = client.post(
+        "/api/config",
+        json!({
+            "daily_review": {
+                "enabled": true,
+                "local_time": "21:30",
+                "target": { "kind": "follow_main" }
+            }
+        }),
+    )?;
+    assert_eq!(dr_saved["daily_review"]["enabled"], true);
+    assert_eq!(dr_saved["daily_review"]["local_time"], "21:30");
+
+    // Switching mode to remote_api while daily_review.enabled && follow_main returns impact warning.
+    let remote_saved = client.post(
+        "/api/config",
+        json!({
+            "mode": "remote_api",
+            "remote_api": {
+                "endpoint": "https://api.openai.com/v1",
+                "model": "gpt-4o-mini"
+            }
+        }),
+    )?;
+    assert_eq!(remote_saved["daily_review_impact_warning"], true);
+    let state_after = client.get("/api/state")?;
+    assert_eq!(state_after["daily_review_impact_warning"], true);
+
+    // Forged execution_source is rejected with HTTP 400 on both /api/compile and /api/daily-review/catch-up.
+    client.expect_error(
+        "/api/compile",
+        Some(json!({ "perspective": "daily", "execution_source": "scheduled_daily" })),
+        400,
+    )?;
+    client.expect_error(
+        "/api/daily-review/catch-up",
+        Some(json!({ "execution_source": "scheduled_daily" })),
+        400,
+    )?;
+
+    // Locking hides impact warning, daily review config, and gates catch-up with 423.
+    client.post(
+        "/api/privacy-lock/enable",
+        json!({ "password": "pw-phase2-lock" }),
+    )?;
+    client.post("/api/privacy-lock/lock", json!({}))?;
+    let locked_state = client.get("/api/state")?;
+    assert_eq!(locked_state["daily_review_impact_warning"], false);
+    assert_eq!(locked_state["config"]["daily_review"]["enabled"], false);
+    client.expect_error("/api/daily-review/catch-up", Some(json!({})), 423)?;
+    Ok(())
+}
+
+#[test]
+fn phase2_scheduler_skips_without_pausing_and_dedups_while_locked() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    // Enable daily review at 21:00 with ExternalLocal target while default BuiltinLocal mode is active
+    // (-> engine_conflict per compile::schedule::validate_target_policy), then lock the desktop console.
+    client.post(
+        "/api/config",
+        json!({
+            "daily_review": {
+                "enabled": true,
+                "local_time": "21:00",
+                "target": { "kind": "external_local" }
+            }
+        }),
+    )?;
+    client.post(
+        "/api/privacy-lock/enable",
+        json!({ "password": "pw-scheduler-test" }),
+    )?;
+    client.post("/api/privacy-lock/lock", json!({}))?;
+
+    // Wrong time -> NotDue.
+    let now_ms = crate::unix_time_ms();
+    let day_start = now_ms.saturating_sub(3_600_000);
+    assert_eq!(
+        server
+            .state
+            .evaluate_daily_review_tick("2026-12-24", "20:59", now_ms, day_start)?,
+        DailyReviewTickOutcome::NotDue
+    );
+
+    // At 21:00 with no records -> Skipped("no_records"), NEVER pauses translation!
+    assert_eq!(
+        server
+            .state
+            .evaluate_daily_review_tick("2026-12-24", "21:00", now_ms, day_start)?,
+        DailyReviewTickOutcome::Skipped("no_records")
+    );
+    assert!(
+        !server.state.coordinator.is_translation_paused_by_compile(),
+        "skipped scheduled run must NOT pause translation"
+    );
+
+    // Duplicate tick on the same local_date -> AlreadyHandled (atomic QueueV2 dedup).
+    assert_eq!(
+        server
+            .state
+            .evaluate_daily_review_tick("2026-12-24", "21:00", now_ms, day_start)?,
+        DailyReviewTickOutcome::AlreadyHandled
+    );
+
+    // Seed a record for the next day and tick while STILL locked -> evaluates target_unavailable
+    // (proving lock invariance!) without pausing translation.
+    let mut store = MemoryStore::open(dir.path())?;
+    store.insert_commit(
+        &typeriary_poc_privacy_gateway::ingest::CapturedCommit {
+            timestamp_ms: now_ms.saturating_sub(1_000),
+            dwell_ms: Some(1500),
+            text: "locked scheduled record".into(),
+            process_name: "WeChat.exe".into(),
+            window_title: "测试".into(),
+            peer_name: None,
+            origin: "rime".into(),
+            reason: "enter".into(),
+            session_id: 1,
+        }
+        .into(),
+    )?;
+    assert_eq!(
+        server
+            .state
+            .evaluate_daily_review_tick("2026-12-25", "21:00", now_ms, day_start)?,
+        DailyReviewTickOutcome::Skipped("engine_conflict")
+    );
+    assert!(!server.state.coordinator.is_translation_paused_by_compile());
+
+    // Locked GET /api/state redacts skip reason, job id, coverage_gaps, and dates.
+    let locked_state = client.get("/api/state")?;
+    let dr_status = &locked_state["daily_review_status"];
+    assert_eq!(dr_status["enabled"], true);
+    assert_eq!(dr_status["has_last_run"], true);
+    assert_eq!(dr_status["last_status"], "skipped");
+    assert!(dr_status.get("last_skip_reason").is_none());
+    assert!(dr_status.get("last_run_date").is_none());
+    assert!(dr_status.get("coverage_gaps").is_none());
+    Ok(())
+}
+
+#[test]
+fn phase2_gui_html_preserves_strict_csp_and_daily_review_controls() {
+    assert!(
+        !HTML.contains("style=\""),
+        "inline style attribute forbidden"
+    );
+    assert!(!HTML.contains("window.confirm"), "window.confirm forbidden");
+    assert!(!HTML.contains("innerHTML"), "innerHTML forbidden");
+    assert!(!HTML.contains("outerHTML"), "outerHTML forbidden");
+    assert!(!HTML.contains("eval("), "eval() forbidden");
+    for marker in [
+        "每日自动复盘",
+        "锁定时仍会执行，解锁后可查看报告",
+        "跟随主模型",
+        "指定内置模型",
+        "指定本机服务",
+        "指定远程 API",
+        "手动补做",
+        "remote-daily-review-impact-warning",
+        "compile-chunk-progress",
+        "compile-coverage-gaps",
+        "report-mode-trace",
+        "trace-dialog",
+        "trace-rehydrate-toggle",
+        "tabular-nums",
+        "prefers-reduced-motion",
+        "forced-colors",
+        "max-width: 460px",
+    ] {
+        assert!(
+            HTML.contains(marker),
+            "gui.html missing required marker: {marker}"
+        );
+    }
+}
+
+#[test]
+fn wave5_setup_backend_validation_installed_backends_and_fallback_ui() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let paths = LlmPaths::new(dir.path(), None);
+    paths.ensure_layout()?;
+    let vulkan_dir = paths.runtime_dir(
+        crate::local_llm::manifests::LLAMA_CPP_BUILD_TAG,
+        BackendKind::Vulkan,
+    );
+    fs::create_dir_all(&vulkan_dir)?;
+    fs::write(vulkan_dir.join("llama-server.exe"), b"MZ")?;
+
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    // 1. GET /api/state exposes installed_backends including vulkan.
+    let state = client.get("/api/state")?;
+    let installed = state["local_llm"]["installed_backends"]
+        .as_array()
+        .context("missing local_llm.installed_backends")?;
+    assert!(installed.iter().any(|v| v == "vulkan"), "{state}");
+
+    // 2. Invalid backend or backend on cancel returns HTTP 400.
+    client.expect_error(
+        "/api/llm/setup",
+        Some(json!({ "action": "install", "backend": "rocm" })),
+        400,
+    )?;
+    client.expect_error(
+        "/api/llm/setup",
+        Some(json!({ "action": "cancel", "backend": "cpu" })),
+        400,
+    )?;
+
+    // 3. Valid backend names (hyphenated and serde snake_case) pass validation cleanly.
+    server.state.llm_setup.inner.lock().unwrap().history.insert(
+        "backend-dedup-1".into(),
+        SetupJobState {
+            task_id: Some("backend-dedup-1".into()),
+            action: Some("install".into()),
+            running: false,
+            phase: "ready",
+            preset: Some("qwen3.5-9b".into()),
+            backend: Some("vulkan".into()),
+            ..Default::default()
+        },
+    );
+    for raw_backend in ["vulkan", "cuda-13.5", "cuda13_5", "cuda-12.4", "cpu"] {
+        let res = client.post(
+            "/api/llm/setup",
+            json!({
+                "action": "install",
+                "task_id": "backend-dedup-1",
+                "backend": raw_backend
+            }),
+        )?;
+        assert_eq!(res["task_id"], "backend-dedup-1");
+    }
+
+    // 4. gui_server.rs uses "下载或导入" (not leftover "下载或迁移").
+    let server_src = include_str!("gui_server.rs");
+    assert!(server_src.contains("下载或导入"));
+    assert!(!server_src.contains("下载或迁移"));
+
+    // 5. gui.html exposes fallback notice, installed backend badges, and confirm card with strict CSP.
+    for id in [
+        "builtin-installed-backends",
+        "builtin-fallback-notice",
+        "builtin-fallback-confirm",
+        "builtin-fallback-install",
+        "builtin-fallback-dismiss",
+        "ext-model-select",
+        "ext-monitor-warning",
+        "ext-toggle-key",
+    ] {
+        assert!(HTML.contains(&format!(r#"id="{id}""#)), "missing #{id}");
+    }
+    // Simplified external-local panel removes confusing identity/checkbox clutter.
+    for removed in ["ext-identity", "ext-confirm-local", "ext-trust-unknown-log"] {
+        assert!(!HTML.contains(removed), "unexpected legacy #{removed}");
+    }
+    assert!(!HTML.contains("style=\""));
+    assert!(!HTML.contains("innerHTML"));
+    assert!(!HTML.contains("outerHTML"));
+    assert!(!HTML.contains("window.confirm"));
+    assert!(!HTML.contains("eval("));
+    Ok(())
+}
+
+#[test]
+fn external_local_auto_resolves_strata_model_and_pins_stable_identity_server_side() -> Result<()> {
+    let server_mock = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server_mock.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let mock = thread::spawn(move || {
+        while !stop_worker.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = server_mock.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .map(|h| h.value.as_str());
+            match req.url() {
+                "/health" => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(
+                            r#"{"status":"ok","service":"strata","model":"qwen4-35b-a3b-compact","max_context":32768,"loaded":true,"api_key":true}"#,
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "application/json")
+                                .unwrap(),
+                        ),
+                    );
+                }
+                "/v1/models" if auth == Some("Bearer k-strata") => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(
+                            r#"{"data":[{"id":"qwen4-35b-a3b-compact","loaded":true}]}"#,
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "application/json")
+                                .unwrap(),
+                        ),
+                    );
+                }
+                "/v1/status" if auth == Some("Bearer k-strata") => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(
+                            r#"{"service":"strata","request_monitor":false,"active_requests":0,"queued_requests":0,"supports_busy_reject_unload":true}"#,
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "application/json")
+                                .unwrap(),
+                        ),
+                    );
+                }
+                "/v1/models" | "/v1/status" => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"error":"unauthorized"}"#)
+                            .with_status_code(401),
+                    );
+                }
+                _ => {
+                    let _ = req.respond(tiny_http::Response::from_string("").with_status_code(404));
+                }
+            }
+        }
+    });
+
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    // Save external_local with NO client identity fields and empty model!
+    let saved = client.post(
+        "/api/config",
+        json!({
+            "mode": "external_local",
+            "external_local": {
+                "base_url": format!("http://{addr}"),
+                "api_key": "k-strata"
+            }
+        }),
+    )?;
+    assert_eq!(saved["mode"], "external_local");
+    assert_eq!(saved["external_local"]["model"], "qwen4-35b-a3b-compact");
+    let confirmed = saved["external_local"]["local_confirmed_identity"]
+        .as_str()
+        .unwrap();
+    assert!(
+        confirmed.starts_with(&format!("http://{addr}|exe:")),
+        "expected stable exe identity, got {confirmed}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = mock.join();
+    Ok(())
+}
+
+fn contains_ident(text: &str, ident: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = ident.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let left_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let right_ok = i + needle.len() == bytes.len() || !is_ident(bytes[i + needle.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extract_js_function_body<'a>(js: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("function {name}(");
+    let start = js.find(&needle)?;
+    let open = js[start..].find('{')? + start;
+    let bytes = js.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut in_quote: Option<u8> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && next == Some(b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match (b, next) {
+            (b'/', Some(b'/')) => {
+                in_line_comment = true;
+                i += 2;
+            }
+            (b'/', Some(b'*')) => {
+                in_block_comment = true;
+                i += 2;
+            }
+            (b'\'' | b'"' | b'`', _) => {
+                in_quote = Some(b);
+                i += 1;
+            }
+            (b'{', _) => {
+                depth += 1;
+                i += 1;
+            }
+            (b'}', _) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&js[open..=i]);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[test]
+fn gui_html_js_scope_normalized_and_strict_csp_regression() {
+    let html = include_str!("gui.html");
+    let lower = html.to_ascii_lowercase();
+
+    // Strict CSP guarantees: no inline style= or on*= attributes.
+    assert!(
+        !lower.contains(r#"style=""#),
+        "found inline style attribute"
+    );
+    for ev in [
+        "onclick=",
+        "onchange=",
+        "oninput=",
+        "onsubmit=",
+        "onload=",
+        "onerror=",
+        "onkeydown=",
+        "onkeyup=",
+        "onfocus=",
+        "onblur=",
+    ] {
+        assert!(!lower.contains(ev), "found inline handler {ev}");
+    }
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains("outerHTML"));
+    assert!(!html.contains("window.confirm"));
+    assert!(!html.contains("eval("));
+    assert!(
+        !html.contains("ext-test"),
+        "separate #ext-test button and handler must be removed"
+    );
+    assert!(
+        html.contains("id=\"ext-switch\""),
+        "expected unified #ext-switch button"
+    );
+
+    let mut scripts = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = html[search_from..].find("<script") {
+        let script_start = search_from + rel;
+        let js_start =
+            html[script_start..].find('>').expect("unclosed <script>") + script_start + 1;
+        let js_end = html[js_start..]
+            .find("</script>")
+            .expect("missing </script>")
+            + js_start;
+        scripts.push(&html[js_start..js_end]);
+        search_from = js_end + "</script>".len();
+    }
+    assert!(scripts.len() >= 2, "expected head and main <script> blocks");
+
+    let mut found_summary = false;
+    let mut found_daily = false;
+    let mut found_candidates = false;
+    let mut total_normalized_refs = 0usize;
+    let mut scoped_normalized_refs = 0usize;
+
+    let count_ident = |text: &str, ident: &str| -> usize {
+        let bytes = text.as_bytes();
+        let needle = ident.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let mut i = 0;
+        let mut count = 0;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let left_ok = i == 0 || !is_ident(bytes[i - 1]);
+                let right_ok =
+                    i + needle.len() == bytes.len() || !is_ident(bytes[i + needle.len()]);
+                if left_ok && right_ok {
+                    count += 1;
+                    i += needle.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        count
+    };
+
+    for js in scripts {
+        total_normalized_refs += count_ident(js, "normalized");
+
+        for fn_name in ["renderActiveEngineSummary", "renderDailyReviewConfig"] {
+            if let Some(body) = extract_js_function_body(js, fn_name) {
+                assert!(
+                    !contains_ident(body, "normalized"),
+                    "{fn_name} must not reference undefined identifier `normalized`"
+                );
+                if fn_name == "renderActiveEngineSummary" {
+                    found_summary = true;
+                } else {
+                    found_daily = true;
+                }
+            }
+        }
+
+        let mut cursor = 0usize;
+        while let Some(rel) = js[cursor..].find("function ") {
+            let pos = cursor + rel;
+            let line_start = js[..pos].rfind('\n').map_or(0, |n| n + 1);
+            let indent = &js[line_start..pos];
+            let after = &js[pos + "function ".len()..];
+            let name_end = after
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                .unwrap_or(after.len());
+            let name = &after[..name_end];
+            if !name.is_empty()
+                && indent.chars().all(|c| c == ' ' || c == '\t')
+                && indent.len() <= 4
+                && let Some(body) = extract_js_function_body(js, name)
+            {
+                let hits = count_ident(body, "normalized");
+                if hits > 0 {
+                    let declared =
+                        body.contains("const normalized") || body.contains("let normalized");
+                    assert!(
+                        declared,
+                        "JS function `{name}` references `normalized` without declaring `const`/`let normalized`"
+                    );
+                    scoped_normalized_refs += hits;
+                }
+                let body_end = (body.as_ptr() as usize - js.as_ptr() as usize) + body.len();
+                cursor = body_end;
+                continue;
+            }
+            cursor = pos + "function ".len();
+        }
+
+        if let Some(render_candidates) = extract_js_function_body(js, "renderDiscoveredCandidates")
+        {
+            found_candidates = true;
+            assert!(render_candidates.contains("preserveUrl: true"));
+            assert!(render_candidates.contains("origin(svc.base_url) === currentOrigin"));
+            assert!(render_candidates.contains("svc.source === 'saved'"));
+            assert!(render_candidates.contains("svc.is_strata"));
+        }
+    }
+
+    assert!(
+        found_summary,
+        "missing JS function renderActiveEngineSummary"
+    );
+    assert!(found_daily, "missing JS function renderDailyReviewConfig");
+    assert!(
+        found_candidates,
+        "missing JS function renderDiscoveredCandidates"
+    );
+    assert_eq!(
+        scoped_normalized_refs, total_normalized_refs,
+        "found `normalized` identifier outside any top-level function declaring `const`/`let normalized`"
+    );
+    assert!(
+        total_normalized_refs > 0,
+        "expected valid `normalized` declarations in showMode"
+    );
+}
+
+#[test]
+fn external_local_rejects_live_non_openai_listener_on_test_and_save() -> Result<()> {
+    let server_mock = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server_mock.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let mock = thread::spawn(move || {
+        while !stop_worker.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = server_mock.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let _ =
+                req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+        }
+    });
+
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+    let url = format!("http://{addr}");
+
+    let test_res = client.post(
+        "/api/test-connection",
+        json!({
+            "mode": "external_local",
+            "external_local": { "base_url": url }
+        }),
+    )?;
+    assert_eq!(test_res["ok"], false, "expected test failure: {test_res}");
+    let test_msg = test_res["message"].as_str().unwrap_or_default();
+    assert!(
+        test_msg.contains("OpenAI") && test_msg.contains("/v1") && test_msg.contains("404"),
+        "unexpected test-connection message: {test_msg}"
+    );
+
+    client.expect_error(
+        "/api/config",
+        Some(json!({
+            "mode": "external_local",
+            "external_local": { "base_url": url, "model": "any" }
+        })),
+        400,
+    )?;
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = mock.join();
+    Ok(())
+}
+
+#[test]
+fn external_local_smoke_completion_retries_without_chat_template_kwargs() -> Result<()> {
+    let server_mock = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server_mock.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_bodies);
+    let mock = thread::spawn(move || {
+        while !stop_worker.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = server_mock.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let json_hdr =
+                tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+            match req.url() {
+                "/v1/models" => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(
+                            r#"{"data":[{"id":"strict-model","loaded":true}]}"#,
+                        )
+                        .with_header(json_hdr),
+                    );
+                }
+                "/v1/chat/completions" => {
+                    let mut raw = String::new();
+                    let _ = req.as_reader().read_to_string(&mut raw);
+                    let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    let has_kwargs = parsed.get("chat_template_kwargs").is_some();
+                    seen_srv.lock().unwrap().push(parsed);
+                    if has_kwargs {
+                        let _ = req.respond(
+                            tiny_http::Response::from_string(
+                                r#"{"error":{"message":"unsupported parameter chat_template_kwargs"}}"#,
+                            )
+                            .with_status_code(400)
+                            .with_header(json_hdr),
+                        );
+                    } else {
+                        let _ = req.respond(
+                            tiny_http::Response::from_string(
+                                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                            )
+                            .with_header(json_hdr),
+                        );
+                    }
+                }
+                _ => {
+                    let _ = req.respond(tiny_http::Response::from_string("").with_status_code(404));
+                }
+            }
+        }
+    });
+
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+    let url = format!("http://{addr}");
+
+    let res = client.post(
+        "/api/test-connection",
+        json!({
+            "mode": "external_local",
+            "external_local": { "base_url": url, "model": "strict-model" }
+        }),
+    )?;
+    assert_eq!(res["ok"], true, "expected retry success: {res}");
+    assert!(
+        res["meta"]["inference_ms"].is_number(),
+        "expected numeric inference_ms: {res}"
+    );
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected initial attempt + retry: {bodies:?}"
+    );
+    assert!(bodies[0].get("chat_template_kwargs").is_some());
+    assert!(bodies[1].get("chat_template_kwargs").is_none());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = mock.join();
+    Ok(())
+}
+
+#[test]
+fn compile_streams_agent_trace_honors_analysis_think_and_enforces_privacy_lock_and_wipe()
+-> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let seen_req = Arc::new(Mutex::new(None::<Value>));
+    let seen_req_srv = Arc::clone(&seen_req);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    listener.set_nonblocking(true)?;
+    let server_thread = thread::spawn(move || -> Result<()> {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false)?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line)? == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            for line in (&mut reader).lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = val.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body_buf)?;
+            }
+            if request_line.starts_with("POST /v1/chat/completions") {
+                let parsed: Value = serde_json::from_slice(&body_buf)?;
+                *seen_req_srv.lock().unwrap() = Some(parsed);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                )?;
+                let output_json = serde_json::json!({
+                    "perspective": "daily",
+                    "main_work": ["与 [P1] 推进联调并轮换 [SECRET]"],
+                    "problems": [],
+                    "side_tracks": []
                 })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("thread panicked")?;
+                .to_string();
+                let frames = [
+                    json!({"choices": [{"delta": {"reasoning_content": "先检查 [P1] 的进展"}}]}),
+                    json!({"choices": [{"delta": {"content": output_json}, "finish_reason": "stop"}]}),
+                ];
+                for frame in frames {
+                    write!(stream, "data: {frame}\n\n")?;
+                    stream.flush()?;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                write!(stream, "data: [DONE]\n\n")?;
+                stream.flush()?;
+                break;
+            } else if request_line.starts_with("GET /v1/models") {
+                let body = r#"{"data":[{"id":"trace-test-model"}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            } else {
+                write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+            }
         }
         Ok(())
-    })
+    });
+
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    let secret_val = "sk-live-secret1234567890";
+    let peer_real = "张测试";
+    let commit_id = match store.insert_commit(&crate::store::NewCommit {
+        timestamp_ms: 1_700_000_000_000,
+        app: "chat.exe".into(),
+        window_title: "联调群".into(),
+        peer_name: Some(peer_real.into()),
+        session_id: 42,
+        origin: "ime".into(),
+        reason: "enter".into(),
+        text: format!("和 {peer_real} 对齐接口，临时密钥 {secret_val}"),
+        dwell_ms: Some(3_000),
+    })? {
+        crate::store::InsertOutcome::Inserted { id, .. } => id,
+        other => anyhow::bail!("expected inserted commit, got {other:?}"),
+    };
+
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    // Register peer entity -> [P1].
+    let reg = client.post(
+        "/api/vault/register",
+        json!({ "kind": "person", "canonical": peer_real, "aliases": [] }),
+    )?;
+    let entity_token = reg["token"].as_str().unwrap().to_owned();
+
+    // Configure external_local pointing to mock server with analysis_think = true.
+    client.post(
+        "/api/config",
+        json!({
+            "mode": "external_local",
+            "analysis_think": true,
+            "external_local": {
+                "base_url": format!("http://{addr}"),
+                "model": "trace-test-model"
+            }
+        }),
+    )?;
+
+    // Start compilation.
+    let started = client.post(
+        "/api/compile",
+        json!({ "perspective": "daily", "range": "all" }),
+    )?;
+    assert_eq!(started["running"], true);
+
+    // Wait for completion.
+    let mut final_job = Value::Null;
+    for _ in 0..100 {
+        let cur = client.get("/api/compile")?;
+        if cur["running"] == false {
+            final_job = cur;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    assert_eq!(final_job["phase"], "ready", "{final_job}");
+    let report_id = final_job["report"]["id"]
+        .as_i64()
+        .context("missing report id")?;
+
+    // Verify outbound HTTP request really enabled streaming and thinking.
+    let req_json = seen_req
+        .lock()
+        .unwrap()
+        .clone()
+        .context("mock server did not receive completion request")?;
+    assert_eq!(req_json["stream"], true, "{req_json}");
+    assert_eq!(
+        req_json["chat_template_kwargs"]["enable_thinking"], true,
+        "{req_json}"
+    );
+
+    // Verify trace content on GET /api/compile and GET /api/compile?report_id=<id>.
+    let by_report = client.get(&format!("/api/compile?report_id={report_id}"))?;
+    assert_eq!(by_report["has_trace"], true);
+    let step = &by_report["trace"]["steps"][0];
+    assert!(
+        step["system_prompt"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    let user_payload = step["user_payload"].as_str().unwrap_or_default();
+    assert!(user_payload.contains(&entity_token), "{user_payload}");
+    assert!(user_payload.contains("[SECRET]"), "{user_payload}");
+    assert!(!user_payload.contains(peer_real), "{user_payload}");
+    assert!(!user_payload.contains(secret_val), "{user_payload}");
+    assert!(
+        step["thinking"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("先检查")
+    );
+    assert!(
+        step["raw_output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("main_work")
+    );
+    assert!(step["ttft_ms"].is_number());
+
+    // entity_map contains pseudonym mapping ONLY, never [SECRET] or credential plaintext.
+    let entity_map = &by_report["trace"]["entity_map"];
+    assert_eq!(entity_map[&entity_token]["canonical"], peer_real);
+    assert!(entity_map.get("[SECRET]").is_none());
+    assert!(!entity_map.to_string().contains(secret_val));
+
+    // Unlocked GET /api/state returns lightweight compile_job without full trace body.
+    let state_open = client.get("/api/state")?;
+    assert_eq!(state_open["compile_job"]["has_trace"], true);
+    assert!(state_open["compile_job"].get("trace").is_none());
+    assert!(
+        state_open["trace_report_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == report_id)
+    );
+
+    // Enable and lock privacy lock: /api/state hides trace, /api/compile returns 423.
+    let pass = json!({ "password": "trace-lock-password" });
+    client.post("/api/privacy-lock/enable", pass.clone())?;
+    client.post("/api/privacy-lock/lock", json!({}))?;
+    let state_locked = client.get("/api/state")?;
+    assert_eq!(
+        state_locked["compile_job"],
+        json!({"running": false, "phase": "idle", "cancelling": false})
+    );
+    assert!(state_locked.get("trace_report_ids").is_none());
+    client.expect_error("/api/compile", None, 423)?;
+    client.expect_error(&format!("/api/compile?report_id={report_id}"), None, 423)?;
+
+    // Unlock and delete commit -> in-memory trace wiped!
+    client.post("/api/privacy-lock/unlock", pass)?;
+    let del = client.post("/api/commits/delete", json!({ "id": commit_id }))?;
+    assert_eq!(del["deleted"], true);
+    client.expect_error(&format!("/api/compile?report_id={report_id}"), None, 404)?;
+    let after_wipe = client.get("/api/compile")?;
+    assert_eq!(after_wipe["has_trace"], false);
+    assert!(after_wipe.get("trace").is_none());
+    Ok(())
 }

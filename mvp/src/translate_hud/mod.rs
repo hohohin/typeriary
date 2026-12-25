@@ -26,12 +26,12 @@ pub(crate) use placement::{
     weasel_candidate_windows, work_area,
 };
 pub use state::{TranslateCoordinator, TranslatePauseScope, TranslatePauseState};
+#[cfg(test)]
+pub(crate) use surface::rgb;
 pub(crate) use surface::{
     DibSurface, FontCache, SurfaceCache, ThemePalette, draw_text, readable_text, select_font,
     text_width,
 };
-#[cfg(test)]
-pub(crate) use surface::rgb;
 pub(crate) use typeriary_poc_hud_win::win_clipboard::OpenClipboardGuard;
 pub(crate) use window::position_window;
 
@@ -55,8 +55,7 @@ pub(super) const POD_PAD: i32 = 3;
 pub(super) const ACTION_ROW_HEIGHT: i32 = 38;
 pub(super) const SCROLLBAR_W: i32 = 6;
 pub(super) const FADE_H: i32 = 14;
-pub(super) const BODY_FLAGS: DRAW_TEXT_FORMAT =
-    DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0);
+pub(super) const BODY_FLAGS: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0);
 
 pub(crate) const CLASS: PCWSTR = w!("TyperiaryTranslateBar");
 pub(super) const TOOLTIP_CLASS: PCWSTR = w!("TyperiaryTranslateTooltip");

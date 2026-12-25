@@ -2,23 +2,39 @@ use std::{
     fs,
     io::{self, BufRead, Write},
     path::Path,
+    time::Duration,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use typeriary_poc_privacy_gateway::{
     compiler::Perspective,
-    gateway::{InferenceBackend, MockBackend},
-    queue::Queue,
+    gateway::{ApiParamMode, InferenceBackend, MockBackend, OpenAiCompatBackend},
+    queue::{JobTarget, NewJobV2, Queue, QueueV2},
     vault::EntityKind,
 };
 
 use crate::{
-    compile::{CompileRange, CompileSettings, CompileWindow, compile_memories_in_range},
-    config::{GuiConfig, open_vault},
+    compile::{
+        CompileBudgetExceeded, CompileExecutionContext, CompileRange, CompileSettings,
+        CompileWindow, PROMPT_VERSION_PHASE1, TokenBudget, compile_memories_in_range_with_budget,
+    },
+    config::{BackendMode, GuiConfig, open_vault},
     doctor::run_doctor,
+    inference::{
+        CompilationTarget, CompileCoordinator, CompilePhase, ExecutionSource,
+        resolve_compilation_target,
+    },
+    local_llm::{
+        hardware,
+        install::{self, LlmPaths},
+        manifests::{self, BackendKind},
+        runtime::{self, FallbackLaunchRequest, RuntimeLease},
+    },
+    net_util::{PinnedSocketResolver, verify_local_service_endpoint, verify_public_https_endpoint},
     store::MemoryStore,
+    unix_time_ms,
 };
 
 const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
@@ -169,21 +185,65 @@ fn dispatch(data_dir: &Path, request: &Value) -> Option<Value> {
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-fn scrub_saved_keys(data_dir: &Path, message: &str) -> String {
-    let config = GuiConfig::load(data_dir).ok().or_else(|| {
-        fs::read(data_dir.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<GuiConfig>(&bytes).ok())
-    });
-    let Some(config) = config else {
-        return message.to_owned();
-    };
-    let mut secrets: Vec<&str> = [config.api_key.as_deref(), config.translate.api_key.as_deref()]
+fn invalidate_queue_privacy_revision(data_dir: &Path, privacy_revision: u64) -> Result<()> {
+    let queue_path = data_dir.join("queue-v2.sqlite3");
+    if !queue_path.exists() {
+        return Ok(());
+    }
+    let queue_v2 = QueueV2::open(queue_path).context("open compilation queue-v2")?;
+    queue_v2.invalidate_by_revision(
+        Some(privacy_revision),
+        None,
+        None,
+        "invalidated by vault privacy revision update",
+    )?;
+    Ok(())
+}
+
+/// Scrubs any saved v2 (`external_local.api_key`, `remote_api.api_key`) or legacy v1
+/// (`api_key`, `translate.api_key`) credentials from diagnostic/error messages.
+pub fn scrub_saved_keys(data_dir: &Path, message: &str) -> String {
+    let mut owned_secrets: Vec<String> = Vec::new();
+    if let Ok(config) = GuiConfig::load(data_dir) {
+        for opt in [
+            config.external_local.api_key.as_deref(),
+            config.remote_api.api_key.as_deref(),
+        ]
         .into_iter()
         .flatten()
+        {
+            if !opt.is_empty() {
+                owned_secrets.push(opt.to_owned());
+            }
+        }
+    }
+    // Also inspect raw config.json in case legacy plaintext keys remain on disk.
+    if let Ok(bytes) = fs::read(data_dir.join("config.json"))
+        && let Ok(root) = serde_json::from_slice::<Value>(&bytes)
+    {
+        for raw in [
+            root.get("api_key"),
+            root.get("translate").and_then(|t| t.get("api_key")),
+            root.get("external_local").and_then(|e| e.get("api_key")),
+            root.get("remote_api").and_then(|r| r.get("api_key")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        {
+            if !raw.is_empty() && !raw.starts_with("dpapi:") {
+                owned_secrets.push(raw.to_owned());
+            }
+        }
+    }
+    if owned_secrets.is_empty() {
+        return message.to_owned();
+    }
+    let mut secrets: Vec<&str> = owned_secrets
+        .iter()
         .flat_map(|key| {
-            let trimmed = key.strip_prefix("Bearer ").unwrap_or(key);
-            [key, trimmed]
+            let trimmed = key.strip_prefix("Bearer ").unwrap_or(key.as_str());
+            [key.as_str(), trimmed]
         })
         .filter(|secret| !secret.is_empty())
         .collect();
@@ -196,6 +256,19 @@ fn scrub_saved_keys(data_dir: &Path, message: &str) -> String {
         }
     }
     scrubbed
+}
+
+fn format_budget_exceeded_json(exceeded: &CompileBudgetExceeded) -> String {
+    json!({
+        "error": "budget_exceeded",
+        "reason": exceeded.reason,
+        "effective_ctx": exceeded.effective_ctx,
+        "allowed_input_tokens": exceeded.allowed_input_tokens,
+        "required_tokens": exceeded.required_tokens,
+        "suggested_since_ms": exceeded.suggested_since_ms,
+        "suggested_until_ms": exceeded.suggested_until_ms,
+    })
+    .to_string()
 }
 
 fn tool_definitions() -> Vec<Value> {
@@ -238,7 +311,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "compile_report",
-            "Compile a privacy-filtered report. Defaults to offline inference and peer masking. Explicit timestamps override the local-time window bounds.",
+            "Compile a privacy-filtered report. Defaults to offline mock inference and peer masking. Explicit timestamps override the local-time window bounds.",
             json!({
                 "perspective":{"type":"string","enum":["daily","weekly","handoff"]},
                 "range":{"type":"string","enum":["all","today","last_7_days"]},
@@ -324,6 +397,222 @@ enum Tool {
     },
 }
 
+struct McpResolvedBackend {
+    backend: Box<dyn InferenceBackend>,
+    target: JobTarget,
+    ctx_tokens: Option<u32>,
+    thinking_enabled: bool,
+    _builtin_lease: Option<RuntimeLease>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_builtin_runtime_seam(
+    paths: &LlmPaths,
+    model_path: std::path::PathBuf,
+    model_id: &str,
+    ctx_size: u32,
+    idle_minutes: Option<u32>,
+    startup_timeout: Duration,
+    preferred_backend: BackendKind,
+    fallback_backends: &[BackendKind],
+) -> Result<RuntimeLease> {
+    runtime::acquire_or_start_with_fallback(
+        paths,
+        &FallbackLaunchRequest {
+            model_path,
+            model_id: model_id.to_owned(),
+            ctx_size,
+            idle_minutes,
+            startup_timeout,
+            preferred_backend,
+            fallback_backends: fallback_backends.to_vec(),
+        },
+    )
+}
+
+fn resolve_mcp_config_backend(data_dir: &Path, config: &GuiConfig) -> Result<McpResolvedBackend> {
+    let timeout = Duration::from_secs(config.timeout_secs);
+    let mut builtin_lease = None;
+    if config.mode == BackendMode::BuiltinLocal {
+        let llm_root = config.builtin.llm_root.as_deref().map(Path::new);
+        let paths = LlmPaths::new(data_dir, llm_root);
+        let manifest = manifests::model_manifest(config.builtin.preset.as_str())
+            .context("unknown builtin model preset")?;
+        let model_path = paths.model_path(manifest.local_filename);
+        anyhow::ensure!(
+            install::is_model_file_valid(&model_path, manifest.quantization),
+            "builtin model {} is not installed",
+            manifest.id
+        );
+        let hw = hardware::detect_hardware();
+        let rec = hardware::recommend_for_hardware(&hw, Some(manifest.id));
+        let lease = acquire_builtin_runtime_seam(
+            &paths,
+            model_path,
+            manifest.id,
+            config.builtin.ctx_size,
+            config.builtin.idle_minutes,
+            Duration::from_secs(120),
+            rec.recommended_backend,
+            &rec.fallback_backends,
+        )?;
+        builtin_lease = Some(lease);
+    }
+
+    let owned_tuple = builtin_lease.as_ref().map(|lease| {
+        (
+            lease.base_url(),
+            lease.state.instance_id.clone(),
+            lease.model_id().to_owned(),
+            lease.state.ctx_size,
+        )
+    });
+    // Hardcoded ExecutionSource::Mcp — MCP callers can never forge ScheduledDaily.
+    let target = resolve_compilation_target(
+        config,
+        ExecutionSource::Mcp,
+        false,
+        owned_tuple
+            .as_ref()
+            .map(|(u, id, m, ctx)| (u.as_str(), id.as_str(), m.as_str(), *ctx)),
+    )?;
+
+    match target {
+        CompilationTarget::BuiltinLocal {
+            model, ctx_size, ..
+        } => {
+            let lease = builtin_lease
+                .as_ref()
+                .context("missing builtin runtime lease")?;
+            let verified = verify_local_service_endpoint(&lease.base_url())?;
+            let resolver = PinnedSocketResolver::new(vec![verified.socket_addr])?;
+            let budget =
+                crate::compile::TokenBudget::for_context(ctx_size as usize, config.analysis_think);
+            let backend = OpenAiCompatBackend::new_with_resolver(
+                &verified.base_url,
+                Some(lease.api_key()),
+                &model,
+                timeout,
+                None,
+                resolver,
+                None,
+            )?
+            .with_prompts(config.prompts.clone())
+            .with_param_mode(ApiParamMode::LocalCompat)
+            .with_enable_thinking(Some(config.analysis_think))
+            .with_token_budget(typeriary_poc_privacy_gateway::gateway::TokenBudget {
+                max_output_tokens: budget.output_reserve_tokens as u32,
+                reasoning_tokens: None,
+            });
+            Ok(McpResolvedBackend {
+                backend: Box::new(backend),
+                target: JobTarget {
+                    target_kind: "builtin_local".into(),
+                    service_identity: lease.state.instance_id.clone(),
+                    model_id: model,
+                    routing_revision: config.routing_revision,
+                    auth_scope: "mcp_config".into(),
+                },
+                ctx_tokens: Some(ctx_size),
+                thinking_enabled: config.analysis_think,
+                _builtin_lease: builtin_lease,
+            })
+        }
+        CompilationTarget::ExternalLocal {
+            base_url,
+            origin,
+            service_identity,
+            model,
+            routing_revision,
+            ..
+        } => {
+            let verified = verify_local_service_endpoint(&base_url)?;
+            let api_key = match (
+                config.external_local.api_key.as_deref(),
+                config.external_local.api_key_origin.as_deref(),
+            ) {
+                (Some(key), Some(bound)) if bound == origin => Some(key),
+                _ => None,
+            };
+            let resolver = PinnedSocketResolver::new(vec![verified.socket_addr])?;
+            let budget = crate::compile::TokenBudget::for_context(8_192, config.analysis_think);
+            let backend = OpenAiCompatBackend::new_with_resolver(
+                &verified.base_url,
+                api_key,
+                &model,
+                timeout,
+                None,
+                resolver,
+                None,
+            )?
+            .with_prompts(config.prompts.clone())
+            .with_param_mode(ApiParamMode::LocalCompat)
+            .with_enable_thinking(Some(config.analysis_think))
+            .with_token_budget(typeriary_poc_privacy_gateway::gateway::TokenBudget {
+                max_output_tokens: budget.output_reserve_tokens as u32,
+                reasoning_tokens: None,
+            });
+            Ok(McpResolvedBackend {
+                backend: Box::new(backend),
+                target: JobTarget {
+                    target_kind: "external_local".into(),
+                    service_identity,
+                    model_id: model,
+                    routing_revision,
+                    auth_scope: "mcp_config".into(),
+                },
+                ctx_tokens: None,
+                thinking_enabled: config.analysis_think,
+                _builtin_lease: None,
+            })
+        }
+        CompilationTarget::RemoteApi {
+            endpoint,
+            origin,
+            model,
+            routing_revision,
+            ..
+        } => {
+            let verified = verify_public_https_endpoint(&endpoint)?;
+            let api_key = match (
+                config.remote_api.api_key.as_deref(),
+                config.remote_api.api_key_origin.as_deref(),
+            ) {
+                (Some(key), Some(bound)) if bound == origin => Some(key),
+                _ => None,
+            };
+            let resolver = verified.resolver()?;
+            let backend = OpenAiCompatBackend::new_with_resolver(
+                &verified.base_url,
+                api_key,
+                &model,
+                timeout,
+                None,
+                resolver,
+                None,
+            )?
+            .with_prompts(config.prompts.clone())
+            .with_param_mode(ApiParamMode::RemoteStrict);
+            Ok(McpResolvedBackend {
+                backend: Box::new(backend),
+                target: JobTarget {
+                    target_kind: "remote_api".into(),
+                    service_identity: origin,
+                    model_id: model,
+                    routing_revision,
+                    auth_scope: "mcp_config".into(),
+                },
+                ctx_tokens: None,
+                thinking_enabled: config.analysis_think,
+                _builtin_lease: None,
+            })
+        }
+        CompilationTarget::OfflineMock => {
+            bail!("unexpected offline mock resolution for MCP use_config")
+        }
+    }
+}
+
 impl Tool {
     fn execute(self, dir: &Path) -> Result<Value> {
         let store = || MemoryStore::open(dir);
@@ -351,35 +640,144 @@ impl Tool {
                 use_config,
             } => {
                 let range = CompileRange::resolve(range.unwrap_or_default(), since_ms, until_ms)?;
-                let loaded_config = if use_config.unwrap_or(false) {
-                    Some(GuiConfig::load(dir)?)
-                } else {
-                    None
+                if !use_config.unwrap_or(false) {
+                    // Default offline mock: tagged with offline_mock provenance; does NOT acquire compile lease (RFC §5.1).
+                    let mut vault = open_vault(dir)?;
+                    let privacy_revision = vault.privacy_revision()?;
+                    let exec = CompileExecutionContext {
+                        backend_kind: Some("offline_mock"),
+                        service_identity: Some("offline_mock"),
+                        model_id: Some("offline_mock"),
+                        prompt_version: Some(PROMPT_VERSION_PHASE1),
+                        privacy_revision: Some(privacy_revision),
+                        ..Default::default()
+                    };
+                    let report = compile_memories_in_range_with_budget(
+                        &store()?,
+                        &mut vault,
+                        &mut Queue::in_memory()?,
+                        &MockBackend::default(),
+                        CompileSettings {
+                            perspective,
+                            range,
+                            register_peers: register_peers.unwrap_or(false),
+                            custom_prompt: None,
+                            lease_ms: None,
+                        },
+                        &exec,
+                        |_| Ok(()),
+                    )
+                    .map_err(|err| {
+                        if let Some(exceeded) = err.downcast_ref::<CompileBudgetExceeded>() {
+                            anyhow!("{}", format_budget_exceeded_json(exceeded))
+                        } else {
+                            err
+                        }
+                    })?;
+                    return Ok(serde_json::to_value(report)?);
+                }
+
+                let cfg = GuiConfig::load(dir)?;
+                let resolved = resolve_mcp_config_backend(dir, &cfg)?;
+                let job_id = format!("mcp-{}-{}", std::process::id(), unix_time_ms());
+                let coordinator = CompileCoordinator::new(dir);
+                let mut lease_guard = coordinator.acquire(&job_id, ExecutionSource::Mcp)?;
+                let _ = lease_guard.set_phase(CompilePhase::Preparing);
+
+                let custom_prompt = cfg.prompts.for_perspective(perspective);
+                let lease_ms = cfg.timeout_secs.saturating_add(60).saturating_mul(1000) as i64;
+                let now_ms = unix_time_ms() as i64;
+                let mem_store = store()?;
+                let revisions = mem_store.revisions()?;
+                let mut vault = open_vault(dir)?;
+                let privacy_revision = vault.privacy_revision()?;
+
+                let queue_v2 = QueueV2::open(dir.join("queue-v2.sqlite3"))?;
+                queue_v2.enqueue(&NewJobV2 {
+                    job_id: job_id.clone(),
+                    purpose: "compile".into(),
+                    execution_source: "mcp".into(),
+                    target: resolved.target.clone(),
+                    range_start_ms: range.since_ms.unwrap_or(0) as i64,
+                    range_end_ms: range.until_ms.unwrap_or(now_ms.max(0) as u64) as i64,
+                    tz_name: "local".into(),
+                    project_filter: None,
+                    perspective: perspective.to_string(),
+                    prompt_version: PROMPT_VERSION_PHASE1.into(),
+                    privacy_revision,
+                    source_revision: revisions.source_revision,
+                    source_refs_json: "{}".into(),
+                    deadline_ms: now_ms.saturating_add(lease_ms),
+                    created_at_ms: now_ms,
+                })?;
+                let claimed = queue_v2
+                    .claim(&resolved.target, now_ms, lease_ms)?
+                    .context("failed to claim newly enqueued MCP compile job")?;
+                let _ = lease_guard.set_phase(CompilePhase::Running);
+
+                let budget = resolved
+                    .ctx_tokens
+                    .map(|ctx| TokenBudget::for_context(ctx as usize, resolved.thinking_enabled))
+                    .unwrap_or_else(TokenBudget::conservative_default);
+                let exec = CompileExecutionContext {
+                    budget: Some(budget),
+                    backend_kind: Some(&resolved.target.target_kind),
+                    service_identity: Some(&resolved.target.service_identity),
+                    model_id: Some(&resolved.target.model_id),
+                    prompt_version: Some(PROMPT_VERSION_PHASE1),
+                    privacy_revision: Some(privacy_revision),
+                    expected_destructive_revision: Some(revisions.destructive_revision),
+                    ..Default::default()
                 };
-                let backend: Box<dyn InferenceBackend> = match &loaded_config {
-                    Some(cfg) => cfg.analysis_backend()?,
-                    None => Box::new(MockBackend::default()),
-                };
-                let custom_prompt = loaded_config
-                    .as_ref()
-                    .and_then(|cfg| cfg.prompts.for_perspective(perspective));
-                let lease_ms = loaded_config
-                    .as_ref()
-                    .map(|cfg| cfg.timeout_secs.saturating_add(60).saturating_mul(1000) as i64);
-                serde_json::to_value(compile_memories_in_range(
-                    &store()?,
-                    &mut open_vault(dir)?,
-                    &mut Queue::open(dir.join("queue.sqlite3"))?,
-                    backend.as_ref(),
+
+                let result = compile_memories_in_range_with_budget(
+                    &mem_store,
+                    &mut vault,
+                    &mut Queue::in_memory()?,
+                    resolved.backend.as_ref(),
                     CompileSettings {
                         perspective,
                         range,
                         register_peers: register_peers.unwrap_or(false),
                         custom_prompt,
-                        lease_ms,
+                        lease_ms: Some(lease_ms),
                     },
+                    &exec,
                     |_| Ok(()),
-                )?)?
+                );
+                match result {
+                    Ok(report) => {
+                        let meta = json!({
+                            "compilation_id": report.id,
+                            "commit_count": report.commit_count,
+                            "backend_kind": resolved.target.target_kind,
+                        })
+                        .to_string();
+                        let _ = queue_v2.complete(
+                            &job_id,
+                            &resolved.target,
+                            claimed.lease_generation,
+                            unix_time_ms() as i64,
+                            &meta,
+                        );
+                        drop(lease_guard);
+                        serde_json::to_value(report)?
+                    }
+                    Err(err) => {
+                        let scrubbed = scrub_saved_keys(dir, &err.to_string());
+                        let _ = queue_v2.mark_failed(
+                            &job_id,
+                            &resolved.target,
+                            claimed.lease_generation,
+                            &scrubbed,
+                        );
+                        drop(lease_guard);
+                        if let Some(exceeded) = err.downcast_ref::<CompileBudgetExceeded>() {
+                            bail!("{}", format_budget_exceeded_json(exceeded));
+                        }
+                        bail!("{scrubbed}");
+                    }
+                }
             }
             Self::VaultList {} => serde_json::to_value(open_vault(dir)?.list_entities()?)?,
             Self::VaultRegister {
@@ -388,13 +786,23 @@ impl Tool {
                 aliases,
             } => {
                 let aliases = aliases.unwrap_or_default();
-                json!(open_vault(dir)?.register(
+                let mut vault = open_vault(dir)?;
+                let token = vault.register(
                     kind,
                     &canonical,
-                    &aliases.iter().map(String::as_str).collect::<Vec<_>>()
-                )?)
+                    &aliases.iter().map(String::as_str).collect::<Vec<_>>(),
+                )?;
+                invalidate_queue_privacy_revision(dir, vault.privacy_revision()?)?;
+                json!(token)
             }
-            Self::VaultForget { selector } => json!(open_vault(dir)?.forget(&selector)?),
+            Self::VaultForget { selector } => {
+                let mut vault = open_vault(dir)?;
+                let removed = vault.forget(&selector)?;
+                if removed {
+                    invalidate_queue_privacy_revision(dir, vault.privacy_revision()?)?;
+                }
+                json!(removed)
+            }
             Self::MemoryDelete { id } => json!(store()?.delete_commit(id)?),
             Self::MemoryPurge { older_than_days } => {
                 json!(store()?.purge_older_than_days(older_than_days)?)
@@ -406,7 +814,11 @@ impl Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{store::NewCommit, test_support::ScratchDir};
+    use crate::{
+        config::{ConfigUpdate, ExternalLocalUpdate, RemoteApiUpdate},
+        store::NewCommit,
+        test_support::ScratchDir,
+    };
 
     fn reply(dir: &Path, method: &str, params: Value) -> Value {
         let request = json!({"jsonrpc":"2.0","id":"client-id","method":method,"params":params});
@@ -459,11 +871,12 @@ mod tests {
     fn calls_all_tools_against_one_local_store() -> Result<()> {
         let dir = ScratchDir::new()?;
         let dir = dir.path();
-        GuiConfig {
-            mode: crate::config::BackendMode::CustomApi,
-            ..Default::default()
-        }
-        .save(dir)?;
+        GuiConfig::default()
+            .updated(ConfigUpdate {
+                mode: Some(BackendMode::RemoteApi),
+                ..Default::default()
+            })?
+            .save(dir)?;
         let call = |name: &str, args: Value| -> Value {
             let r = reply(dir, "tools/call", json!({"name":name,"arguments":args}));
             let result = &r["result"];
@@ -521,6 +934,11 @@ mod tests {
         );
         assert_eq!(report["perspective"], "weekly");
         assert_eq!(report["commit_count"], 1);
+        assert_eq!(report["backend_kind"], "offline_mock");
+        assert_eq!(report["privacy_revision"], 2);
+        assert!(!CompileCoordinator::new(dir).is_translation_paused_by_compile());
+        assert!(!dir.join("queue.sqlite3").exists());
+        assert!(!dir.join("queue-internal-compat.sqlite3").exists());
         assert_eq!(call("vault_forget", json!({"selector":"Al"})), true);
         assert!(call("vault_list", json!({})).as_array().unwrap().is_empty());
         assert_eq!(call("memory_delete", json!({"id":1})), true);
@@ -549,7 +967,28 @@ mod tests {
         assert_ne!(r2["result"]["isError"], true);
         let text2 = r2["result"]["content"][0]["text"].as_str().unwrap();
         assert!(!text2.contains("隐秘联系人"));
+        assert!(text2.contains("offline_mock"));
         assert!(open_vault(dir2.path())?.list_entities()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_rejects_forbidden_override_and_execution_source_fields() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        for bad_args in [
+            json!({"perspective":"daily","execution_source":"scheduled_daily"}),
+            json!({"perspective":"daily","source":"scheduled_daily"}),
+            json!({"perspective":"daily","endpoint":"https://evil.example/v1"}),
+            json!({"perspective":"daily","api_key":"sk-nope"}),
+            json!({"perspective":"daily","translate":{"enabled":true}}),
+        ] {
+            let r = reply(
+                dir.path(),
+                "tools/call",
+                json!({"name":"compile_report","arguments":bad_args}),
+            );
+            assert_eq!(r["result"]["isError"], true);
+        }
         Ok(())
     }
 
@@ -613,26 +1052,177 @@ mod tests {
     }
 
     #[test]
-    fn tool_errors_scrub_saved_api_keys() -> Result<()> {
+    fn tool_errors_scrub_saved_v2_api_keys() -> Result<()> {
         let dir = ScratchDir::new()?;
-        let main_key = "sk-mcp-main-secret-1111";
-        let translate_key = "sk-mcp-translate-secret-2222";
-        GuiConfig {
-            api_key: Some(main_key.into()),
-            translate: crate::config::TranslateConfig {
-                api_key: Some(translate_key.into()),
+        let ext_key = "sk-mcp-external-secret-1111";
+        let remote_key = "sk-mcp-remote-secret-2222";
+        GuiConfig::default()
+            .updated(ConfigUpdate {
+                external_local: Some(ExternalLocalUpdate {
+                    base_url: Some("http://127.0.0.1:8080/v1".into()),
+                    model: Some("local-m".into()),
+                    api_key: Some(ext_key.into()),
+                    ..Default::default()
+                }),
+                remote_api: Some(RemoteApiUpdate {
+                    endpoint: Some("https://93.184.216.34/v1".into()),
+                    model: Some("remote-m".into()),
+                    api_key: Some(remote_key.into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            },
-            ..Default::default()
-        }
-        .save(dir.path())?;
+            })?
+            .save(dir.path())?;
         let scrubbed = scrub_saved_keys(
             dir.path(),
-            &format!("upstream failed with Bearer {main_key} and {translate_key}"),
+            &format!("upstream failed with Bearer {ext_key} and {remote_key}"),
         );
-        assert!(!scrubbed.contains(main_key));
-        assert!(!scrubbed.contains(translate_key));
+        assert!(!scrubbed.contains(ext_key));
+        assert!(!scrubbed.contains(remote_key));
         assert!(scrubbed.contains("[credential hidden]"));
         Ok(())
+    }
+
+    #[test]
+    fn compile_report_real_inference_acquires_lease_and_uses_queue_v2() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let mut vault = open_vault(dir.path())?;
+        vault.register(EntityKind::Person, "Alice", &[])?;
+        let expected_rev = vault.privacy_revision()?;
+        assert_eq!(expected_rev, 2);
+
+        let server = tiny_http::Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let base_url = format!("http://{}/v1", server.server_addr());
+
+        GuiConfig::default()
+            .updated(ConfigUpdate {
+                mode: Some(BackendMode::ExternalLocal),
+                external_local: Some(ExternalLocalUpdate {
+                    base_url: Some(base_url),
+                    model: Some("fixture-model".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })?
+            .save(dir.path())?;
+
+        MemoryStore::open(dir.path())?.insert_commit(&NewCommit {
+            timestamp_ms: 1000,
+            dwell_ms: None,
+            app: "editor".into(),
+            window_title: "Notes".into(),
+            peer_name: None,
+            session_id: 1,
+            origin: "Typing".into(),
+            reason: "SendClear".into(),
+            text: "完成统一推理迁移".into(),
+        })?;
+
+        let worker = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(3)) else {
+                    break;
+                };
+                let is_chat = req.url().ends_with("/chat/completions");
+                let body = if is_chat {
+                    json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": r#"{"main_work":["完成统一推理迁移"],"problems":[],"side_tracks":[]}"#
+                            }
+                        }]
+                    })
+                } else {
+                    json!({"data": [{"id": "fixture-model"}]})
+                };
+                let resp = tiny_http::Response::from_string(body.to_string()).with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .unwrap(),
+                );
+                let _ = req.respond(resp);
+                if is_chat {
+                    break;
+                }
+            }
+        });
+
+        let r = reply(
+            dir.path(),
+            "tools/call",
+            json!({"name":"compile_report","arguments":{"perspective":"daily","use_config":true}}),
+        );
+        worker.join().unwrap();
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let report: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(report["backend_kind"], "external_local");
+        assert_eq!(report["privacy_revision"], expected_rev);
+        assert!(dir.path().join("queue-v2.sqlite3").exists());
+        assert!(!dir.path().join("queue.sqlite3").exists());
+        assert!(!dir.path().join("queue-internal-compat.sqlite3").exists());
+        let queue_v2 = QueueV2::open(dir.path().join("queue-v2.sqlite3"))?;
+        let job_id: String = rusqlite::Connection::open(dir.path().join("queue-v2.sqlite3"))?
+            .query_row(
+                "SELECT job_id FROM jobs_v2 ORDER BY created_at_ms DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+        let job = queue_v2.get(&job_id)?.context("missing job_v2")?;
+        assert_eq!(job.privacy_revision, expected_rev);
+        // Stale pending job must be invalidated on vault_forget.
+        queue_v2.enqueue(&NewJobV2 {
+            job_id: "mcp-stale-priv-job".into(),
+            purpose: "compile".into(),
+            execution_source: "mcp".into(),
+            target: job.target.clone(),
+            range_start_ms: 0,
+            range_end_ms: 1000,
+            tz_name: "local".into(),
+            project_filter: None,
+            perspective: "daily".into(),
+            prompt_version: PROMPT_VERSION_PHASE1.into(),
+            privacy_revision: expected_rev,
+            source_revision: 1,
+            source_refs_json: "{}".into(),
+            deadline_ms: 9_999_999_999_999,
+            created_at_ms: 1,
+        })?;
+        let forget_r = reply(
+            dir.path(),
+            "tools/call",
+            json!({"name":"vault_forget","arguments":{"selector":"Alice"}}),
+        );
+        assert_eq!(forget_r["result"]["isError"], false, "{forget_r}");
+        let stale = queue_v2
+            .get("mcp-stale-priv-job")?
+            .context("missing stale job")?;
+        assert_eq!(
+            stale.state,
+            typeriary_poc_privacy_gateway::queue::JobStateV2::Failed
+        );
+        // Lease must be released once compile finishes.
+        assert!(!CompileCoordinator::new(dir.path()).is_translation_paused_by_compile());
+        Ok(())
+    }
+
+    #[test]
+    fn budget_exceeded_json_contains_structured_fields() {
+        let exceeded = CompileBudgetExceeded {
+            effective_ctx: 4096,
+            allowed_input_tokens: 2816,
+            required_tokens: 5000,
+            suggested_since_ms: Some(100),
+            suggested_until_ms: Some(200),
+            reason: "input_exceeds_context_budget".into(),
+        };
+        let parsed: Value = serde_json::from_str(&format_budget_exceeded_json(&exceeded)).unwrap();
+        assert_eq!(parsed["error"], "budget_exceeded");
+        assert_eq!(parsed["effective_ctx"], 4096);
+        assert_eq!(parsed["allowed_input_tokens"], 2816);
+        assert_eq!(parsed["required_tokens"], 5000);
+        assert_eq!(parsed["suggested_since_ms"], 100);
+        assert_eq!(parsed["suggested_until_ms"], 200);
     }
 }

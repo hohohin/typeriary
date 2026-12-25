@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.11.0 — 2026-12-25
+
+- **统一 `/v1` 推理架构与零 Ollama 内置引擎（RFC-001）**：彻底移除旧版 Ollama 集成（`ollama.rs`）与独立远程翻译 API；全面升级至 OpenAI 兼容 `/v1` 协议与 `config.json` v2（支持并发修订合并与 `409` 冲突保护、`routing_revision`）。内置按需托管 `llama-server b13368`（支持 CUDA 13.5 / CUDA 12.4 / Vulkan / CPU 自动推荐与兼容回退、Named Job Object 生命周期、DPAPI 保护临时 `LLAMA_API_KEY`、按空闲时长自动休眠），内置 `qwen3.5-9b` / `qwen3.5-4b` 预设与 `typeriary llm`（`status|install|import|discover|unload`）本地 GGUF 离线导入；新增目标隔离队列 `queue-v2.sqlite3` 与旧队列隔离。
+- **本机引擎（Strata）真实连通校验与原生低思考精翻**：重构外部本机 `/v1` 发现与连接体验——过滤非大模型本地端口（校验 `/v1/models` 与服务特征），支持 Strata `0.1.93` `/v1/status` 实时载入态/并发态与请求记录策略解析；移除独立「测试连接」按钮，将真实 1-token `POST /v1/chat/completions` 推理验证、严格模型核对及未加载显存唤醒确认弹窗（`requires_wake_confirm` / `allow_wake`）合入「连接并启用」。实时翻译精翻阶段针对 Strata 自动启用低思考推理（`reasoning_effort: "low"`，`max_tokens: 1024`），遇不支持服务端自动降级为 `<notes>`/`<translation>` 结构化路径。
+- **分层复盘、每日自动复盘与运行态智能体轨迹**：模块化重构 `compile/`，落地脱敏后上下文 `TokenBudget` 校验与超限范围建议、长范围分层摘要（含覆盖缺口标注与本地证据回查）、跨进程 `compile-lease.json` 复盘租约互斥，以及默认关闭的 `DailyReviewScheduler`（支持 4 种目标策略、按日去重、隐私锁锁定态后台执行与手动补做）。新增纯内存 `CompileAgentTrace` / `TraceObserver`（FIFO 上限 16 条，不落盘、不含 `[SECRET]`、删改记忆或遗忘词条时同步擦除），支持在控制台回查复盘多步脱敏输入、思考过程与耗时。
+- **实时翻译热路径提速、稳定性修复与四层草稿防污染**：消除翻译悬浮条出现滞后（脱离锁持有、120 ms 复盘租约快缓存、5 s 网卡缓存与 15 s 策略缓存）；修复微信延迟 OCR 接管、只读/不可达 UIA 误触发清空与瞬时 `hwndFocus == 0` 导致悬浮条无故消失的 3 处竞态；落地四层输入草稿防污染机制——Rime Lua 新增 `Alt+S`/`Ctrl+Enter`（`clear`）及 `Delete`/`Ctrl+Z`/`Ctrl+Y`/非全选 `Ctrl+X`/方向与行首尾键（`resync`），终态全窗口清理（`clear_window` 绝不转入挂起态），禁止盲打模式复活旧挂起草稿并加宿主鼠标点击重置，以及沉降后 UIA 真值持续纠偏。
+
 ## v0.10.1 — 2026-12-24
 
 - **原生双浮窗平滑显隐与共享动效原语**：提炼共享 `FadeAnim`（120 ms 淡入 / 100 ms 淡出 cubic ease-out，遵循 `SPI_GETCLIENTAREAANIMATION` 减少动态效果开关）及 `DibSurface::commit_layered_alpha` / `SurfaceCache::current` 复用原语；Translate HUD 落地可打断淡入淡出（淡出期即时清空视图并返回 `HTTRANSPARENT` 透传点击，避免误触残留）。

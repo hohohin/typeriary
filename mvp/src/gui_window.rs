@@ -366,11 +366,8 @@ impl MainWindowHook {
 impl Drop for MainWindowHook {
     fn drop(&mut self) {
         unsafe {
-            let _ = RemoveWindowSubclass(
-                self.hwnd,
-                Some(main_window_proc),
-                MAIN_WAKEUP_SUBCLASS_ID,
-            );
+            let _ =
+                RemoveWindowSubclass(self.hwnd, Some(main_window_proc), MAIN_WAKEUP_SUBCLASS_ID);
         }
     }
 }
@@ -460,9 +457,14 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
             .with_position(PhysicalPosition::new(bounds.x, bounds.y))
             .with_maximized(bounds.maximized)
     } else {
-        builder.with_inner_size(LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+        builder.with_inner_size(LogicalSize::new(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        ))
     };
-    let window = builder.build(&event_loop).context("create desktop window")?;
+    let window = builder
+        .build(&event_loop)
+        .context("create desktop window")?;
     let main_hwnd = HWND(window.hwnd() as _);
     let _wakeup_hook = MainWindowHook::install(main_hwnd, event_loop.create_proxy());
     apply_window_theme(main_hwnd, &initial_visual);
@@ -587,9 +589,8 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
             }
             Event::UserEvent(TrayAction::LockPrivacy) => {
                 server.lock_privacy();
-                let _ = view.evaluate_script(
-                    "window.dispatchEvent(new Event('typeriary-privacy-locked'))",
-                );
+                let _ = view
+                    .evaluate_script("window.dispatchEvent(new Event('typeriary-privacy-locked'))");
             }
             Event::UserEvent(TrayAction::ToggleTranslatePause) => {
                 server.toggle_translate_pause();
@@ -740,12 +741,7 @@ impl Tray {
             if state.translate_enabled && !state.translate_paused {
                 let _ = AppendMenuW(menu, MF_STRING, TOGGLE_TRANSLATE, w!("暂停实时翻译"));
             } else {
-                let flags = if !state.translate_enabled && state.privacy_locked {
-                    MF_STRING | MF_GRAYED
-                } else {
-                    MF_STRING
-                };
-                let _ = AppendMenuW(menu, flags, TOGGLE_TRANSLATE, w!("恢复实时翻译"));
+                let _ = AppendMenuW(menu, MF_STRING, TOGGLE_TRANSLATE, w!("恢复实时翻译"));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, EXIT_APP, w!("退出 Typeriary"));

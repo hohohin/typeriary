@@ -16,18 +16,18 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
+pub(crate) use typeriary_poc_capture_win::win_sensor::{
+    Apartment, integrity_level, process_identity as process_identity_for_pid,
+};
 use typeriary_poc_capture_win::{
     core::{Access, ContextSnapshot, FocusTextScope, PrivacyGuard},
     privacy::{LocalPrivacyGuard, window_access},
-};
-pub(crate) use typeriary_poc_capture_win::win_sensor::{
-    Apartment, integrity_level, process_identity as process_identity_for_pid,
 };
 use windows::{
     Win32::{
         Foundation::{
             E_ACCESSDENIED, E_FAIL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HGLOBAL, HWND,
-            RECT, WAIT_OBJECT_0,
+            POINT, RECT, WAIT_OBJECT_0,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_REVISION, ACL, AddAccessAllowedAce, GetLengthSid,
@@ -68,8 +68,8 @@ use windows::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
-                GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
-                GetWindowTextW, GetWindowThreadProcessId,
+                GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
+                GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
             },
         },
     },
@@ -263,6 +263,7 @@ struct EditableTracker {
     ignore_through: Option<Instant>,
     composing_window: Option<WindowKey>,
     uia_suppress_until: Option<Instant>,
+    rime_settle_until: Option<(WindowKey, Instant)>,
 }
 
 struct FocusedControl {
@@ -371,7 +372,11 @@ impl ObservedScope {
     fn is_empty_current_line(&self) -> bool {
         self.scope.editable
             && self.full_text.is_none()
-            && self.scope.current_line.as_deref().is_some_and(is_blank_text)
+            && self
+                .scope
+                .current_line
+                .as_deref()
+                .is_some_and(is_blank_text)
     }
 }
 
@@ -514,14 +519,16 @@ impl RimeContextSources {
             if edits.injecting || edits.ignore_through.is_some_and(|end| observed_at <= end) {
                 return;
             }
-            edits.focused_control = editable.map(|(id, _)| id).or(scope_control_id).map(|control_id| {
-                FocusedControl {
-                    window,
-                    focus,
-                    control_id,
-                    observed_at,
-                }
-            });
+            edits.focused_control =
+                editable
+                    .map(|(id, _)| id)
+                    .or(scope_control_id)
+                    .map(|control_id| FocusedControl {
+                        window,
+                        focus,
+                        control_id,
+                        observed_at,
+                    });
             let suppressed = edits.composing_window == Some(window)
                 || edits
                     .uia_suppress_until
@@ -552,8 +559,9 @@ impl RimeContextSources {
                 scope,
                 full_text: full_text.clone(),
             });
-            let Some(control_id) = editable.map(|(id, _)| id).or(scope_control_id
-                .filter(|_| edits.scope.as_ref().is_some_and(|s| s.scope.editable)))
+            let Some(control_id) =
+                editable.map(|(id, _)| id).or(scope_control_id
+                    .filter(|_| edits.scope.as_ref().is_some_and(|s| s.scope.editable)))
             else {
                 edits.current = None;
                 edits.seen = edits.edit_seq;
@@ -620,6 +628,7 @@ impl RimeContextSources {
         edits.current = None;
         edits.focused_control = None;
         edits.scope = None;
+        edits.rime_settle_until = None;
         edits.seen = edits.edit_seq;
     }
 
@@ -703,8 +712,10 @@ impl RimeContextSources {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|(key, _, at)| {
-                *key == window && now.saturating_duration_since(*at) < UIA_CONTEXT_TTL
+            .is_some_and(|(key, context, at)| {
+                context.access == Access::Normal
+                    && *key == window
+                    && now.saturating_duration_since(*at) < UIA_CONTEXT_TTL
             })
     }
 
@@ -721,6 +732,17 @@ impl RimeContextSources {
         dialog_scope_title(peer.as_deref().or(context.peer_name.as_deref()), context)
     }
 
+    fn note_rime_edit(&self, window: WindowKey, now: Instant) {
+        let mut edits = self.editable.lock().unwrap();
+        let deadline = now + COMPOSING_UIA_SETTLE;
+        edits.rime_settle_until = Some(match edits.rime_settle_until {
+            Some((prev_window, prev_until)) if prev_window == window => {
+                (window, prev_until.max(deadline))
+            }
+            _ => (window, deadline),
+        });
+    }
+
     pub(crate) fn is_editable_empty_since(
         &self,
         window: WindowKey,
@@ -729,17 +751,26 @@ impl RimeContextSources {
         now: Instant,
     ) -> bool {
         let edits = self.editable.lock().unwrap();
+        let in_rime_settle = |observed_at: Instant| {
+            edits
+                .rime_settle_until
+                .is_some_and(|(w, until)| w == window && observed_at <= until)
+        };
         if let Some(scope) = edits.scope.as_ref().filter(|s| {
             (s.window, s.focus) == (window, focus)
                 && s.observed_at >= since
                 && now.saturating_duration_since(s.observed_at) < UIA_CONTEXT_TTL
         }) {
+            if in_rime_settle(scope.observed_at) {
+                return false;
+            }
             return scope.is_empty_editable() || scope.is_empty_current_line();
         }
         edits.current.as_ref().is_some_and(|b| {
             (b.window, b.focus) == (window, focus)
                 && b.observed_at >= since
                 && now.saturating_duration_since(b.observed_at) < UIA_CONTEXT_TTL
+                && !in_rime_settle(b.observed_at)
                 && b.text.as_deref().is_some_and(is_blank_text)
         })
     }
@@ -816,6 +847,7 @@ impl RimeContextSources {
         edits.current = None;
         edits.focused_control = None;
         edits.scope = None;
+        edits.rime_settle_until = None;
         edits.ignore_through = Some(Instant::now());
     }
 
@@ -893,6 +925,9 @@ impl RimeContextSources {
             .is_some_and(|s| (s.window, s.focus) != (window, focus))
         {
             edits.scope = None;
+        }
+        if edits.rime_settle_until.is_some_and(|(w, _)| w != window) {
+            edits.rime_settle_until = None;
         }
         drop(edits);
         // The header watcher reports context transitions. Its last peer stays current
@@ -1002,6 +1037,9 @@ struct PipeDraft {
     // An intercepted Enter retains its draft until send succeeds, another edit or blur.
     deferred: bool,
     uia_changed_at: Option<Instant>,
+    last_rime_input_at: Option<Instant>,
+    was_left_down: bool,
+    blind_click_reset: bool,
     lua_composing: Option<WindowKey>,
     fallback_composing: bool,
     reported_composing: bool,
@@ -1162,6 +1200,25 @@ fn left_button_down() -> bool {
     unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 }
 }
 
+fn cursor_in_host_process(target_pid: u32) -> bool {
+    if target_pid == 0 || target_pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_err() {
+            return false;
+        }
+        let hwnd = WindowFromPoint(point);
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == target_pid && pid != std::process::id()
+    }
+}
+
 enum Edit {
     Rime(RimePipeEvent),
     Uia,
@@ -1255,9 +1312,226 @@ impl PipeDraft {
         self.translation = ScopeTranslation::default();
         self.deferred = false;
         self.uia_changed_at = None;
+        self.blind_click_reset = false;
         if let Some(bridge) = bridge {
             bridge.on_clear();
         }
+    }
+
+    fn clear_window_state(
+        &mut self,
+        window: WindowKey,
+        extra_window: Option<WindowKey>,
+        sources: &RimeContextSources,
+        now: Instant,
+        bridge: Option<&dyn RimeTranslateBridge>,
+    ) {
+        self.composer.clear_window(window);
+        sources.invalidate_seed(window);
+        if let Some(other) = extra_window
+            && other != window
+        {
+            self.composer.clear_window(other);
+            sources.invalidate_seed(other);
+        }
+        self.clear_composing(window, sources, now, bridge);
+        if let Some(reranker) = &self.reranker {
+            reranker.clear_active();
+        }
+        self.hide(bridge);
+    }
+
+    fn handle_resync(
+        &mut self,
+        target: InputFocus,
+        sources: &RimeContextSources,
+        now: Instant,
+        bridge: Option<&dyn RimeTranslateBridge>,
+    ) {
+        if let Some(scope) = sources
+            .uia_scope(target, now)
+            .filter(|s| s.scope.editable && s.full_text.is_some())
+        {
+            self.translation.pending_edit = Some((now, target, scope.control));
+        } else {
+            self.composer.clear_window(target.window);
+            if let Some(reranker) = &self.reranker {
+                reranker.clear_active();
+            }
+            self.hide(bridge);
+        }
+    }
+
+    fn observe_mouse_click(
+        &mut self,
+        target: InputFocus,
+        sources: &RimeContextSources,
+        now: Instant,
+        left_down: bool,
+        in_host_process: bool,
+    ) {
+        let clicked = left_down && !self.was_left_down;
+        self.was_left_down = left_down;
+        if clicked
+            && in_host_process
+            && self.composer.draft_text().is_some()
+            && sources
+                .uia_scope(target, now)
+                .and_then(|s| s.full_text)
+                .is_none()
+        {
+            self.blind_click_reset = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_terminal(
+        &mut self,
+        event: RimePipeEvent,
+        target: InputFocus,
+        window: WindowKey,
+        reply: Option<mpsc::SyncSender<bool>>,
+        sources: &RimeContextSources,
+        deduper: &Mutex<RecentRimeDeduper>,
+        bridge: Option<&dyn RimeTranslateBridge>,
+        now: Instant,
+        inspect: impl Fn() -> Option<InspectedWindow>,
+        still_current: impl Fn() -> bool,
+        mut on_commit: impl FnMut(NewCommit) -> Result<()>,
+    ) -> Result<()> {
+        let composing =
+            self.is_composing(window) || crate::translate_hud::weasel_candidate_visible();
+        self.clear_composing(window, sources, now, bridge);
+        // A waiting IME can hold the host UI thread. When there is no
+        // active draft, Enter cannot be intercepted — release the IME
+        // immediately before any blocking UIA COM inspect().
+        let mut reply = reply;
+        if event.op == RimeOp::Enter
+            && self.composer.context().is_none()
+            && let Some(tx) = reply.take()
+        {
+            let _ = tx.send(false);
+        }
+        // Only reuse the approval for this active draft and the same
+        // focused control without invoking blocking UIA COM inspect()
+        // before reply.send().
+        let cached_approval = reply.is_some() && self.composer.context().is_some();
+        let cached_inspected = if cached_approval {
+            self.composer.context().map(|active| InspectedWindow {
+                app: active.app.clone(),
+                title: window_title(window),
+                anchor: self.approved_anchor,
+            })
+        } else {
+            None
+        };
+        // A menu paste can be observed between the last poll and Enter.
+        // Consume it under cached/fresh inspection before deciding which text to send.
+        if event.op == RimeOp::Enter
+            && reply.is_some()
+            && !self.deferred
+            && !composing
+            && sources.has_uia_edit(window, now)
+        {
+            self.edit(
+                Edit::Uia,
+                target,
+                sources,
+                deduper,
+                bridge,
+                now,
+                || {
+                    if cached_approval {
+                        cached_inspected.clone()
+                    } else {
+                        inspect()
+                    }
+                },
+                || None,
+            );
+        }
+        let inspected = if cached_approval {
+            cached_inspected
+        } else {
+            inspect()
+        };
+        let Some(inspected) =
+            inspected.filter(|_| still_current() && !sources.privacy_denied(window, now))
+        else {
+            self.composer.clear_window(window);
+            self.reject(target, sources, bridge);
+            return Ok(());
+        };
+        let context = self.context(target, &inspected, sources, now, bridge);
+        let draft = self.composer.draft_text().unwrap_or("");
+        if event.op == RimeOp::Enter {
+            let intercept = bridge.is_some_and(|b| {
+                !composing
+                    && !sources.uia_scope(target, now).is_some_and(|scope| {
+                        scope.selection().is_some() || scope.full_text.is_none()
+                    })
+                    && b.should_intercept_enter(window, &context, draft)
+            });
+            let intercepted = reply.is_some_and(|reply| reply.send(intercept).is_ok() && intercept);
+            // Answer before querying UIA, so the IME can release the UI
+            // thread. A shared native HWND alone cannot authorize sending
+            // or storing a draft after focus moves to a password field.
+            if cached_approval {
+                let Some(current) = inspect() else {
+                    self.composer.clear_window(window);
+                    self.reject(target, sources, bridge);
+                    return Ok(());
+                };
+                let current = sources.resolve(window, current.app, current.title, Instant::now());
+                if !current.same_scope(&context) {
+                    self.clear_window_state(window, None, sources, now, bridge);
+                    return Ok(());
+                }
+            }
+            if intercepted && let Some(bridge) = bridge {
+                self.deferred = true;
+                if let Some(reranker) = &self.reranker {
+                    if !draft.trim().is_empty() {
+                        reranker.record_commit(draft);
+                    }
+                    reranker.clear_active();
+                }
+                deduper.lock().unwrap().record_clear(&context.app, now);
+                bridge.request_send_translation(
+                    window,
+                    context,
+                    draft.to_owned(),
+                    inspected.anchor,
+                );
+                return Ok(());
+            }
+        } else {
+            let mut deduper = deduper.lock().unwrap();
+            deduper.record(&context.app, draft, now);
+            deduper.record_clear(&context.app, now);
+        }
+        sources.invalidate_seed(window);
+        self.hide(bridge);
+        let commit = self
+            .composer
+            .ingest_focused(context, event, target.hwnd, now);
+        // Ensure no earlier suspended tuple for this window survives Enter/Clear/Cancel.
+        self.composer.clear_window(window);
+        if let Some(mut commit) = commit {
+            if let Some(reranker) = &self.reranker {
+                reranker.record_commit(&commit.text);
+                reranker.clear_active();
+            }
+            deduper
+                .lock()
+                .unwrap()
+                .record(&commit.app, &commit.text, now);
+            commit.dwell_ms = sources.record_commit_dwell(window, commit.peer_name.as_deref(), now);
+            on_commit(commit)?;
+        } else if let Some(reranker) = &self.reranker {
+            reranker.clear_active();
+        }
+        Ok(())
     }
 
     fn suspend(&mut self, now: Instant, bridge: Option<&dyn RimeTranslateBridge>) {
@@ -1310,7 +1584,7 @@ impl PipeDraft {
             return;
         };
         let same_target = target.window == (active.window_id, active.process_id)
-            && target.hwnd == self.approved_focus;
+            && (target.hwnd == self.approved_focus || target.hwnd.is_none());
         if same_target && sources.privacy_denied(target.window, now) {
             self.reject(target, sources, bridge);
         } else if !same_target
@@ -1323,12 +1597,8 @@ impl PipeDraft {
         } else {
             let active_peer = active.peer_name.clone();
             let active_app = active.app.clone();
-            let updated = sources.resolve(
-                target.window,
-                active_app,
-                window_title(target.window),
-                now,
-            );
+            let updated =
+                sources.resolve(target.window, active_app, window_title(target.window), now);
             let peer_changed = peers_conflict(active_peer.as_deref(), updated.peer_name.as_deref())
                 || (active_peer.is_some()
                     && updated.peer_name.is_none()
@@ -1469,6 +1739,7 @@ impl PipeDraft {
                 let Some(text) = sources.take_uia_edit(&context, target.hwnd, now) else {
                     return;
                 };
+                self.blind_click_reset = false;
                 if is_blank_text(&text) {
                     self.composer.clear_scope(Some(&context), target.hwnd);
                 } else if !self
@@ -1481,6 +1752,7 @@ impl PipeDraft {
             }
             Edit::Rime(mut event) => {
                 self.deferred = false;
+                self.last_rime_input_at = Some(now);
                 let paste = event.op == RimeOp::Paste;
                 let mut live = sources.uia_editable(&context, target.hwnd, now);
                 if paste
@@ -1491,6 +1763,13 @@ impl PipeDraft {
                 }
                 let live_text = live.as_ref().map(|s| s.text.as_str());
                 let pending = live.as_ref().is_some_and(|s| s.pending);
+                if matches!(event.op, RimeOp::Commit | RimeOp::Ascii | RimeOp::Paste)
+                    && self.blind_click_reset
+                    && live_text.is_none()
+                {
+                    self.composer.clear_window(target.window);
+                    self.blind_click_reset = false;
+                }
                 let seed_needed = self.composer.draft_text().is_none();
                 if paste {
                     self.composer
@@ -1542,6 +1821,8 @@ impl PipeDraft {
                         .unwrap()
                         .record(&context.app, &event.text, now);
                 }
+                let is_direct_insert = matches!(event.op, RimeOp::Commit | RimeOp::Ascii);
+                let was_merged = merged.is_some();
                 if let Some(text) = merged {
                     self.composer
                         .sync_from_uia_edit(context.clone(), &text, target.hwnd);
@@ -1551,8 +1832,19 @@ impl PipeDraft {
                     self.composer
                         .ingest_focused(context.clone(), event, target.hwnd, now);
                 }
-                if let Some(live) = live {
+                if let Some(live) = live
+                    && (was_merged || self.composer.draft_text() == Some(live.text.as_str()))
+                {
                     sources.mark_uia_edit_seen(target.window, live.seq);
+                }
+                if !self.is_composing(target.window)
+                    && is_direct_insert
+                    && self
+                        .composer
+                        .draft_text()
+                        .is_some_and(|text| !is_blank_text(text))
+                {
+                    sources.note_rime_edit(target.window, now);
                 }
             }
         }
@@ -1633,9 +1925,9 @@ impl PipeDraft {
             scope.and_then(|s| s.dialog_title.clone())
         };
         let previous_anchor = self.translation.selection_anchor;
-        let change = self
-            .translation
-            .update(target, scope, peer, dialog_title, draft, edited, dragging);
+        let change =
+            self.translation
+                .update(target, scope, peer, dialog_title, draft, edited, dragging);
         let selection_anchor =
             self.translation
                 .selection_anchor
@@ -1704,8 +1996,7 @@ impl PipeDraft {
         let allow_control_drop = scope.as_ref().is_some_and(|s| s.scope.editable)
             && self.composer.draft_text().is_some()
             && !self.translation.active.as_ref().is_some_and(|active| {
-                active.full_text.is_none()
-                    || active.kind != TranslateScopeKind::EditableCurrentLine
+                active.full_text.is_none() || active.kind != TranslateScopeKind::EditableCurrentLine
             });
         let switched_non_editable = self
             .translation
@@ -1784,7 +2075,27 @@ impl PipeDraft {
             .as_ref()
             .filter(|_| selection.is_some())
             .and_then(|s| s.scope.anchor);
+        let reconcile_text = if !self.is_composing(target.window)
+            && !self.deferred
+            && !sources.uia_suppressed(target.window, now)
+            && let Some(scope) = scope.as_ref()
+            && scope.scope.editable
+            && let Some(actual) = scope.full_text.as_deref()
+            && !is_blank_text(actual)
+            && self
+                .last_rime_input_at
+                .is_none_or(|at| scope.observed_at >= at + COMPOSING_UIA_SETTLE)
+            && (self.composer.draft_text().is_some_and(|buf| buf != actual)
+                || self.translation.active.as_ref().is_some_and(|p| {
+                    p.kind == TranslateScopeKind::EditableCurrentLine
+                        && p.full_text.as_deref() != Some(actual)
+                })) {
+            Some(actual)
+        } else {
+            None
+        };
         if !edited
+            && reconcile_text.is_none()
             && (dragging
                 || selection == prior_selection && anchor == self.translation.selection_anchor)
         {
@@ -1796,10 +2107,16 @@ impl PipeDraft {
             bridge.on_clear();
             return;
         };
+        let edited = edited || reconcile_text.is_some();
         if edited && !dragging {
             self.translation.pending_edit = None;
         }
         let context = sources.resolve(target.window, inspected.app, inspected.title, now);
+        if let Some(actual) = reconcile_text {
+            self.composer
+                .sync_from_uia_edit(context.clone(), actual, target.hwnd);
+            self.sync_reranker_active(target.window, scope.as_ref());
+        }
         self.update_translation(
             target,
             scope.as_ref(),
@@ -1882,310 +2199,214 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
         context_reranker,
         Some(sources.clone()),
         |receive| {
-        let mut next_poll = Instant::now() + POLL;
-        while !stop.load(Ordering::Relaxed) {
-            let wait = next_poll.saturating_duration_since(Instant::now());
-            match receive.recv_timeout(wait) {
-                Ok(first) => {
-                    for Received {
-                        wire,
-                        window,
-                        reply,
-                        received_at,
-                    } in receive_ordered(first, &receive, &telemetry)
-                    {
-                        if bridge.is_some_and(RimeTranslateBridge::is_injecting)
-                            || sources.ignores_event(received_at)
+            let mut next_poll = Instant::now() + POLL;
+            while !stop.load(Ordering::Relaxed) {
+                let wait = next_poll.saturating_duration_since(Instant::now());
+                match receive.recv_timeout(wait) {
+                    Ok(first) => {
+                        for Received {
+                            wire,
+                            window,
+                            reply,
+                            received_at,
+                        } in receive_ordered(first, &receive, &telemetry)
                         {
-                            if let Some(reply) = reply {
-                                let _ = reply.send(false);
-                            }
-                            continue;
-                        }
-                        let now = Instant::now();
-                        let target = InputFocus::foreground(&sources, now);
-                        state.observe(target, &sources, now, bridge);
-                        if target.window != window {
-                            if state
-                                .translation
-                                .target
-                                .as_ref()
-                                .is_some_and(|t| t.focus.window != target.window)
+                            if bridge.is_some_and(RimeTranslateBridge::is_injecting)
+                                || sources.ignores_event(received_at)
                             {
-                                state.translation = ScopeTranslation::default();
-                                if let Some(bridge) = bridge {
-                                    bridge.on_clear();
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(false);
                                 }
+                                continue;
                             }
-                            continue;
-                        }
-                        sources.record_rime_window(window, now);
-                        if sources
-                            .uia_scope(target, now)
-                            .is_some_and(|scope| !scope.scope.editable)
-                        {
-                            if let Some(reply) = reply {
-                                let _ = reply.send(false);
-                            }
-                            continue;
-                        }
-                        let inspect = || {
-                            inspector
-                                .inspect(window)
-                                .ok()
-                                .flatten()
-                                .filter(|_| target.still_current())
-                        };
-                        match wire.event.op {
-                            RimeOp::Context => {}
-                            RimeOp::Composing => {
-                                state.set_lua_composing(
-                                    window,
-                                    wire.event.text == "1",
-                                    &sources,
-                                    now,
-                                    bridge,
-                                );
-                            }
-                            RimeOp::Commit | RimeOp::Ascii | RimeOp::Backspace | RimeOp::Paste => {
-                                state.edit(
-                                    Edit::Rime(wire.event),
-                                    target,
-                                    &sources,
-                                    &deduper,
-                                    bridge,
-                                    now,
-                                    inspect,
-                                    || {
-                                        read_clipboard_text(|| {
-                                            !bridge.is_some_and(RimeTranslateBridge::is_injecting)
-                                                && inspect().is_some()
-                                        })
-                                    },
-                                );
-                            }
-                            RimeOp::Clear | RimeOp::Cancel | RimeOp::Enter => {
-                                let composing = state.is_composing(window)
-                                    || crate::translate_hud::weasel_candidate_visible();
-                                state.clear_composing(window, &sources, now, bridge);
-                                // A waiting IME can hold the host UI thread. When there is no
-                                // active draft, Enter cannot be intercepted — release the IME
-                                // immediately before any blocking UIA COM inspect().
-                                let mut reply = reply;
-                                if wire.event.op == RimeOp::Enter
-                                    && state.composer.context().is_none()
-                                    && let Some(tx) = reply.take()
+                            let now = Instant::now();
+                            let target = InputFocus::foreground(&sources, now);
+                            state.observe(target, &sources, now, bridge);
+                            let is_terminal = matches!(
+                                wire.event.op,
+                                RimeOp::Enter | RimeOp::Clear | RimeOp::Cancel
+                            );
+                            if target.window != window {
+                                if is_terminal {
+                                    let extra =
+                                        matches!(wire.event.op, RimeOp::Clear | RimeOp::Cancel)
+                                            .then_some(target.window);
+                                    state.clear_window_state(window, extra, &sources, now, bridge);
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(false);
+                                    }
+                                } else if state
+                                    .translation
+                                    .target
+                                    .as_ref()
+                                    .is_some_and(|t| t.focus.window != target.window)
                                 {
-                                    let _ = tx.send(false);
+                                    state.translation = ScopeTranslation::default();
+                                    if let Some(bridge) = bridge {
+                                        bridge.on_clear();
+                                    }
                                 }
-                                // Only reuse the approval for this active draft and the same
-                                // focused control without invoking blocking UIA COM inspect()
-                                // before reply.send().
-                                let cached_approval =
-                                    reply.is_some() && state.composer.context().is_some();
-                                let cached_inspected = if cached_approval {
-                                    state.composer.context().map(|active| InspectedWindow {
-                                        app: active.app.clone(),
-                                        title: window_title(window),
-                                        anchor: state.approved_anchor,
-                                    })
-                                } else {
-                                    None
-                                };
-                                // A menu paste can be observed between the last poll and Enter.
-                                // Consume it under cached/fresh inspection before deciding which text to send.
-                                if wire.event.op == RimeOp::Enter
-                                    && reply.is_some()
-                                    && !state.deferred
-                                    && !composing
-                                    && sources.has_uia_edit(window, now)
-                                {
+                                continue;
+                            }
+                            sources.record_rime_window(window, now);
+                            if sources
+                                .uia_scope(target, now)
+                                .is_some_and(|scope| !scope.scope.editable)
+                            {
+                                if is_terminal {
+                                    let extra =
+                                        matches!(wire.event.op, RimeOp::Clear | RimeOp::Cancel)
+                                            .then_some(target.window);
+                                    state.clear_window_state(window, extra, &sources, now, bridge);
+                                }
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(false);
+                                }
+                                continue;
+                            }
+                            let inspect = || {
+                                inspector
+                                    .inspect(window)
+                                    .ok()
+                                    .flatten()
+                                    .filter(|_| target.still_current())
+                            };
+                            match wire.event.op {
+                                RimeOp::Context => {}
+                                RimeOp::Resync => {
+                                    state.handle_resync(target, &sources, now, bridge);
+                                }
+                                RimeOp::Composing => {
+                                    state.set_lua_composing(
+                                        window,
+                                        wire.event.text == "1",
+                                        &sources,
+                                        now,
+                                        bridge,
+                                    );
+                                }
+                                RimeOp::Commit
+                                | RimeOp::Ascii
+                                | RimeOp::Backspace
+                                | RimeOp::Paste => {
                                     state.edit(
-                                        Edit::Uia,
+                                        Edit::Rime(wire.event),
                                         target,
                                         &sources,
                                         &deduper,
                                         bridge,
                                         now,
+                                        inspect,
                                         || {
-                                            if cached_approval {
-                                                cached_inspected.clone()
-                                            } else {
-                                                inspect()
-                                            }
+                                            read_clipboard_text(|| {
+                                                !bridge
+                                                    .is_some_and(RimeTranslateBridge::is_injecting)
+                                                    && inspect().is_some()
+                                            })
                                         },
-                                        || None,
                                     );
                                 }
-                                let inspected = if cached_approval {
-                                    cached_inspected
-                                } else {
-                                    inspect()
-                                };
-                                let Some(inspected) = inspected.filter(|_| {
-                                    target.still_current() && !sources.privacy_denied(window, now)
-                                }) else {
-                                    state.reject(target, &sources, bridge);
-                                    continue;
-                                };
-                                let context =
-                                    state.context(target, &inspected, &sources, now, bridge);
-                                let draft = state.composer.draft_text().unwrap_or("");
-                                if wire.event.op == RimeOp::Enter {
-                                    let intercept = bridge.is_some_and(|b| {
-                                        !composing
-                                            && !sources.uia_scope(target, now).is_some_and(
-                                                |scope| {
-                                                    scope.selection().is_some()
-                                                        || scope.full_text.is_none()
-                                                },
-                                            )
-                                            && b.should_intercept_enter(window, &context, draft)
-                                    });
-                                    let intercepted = reply.is_some_and(|reply| {
-                                        reply.send(intercept).is_ok() && intercept
-                                    });
-                                    // Answer before querying UIA, so the IME can release the UI
-                                    // thread. A shared native HWND alone cannot authorize sending
-                                    // or storing a draft after focus moves to a password field.
-                                    if cached_approval {
-                                        let Some(current) = inspect() else {
-                                            state.reject(target, &sources, bridge);
-                                            continue;
-                                        };
-                                        let current = sources.resolve(
-                                            window,
-                                            current.app,
-                                            current.title,
-                                            Instant::now(),
-                                        );
-                                        if !current.same_scope(&context) {
-                                            state.suspend(now, bridge);
-                                            continue;
-                                        }
-                                    }
-                                    if intercepted && let Some(bridge) = bridge {
-                                        state.deferred = true;
-                                        if let Some(reranker) = &state.reranker {
-                                            if !draft.trim().is_empty() {
-                                                reranker.record_commit(draft);
-                                            }
-                                            reranker.clear_active();
-                                        }
-                                        deduper.lock().unwrap().record_clear(&context.app, now);
-                                        bridge.request_send_translation(
-                                            window,
-                                            context,
-                                            draft.to_owned(),
-                                            inspected.anchor,
-                                        );
-                                        continue;
-                                    }
-                                } else {
-                                    let mut deduper = deduper.lock().unwrap();
-                                    deduper.record(&context.app, draft, now);
-                                    deduper.record_clear(&context.app, now);
-                                }
-                                sources.invalidate_seed(window);
-                                state.hide(bridge);
-                                if let Some(mut commit) = state.composer.ingest_focused(
-                                    context,
-                                    wire.event,
-                                    target.hwnd,
-                                    now,
-                                ) {
-                                    if let Some(reranker) = &state.reranker {
-                                        reranker.record_commit(&commit.text);
-                                        reranker.clear_active();
-                                    }
-                                    deduper
-                                        .lock()
-                                        .unwrap()
-                                        .record(&commit.app, &commit.text, now);
-                                    commit.dwell_ms = sources.record_commit_dwell(
+                                RimeOp::Clear | RimeOp::Cancel | RimeOp::Enter => {
+                                    state.handle_terminal(
+                                        wire.event,
+                                        target,
                                         window,
-                                        commit.peer_name.as_deref(),
+                                        reply,
+                                        &sources,
+                                        &deduper,
+                                        bridge,
                                         now,
-                                    );
-                                    on_commit(commit)?;
-                                } else if let Some(reranker) = &state.reranker {
-                                    reranker.clear_active();
+                                        inspect,
+                                        || target.still_current(),
+                                        &mut on_commit,
+                                    )?;
                                 }
                             }
                         }
                     }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(anyhow!("all RIME pipe listeners stopped"));
-                }
-            }
-            let now = Instant::now();
-            if now >= next_poll {
-                next_poll = now + POLL;
-                if bridge.is_some_and(RimeTranslateBridge::is_injecting) {
-                    continue;
-                }
-                let target = InputFocus::foreground(&sources, now);
-                state.observe(target, &sources, now, bridge);
-                let weasel_open = crate::translate_hud::weasel_candidate_visible();
-                if weasel_open != state.fallback_composing {
-                    state.fallback_composing = weasel_open;
-                    if weasel_open {
-                        sources.suppress_uia_edit(target.window, None);
-                    } else {
-                        sources.suppress_uia_edit(target.window, Some(now + COMPOSING_UIA_SETTLE));
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(anyhow!("all RIME pipe listeners stopped"));
                     }
-                    state.sync_composing(target.window, bridge);
                 }
-                let inspect = || {
-                    inspector
-                        .inspect(target.window)
-                        .ok()
-                        .flatten()
-                        .filter(|_| target.still_current())
-                };
-                for (voice_window, voice_text, voice_at) in sources.take_voice_commits() {
-                    if voice_window != target.window
-                        || state.deferred
-                        || now.saturating_duration_since(voice_at) > Duration::from_secs(2)
-                    {
+                let now = Instant::now();
+                if now >= next_poll {
+                    next_poll = now + POLL;
+                    if bridge.is_some_and(RimeTranslateBridge::is_injecting) {
                         continue;
                     }
-                    state.edit(
-                        Edit::Rime(RimePipeEvent {
-                            v: 1,
-                            op: RimeOp::Commit,
-                            text: voice_text,
-                        }),
-                        target,
-                        &sources,
-                        &deduper,
-                        bridge,
-                        now,
-                        inspect,
-                        || None,
-                    );
+                    let target = InputFocus::foreground(&sources, now);
+                    state.observe(target, &sources, now, bridge);
+                    let left_down = left_button_down();
+                    let in_host = left_down
+                        && !state.was_left_down
+                        && state.composer.draft_text().is_some()
+                        && sources
+                            .uia_scope(target, now)
+                            .and_then(|s| s.full_text)
+                            .is_none()
+                        && cursor_in_host_process(target.window.1);
+                    state.observe_mouse_click(target, &sources, now, left_down, in_host);
+                    let weasel_open = crate::translate_hud::weasel_candidate_visible();
+                    if weasel_open != state.fallback_composing {
+                        state.fallback_composing = weasel_open;
+                        if weasel_open {
+                            sources.suppress_uia_edit(target.window, None);
+                        } else {
+                            sources
+                                .suppress_uia_edit(target.window, Some(now + COMPOSING_UIA_SETTLE));
+                        }
+                        state.sync_composing(target.window, bridge);
+                    }
+                    let inspect = || {
+                        inspector
+                            .inspect(target.window)
+                            .ok()
+                            .flatten()
+                            .filter(|_| target.still_current())
+                    };
+                    for (voice_window, voice_text, voice_at) in sources.take_voice_commits() {
+                        if voice_window != target.window
+                            || state.deferred
+                            || now.saturating_duration_since(voice_at) > Duration::from_secs(2)
+                        {
+                            continue;
+                        }
+                        state.edit(
+                            Edit::Rime(RimePipeEvent {
+                                v: 1,
+                                op: RimeOp::Commit,
+                                text: voice_text,
+                            }),
+                            target,
+                            &sources,
+                            &deduper,
+                            bridge,
+                            now,
+                            inspect,
+                            || None,
+                        );
+                    }
+                    if state.is_composing(target.window) {
+                        sources.suppress_uia_edit(target.window, None);
+                    } else if !state.deferred && sources.has_uia_edit(target.window, now) {
+                        state.edit(
+                            Edit::Uia,
+                            target,
+                            &sources,
+                            &deduper,
+                            bridge,
+                            now,
+                            inspect,
+                            || None,
+                        );
+                    }
+                    state.poll_translation(target, &sources, now, bridge, inspect);
                 }
-                if state.is_composing(target.window) {
-                    sources.suppress_uia_edit(target.window, None);
-                } else if !state.deferred && sources.has_uia_edit(target.window, now) {
-                    state.edit(
-                        Edit::Uia,
-                        target,
-                        &sources,
-                        &deduper,
-                        bridge,
-                        now,
-                        inspect,
-                        || None,
-                    );
-                }
-                state.poll_translation(target, &sources, now, bridge, inspect);
             }
-        }
-        Ok(())
-    });
+            Ok(())
+        },
+    );
     drop(inspector);
     drop(apartment);
     if let Some(reranker) = &state.reranker {
@@ -2229,8 +2450,7 @@ fn receive_ordered(
         let deadline = Instant::now() + ORDERING_WINDOW;
         // Reads from separate connections can complete out of order even when Lua opens them serially.
         while events.len() < 16 && Instant::now() < deadline {
-            let Ok(next) =
-                receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            let Ok(next) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             else {
                 break;
             };
@@ -2561,15 +2781,14 @@ fn read_events(
                     if wire.event.op == RimeOp::Context {
                         telemetry.received();
                         if wire.reply {
-                            let response = if sources
-                                .is_some_and(|s| s.privacy_denied(window, received_at))
-                            {
-                                "\n".to_owned()
-                            } else if let Some(reranker) = context {
-                                reranker.format_reply_for_window(window)
-                            } else {
-                                "\n".to_owned()
-                            };
+                            let response =
+                                if sources.is_some_and(|s| s.privacy_denied(window, received_at)) {
+                                    "\n".to_owned()
+                                } else if let Some(reranker) = context {
+                                    reranker.format_reply_for_window(window)
+                                } else {
+                                    "\n".to_owned()
+                                };
                             write_pipe_reply(pipe, ready, shutdown, response.as_bytes());
                             return;
                         }
@@ -2968,10 +3187,11 @@ impl ForegroundInspector {
     }
 
     fn approved_element(&self, window: WindowKey) -> WinResult<IUIAutomationElement> {
-        self.approved_element_checked(window).map_err(|error| match error {
-            ApprovalError::Denied => Error::from(E_FAIL),
-            ApprovalError::Transient(error) => error,
-        })
+        self.approved_element_checked(window)
+            .map_err(|error| match error {
+                ApprovalError::Denied => Error::from(E_FAIL),
+                ApprovalError::Transient(error) => error,
+            })
     }
 
     fn approved_element_checked(
@@ -3058,9 +3278,8 @@ fn usable_control_anchor(element: AnchorRect, window: RECT, dpi: u32) -> Option<
     if el_w <= 0 || el_h <= 0 || win_w <= 0 || win_h <= 0 {
         return None;
     }
-    let too_tall_for_window = win_h > scale(320)
-        && el_h > scale(260)
-        && i64::from(el_h) * 100 >= i64::from(win_h) * 60;
+    let too_tall_for_window =
+        win_h > scale(320) && el_h > scale(260) && i64::from(el_h) * 100 >= i64::from(win_h) * 60;
     let matches_window_frame = win_h > scale(260)
         && i64::from(el_w) * 100 >= i64::from(win_w) * 90
         && i64::from(el_h) * 100 >= i64::from(win_h) * 85;
@@ -3171,7 +3390,10 @@ mod tests {
             self.clears.fetch_add(1, Ordering::Relaxed);
         }
         fn update_context(&self, _: WindowKey, context: &RimeContext) {
-            self.contexts.lock().unwrap().push(context.peer_name.clone());
+            self.contexts
+                .lock()
+                .unwrap()
+                .push(context.peer_name.clone());
         }
         fn on_draft_changed(
             &self,
@@ -3836,10 +4058,18 @@ mod tests {
         state.observe(b, &sources, now, Some(&bridge));
         assert_eq!(state.composer.draft_text(), Some("另一草稿"));
         state.observe(a, &sources, now, Some(&bridge));
+        // take_draft_reset cleared only `original` and preserved `other` in suspended storage.
+        assert_eq!(state.composer.suspended_text(&original, a.hwnd, now), None);
+        assert_eq!(
+            state.composer.suspended_text(&other, b.hwnd, now),
+            Some("另一草稿")
+        );
+        // Blind restore_or_seed (None) never resurrects stale suspended drafts.
         state.composer.restore_or_seed(&original, a.hwnd, None, now);
         assert!(state.composer.draft_text().is_none());
         state.composer.restore_or_seed(&other, b.hwnd, None, now);
-        assert_eq!(state.composer.draft_text(), Some("另一草稿"));
+        assert!(state.composer.draft_text().is_none());
+        assert_eq!(state.composer.suspended_text(&other, b.hwnd, now), None);
     }
 
     #[test]
@@ -4229,8 +4459,14 @@ mod tests {
             right: r,
             bottom: b,
         };
-        assert_eq!(usable_control_anchor(to_rect(100, 80, 1100, 800), win, 96), None);
-        assert_eq!(usable_control_anchor(to_rect(420, 80, 1100, 780), win, 96), None);
+        assert_eq!(
+            usable_control_anchor(to_rect(100, 80, 1100, 800), win, 96),
+            None
+        );
+        assert_eq!(
+            usable_control_anchor(to_rect(420, 80, 1100, 780), win, 96),
+            None
+        );
         let input_box = to_rect(420, 620, 1080, 780);
         assert_eq!(usable_control_anchor(input_box, win, 96), Some(input_box));
 
@@ -4310,9 +4546,15 @@ mod tests {
             || None,
         );
         assert_eq!(draft.composer.draft_text(), Some("你好世界"));
-        assert_eq!(draft.composer.context().unwrap().peer_name.as_deref(), Some("张三"));
+        assert_eq!(
+            draft.composer.context().unwrap().peer_name.as_deref(),
+            Some("张三")
+        );
         assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
-        assert_eq!(bridge.contexts.lock().unwrap().as_slice(), [Some("张三".to_owned())]);
+        assert_eq!(
+            bridge.contexts.lock().unwrap().as_slice(),
+            [Some("张三".to_owned())]
+        );
 
         // Transient OCR miss must not clear or reset active peer.
         sources.publish_wechat(target.window, None);
@@ -4327,7 +4569,10 @@ mod tests {
             || None,
         );
         assert_eq!(draft.composer.draft_text(), Some("你好世界！"));
-        assert_eq!(draft.composer.context().unwrap().peer_name.as_deref(), Some("张三"));
+        assert_eq!(
+            draft.composer.context().unwrap().peer_name.as_deref(),
+            Some("张三")
+        );
         assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
 
         // Switching to a genuinely different peer suspends and clears.
@@ -4343,7 +4588,10 @@ mod tests {
             || None,
         );
         assert_eq!(draft.composer.draft_text(), Some("嗨"));
-        assert_eq!(draft.composer.context().unwrap().peer_name.as_deref(), Some("李四"));
+        assert_eq!(
+            draft.composer.context().unwrap().peer_name.as_deref(),
+            Some("李四")
+        );
         assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
     }
 
@@ -4437,7 +4685,10 @@ mod tests {
             Some(&bridge),
             inspected,
         );
-        assert_eq!(bridge.drafts.lock().unwrap().as_slice(), ["测试", "第一行加字"]);
+        assert_eq!(
+            bridge.drafts.lock().unwrap().as_slice(),
+            ["测试", "第一行加字"]
+        );
     }
 
     #[test]
@@ -4492,7 +4743,15 @@ mod tests {
             full_text: Some("你好".into()),
         };
         assert_eq!(
-            translation.update(target, Some(&observed), None, None, Some("你好"), true, false),
+            translation.update(
+                target,
+                Some(&observed),
+                None,
+                None,
+                Some("你好"),
+                true,
+                false
+            ),
             Some(Some(TranslatePayload::current_line(
                 "你好",
                 Some("你好".into()),
@@ -4504,7 +4763,15 @@ mod tests {
             observed.scope.current_line = None;
             let was_active = translation.active.is_some();
             assert_eq!(
-                translation.update(target, Some(&observed), None, None, Some("旧草稿"), false, false),
+                translation.update(
+                    target,
+                    Some(&observed),
+                    None,
+                    None,
+                    Some("旧草稿"),
+                    false,
+                    false
+                ),
                 was_active.then_some(None)
             );
             assert!(translation.active.is_none());
@@ -4723,7 +4990,12 @@ mod tests {
             }),
             t0,
         );
-        seed_editable(&mut state, &snap("Chat A", None), "你好", t0 + Duration::from_millis(1));
+        seed_editable(
+            &mut state,
+            &snap("Chat A", None),
+            "你好",
+            t0 + Duration::from_millis(1),
+        );
         assert!(state.translation.active.is_some());
 
         // 2. Dirty marker and unread badge keep the same dialog open.
@@ -4927,8 +5199,10 @@ mod tests {
         let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
         let telemetry = RimeTelemetry::default();
         let first = Received {
-            wire: parse_wire_event(r#"{"v":1,"op":"enter","reply":true,"source":"s","sequence":1}"#)
-                .unwrap(),
+            wire: parse_wire_event(
+                r#"{"v":1,"op":"enter","reply":true,"source":"s","sequence":1}"#,
+            )
+            .unwrap(),
             window: (1, 1),
             received_at: Instant::now(),
             reply: Some(reply_tx),
@@ -4941,5 +5215,614 @@ mod tests {
             elapsed < ORDERING_WINDOW,
             "sync reply waited {elapsed:?} >= {ORDERING_WINDOW:?}"
         );
+    }
+
+    #[test]
+    fn unavailable_access_does_not_report_fresh_uia_while_password_denies() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let window = target().window;
+
+        sources.publish_uia(&sample(), now);
+        assert!(sources.has_fresh_uia(window, now));
+        assert!(!sources.privacy_denied(window, now));
+
+        sources.publish_uia(
+            &ContextSnapshot {
+                access: Access::Unavailable,
+                ..sample()
+            },
+            now,
+        );
+        assert!(!sources.has_fresh_uia(window, now));
+        assert!(!sources.privacy_denied(window, now));
+
+        sources.publish_uia(
+            &ContextSnapshot {
+                access: Access::BlockedPassword,
+                ..sample()
+            },
+            now,
+        );
+        assert!(!sources.has_fresh_uia(window, now));
+        assert!(sources.privacy_denied(window, now));
+    }
+
+    #[test]
+    fn observe_tolerates_transient_none_hwnd_and_suspends_on_different_hwnd() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let initial = InputFocus {
+            window: (u64::MAX, 123),
+            hwnd: Some(0x1111),
+            control: Some(7),
+        };
+
+        draft.edit(
+            hint(RimeOp::Commit, "你好"),
+            initial,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.approved_focus, Some(0x1111));
+        assert_eq!(draft.composer.draft_text(), Some("你好"));
+
+        // Transient hwndFocus == 0 (None) micro-bounce keeps active draft and approved_focus.
+        let bounced = InputFocus {
+            hwnd: None,
+            control: None,
+            ..initial
+        };
+        draft.observe(
+            bounced,
+            &sources,
+            now + Duration::from_millis(5),
+            Some(&bridge),
+        );
+        assert_eq!(draft.approved_focus, Some(0x1111));
+        assert_eq!(draft.approved_control, Some(7));
+        assert_eq!(draft.composer.draft_text(), Some("你好"));
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 0);
+
+        // Switching to a different non-zero child HWND suspends immediately.
+        let other_hwnd = InputFocus {
+            hwnd: Some(0x2222),
+            ..initial
+        };
+        draft.observe(
+            other_hwnd,
+            &sources,
+            now + Duration::from_millis(10),
+            Some(&bridge),
+        );
+        assert!(draft.composer.draft_text().is_none());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn direct_rime_edit_settle_prevents_lagging_empty_uia_from_clearing_draft() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        sources.publish_uia(&sample(), now);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            now,
+        );
+
+        // Direct ASCII/Commit without RimeOp::Composing sets the Rime settle window.
+        draft.edit(
+            hint(RimeOp::Ascii, "hi"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        let during_settle = now + Duration::from_millis(30);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            during_settle,
+        );
+        assert!(!sources.is_editable_empty_since(target.window, target.hwnd, now, during_settle));
+
+        // After COMPOSING_UIA_SETTLE expires, a freshly observed empty UIA snapshot clears.
+        let after_settle = now + COMPOSING_UIA_SETTLE + Duration::from_millis(20);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                ..Default::default()
+            }),
+            after_settle,
+        );
+        assert!(sources.is_editable_empty_since(target.window, target.hwnd, now, after_settle));
+    }
+
+    #[test]
+    fn enter_clears_window_on_cached_approval_peer_mismatch_and_non_editable_early_exit() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        // 1. Enter with cached_approval peer mismatch clears the window instead of suspending it.
+        sources.publish_wechat(target.window, Some("甲".into()));
+        draft.edit(
+            hint(RimeOp::Commit, "敏感旧消息"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("敏感旧消息"));
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let inspect_calls = AtomicUsize::new(0);
+        let mut committed = Vec::new();
+        draft
+            .handle_terminal(
+                RimePipeEvent {
+                    v: 1,
+                    op: RimeOp::Enter,
+                    text: String::new(),
+                },
+                target,
+                target.window,
+                Some(reply_tx),
+                &sources,
+                &deduper,
+                Some(&bridge),
+                now,
+                || {
+                    if inspect_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        // Simulate peer switching between IME reply and post-reply UIA check.
+                        sources.publish_wechat(target.window, Some("乙".into()));
+                    }
+                    inspected()
+                },
+                || true,
+                |c| {
+                    committed.push(c);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(reply_rx.try_recv().ok(), Some(false));
+        assert!(committed.is_empty());
+        assert!(draft.composer.draft_text().is_none());
+        let old_ctx = RimeContext {
+            window_id: target.window.0,
+            process_id: target.window.1,
+            app: "editor.exe".into(),
+            window_title: String::new(),
+            peer_name: Some("甲".into()),
+        };
+        assert_eq!(
+            draft.composer.suspended_text(&old_ctx, target.hwnd, now),
+            None
+        );
+        assert!(bridge.clears.load(Ordering::Relaxed) >= 1);
+
+        // 2. Non-editable early exit clears window draft and invalidates seed.
+        sources.publish_wechat(target.window, Some("乙".into()));
+        sources.publish_uia_editable(&sample(), 7, "残余文本", now);
+        draft.edit(
+            hint(RimeOp::Commit, "残余文本"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        assert!(draft.composer.draft_text().is_some());
+        let clears_before = bridge.clears.load(Ordering::Relaxed);
+        draft.clear_window_state(
+            target.window,
+            Some(target.window),
+            &sources,
+            now,
+            Some(&bridge),
+        );
+        assert!(draft.composer.draft_text().is_none());
+        assert!(sources.uia_editable(&old_ctx, target.hwnd, now).is_none());
+        assert!(bridge.clears.load(Ordering::Relaxed) > clears_before);
+    }
+
+    #[test]
+    fn enter_purges_all_suspended_tuples_for_window_across_peers_and_focus() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        let other_window = (target.window.0 - 10, target.window.1);
+        let other_ctx = RimeContext {
+            window_id: other_window.0,
+            process_id: other_window.1,
+            app: "other.exe".into(),
+            window_title: "Other".into(),
+            peer_name: Some("他窗".into()),
+        };
+        draft.composer.ingest_focused(
+            other_ctx.clone(),
+            RimePipeEvent {
+                v: 1,
+                op: RimeOp::Commit,
+                text: "保留他窗".into(),
+            },
+            Some(99),
+            now,
+        );
+        draft.composer.suspend(Some(99), now);
+
+        let peer_a = RimeContext {
+            window_id: target.window.0,
+            process_id: target.window.1,
+            app: "editor.exe".into(),
+            window_title: String::new(),
+            peer_name: Some("甲".into()),
+        };
+        let peer_b = RimeContext {
+            peer_name: Some("乙".into()),
+            ..peer_a.clone()
+        };
+        draft.composer.ingest_focused(
+            peer_a.clone(),
+            RimePipeEvent {
+                v: 1,
+                op: RimeOp::Commit,
+                text: "旧甲".into(),
+            },
+            Some(1),
+            now,
+        );
+        draft.composer.suspend(Some(1), now);
+        draft.composer.ingest_focused(
+            peer_b.clone(),
+            RimePipeEvent {
+                v: 1,
+                op: RimeOp::Commit,
+                text: "旧乙".into(),
+            },
+            Some(2),
+            now,
+        );
+        draft.composer.suspend(Some(2), now);
+
+        // Active draft under peer C.
+        sources.publish_wechat(target.window, Some("丙".into()));
+        draft.edit(
+            hint(RimeOp::Commit, "新消息"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        let mut committed = Vec::new();
+        draft
+            .handle_terminal(
+                RimePipeEvent {
+                    v: 1,
+                    op: RimeOp::Enter,
+                    text: String::new(),
+                },
+                target,
+                target.window,
+                None,
+                &sources,
+                &deduper,
+                Some(&bridge),
+                now,
+                inspected,
+                || true,
+                |c| {
+                    committed.push(c.text);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(committed, ["新消息"]);
+        assert!(draft.composer.draft_text().is_none());
+        assert_eq!(draft.composer.suspended_text(&peer_a, Some(1), now), None);
+        assert_eq!(draft.composer.suspended_text(&peer_b, Some(2), now), None);
+        // Other window's suspended draft is unaffected.
+        assert_eq!(
+            draft.composer.suspended_text(&other_ctx, Some(99), now),
+            Some("保留他窗")
+        );
+    }
+
+    #[test]
+    fn post_settle_uia_reconciliation_overwrites_drifted_draft_and_updates_translation() {
+        let t0 = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        // Start with UIA baseline and type via Rime.
+        sources.publish_uia(&sample(), t0);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "开头")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("开头".into()),
+                ..Default::default()
+            }),
+            t0,
+        );
+        draft.edit(
+            hint(RimeOp::Commit, "幽灵结尾"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            t0,
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("开头幽灵结尾"));
+
+        // User deletes "幽灵" in the middle of the box; UIA shows ground truth "开头结尾".
+        // Before settle deadline, reconciliation waits.
+        let before_settle = t0 + COMPOSING_UIA_SETTLE - Duration::from_millis(20);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "开头结尾")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("开头结尾".into()),
+                ..Default::default()
+            }),
+            before_settle,
+        );
+        // Simulate suppress having already cleared `seen = edit_seq`.
+        sources.suppress_uia_edit(target.window, Some(t0 + Duration::from_millis(1)));
+        draft.poll_translation(target, &sources, before_settle, Some(&bridge), inspected);
+        assert_eq!(draft.composer.draft_text(), Some("开头幽灵结尾"));
+
+        // After settle deadline, poll_translation reconciles draft and updates translation bar.
+        let after_settle = t0 + COMPOSING_UIA_SETTLE + Duration::from_millis(20);
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "开头结尾")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("开头结尾".into()),
+                ..Default::default()
+            }),
+            after_settle,
+        );
+        draft.poll_translation(target, &sources, after_settle, Some(&bridge), inspected);
+        assert_eq!(draft.composer.draft_text(), Some("开头结尾"));
+        assert_eq!(
+            draft.translation.active.as_ref().map(|p| p.text.as_str()),
+            Some("开头结尾")
+        );
+        assert_eq!(
+            draft
+                .translation
+                .active
+                .as_ref()
+                .and_then(|p| p.full_text.as_deref()),
+            Some("开头结尾")
+        );
+        assert_eq!(
+            bridge.drafts.lock().unwrap().last().map(String::as_str),
+            Some("开头结尾")
+        );
+    }
+
+    #[test]
+    fn unmerged_rime_edit_does_not_mark_live_uia_correction_seen() {
+        let t0 = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        // Active composer holds drifted text "旧甲乙".
+        draft.edit(
+            hint(RimeOp::Commit, "旧甲乙"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            t0,
+            inspected,
+            || None,
+        );
+        // Host UIA reports a new edit "甲乙" (not matching draft + commit).
+        let t1 = t0 + Duration::from_millis(10);
+        sources.publish_uia_editable(&sample(), 7, "甲", t1);
+        let t2 = t1 + Duration::from_millis(10);
+        sources.publish_uia_editable(&sample(), 7, "甲乙", t2);
+        assert!(sources.has_uia_edit(target.window, t2));
+
+        // A Rime Backspace that doesn't match the live text must NOT discard the pending UIA edit.
+        draft.edit(
+            hint(RimeOp::Backspace, ""),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            t2,
+            inspected,
+            || None,
+        );
+        // draft is "旧甲" != "甲乙", and merged was None, so live UIA edit stays pending!
+        assert!(sources.has_uia_edit(target.window, t2));
+    }
+
+    #[test]
+    fn resync_schedules_reconcile_in_uia_mode_and_clears_blind_composer() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        // 1. UIA mode: editable with full_text -> schedules pending_edit without clearing HUD.
+        sources.publish_uia_scope(
+            &sample(),
+            Some((7, "你好")),
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("你好".into()),
+                ..Default::default()
+            }),
+            now,
+        );
+        draft.edit(
+            hint(RimeOp::Commit, "你好"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        let clears_before = bridge.clears.load(Ordering::Relaxed);
+        draft.translation.pending_edit = None;
+        draft.handle_resync(target, &sources, now, Some(&bridge));
+        assert!(draft.translation.pending_edit.is_some());
+        assert_eq!(draft.composer.draft_text(), Some("你好"));
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), clears_before);
+
+        // 2. Blind mode: full_text is None -> clears composer and hides HUD immediately.
+        sources.publish_uia_scope(
+            &sample(),
+            None,
+            target.control,
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("你好".into()),
+                ..Default::default()
+            }),
+            now + Duration::from_millis(5),
+        );
+        draft.handle_resync(
+            target,
+            &sources,
+            now + Duration::from_millis(5),
+            Some(&bridge),
+        );
+        assert!(draft.composer.draft_text().is_none());
+        assert!(bridge.clears.load(Ordering::Relaxed) > clears_before);
+    }
+
+    #[test]
+    fn blind_click_reset_clears_stale_buffer_on_next_rime_commit_without_gluing() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        // Blind mode: no full_text.
+        draft.edit(
+            hint(RimeOp::Commit, "旧消息"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("旧消息"));
+
+        // Clicking outside host process (e.g. Typeriary Translate HUD) must NOT arm reset.
+        draft.observe_mouse_click(target, &sources, now, true, false);
+        assert!(!draft.blind_click_reset);
+        draft.observe_mouse_click(target, &sources, now, false, false);
+
+        // Clicking inside host process arms blind_click_reset on false -> true edge.
+        draft.observe_mouse_click(target, &sources, now, true, true);
+        assert!(draft.blind_click_reset);
+        // Holding mouse down does not re-trigger.
+        draft.observe_mouse_click(target, &sources, now, true, true);
+        assert!(draft.blind_click_reset);
+
+        // Next Rime commit clears stale blind buffer instead of gluing old text.
+        draft.edit(
+            hint(RimeOp::Commit, "新消息"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now + Duration::from_millis(10),
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("新消息"));
+        assert!(!draft.blind_click_reset);
+
+        // Paste in blind mode also respects blind_click_reset.
+        draft.observe_mouse_click(target, &sources, now, false, false);
+        draft.observe_mouse_click(target, &sources, now, true, true);
+        assert!(draft.blind_click_reset);
+        draft.edit(
+            hint(RimeOp::Paste, ""),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now + Duration::from_millis(20),
+            inspected,
+            || Some("粘贴新文".into()),
+        );
+        assert_eq!(draft.composer.draft_text(), Some("粘贴新文"));
+        assert!(!draft.blind_click_reset);
     }
 }

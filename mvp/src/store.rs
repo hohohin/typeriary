@@ -12,14 +12,91 @@ use typeriary_poc_hud_win::recall_store::{Memory, RecallStore, Status};
 use typeriary_poc_privacy_gateway::{
     compiler::{Compilation, Perspective},
     ingest::{self, CapturedCommit},
-    queue::Queue,
+    queue::{Queue, QueueV2},
 };
 
 pub const MIN_FOCUS_DWELL_MS: u64 = 1_000;
 const COMMIT_COLUMNS: &str = "id, timestamp_ms, app, window_title, peer_name, session_id, origin, reason, text, superseded_by, dwell_ms";
-const COMPILATION_COLUMNS: &str =
-    "id, created_at_ms, perspective, date_label, commit_count, report_json, report_markdown, edited_markdown";
+const COMPILATION_COLUMNS: &str = "id, created_at_ms, perspective, date_label, commit_count, report_json, report_markdown, edited_markdown, range_start_ms, range_end_ms, tz_name, project_filter, is_complete, backend_kind, service_identity, model_id, prompt_version, privacy_revision, source_revision, source_commit_ids_json, source_dwell_ids_json, parent_summary_ids_json";
 const REPEAT_WINDOW_MS: i64 = 10_000;
+
+const COMPILATION_EXTRA_COLUMNS: &[(&str, &str)] = &[
+    ("edited_markdown", "TEXT"),
+    ("range_start_ms", "INTEGER"),
+    ("range_end_ms", "INTEGER"),
+    ("tz_name", "TEXT"),
+    ("project_filter", "TEXT"),
+    ("is_complete", "INTEGER NOT NULL DEFAULT 0"),
+    ("backend_kind", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("service_identity", "TEXT"),
+    ("model_id", "TEXT"),
+    ("prompt_version", "TEXT"),
+    ("privacy_revision", "INTEGER"),
+    ("source_revision", "INTEGER"),
+    ("source_commit_ids_json", "TEXT"),
+    ("source_dwell_ids_json", "TEXT"),
+    ("parent_summary_ids_json", "TEXT"),
+];
+
+fn optional_unsigned_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|v| u64::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, v)))
+        .transpose()
+}
+
+fn opt_u64_to_i64(value: Option<u64>, label: &str) -> Result<Option<i64>> {
+    value
+        .map(|v| i64::try_from(v).with_context(|| format!("{label} exceeds SQLite INTEGER range")))
+        .transpose()
+}
+
+fn bump_source_revision(tx: &Connection) -> Result<()> {
+    tx.execute(
+        "UPDATE store_revisions SET source_revision = source_revision + 1 WHERE id = 1",
+        [],
+    )?;
+    Ok(())
+}
+
+fn bump_both_revisions(tx: &Connection) -> Result<()> {
+    tx.execute(
+        "UPDATE store_revisions
+         SET source_revision = source_revision + 1,
+             destructive_revision = destructive_revision + 1
+         WHERE id = 1",
+        [],
+    )?;
+    Ok(())
+}
+
+struct ImmediateTx<'a> {
+    db: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(db: &'a Connection) -> Result<Self> {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            db,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.db.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.db.execute_batch("ROLLBACK");
+        }
+    }
+}
 
 // Use Rust's Unicode lowercase expansion for both the index and final scoring.
 // FTS5's MATCH parser treats a NUL as the end of its input.
@@ -268,6 +345,48 @@ pub struct StoreStats {
     pub peers: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct StoreRevisions {
+    pub source_revision: u64,
+    pub destructive_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaleDestructiveRevision {
+    pub expected: u64,
+    pub actual: u64,
+}
+
+impl std::fmt::Display for StaleDestructiveRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stale destructive_revision: expected {}, actual {} (source data changed during compilation)",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for StaleDestructiveRevision {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CompilationProvenance {
+    pub range_start_ms: Option<u64>,
+    pub range_end_ms: Option<u64>,
+    pub tz_name: Option<String>,
+    pub project_filter: Option<String>,
+    pub is_complete: bool,
+    pub backend_kind: String,
+    pub service_identity: Option<String>,
+    pub model_id: Option<String>,
+    pub prompt_version: Option<String>,
+    pub privacy_revision: Option<u64>,
+    pub source_revision: Option<u64>,
+    pub source_commit_ids: Vec<i64>,
+    pub source_dwell_ids: Vec<i64>,
+    pub parent_summary_ids: Vec<i64>,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct StoredCompilation {
     pub id: i64,
@@ -279,6 +398,34 @@ pub struct StoredCompilation {
     pub report_markdown: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_filter: Option<String>,
+    #[serde(default)]
+    pub is_complete: bool,
+    #[serde(default)]
+    pub backend_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit_ids_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dwell_ids_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_summary_ids_json: Option<String>,
 }
 
 impl StoredCompilation {
@@ -292,6 +439,20 @@ impl StoredCompilation {
             report_json: row.get(5)?,
             report_markdown: row.get(6)?,
             edited_markdown: row.get(7)?,
+            range_start_ms: optional_unsigned_column(row, 8)?,
+            range_end_ms: optional_unsigned_column(row, 9)?,
+            tz_name: row.get(10)?,
+            project_filter: row.get(11)?,
+            is_complete: row.get::<_, i64>(12)? != 0,
+            backend_kind: row.get(13)?,
+            service_identity: row.get(14)?,
+            model_id: row.get(15)?,
+            prompt_version: row.get(16)?,
+            privacy_revision: optional_unsigned_column(row, 17)?,
+            source_revision: optional_unsigned_column(row, 18)?,
+            source_commit_ids_json: row.get(19)?,
+            source_dwell_ids_json: row.get(20)?,
+            parent_summary_ids_json: row.get(21)?,
         })
     }
 }
@@ -326,8 +487,8 @@ impl MemoryStore {
              PRAGMA temp_store = MEMORY;",
         )?;
         let schema_ready: bool = db.query_row(
-            "SELECT COUNT(*) = 14 FROM sqlite_schema
-             WHERE (type = 'table' AND name IN ('commits', 'focus_dwells', 'duplicate_commits', 'compilations'))
+            "SELECT COUNT(*) = 15 FROM sqlite_schema
+             WHERE (type = 'table' AND name IN ('commits', 'focus_dwells', 'duplicate_commits', 'compilations', 'store_revisions'))
                 OR (type = 'index' AND name IN (
                     'idx_commits_session',
                     'idx_focus_dwells_time',
@@ -400,11 +561,46 @@ impl MemoryStore {
                      commit_count INTEGER NOT NULL,
                      report_json TEXT NOT NULL,
                      report_markdown TEXT NOT NULL,
-                     edited_markdown TEXT
+                     edited_markdown TEXT,
+                     range_start_ms INTEGER,
+                     range_end_ms INTEGER,
+                     tz_name TEXT,
+                     project_filter TEXT,
+                     is_complete INTEGER NOT NULL DEFAULT 0,
+                     backend_kind TEXT NOT NULL DEFAULT 'unknown',
+                     service_identity TEXT,
+                     model_id TEXT,
+                     prompt_version TEXT,
+                     privacy_revision INTEGER,
+                     source_revision INTEGER,
+                     source_commit_ids_json TEXT,
+                     source_dwell_ids_json TEXT,
+                     parent_summary_ids_json TEXT
                  );
                  CREATE INDEX IF NOT EXISTS idx_compilations_created
-                     ON compilations(created_at_ms DESC, id DESC);",
+                     ON compilations(created_at_ms DESC, id DESC);
+                 CREATE TABLE IF NOT EXISTS store_revisions (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     source_revision INTEGER NOT NULL DEFAULT 1,
+                     destructive_revision INTEGER NOT NULL DEFAULT 1
+                 );
+                 INSERT OR IGNORE INTO store_revisions (id, source_revision, destructive_revision)
+                     VALUES (1, 1, 1);",
             )?;
+        }
+        let has_revision_row: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_revisions WHERE id = 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_revision_row {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO store_revisions (id, source_revision, destructive_revision)
+                 VALUES (1, 1, 1)",
+                [],
+            )?;
+            tx.commit()?;
         }
         let has_dwell_ms: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('commits') WHERE name = 'dwell_ms')",
@@ -423,20 +619,28 @@ impl MemoryStore {
             }
             tx.commit()?;
         }
-        let has_edited_md: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('compilations') WHERE name = 'edited_markdown')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_edited_md {
+        let existing_comp_cols: BTreeSet<String> = db
+            .prepare("SELECT name FROM pragma_table_info('compilations')")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let missing_comp_cols: Vec<_> = COMPILATION_EXTRA_COLUMNS
+            .iter()
+            .copied()
+            .filter(|(name, _)| !existing_comp_cols.contains(*name))
+            .collect();
+        if !missing_comp_cols.is_empty() {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let has_edited_md: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('compilations') WHERE name = 'edited_markdown')",
-                [],
-                |row| row.get(0),
-            )?;
-            if !has_edited_md {
-                tx.execute("ALTER TABLE compilations ADD COLUMN edited_markdown TEXT", [])?;
+            let current_cols: BTreeSet<String> = tx
+                .prepare("SELECT name FROM pragma_table_info('compilations')")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            for (name, spec) in missing_comp_cols {
+                if !current_cols.contains(name) {
+                    tx.execute(
+                        &format!("ALTER TABLE compilations ADD COLUMN {name} {spec}"),
+                        [],
+                    )?;
+                }
             }
             tx.commit()?;
         }
@@ -585,6 +789,7 @@ impl MemoryStore {
                 params![id, previous_id],
             )?;
         }
+        bump_source_revision(&tx)?;
         tx.commit()?;
         Ok(if repeat.is_some() {
             InsertOutcome::Duplicate { superseded }
@@ -653,7 +858,10 @@ impl MemoryStore {
         if dwell.duration_ms < MIN_FOCUS_DWELL_MS || dwell.app.trim().is_empty() {
             return Ok(None);
         }
-        let id = self.db.query_row(
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = tx.query_row(
             "INSERT INTO focus_dwells (started_at_ms, ended_at_ms, duration_ms, app,
              window_title, peer_name, control_id, commit_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
@@ -669,6 +877,8 @@ impl MemoryStore {
             ],
             |row| row.get(0),
         )?;
+        bump_source_revision(&tx)?;
+        tx.commit()?;
         Ok(Some(id))
     }
 
@@ -730,8 +940,36 @@ impl MemoryStore {
                 [id],
             )?;
         }
-        let deleted = tx.execute(&format!("DELETE FROM commits WHERE id IN ({TO_DELETE})"), [id])?;
+        let deleted = tx.execute(
+            &format!("DELETE FROM commits WHERE id IN ({TO_DELETE})"),
+            [id],
+        )?;
+        if deleted != 0 {
+            bump_both_revisions(&tx)?;
+        }
+        let next_source_revision: Option<u64> = if deleted != 0 {
+            Some(tx.query_row(
+                "SELECT source_revision FROM store_revisions WHERE id = 1",
+                [],
+                |row| unsigned_column(row, 0),
+            )?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some(min_source_revision) = next_source_revision {
+            let queue_v2_path = self.data_dir.join("queue-v2.sqlite3");
+            if queue_v2_path.exists()
+                && let Ok(queue_v2) = QueueV2::open(&queue_v2_path)
+            {
+                let _ = queue_v2.invalidate_by_revision(
+                    None,
+                    Some(min_source_revision),
+                    None,
+                    "source commit deleted",
+                );
+            }
+        }
         Ok(deleted != 0)
     }
 
@@ -743,8 +981,10 @@ impl MemoryStore {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM focus_dwells WHERE ended_at_ms <= ?1", [last])?;
-        tx.execute("DELETE FROM compilations WHERE created_at_ms <= ?1", [last])?;
+        let dwells_deleted =
+            tx.execute("DELETE FROM focus_dwells WHERE ended_at_ms <= ?1", [last])?;
+        let comps_deleted =
+            tx.execute("DELETE FROM compilations WHERE created_at_ms <= ?1", [last])?;
         let deleted = Self::delete_matching(&tx, self.has_fts, "timestamp_ms <= ?1", last)?;
         if self.has_fts {
             tx.execute(
@@ -752,6 +992,17 @@ impl MemoryStore {
                 [],
             )?;
         }
+        let changed = dwells_deleted > 0 || comps_deleted > 0 || deleted > 0;
+        let next_source_revision: Option<u64> = if changed {
+            bump_both_revisions(&tx)?;
+            Some(tx.query_row(
+                "SELECT source_revision FROM store_revisions WHERE id = 1",
+                [],
+                |row| unsigned_column(row, 0),
+            )?)
+        } else {
+            None
+        };
         tx.commit()?;
         let queue_path = self.data_dir.join("queue.sqlite3");
         if queue_path.exists()
@@ -759,7 +1010,40 @@ impl MemoryStore {
         {
             let _ = queue.purge_older_than(cutoff_ms);
         }
+        let queue_v2_path = self.data_dir.join("queue-v2.sqlite3");
+        if queue_v2_path.exists()
+            && let Ok(queue_v2) = QueueV2::open(&queue_v2_path)
+        {
+            if let Some(min_source_revision) = next_source_revision {
+                let _ = queue_v2.invalidate_by_revision(
+                    None,
+                    Some(min_source_revision),
+                    None,
+                    "source data purged",
+                );
+            }
+            let _ = queue_v2.purge_older_than(cutoff_ms);
+        }
         Ok(deleted)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn revisions(&self) -> Result<StoreRevisions> {
+        self.db
+            .query_row(
+                "SELECT source_revision, destructive_revision FROM store_revisions WHERE id = 1",
+                [],
+                |row| {
+                    Ok(StoreRevisions {
+                        source_revision: unsigned_column(row, 0)?,
+                        destructive_revision: unsigned_column(row, 1)?,
+                    })
+                },
+            )
+            .context("read store revisions")
     }
 
     pub fn purge_older_than_days(&mut self, days: u64) -> Result<usize> {
@@ -877,7 +1161,14 @@ impl MemoryStore {
     /// keystroke background queries remain O(1) as history grows.
     pub fn recall_for_context(&self, query: &str, limit: usize) -> Result<Vec<StoredCommit>> {
         Ok(self
-            .recall_bounded(query, None, None, limit, 0, Some(limit.saturating_mul(20).max(200)))?
+            .recall_bounded(
+                query,
+                None,
+                None,
+                limit,
+                0,
+                Some(limit.saturating_mul(20).max(200)),
+            )?
             .0)
     }
 
@@ -939,13 +1230,19 @@ impl MemoryStore {
         };
         if let Some(peer_filter) = peer.as_deref().filter(|v| sql_case_safe(v)) {
             bind_values.push(peer_filter.to_owned());
-            clauses.push(format!("LOWER(COALESCE(peer_name, '')) = ?{}", bind_values.len()));
+            clauses.push(format!(
+                "LOWER(COALESCE(peer_name, '')) = ?{}",
+                bind_values.len()
+            ));
         }
         if let Some(app_filter) = app.as_deref().filter(|v| sql_case_safe(v)) {
             bind_values.push(app_filter.to_owned());
             clauses.push(format!("LOWER(app) = ?{}", bind_values.len()));
         }
-        for term in terms.iter().filter(|t| t.chars().count() < 3 && sql_case_safe(t)) {
+        for term in terms
+            .iter()
+            .filter(|t| t.chars().count() < 3 && sql_case_safe(t))
+        {
             bind_values.push(term.clone());
             let idx = bind_values.len();
             clauses.push(format!(
@@ -1116,20 +1413,119 @@ impl MemoryStore {
         commit_count: usize,
         report: &Compilation,
     ) -> Result<StoredCompilation> {
+        self.save_compilation_with_provenance(
+            created_at_ms,
+            commit_count,
+            report,
+            &CompilationProvenance {
+                backend_kind: "unknown".into(),
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    pub fn save_compilation_with_provenance(
+        &self,
+        created_at_ms: u64,
+        commit_count: usize,
+        compilation: &Compilation,
+        provenance: &CompilationProvenance,
+        expected_destructive_revision: Option<u64>,
+    ) -> Result<StoredCompilation> {
         let created_at_ms = i64::try_from(created_at_ms)
             .context("compilation timestamp exceeds SQLite INTEGER range")?;
         let commit_count =
             i64::try_from(commit_count).context("commit count exceeds SQLite INTEGER range")?;
-        let report_json = serde_json::to_string_pretty(report)?;
-        let report_markdown = ingest::render_compilation_markdown(report);
+        let range_start_ms = opt_u64_to_i64(provenance.range_start_ms, "range_start_ms")?;
+        let range_end_ms = opt_u64_to_i64(provenance.range_end_ms, "range_end_ms")?;
+        let privacy_revision = opt_u64_to_i64(provenance.privacy_revision, "privacy_revision")?;
+        let source_revision = opt_u64_to_i64(provenance.source_revision, "source_revision")?;
+        let backend_kind = if provenance.backend_kind.trim().is_empty() {
+            "unknown"
+        } else {
+            provenance.backend_kind.trim()
+        };
+        let source_commit_ids_json = if backend_kind == "unknown"
+            && provenance.source_commit_ids.is_empty()
+            && provenance.source_dwell_ids.is_empty()
+            && provenance.parent_summary_ids.is_empty()
+        {
+            None
+        } else {
+            Some(serde_json::to_string(&provenance.source_commit_ids)?)
+        };
+        let source_dwell_ids_json = if backend_kind == "unknown"
+            && provenance.source_commit_ids.is_empty()
+            && provenance.source_dwell_ids.is_empty()
+            && provenance.parent_summary_ids.is_empty()
+        {
+            None
+        } else {
+            Some(serde_json::to_string(&provenance.source_dwell_ids)?)
+        };
+        let parent_summary_ids_json = if backend_kind == "unknown"
+            && provenance.source_commit_ids.is_empty()
+            && provenance.source_dwell_ids.is_empty()
+            && provenance.parent_summary_ids.is_empty()
+        {
+            None
+        } else {
+            Some(serde_json::to_string(&provenance.parent_summary_ids)?)
+        };
+        let report_json = serde_json::to_string_pretty(compilation)?;
+        let report_markdown = ingest::render_compilation_markdown(compilation);
+        let tx = ImmediateTx::begin(&self.db)?;
+        if let Some(expected) = expected_destructive_revision {
+            let actual: u64 = self.db.query_row(
+                "SELECT destructive_revision FROM store_revisions WHERE id = 1",
+                [],
+                |row| unsigned_column(row, 0),
+            )?;
+            if actual != expected {
+                return Err(StaleDestructiveRevision { expected, actual }.into());
+            }
+        }
         let saved = self.db.query_row(
             &format!(
-                "INSERT INTO compilations (created_at_ms, perspective, date_label, commit_count, report_json, report_markdown)
-                 VALUES (?1, ?2, date(?1 / 1000, 'unixepoch', 'localtime'), ?3, ?4, ?5) RETURNING {COMPILATION_COLUMNS}"
+                "INSERT INTO compilations (
+                     created_at_ms, perspective, date_label, commit_count, report_json, report_markdown,
+                     range_start_ms, range_end_ms, tz_name, project_filter, is_complete,
+                     backend_kind, service_identity, model_id, prompt_version,
+                     privacy_revision, source_revision,
+                     source_commit_ids_json, source_dwell_ids_json, parent_summary_ids_json
+                 ) VALUES (
+                     ?1, ?2, date(?1 / 1000, 'unixepoch', 'localtime'), ?3, ?4, ?5,
+                     ?6, ?7, ?8, ?9, ?10,
+                     ?11, ?12, ?13, ?14,
+                     ?15, ?16,
+                     ?17, ?18, ?19
+                 ) RETURNING {COMPILATION_COLUMNS}"
             ),
-            params![created_at_ms, report.perspective().to_string(), commit_count, report_json, report_markdown],
+            params![
+                created_at_ms,
+                compilation.perspective().to_string(),
+                commit_count,
+                report_json,
+                report_markdown,
+                range_start_ms,
+                range_end_ms,
+                provenance.tz_name.as_deref(),
+                provenance.project_filter.as_deref(),
+                i64::from(provenance.is_complete),
+                backend_kind,
+                provenance.service_identity.as_deref(),
+                provenance.model_id.as_deref(),
+                provenance.prompt_version.as_deref(),
+                privacy_revision,
+                source_revision,
+                source_commit_ids_json.as_deref(),
+                source_dwell_ids_json.as_deref(),
+                parent_summary_ids_json.as_deref(),
+            ],
             StoredCompilation::from_row,
         )?;
+        tx.commit()?;
         Ok(saved)
     }
 
@@ -1158,6 +1554,50 @@ impl MemoryStore {
                 StoredCompilation::from_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Returns compilations whose recorded `[range_start_ms, range_end_ms]` overlaps `[since_ms, until_ms]`.
+    /// Callers performing summary reuse MUST additionally enforce RFC-001 §8.4 checks via
+    /// `compile::summary::can_reuse_summary` (strict containment, backend, revisions, no manual edit).
+    pub fn compilations_in_range(
+        &self,
+        since_ms: Option<u64>,
+        until_ms: Option<u64>,
+        perspective: Option<Perspective>,
+    ) -> Result<Vec<StoredCompilation>> {
+        let since = opt_u64_to_i64(since_ms, "since_ms")?;
+        let until = opt_u64_to_i64(until_ms, "until_ms")?;
+        if let (Some(s), Some(u)) = (since, until)
+            && s > u
+        {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {COMPILATION_COLUMNS} FROM compilations
+             WHERE (?1 IS NULL OR perspective = ?1)
+               AND range_start_ms IS NOT NULL
+               AND range_end_ms IS NOT NULL
+               AND (?2 IS NULL OR range_end_ms >= ?2)
+               AND (?3 IS NULL OR range_start_ms <= ?3)
+             ORDER BY range_start_ms ASC, range_end_ms ASC, created_at_ms DESC, id DESC"
+        ))?;
+        Ok(stmt
+            .query_map(
+                params![perspective.map(|p| p.to_string()), since, until],
+                StoredCompilation::from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn compilation_by_id(&self, id: i64) -> Result<Option<StoredCompilation>> {
+        Ok(self
+            .db
+            .query_row(
+                &format!("SELECT {COMPILATION_COLUMNS} FROM compilations WHERE id = ?1"),
+                [id],
+                StoredCompilation::from_row,
+            )
+            .optional()?)
     }
 }
 

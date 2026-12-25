@@ -622,11 +622,15 @@ fn save_compilation_uses_local_date_label() -> Result<()> {
         [ts_ms as i64],
         |row| row.get(0),
     )?;
-    let saved = store.save_compilation(ts_ms, 1, &Compilation::Daily {
-        main_work: vec![],
-        problems: vec![],
-        side_tracks: vec![],
-    })?;
+    let saved = store.save_compilation(
+        ts_ms,
+        1,
+        &Compilation::Daily {
+            main_work: vec![],
+            problems: vec![],
+            side_tracks: vec![],
+        },
+    )?;
     assert_eq!(saved.date_label, expected);
     Ok(())
 }
@@ -715,5 +719,534 @@ fn performance_indexes_wal_limit_checkpoint_and_bounded_recall() -> Result<()> {
     assert_eq!(ctx_hits[0].timestamp_ms, 2_000);
     let hud_hits = store.search_hud_memories("量子", 1)?;
     assert_eq!(hud_hits.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn store_revisions_bump_atomically_for_writes_and_destructive_ops() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 1,
+            destructive_revision: 1,
+        }
+    );
+
+    // Noise does not bump revisions.
+    assert_eq!(
+        store.insert_commit(&commit(1_000, "a", "IdleTimeout"))?,
+        InsertOutcome::Noise
+    );
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 1,
+            destructive_revision: 1,
+        }
+    );
+
+    // insert_commit bumps only source_revision.
+    let InsertOutcome::Inserted { id, .. } =
+        store.insert_commit(&commit(1_000, "完成修订表设计", "SendClear"))?
+    else {
+        panic!("expected inserted commit");
+    };
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 2,
+            destructive_revision: 1,
+        }
+    );
+
+    // Exact duplicate short-circuits without bumping.
+    assert_eq!(
+        store.insert_commit(&commit(1_000, "完成修订表设计", "SendClear"))?,
+        InsertOutcome::Duplicate { superseded: 0 }
+    );
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 2,
+            destructive_revision: 1,
+        }
+    );
+
+    // Short focus dwell (< 1000ms) does not bump.
+    assert_eq!(
+        store.insert_focus_dwell(&dwell("editor", 2_000, 999))?,
+        None
+    );
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 2,
+            destructive_revision: 1,
+        }
+    );
+
+    // Valid focus dwell bumps only source_revision.
+    assert!(
+        store
+            .insert_focus_dwell(&dwell("editor", 2_000, 1_500))?
+            .is_some()
+    );
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 3,
+            destructive_revision: 1,
+        }
+    );
+
+    // import_ndjson bumps source_revision per inserted/mutated commit, never destructive_revision.
+    let ndjson = data.path().join("batch.ndjson");
+    fs::write(
+        &ndjson,
+        concat!(
+            r#"{"timestamp_ms":3000,"type":"commit","data":{"text":"导入第一条记录","reason":"SendClear","session_id":2,"context":{"process_name":"Weixin.exe"}}}"#,
+            "\n",
+            r#"{"timestamp_ms":4000,"type":"commit","data":{"text":"导入第二条记录","reason":"SendClear","session_id":2,"context":{"process_name":"Weixin.exe"}}}"#,
+            "\n",
+        ),
+    )?;
+    let stats = store.import_ndjson(&ndjson)?;
+    assert_eq!(stats.inserted, 2);
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 5,
+            destructive_revision: 1,
+        }
+    );
+
+    // Deleting a non-existent ID does not bump.
+    assert!(!store.delete_commit(999_999)?);
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 5,
+            destructive_revision: 1,
+        }
+    );
+
+    // delete_commit bumps BOTH source_revision and destructive_revision.
+    assert!(store.delete_commit(id)?);
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 6,
+            destructive_revision: 2,
+        }
+    );
+
+    // No-op purge does not bump.
+    assert_eq!(store.purge_older_than(500)?, 0);
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 6,
+            destructive_revision: 2,
+        }
+    );
+
+    // Effective purge bumps BOTH source_revision and destructive_revision.
+    assert_eq!(store.purge_older_than(3_500)?, 1);
+    assert_eq!(
+        store.revisions()?,
+        StoreRevisions {
+            source_revision: 7,
+            destructive_revision: 3,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn save_compilation_with_provenance_accepts_valid_and_rejects_stale_destructive_revision()
+-> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    let InsertOutcome::Inserted { id: c1, .. } =
+        store.insert_commit(&commit(1_000, "讨论第一阶段验收", "SendClear"))?
+    else {
+        panic!("expected inserted commit");
+    };
+    let d1 = store
+        .insert_focus_dwell(&dwell("Weixin.exe", 2_000, 1_500))?
+        .expect("dwell inserted");
+    let revs_at_start = store.revisions()?;
+
+    let provenance = CompilationProvenance {
+        range_start_ms: Some(1_000),
+        range_end_ms: Some(2_000),
+        tz_name: Some("Asia/Shanghai".into()),
+        project_filter: Some("proj-alpha".into()),
+        is_complete: true,
+        backend_kind: "builtin_local".into(),
+        service_identity: Some("builtin:127.0.0.1:49152".into()),
+        model_id: Some("qwen3.5-9b".into()),
+        prompt_version: Some("compile-v1".into()),
+        privacy_revision: Some(7),
+        source_revision: Some(revs_at_start.source_revision),
+        source_commit_ids: vec![c1],
+        source_dwell_ids: vec![d1],
+        parent_summary_ids: vec![],
+    };
+    let report = Compilation::Daily {
+        main_work: vec!["完成验收".into()],
+        problems: vec![],
+        side_tracks: vec![],
+    };
+
+    // Matching destructive_revision succeeds and persists all §8.4 provenance columns.
+    let saved = store.save_compilation_with_provenance(
+        3_000,
+        1,
+        &report,
+        &provenance,
+        Some(revs_at_start.destructive_revision),
+    )?;
+    assert_eq!(saved.range_start_ms, Some(1_000));
+    assert_eq!(saved.range_end_ms, Some(2_000));
+    assert_eq!(saved.tz_name.as_deref(), Some("Asia/Shanghai"));
+    assert_eq!(saved.project_filter.as_deref(), Some("proj-alpha"));
+    assert!(saved.is_complete);
+    assert_eq!(saved.backend_kind, "builtin_local");
+    assert_eq!(
+        saved.service_identity.as_deref(),
+        Some("builtin:127.0.0.1:49152")
+    );
+    assert_eq!(saved.model_id.as_deref(), Some("qwen3.5-9b"));
+    assert_eq!(saved.prompt_version.as_deref(), Some("compile-v1"));
+    assert_eq!(saved.privacy_revision, Some(7));
+    assert_eq!(saved.source_revision, Some(revs_at_start.source_revision));
+    assert_eq!(
+        saved.source_commit_ids_json.as_deref(),
+        Some(format!("[{c1}]").as_str())
+    );
+    assert_eq!(
+        saved.source_dwell_ids_json.as_deref(),
+        Some(format!("[{d1}]").as_str())
+    );
+    assert_eq!(saved.parent_summary_ids_json.as_deref(), Some("[]"));
+
+    // Non-destructive write (new commit) does NOT invalidate in-flight compilation!
+    store.insert_commit(&commit(4_000, "后续新消息", "SendClear"))?;
+    let after_insert = store.revisions()?;
+    assert_eq!(
+        after_insert.destructive_revision,
+        revs_at_start.destructive_revision
+    );
+    assert!(after_insert.source_revision > revs_at_start.source_revision);
+    store.save_compilation_with_provenance(
+        4_500,
+        1,
+        &report,
+        &provenance,
+        Some(revs_at_start.destructive_revision),
+    )?;
+
+    // Destructive delete while LLM ran MUST reject the stale late result.
+    assert!(store.delete_commit(c1)?);
+    let err = store
+        .save_compilation_with_provenance(
+            5_000,
+            1,
+            &report,
+            &provenance,
+            Some(revs_at_start.destructive_revision),
+        )
+        .unwrap_err();
+    let stale = err
+        .downcast_ref::<StaleDestructiveRevision>()
+        .expect("expected StaleDestructiveRevision error");
+    assert_eq!(stale.expected, revs_at_start.destructive_revision);
+    assert_eq!(stale.actual, revs_at_start.destructive_revision + 1);
+    assert_eq!(store.list_compilations(None, 10)?.len(), 2);
+
+    // None skips revision check and defaults unknown backend safely.
+    let compat = store.save_compilation(6_000, 0, &report)?;
+    assert_eq!(compat.backend_kind, "unknown");
+    assert!(!compat.is_complete);
+    assert_eq!(compat.source_commit_ids_json, None);
+    Ok(())
+}
+
+#[test]
+fn migrates_legacy_compilations_preserving_rows_with_unknown_backend_and_incomplete() -> Result<()>
+{
+    let data = ScratchDir::new()?;
+    let db = Connection::open(data.path().join("memory.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TABLE compilations (
+             id INTEGER PRIMARY KEY,
+             created_at_ms INTEGER NOT NULL,
+             perspective TEXT NOT NULL,
+             date_label TEXT NOT NULL,
+             commit_count INTEGER NOT NULL,
+             report_json TEXT NOT NULL,
+             report_markdown TEXT NOT NULL
+         );
+         INSERT INTO compilations VALUES (
+             1, 1700000000000, 'daily', '2023-11-14', 3, '{}', '# Legacy Report'
+         );",
+    )?;
+    drop(db);
+
+    // Open twice to confirm idempotency and no errors on repeated migration checks.
+    for _ in 0..2 {
+        let store = MemoryStore::open(data.path())?;
+        let rows = store.list_compilations(None, 10)?;
+        assert_eq!(rows.len(), 1);
+        let legacy = &rows[0];
+        assert_eq!(legacy.id, 1);
+        assert_eq!(legacy.report_markdown, "# Legacy Report");
+        assert_eq!(legacy.backend_kind, "unknown");
+        assert!(!legacy.is_complete);
+        assert_eq!(legacy.range_start_ms, None);
+        assert_eq!(legacy.range_end_ms, None);
+        assert_eq!(legacy.tz_name, None);
+        assert_eq!(legacy.project_filter, None);
+        assert_eq!(legacy.service_identity, None);
+        assert_eq!(legacy.model_id, None);
+        assert_eq!(legacy.prompt_version, None);
+        assert_eq!(legacy.privacy_revision, None);
+        assert_eq!(legacy.source_revision, None);
+        assert_eq!(legacy.source_commit_ids_json, None);
+        assert_eq!(legacy.source_dwell_ids_json, None);
+        assert_eq!(legacy.parent_summary_ids_json, None);
+        assert_eq!(
+            store.revisions()?,
+            StoreRevisions {
+                source_revision: 1,
+                destructive_revision: 1,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn purge_older_than_also_cleans_queue_v2_safely_when_present() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    let q2_path = data.path().join("queue-v2.sqlite3");
+    drop(QueueV2::open(&q2_path)?);
+    let q2 = Connection::open(&q2_path)?;
+    let insert_sql = "INSERT INTO jobs_v2 (
+            job_id, purpose, execution_source, target_kind, service_identity, model_id,
+            routing_revision, auth_scope, range_start_ms, range_end_ms, tz_name,
+            project_filter, perspective, prompt_version, privacy_revision, source_revision,
+            source_refs_json, state, attempts, lease_generation, due_at_ms, lease_until_ms,
+            deadline_ms, protected_intermediate_json, protected_result_json, last_error,
+            created_at_ms
+        ) VALUES (
+            ?1, 'compile', 'manual', 'builtin_local', 'svc', 'qwen3.5-9b',
+            1, 'none', 0, 1000, 'UTC',
+            NULL, 'observer', 'v1', 1, 1,
+            '[]', ?2, 0, 0, 0, NULL,
+            999999, NULL, '{}', NULL,
+            ?3
+        )";
+    q2.execute(insert_sql, params!["old-done", "DONE", 100_i64])?;
+    q2.execute(insert_sql, params!["old-cancelled", "CANCELLED", 199_i64])?;
+    q2.execute(insert_sql, params!["old-running", "RUNNING", 100_i64])?;
+    q2.execute(insert_sql, params!["new-done", "DONE", 200_i64])?;
+    drop(q2);
+
+    store.purge_older_than(200)?;
+    let q2 = Connection::open(&q2_path)?;
+    let remaining: Vec<String> = q2
+        .prepare("SELECT job_id FROM jobs_v2 ORDER BY job_id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(remaining, vec!["new-done", "old-running"]);
+    Ok(())
+}
+
+#[test]
+fn delete_commit_and_purge_invalidate_unfinished_queue_v2_jobs() -> Result<()> {
+    use typeriary_poc_privacy_gateway::queue::{JobStateV2, JobTarget, NewJobV2};
+
+    let data = ScratchDir::new()?;
+    let mut store = MemoryStore::open(data.path())?;
+    let InsertOutcome::Inserted { id: c1, .. } =
+        store.insert_commit(&commit(1_000, "first secret commit", "SendClear"))?
+    else {
+        panic!("expected insert");
+    };
+    let InsertOutcome::Inserted { id: _c2, .. } =
+        store.insert_commit(&commit(5_000, "second commit", "SendClear"))?
+    else {
+        panic!("expected insert");
+    };
+    let rev_before_delete = store.revisions()?.source_revision;
+
+    let q2_path = data.path().join("queue-v2.sqlite3");
+    let q2 = QueueV2::open(&q2_path)?;
+    let target = JobTarget {
+        target_kind: "builtin_local".into(),
+        service_identity: "builtin:gen1".into(),
+        model_id: "qwen3.5-9b".into(),
+        routing_revision: 1,
+        auth_scope: "none".into(),
+    };
+    for (job_id, src_rev) in [
+        ("pending-stale", rev_before_delete),
+        ("running-stale", rev_before_delete),
+        ("retrying-stale", rev_before_delete),
+    ] {
+        q2.enqueue(&NewJobV2 {
+            job_id: job_id.into(),
+            purpose: "compile".into(),
+            execution_source: "manual_gui".into(),
+            target: target.clone(),
+            range_start_ms: 0,
+            range_end_ms: 10_000,
+            tz_name: "UTC".into(),
+            project_filter: None,
+            perspective: "daily".into(),
+            prompt_version: "compile-v2".into(),
+            privacy_revision: 1,
+            source_revision: src_rev,
+            source_refs_json: format!("[{c1}]"),
+            deadline_ms: 999_999,
+            created_at_ms: 2_000,
+        })?;
+    }
+    let claimed = q2.claim(&target, 2_000, 60_000)?.unwrap();
+    assert_eq!(claimed.job_id, "pending-stale");
+    q2.save_intermediate(
+        &claimed.job_id,
+        &target,
+        claimed.lease_generation,
+        r#"{"chunk":"secret"}"#,
+    )?;
+
+    let claimed2 = q2.claim(&target, 2_000, 60_000)?.unwrap();
+    q2.mark_retry_wait(
+        &claimed2.job_id,
+        &target,
+        claimed2.lease_generation,
+        5_000,
+        "temp",
+    )?;
+
+    // Delete commit -> must bump source_revision & invalidate ALL unfinished jobs with old source_revision!
+    assert!(store.delete_commit(c1)?);
+    let rev_after_delete = store.revisions()?.source_revision;
+    assert!(rev_after_delete > rev_before_delete);
+    for job_id in ["pending-stale", "running-stale", "retrying-stale"] {
+        let job = q2.get(job_id)?.unwrap();
+        assert_eq!(
+            job.state,
+            JobStateV2::Failed,
+            "expected {job_id} invalidated"
+        );
+        assert_eq!(job.source_refs_json, "[]");
+        assert_eq!(job.protected_intermediate_json, None);
+        assert_eq!(job.protected_result_json, None);
+    }
+
+    // Now test purge_older_than invalidation on a fresh running job.
+    q2.enqueue(&NewJobV2 {
+        job_id: "purge-target".into(),
+        purpose: "compile".into(),
+        execution_source: "manual_gui".into(),
+        target: target.clone(),
+        range_start_ms: 0,
+        range_end_ms: 10_000,
+        tz_name: "UTC".into(),
+        project_filter: None,
+        perspective: "daily".into(),
+        prompt_version: "compile-v2".into(),
+        privacy_revision: 1,
+        source_revision: rev_after_delete,
+        source_refs_json: "[2]".into(),
+        deadline_ms: 999_999,
+        created_at_ms: 10_000,
+    })?;
+    let purged = store.purge_older_than(6_000)?;
+    assert_eq!(purged, 1);
+    let job = q2.get("purge-target")?.unwrap();
+    assert_eq!(job.state, JobStateV2::Failed);
+    assert_eq!(job.source_refs_json, "[]");
+    Ok(())
+}
+
+#[test]
+fn compilations_in_range_returns_overlapping_rows_with_bounds_chronologically() -> Result<()> {
+    let data = ScratchDir::new()?;
+    let store = MemoryStore::open(data.path())?;
+    let sample = Compilation::Daily {
+        main_work: vec!["w".into()],
+        problems: vec![],
+        side_tracks: vec![],
+    };
+    let mk = |s, e, backend: &str| CompilationProvenance {
+        range_start_ms: s,
+        range_end_ms: e,
+        is_complete: true,
+        backend_kind: backend.into(),
+        ..Default::default()
+    };
+    store.save_compilation_with_provenance(
+        1,
+        1,
+        &sample,
+        &mk(None, None, "builtin_local"),
+        None,
+    )?;
+    store.save_compilation_with_provenance(
+        2,
+        1,
+        &sample,
+        &mk(Some(10), Some(20), "builtin_local"),
+        None,
+    )?;
+    store.save_compilation_with_provenance(
+        3,
+        1,
+        &sample,
+        &mk(Some(50), Some(150), "builtin_local"),
+        None,
+    )?;
+    store.save_compilation_with_provenance(
+        4,
+        1,
+        &sample,
+        &mk(Some(100), Some(120), "builtin_local"),
+        None,
+    )?;
+    store.save_compilation_with_provenance(
+        5,
+        1,
+        &sample,
+        &mk(Some(300), Some(400), "builtin_local"),
+        None,
+    )?;
+    store.save_compilation_with_provenance(
+        6,
+        1,
+        &Compilation::Weekly {
+            summary: "wk".into(),
+            highlights: vec![],
+            commitments: vec![],
+        },
+        &mk(Some(100), Some(120), "builtin_local"),
+        None,
+    )?;
+
+    let found = store.compilations_in_range(Some(100), Some(200), Some(Perspective::Daily))?;
+    let ids: Vec<i64> = found.into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, vec![3, 4]);
+    assert!(
+        store
+            .compilations_in_range(Some(200), Some(100), None)?
+            .is_empty()
+    );
     Ok(())
 }

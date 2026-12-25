@@ -9,8 +9,8 @@ mod worker;
 
 pub use state::{
     ASR_IDLE_UNLOAD, AltHoldMachine, COUNTDOWN_WARNING_SECS, HoldAction, KeyDisposition,
-    MAX_HOLD_DURATION, VK_ESCAPE_CODE, VK_LMENU_CODE, VK_RMENU_CODE, VoiceHudPhase,
-    VoiceWidthAnim, WAVEFORM_BARS, WaveformHistory,
+    MAX_HOLD_DURATION, VK_ESCAPE_CODE, VK_LMENU_CODE, VK_RMENU_CODE, VoiceHudPhase, VoiceWidthAnim,
+    WAVEFORM_BARS, WaveformHistory,
 };
 
 #[cfg(windows)]

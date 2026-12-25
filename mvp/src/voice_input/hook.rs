@@ -233,12 +233,9 @@ pub(super) fn key_hook_loop(shared: Arc<Shared>, ready: SyncSender<Result<u32>>)
                         let seq = msg.wParam.0 as u64;
                         let allowed = msg.lParam.0 != 0;
                         let hold_ms = ctx.shared.hold_ms();
-                        let action = ctx.machine.on_precheck_result(
-                            seq,
-                            allowed,
-                            hold_ms,
-                            Instant::now(),
-                        );
+                        let action =
+                            ctx.machine
+                                .on_precheck_result(seq, allowed, hold_ms, Instant::now());
                         dispatch_hold_action(&mut ctx, action);
                     }
                     WM_VOICE_HOLD_FIRED => {

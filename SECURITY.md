@@ -1,6 +1,6 @@
 # 安全与漏洞披露
 
-Typeriary 在用户的 Windows 会话中采集、检索和处理工作记忆。选择模型后端和实时翻译后端时，请分别考虑它们能读取哪些数据。
+Typeriary 在用户的 Windows 会话中采集、检索和处理工作记忆。选择复盘后端（内置本机、外部本机或公网 HTTPS API）与实时翻译本机目标时，请分别核实它们能读取哪些数据。
 
 | 边界 | 实际处理 |
 | --- | --- |
@@ -8,13 +8,20 @@ Typeriary 在用户的 Windows 会话中采集、检索和处理工作记忆。�
 | 权限与自排除 | 高完整性或访问拒绝的窗口降级为 `[Elevated-App]`；Rime 无法安全确认前台时丢弃事件；微信标题 OCR 在采集前校验目标进程令牌完整性（`TokenIntegrityLevel <= 当前进程`），高完整性或无法访问进程直接跳过。排除 `typeriary.exe`、`typeriary-gui.exe`、`msedgewebview2.exe`，避免回采控制面板。 |
 | 本机通道与剪贴板 | Rime 命名管道 `\\.\pipe\typeriary-rime-v1` 使用当前进程 `TokenUser` SID 构造显式 DACL（仅允许当前用户 `FILE_ALL_ACCESS`），首实例带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，设置 `PIPE_REJECT_REMOTE_CLIENTS` 且 `nMaxInstances = 4`。Recall HUD 与 Translate HUD 在暂存待粘贴文本时写入 `ExcludeClipboardContentFromMonitorProcessing = 0` 与 `CanIncludeInClipboardHistory = 0`，避免临时文本进入 Windows `Win+V` 剪贴板历史，并在粘贴后恢复原剪贴板快照。 |
 | 本机明文 | `memory.sqlite3` 保存采集原文、窗口语境与已编译报告。可选 NDJSON 采集日志也可能含原文。请按私人工作资料保护这些文件、WAL 和备份。 |
-| 本机密文 | `vault.sqlite3` 中实体规范名与别名使用 SHA-256 派生密钥和 AES-256-GCM 认证加密，开启 `PRAGMA secure_delete = ON`。假名和计数可见。遗忘映射后，已有原文和报告仍在记忆库中。 |
-| 配置与密钥 | Windows 对 `config.json` 内分析、翻译的 API Key 分别使用 DPAPI（`CryptProtectData` / `CryptUnprotectData`）。`PublicConfig` 及控制面 HTTP 响应隐藏完整凭据。与 SQLite 分开存储的主密钥为 32 字节，环境变量 `TYPERIARY_VAULT_KEY` 的编码为 64 个十六进制字符。文件方式使用 `vault.key`。请结合 Windows DPAPI、当前用户文件权限与独立备份保护密钥。 |
-| 编译出站 | 本机正则与熵值规则将命中秘密替换为 `[SECRET]`，假名库替换已登记实体；`queue.sqlite3` 保存脱敏载荷、执行状态和受保护结果。本机还原报告时保留秘密掩码。未登记姓名和业务细节可能保留在文本中。 |
-| 实时翻译出站 | **自定义或远程实时翻译会直接发送待译草稿原文，包括未按回车提交的文字。** 离线或严格隐私场景请选择本机 Ollama，或关闭实时翻译。 |
-| 离线语音输入 | 长按右 Alt 语音输入默认使用本机 `<data_dir>/voice/` 下的 `sherpa-onnx` 运行时与 SenseVoiceSmall int8 模型（首次可一键下载或经 `TYPERIARY_VOICE_RUNTIME_URL` / `TYPERIARY_VOICE_MODEL_URL` 指定本地归档，归档解压前经 `tar.exe` 路径穿越校验；`POST /api/voice/install` 与 `voice_input` 配置变更在隐私锁锁定时返回 `423`）。录音仅在内存 `Zeroizing<Vec<f32>>` 中保存并随解码结束立即清零，不写入任何音频临时文件；不联网、不触发 Windows `Win+H`。 |
+| 本机密文 | `vault.sqlite3` 中实体规范名与别名使用 SHA-256 派生密钥和 AES-256-GCM 认证加密，开启 `PRAGMA secure_delete = ON`，`vault_meta.privacy_revision` 在登记/遗忘时递增。假名和计数可见。遗忘映射后，已有原文和报告仍在记忆库中，但会按修订号使受影响队列任务失效。 |
+| 配置与密钥 | Windows 对 `config.json` v2 的 `external_local.api_key`、`remote_api.api_key` 与 `runtime-state.json` 临时 `LLAMA_API_KEY` 均使用 DPAPI（`CryptProtectData` / `CryptUnprotectData`）。外部与公网密钥分别绑定确认过的服务来源（`api_key_origin`），更改来源自动清空旧密钥且绝不转发。CLI 已移除明文 `--api-key`，并拒绝 `config set` 写入明文密钥（临时密钥须走 `--api-key-stdin`）。`PublicConfig`、进程命令行、诊断与控制面 HTTP 响应均不暴露完整凭据。主密钥为 32 字节（优先 `TYPERIARY_VAULT_KEY`，否则 DPAPI 保护的 `vault.key`）。 |
+| 本机推理与网络隔离 | `net_util.rs` 强制校验端点：内置 `llama-server` 仅绑定 `127.0.0.1` 动态端口，启用 `LLAMA_API_KEY`（32 字节 CSPRNG）、`--no-webui`、禁用落盘提示词缓存；外部本机服务仅接受回环或本机网卡地址，并核验 `GetExtendedTcpTable` 监听 PID、进程创建时间及非代理进程身份，禁用代理与 HTTP 重定向。公网 HTTPS 复盘校验实际解析地址，拒绝回环、RFC1918、CGNAT、链路本地、ULA 与组播地址，并通过 `PinnedSocketResolver` 固定解析 IP 防止 DNS 重绑定。 |
+| 共享服务监控与卸载 | 实时翻译接入本机 Strata 等服务前检查请求记录策略（如 API Request Monitor）：`Enabled`（内存保留提示词/回答正文）时阻断翻译，`Unknown` 时须用户显式信任对应服务身份。探测不附带已有密钥或草稿；禁止读取其他客户端历史。`POST /v1/unload` 仅在绑定服务身份授权且实时确认全部客户端空闲时发出。 |
+| 编译出站与队列隔离 | 本机正则与熵值规则将命中秘密替换为 `[SECRET]`，假名库替换已登记实体。`queue-v2.sqlite3`（`journal_mode = DELETE`、`PRAGMA secure_delete = ON`）按 `(target_kind, service_identity, model_id, routing_revision, auth_scope)` 隔离任务，仅存储来源引用与受保护结果，不存密钥或可直接重发提示词；升级时隔离并清空旧 `queue.sqlite3` 未完成载荷。每次发送与保存前核验 `source_revision` / `destructive_revision` / `privacy_revision`；本机还原报告时继续保留 `[SECRET]`。未登记姓名和业务细节可能保留在文本中。 |
+| 实时翻译出站 | **独立翻译 API 已移除。** 翻译入口类型级约束仅接受 `VerifiedLocalTarget`（内置本机或经核验的本机 `/v1` 服务），公网模型绝不会接收未提交草稿。没有可用本机目标时保持正常输入与原文发送。复盘期间 `CompileCoordinator` 强制暂停所有翻译路径，完成或取消后不补发暂停期间草稿。 |
+| 桌面隐私锁与后台调度 | 隐私锁仅保护历史记忆查看与记忆库治理：锁定时仅拦截检索、复盘、词表、记忆删除/清理/导入与报告编辑接口返回 HTTP `423`；`POST /api/config` 仅拦截 `LOCKED_MEMORY_CONFIG_DENYLIST`（`prompts`、`daily_review`、`analysis_think`、`register_peers`、`retention_days`、`clear_retention_days`）；`GET /api/state` 仅裁剪历史记忆、报告、Prompt 与复盘详情。实时翻译悬浮条、离线语音、模型管理、输入法管理、`GET /api/doctor`、采集启停与非记忆设置不受隐私锁限制；Recall HUD 与基于历史共现词的 Rime 语境重排保持锁定。已启用的每日自动复盘在锁定时照常通过内部调度器执行并保存结果，客户端不得伪造 `execution_source`，锁定时不暴露敏感详情。 |
+| 模型下载与导入校验 | 内置运行时与模型清单锁定版本、字节数与 SHA-256；解压前校验重解析点/符号链接与路径穿越，拒绝未验签或未验证的 GGUF（本地离线导入同样校验元数据并自动排除视觉投影层 `mmproj*.gguf`）。 |
+| 离线语音输入 | 长按右 Alt 语音输入默认使用本机 `<data_dir>/voice/` 下的 `sherpa-onnx` 运行时与 SenseVoiceSmall int8 模型（首次可一键下载或经 `TYPERIARY_VOICE_RUNTIME_URL` / `TYPERIARY_VOICE_MODEL_URL` 指定本地归档，归档解压前经 `tar.exe` 路径穿越校验）。录音仅在内存 `Zeroizing<Vec<f32>>` 中保存并随解码结束立即清零，不写入任何音频临时文件；不联网、不触发 Windows `Win+H`。 |
 
 字段、密钥优先级与版本差异见 [存储协议](docs/protocols/storage-schema.md)。鉴权的本机检索和报告接口仍能读取私人工作内容，请保管控制面板会话地址与 token。
+
+> [!NOTE]
+> 以下安全与兼容性路径已完成代码与单元测试，仍需真机/实模端到端验收：物理 GPU 上的 CUDA/Vulkan/CPU 驱动回退链、Qwen3.5 9B 翻译质量盲评。
 
 ## 报告漏洞
 

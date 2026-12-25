@@ -2,6 +2,29 @@
 
 默认数据根为 `%USERPROFILE%\.typeriary\`。CLI 的 `--data-dir DIR` 可将整组数据指向独立目录。文件在使用相应功能时创建。SQLite 的 WAL/SHM 等侧文件属于同一隐私边界；备份应使用一致的数据库快照。
 
+## 目录总览（含 `<llm_root>` 独立模型库）
+
+```text
+<data_dir>/
+  memory.sqlite3                 明文记忆、停留记录、复盘报告及 §8.4 溯源列
+  vault.sqlite3                  AES-256-GCM 假名库及 vault_meta.privacy_revision
+  vault.key                      独立 32 字节主密钥（Windows 默认 dpapi: 保护）
+  queue-v2.sqlite3               目标隔离任务队列、目标健康度与每日计划去重表
+  queue.sqlite3                  旧版队列（升级时由 quarantine_legacy_queue 隔离清空）
+  config.json                    v2 配置、修订号与来源绑定 DPAPI 凭据
+  privacy-lock-state.json        错密冷却持久化（解锁/关闭后删除）
+  compile-lease.json             跨进程复盘独占租约与翻译暂停协调
+  llm/
+    runtime-state.json           受 DPAPI 令牌保护的内置 llama-server 实例状态
+  voice/                         离线 sherpa-onnx 运行时与 SenseVoiceSmall int8 模型
+
+<llm_root>/                      默认 <data_dir>/llm/，可独立配置到其他本地磁盘
+  runtime/<build>/<backend>/     llama-server（b13368）及配套 DLL
+  models/                        独立受管 GGUF 文本权重（排除 mmproj）
+  manifests/                     来源、版本、字节数、SHA-256 与许可证清单
+  staging/                       下载/导入临时目录（校验通过后原子就位）
+```
+
 ## memory.sqlite3
 
 以明文保存提交、应用与会话语境、重新还原实体后的报告。连接启用 WAL、`synchronous = NORMAL` 和外键。下列为逻辑建表定义，省略重复建库保护。
@@ -42,22 +65,26 @@ CREATE INDEX idx_focus_dwells_app_dur ON focus_dwells(app, duration_ms);
 CREATE TABLE compilations (
   id INTEGER PRIMARY KEY, created_at_ms INTEGER NOT NULL,
   perspective TEXT NOT NULL, date_label TEXT NOT NULL, commit_count INTEGER NOT NULL,
-  report_json TEXT NOT NULL, report_markdown TEXT NOT NULL, edited_markdown TEXT
+  report_json TEXT NOT NULL, report_markdown TEXT NOT NULL, edited_markdown TEXT,
+  range_start_ms INTEGER, range_end_ms INTEGER, tz_name TEXT, project_filter TEXT,
+  is_complete INTEGER NOT NULL DEFAULT 0, backend_kind TEXT NOT NULL DEFAULT 'unknown',
+  service_identity TEXT, model_id TEXT, prompt_version TEXT,
+  privacy_revision INTEGER, source_revision INTEGER,
+  source_commit_ids_json TEXT, source_dwell_ids_json TEXT, parent_summary_ids_json TEXT
 );
 CREATE INDEX idx_compilations_created ON compilations(created_at_ms DESC, id DESC);
+CREATE TABLE store_revisions (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  source_revision INTEGER NOT NULL DEFAULT 1,
+  destructive_revision INTEGER NOT NULL DEFAULT 1
+);
 ```
 
-`superseded_by IS NULL` 表示有效提交。唯一约束和 `duplicate_commits` 支持幂等导入，`session_id` 保留原始 64 位位型。`compilations` 是已保存的报告快照，`edited_markdown` 为用户手动修订并持久化的 Markdown 副本（`NULL` 表示展示原始 `report_markdown`）；打开旧库时自动执行 `ALTER TABLE compilations ADD COLUMN edited_markdown TEXT` 迁移。
-
-打开旧库时自动补建 `focus_dwells` 表和索引，并给 `commits` 增加可空的 `dwell_ms` 列。Rime 提交、翻译条发送、UIA 清空提交都可附带从本次聚焦开始到发送时的毫秒数，最多 300000 ms。旧记录、无法匹配焦点或发送时不足 1000 ms 的记录使用 NULL。导出的 NDJSON 仅在有值时写入 `data.dwell_ms`，旧日志可直接导入。
-
-每次正常权限的可编辑焦点持续至少 1000 ms，写入一条独立的停留记录。窗口、进程、控件或联系人切换会结算上一条，标题更新可沿用同一条。密码框、黑名单、自排除进程、高权限窗口和不可编辑焦点都会结束计时。系统键鼠空闲满 5 分钟时，结束时间回溯到最后一次系统输入，此次计入的时长上限为 5 分钟。恢复操作后重新计时。后台停止时结算当前会话。
-
-`started_at_ms` 和 `ended_at_ms` 使用 Unix 毫秒，`duration_ms` 来自单调时钟。`commit_count` 记录该次聚焦内的发送次数，可以为零。全局及按应用的 `dwell_sessions` 和 `total_dwell_ms` 只汇总独立停留记录，避免重复累加每次提交的时长。区间查询按结束时间取闭区间，设置上限时取最近的若干条并按时间正序返回。`save_compilation` 使用本机时区写入 `date_label`（`date(?1 / 1000, 'unixepoch', 'localtime')`），`CompileWindow::Today` 按本机时区零点起算（Windows 通过 `GetTimeZoneInformation` 获取偏移）。`purge_older_than` 清理截止点之前的 `focus_dwells`（`ended_at_ms`）、`compilations`（`created_at_ms`）与 `commits`（`timestamp_ms`），返回值仍为删除的提交数。
-
-复盘按应用与联系人汇总选定区间内的停留时长、次数与发送数。联系人缺失时依次采用窗口标题和应用名。原始语境留在本机，汇总与提交共同经过隐私网关后入队。启用联系人登记时，两种记录中的联系人均参与假名替换。停留复盘关闭自动登记时，已识别且未登记的联系人使用不可还原的 `[SECRET]` 掩码。
-
-连接启用 `PRAGMA secure_delete = ON`、`PRAGMA journal_size_limit = 16777216`（16 MiB）与 `PRAGMA temp_store = MEMORY`，后台定期执行非阻塞 `PRAGMA wal_checkpoint(PASSIVE)`，并维护以下全文索引。FTS5 可用时按 `rowid = commits.id` 写入并启用 `secure-delete` 配置；每个查询词都至少三个字符时可用 trigram 筛出候选，短词或缺少 FTS5/trigram 时回退到有效记录匹配。`recall_for_context` 与 `search_hud_memories` 会按 `ORDER BY timestamp_ms DESC, id DESC` 限制候选扫描规模。`delete_commit` 通过递归 CTE 级联删除目标提交及其所有经 `superseded_by` 指向的被取代草稿，同步清理 `duplicate_commits` 与 `commits_fts`；`purge_older_than` 删除过期提交时解除剩余提交对已删行 `superseded_by` 的引用，并修剪 `commits_fts` 中已无对应 `commits` 行的孤立索引项。`CompileRange` 使用毫秒时间边界选择有效提交。
+- `superseded_by IS NULL` 表示有效提交。唯一约束和 `duplicate_commits` 支持幂等导入，`session_id` 保留原始 64 位位型。
+- `compilations` §8.4 溯源与覆盖列：`range_start_ms`、`range_end_ms`（毫秒闭区间）、`tz_name`、`project_filter`、`is_complete`（是否完整覆盖请求范围）、`backend_kind`（默认 `'unknown'`，区分真实推理与 `offline_mock`）、`service_identity`、`model_id`、`prompt_version`、`privacy_revision`、`source_revision`、`source_commit_ids_json`、`source_dwell_ids_json`、`parent_summary_ids_json`。`edited_markdown` 为用户手动修订副本（`NULL` 表示原稿）。打开旧库时自动通过 `COMPILATION_EXTRA_COLUMNS` 补齐缺失列。
+- `store_revisions` 单行表维护两个单调递增修订号：`source_revision` 反映任何来源变动（写入、替换、删除、清理），`destructive_revision` 专门反映删除/过期清理；保存报告前在来源库事务内校验 `destructive_revision`，不匹配则返回 `StaleDestructiveRevision`。
+- 停留记录 `focus_dwells` 与 `commits.dwell_ms` 逻辑保持不变（阈值 1000 ms，空闲 5 分钟回溯，上限 300000 ms）。连接启用 `PRAGMA secure_delete = ON`、`PRAGMA journal_size_limit = 16777216`（16 MiB）、`PRAGMA temp_store = MEMORY`，维护 FTS5 trigram 索引 `commits_fts` 与后台 `PASSIVE` WAL checkpoint。
+- `purge_older_than` 删除截止点之前的 `focus_dwells`、`compilations` 与 `commits`，并联动清理 `queue-v2.sqlite3`（及兼容时的旧 `queue.sqlite3`）过期任务。
 
 ```sql
 CREATE VIRTUAL TABLE commits_fts USING fts5(
@@ -65,7 +92,7 @@ CREATE VIRTUAL TABLE commits_fts USING fts5(
 );
 ```
 
-实现见 [MemoryStore](../../mvp/src/store.rs) 和 [编译入口](../../mvp/src/compile.rs)。
+实现见 [MemoryStore](../../mvp/src/store.rs) 和 [编译入口](../../mvp/src/compile/mod.rs)。
 
 ## vault.sqlite3
 
@@ -81,33 +108,100 @@ CREATE TABLE entity_counters (
 CREATE TABLE entities (
   token TEXT PRIMARY KEY, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL
 );
+CREATE TABLE vault_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  privacy_revision INTEGER NOT NULL CHECK (privacy_revision >= 1)
+);
 ```
 
-对 ASCII 域分隔串 `typeriary/privacy-gateway/aes-256-gcm/v1`、一个 NUL 字节及 32 字节主密钥依次做 SHA-256，所得 32 字节作为 AES-256-GCM 密钥。每次加密随机生成 12 字节 nonce；`ciphertext` BLOB 含密文和 GCM 认证标签。实体明文为含 `canonical` 与 `aliases` 的 JSON，AAD 为代号字节（如 `[P1]`、`[PROJ_1]`）。校验行的明文及 AAD 均为 `typeriary privacy vault v1`，错误密钥会导致认证失败；若 `entities` 表非空而 `vault_key_check` 缺失，`Vault::open` 与 `Vault::verify_key` 均拒绝继续并报错，避免覆盖现有加密映射。遗忘实体删除映射，历史明文提交及已还原的报告仍属记忆库。见 [Vault](../../poc/privacy-gateway/src/vault.rs)。
+`vault_meta.privacy_revision` 在建库时自动初始化为 `1`，并在每次 `register` 与 `forget` 事务内单调递增，供 `QueueV2` 与 `compilations` 校验脱敏规则是否变更。AES-256-GCM 密钥由 ASCII 域分隔串 `typeriary/privacy-gateway/aes-256-gcm/v1`、NUL 字节及 32 字节主密钥经 SHA-256 派生。实体明文为含 `canonical` 与 `aliases` 的 JSON，AAD 为代号字节。若 `entities` 非空而 `vault_key_check` 缺失，`Vault::open` / `verify_key` 拒绝继续。见 [Vault](../../poc/privacy-gateway/src/vault.rs)。
 
-## queue.sqlite3
+## queue-v2.sqlite3 与旧队列隔离
 
-队列连接启用 `PRAGMA journal_mode = DELETE` 与 `PRAGMA secure_delete = ON`。
+队列连接启用 `PRAGMA journal_mode = DELETE` 与 `PRAGMA secure_delete = ON`。第一期起所有新任务仅进入 `queue-v2.sqlite3`：
 
 ```sql
-CREATE TABLE jobs (
-  id INTEGER PRIMARY KEY, payload TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('PENDING','RUNNING','DONE','RETRY_WAIT','FAILED')),
-  attempts INTEGER NOT NULL DEFAULT 0, due_at INTEGER NOT NULL DEFAULT 0,
-  lease_until INTEGER, result TEXT, last_error TEXT,
-  created_at_ms INTEGER NOT NULL DEFAULT 0
+CREATE TABLE jobs_v2 (
+  job_id TEXT PRIMARY KEY,
+  purpose TEXT NOT NULL,
+  execution_source TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  service_identity TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  routing_revision INTEGER NOT NULL,
+  auth_scope TEXT NOT NULL,
+  range_start_ms INTEGER NOT NULL,
+  range_end_ms INTEGER NOT NULL,
+  tz_name TEXT NOT NULL,
+  project_filter TEXT,
+  perspective TEXT NOT NULL,
+  prompt_version TEXT NOT NULL,
+  privacy_revision INTEGER NOT NULL,
+  source_revision INTEGER NOT NULL,
+  source_refs_json TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN (
+    'PENDING', 'RUNNING', 'RETRY_WAIT', 'CANCELLING', 'CANCELLED', 'DONE', 'FAILED'
+  )),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  lease_generation INTEGER NOT NULL DEFAULT 0,
+  due_at_ms INTEGER NOT NULL DEFAULT 0,
+  lease_until_ms INTEGER,
+  deadline_ms INTEGER NOT NULL,
+  protected_intermediate_json TEXT,
+  protected_result_json TEXT,
+  last_error TEXT,
+  created_at_ms INTEGER NOT NULL
 );
-CREATE TABLE queue_health (
-  id INTEGER PRIMARY KEY CHECK (id = 1), offline INTEGER NOT NULL
+CREATE INDEX idx_jobs_v2_target_state
+  ON jobs_v2 (target_kind, service_identity, model_id, routing_revision, auth_scope, state, due_at_ms);
+
+CREATE TABLE queue_target_health (
+  target_kind TEXT NOT NULL,
+  service_identity TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  routing_revision INTEGER NOT NULL,
+  auth_scope TEXT NOT NULL,
+  offline INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (target_kind, service_identity, model_id, routing_revision, auth_scope)
+);
+
+CREATE TABLE scheduled_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  schedule_id TEXT NOT NULL,
+  local_date TEXT NOT NULL,
+  job_id TEXT,
+  status TEXT NOT NULL,
+  reason TEXT,
+  range_start_ms INTEGER,
+  range_end_ms INTEGER,
+  created_at_ms INTEGER NOT NULL,
+  UNIQUE(schedule_id, local_date)
 );
 ```
 
-`payload` 是经秘密检测与实体替换的编译请求 JSON。初始为 `PENDING` 并记录 `created_at_ms`（Unix 毫秒，打开旧库时自动补列并默认 `0`）；领取时进入 `RUNNING` 并增加 `attempts`，租约 5 分钟。成功写入经保护的 `result` 并进入 `DONE`；临时错误转 `RETRY_WAIT`，在 `due_at` 后可再次领取（1 秒起指数退避，上限 5 分钟）；永久错误为 `FAILED`。过期运行租约允许重领，完成时核对尝试次数。`due_at` 与 `lease_until` 为 Unix 毫秒。`MemoryStore::purge_older_than` 会同步调用 `Queue::purge_older_than` 清理 `created_at_ms <= cutoff` 的 `DONE`/`FAILED`/`RETRY_WAIT` 历史任务；交互编译前也会通过 `cancel_retry_wait` 丢弃过期重试任务。健康表保存单行离线标记。读取结果时在本机还原已登记实体，`[SECRET]` 继续保留。见 [Queue](../../poc/privacy-gateway/src/queue.rs)。
+- **目标隔离**：`claim`、`renew_lease`、`queue_target_health` 与重试均严格匹配 `(target_kind, service_identity, model_id, routing_revision, auth_scope)`，禁止跨目标重放。`jobs_v2` 只保存来源引用（`source_refs_json`）与受保护中间/最终结果，不保存明文密钥或可直接重发的提示词。
+- **取消与失效**：`CANCELLING` 与 `CANCELLED` 任务在租约过期后绝不被重新派发；删除提交、过期清理或假名库变更后调用 `invalidate_by_revision` 使受影响任务失效。
+- **每日计划去重（Phase 2）**：`scheduled_runs` 依赖 `UNIQUE(schedule_id, local_date)` 保证同日重复触发、进程重启或时钟回拨最多执行一次，并记录跳过原因与覆盖区间。
+- **旧队列隔离**：升级时 `quarantine_legacy_queue` 将旧 `queue.sqlite3` 中未完成的 `PENDING` / `RETRY_WAIT` / `RUNNING` 行标记作废并清空 `payload` 为空串，绝不自动导入或回写旧库。见 [QueueV2](../../poc/privacy-gateway/src/queue.rs)。
 
-## config.json、vault.key 与 privacy-lock-state.json
+## 运行时与互斥状态文件
 
-Windows 保存配置时，对顶层 `api_key` 与 `translate.api_key` 使用当前用户 DPAPI（`CryptProtectData`）；JSON 表示为 `dpapi:` 加密文的十六进制，空值可为 `null`。读取用 `CryptUnprotectData`，旧版明文配置在下一次正常保存时受保护。`PublicConfig` 对两组凭据分别仅暴露 `has_api_key` 和 `api_key_hint`。界面与桌面壳状态持久化字段包含 `ui_theme`、`ui_color_mode`、`onboarding_dismissed`（布尔，是否已关闭开箱引导条）与可选 `window_bounds`（`{x, y, width, height, maximized}`，启动时自动钳位至当前有效显示器工作区）。
+| 文件 | 关键字段与语义 |
+| --- | --- |
+| `<data_dir>/compile-lease.json` | `{ last_generation, active: Option<{ job_id, lease_generation, source, phase, owner_pid, owner_create_time, started_at_ms, heartbeat_at_ms, cancel_requested }> }`。受 `(SID, 规范化 data_dir)` 命名互斥量串行保护，按 `(job_id, lease_generation)` 围栏更新/释放，并通过 PID + 进程创建时间识别崩溃或 PID 复用。 |
+| `<data_dir>/llm/runtime-state.json` | `{ generation, instance_id, pid, process_creation_time, exe_path, host, port, model_id, model_path, backend, runtime_build, ctx_size, idle_seconds, protected_api_key, started_at_ms }`。`protected_api_key` 为当前用户 DPAPI 保护的 32 字节临时令牌，不出现在任何公开状态 API 中。 |
+| `<data_dir>/privacy-lock-state.json` | `{ failed_attempts, locked_until_unix_ms }`，用于跨进程重启保持错密冷却（重启加载上限 30 秒）；成功解锁、改密或关闭后删除。 |
 
-开启记忆库隐私锁并发生密码校验失败时，桌面服务在数据目录原子写入 `privacy-lock-state.json`，记录 `failed_attempts` 与 `locked_until_unix_ms`，以便错密冷却跨进程重启生效；解锁、改密、关闭隐私锁成功或隐私锁关闭状态下启动服务时删除该状态文件。见 [桌面服务](../../mvp/src/gui_server.rs)。
+## config.json v2 与 vault.key
 
-主密钥独立于数据库。`load_or_create_vault_key` 优先解析 `TYPERIARY_VAULT_KEY`（32 字节，64 个十六进制字符）；设置了无效值会报错。未设置时读取同一数据目录的 `vault.key`，文件缺失则生成新密钥并原子发布。Windows 写入路径对新生成密钥使用 DPAPI 保护（`dpapi:` 前缀）并兼容读取旧版 64 位十六进制纯文本文件。请保留与假名库匹配的密钥并限制文件 ACL。CLI 的 `compile` 与控制台共用上述环境变量/文件优先级。见 [配置与密钥](../../mvp/src/config.rs)。
+`config.json` v2（`schema_version: 2`）在加载时执行严格的 v2 结构规范化与字段校验。核心字段：
+
+- **并发修订号**：`config_revision`（整份配置版本）、`routing_revision`（仅在路由/凭据/授权变化时递增）、内部逐字段戳 `field_revisions`（支持 `GuiConfig::update_serialized` 在无关字段上无冲突合并，在重叠字段过期时返回 `409 Conflict`）。
+- **主引擎与本机目标**：`mode`（`builtin_local` / `external_local` / `remote_api`）、`builtin`（`preset`: `qwen3.5-9b`|`qwen3.5-4b`, `llm_root`, `idle_minutes`: `5|10|30|60|null` 默认 `10`, `ctx_size` 默认 `32768`）、`external_local`（`base_url`, `model`, DPAPI `api_key`, `api_key_origin`, `local_confirmed_identity`, `trusted_unknown_log_policy_identity`, `strata_unload_authorized_identity`）、`remote_api`（`endpoint`, `model`, DPAPI `api_key`, `api_key_origin`）、`last_local_target`（记录最近一次启用的本机目标供远程复盘时继续翻译）。
+- **每日自动复盘（Phase 2）**：`daily_review`（`enabled`: 默认 `false`, `local_time`: 默认 `"21:00"`, `target`: `follow_main` | `{ kind: "builtin", preset }` | `external_local` | `remote_api`）。
+- **已移除的翻译独立 API 字段**：`translate` 中不再包含 `provider_mode`、`local_model`、`api_endpoint`、`api_model`、`api_key`、`clear_api_key`，提交更新时一律返回校验错误（HTTP `400`）。
+- **桌面与隐私锁字段**：`privacy_lock`、`analysis_think`、`blocked_processes`、`retention_days`、`adapters_path`、`autostart`、`minimize_to_tray`、`recall_hud_enabled`、`recall_hud_hotkey`、`ui_theme`、`ui_color_mode`、`onboarding_dismissed`、`window_bounds`、`rime_fuzzy`、`voice_input`、`prompts`。
+
+Windows 保存配置时，外部本机与公网 API Key 分别使用当前用户 DPAPI 保护（`dpapi:` 十六进制前缀），并严格绑定 `api_key_origin`（更改来源自动清空）。`PublicConfig` 仅暴露 `has_api_key`、`api_key_hint` 与 `api_key_origin`。主密钥 `load_or_create_vault_key` 优先解析 `TYPERIARY_VAULT_KEY`（64 位十六进制），缺失时读取 DPAPI 保护的 `vault.key`（兼容旧版纯文本）。见 [配置与密钥](../../mvp/src/config.rs)。

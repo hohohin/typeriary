@@ -84,8 +84,10 @@ static STRONG_PASSWORD_TOKEN: LazyLock<Regex> =
 static UUID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$").unwrap());
 static ISO_TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
-        .unwrap()
+    Regex::new(
+        r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$",
+    )
+    .unwrap()
 });
 
 pub fn scrub(input: &str) -> Scrubbed {
@@ -282,7 +284,10 @@ fn looks_like_url_path_or_structured(token: &str) -> bool {
         || token.starts_with("./")
         || token.starts_with("../")
         || token.starts_with("~/")
-        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/')
         || token.matches('/').count() >= 2
         || (token.contains('/')
             && token
@@ -345,8 +350,7 @@ fn is_structured_alnum_tag(part: &str) -> bool {
         .windows(2)
         .filter(|pair| pair[0].is_ascii_digit() != pair[1].is_ascii_digit())
         .count();
-    (transitions == 1 && bytes[0].is_ascii_alphabetic())
-        || (transitions <= 2 && part.len() <= 6)
+    (transitions == 1 && bytes[0].is_ascii_alphabetic()) || (transitions <= 2 && part.len() <= 6)
 }
 
 fn shannon_entropy(token: &str) -> f64 {
@@ -451,7 +455,11 @@ mod tests {
             ("env_ghp_xxxx1234", "env_[SECRET]", "ghp_xxxx1234"),
             ("bot_xoxb-xxxx-1234", "bot_[SECRET]", "xoxb-xxxx-1234"),
             ("token=sk-abcd1234", "token=[SECRET]", "sk-abcd1234"),
-            ("sk-abcd1234,sk-efgh5678", "[SECRET],[SECRET]", "sk-abcd1234"),
+            (
+                "sk-abcd1234,sk-efgh5678",
+                "[SECRET],[SECRET]",
+                "sk-abcd1234",
+            ),
         ] {
             let result = scrub(input);
             assert_eq!(result.text, expected, "{input}");

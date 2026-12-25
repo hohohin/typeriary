@@ -23,8 +23,7 @@ const BG_MAX_TERMS: usize = 24;
 const CJK_BOUNDARY_PARTICLES: &str = "的了着吗呢吧啊哦嗯呀啦嘛";
 
 // Pure CJK stopword characters; an n-gram composed solely of these characters is skipped.
-const CJK_STOP_CHARS: &str =
-    "的了是在我有和就不人都一上也很到说要去你会着没有看这那吗呢吧啊哦嗯呀啦嘛么之与及而或但并却又再还只才刚把被让给从向跟对";
+const CJK_STOP_CHARS: &str = "的了是在我有和就不人都一上也很到说要去你会着没有看这那吗呢吧啊哦嗯呀啦嘛么之与及而或但并却又再还只才刚把被让给从向跟对";
 
 const CJK_STOP_BIGRAMS: &[&str] = &[
     "我们", "你们", "他们", "她们", "它们", "什么", "怎么", "这个", "那个", "这些", "那些", "这里",
@@ -69,21 +68,19 @@ struct RerankerState {
 
 impl RerankerState {
     fn publish_snapshot_locked(&self, guard: &Inner) {
-        let (window, reply) = if guard.privacy_locked
-            || guard.restricted
-            || guard.active_terms.is_empty()
-        {
-            (None, "\n".to_owned())
-        } else {
-            (
-                guard.active_window,
-                format_merged_reply(
-                    &guard.active_terms,
-                    &guard.session_cooc_terms,
-                    &guard.bg_terms,
-                ),
-            )
-        };
+        let (window, reply) =
+            if guard.privacy_locked || guard.restricted || guard.active_terms.is_empty() {
+                (None, "\n".to_owned())
+            } else {
+                (
+                    guard.active_window,
+                    format_merged_reply(
+                        &guard.active_terms,
+                        &guard.session_cooc_terms,
+                        &guard.bg_terms,
+                    ),
+                )
+            };
         let mut snap = self.reply_snapshot.write().unwrap();
         snap.window = window;
         snap.reply = Arc::new(reply);
@@ -521,11 +518,12 @@ fn query_sqlite_cooccurrences(
                 .unwrap_or(usize::MAX);
             let adjacency = 20u32.saturating_sub(min_dist.min(10) as u32 * 2);
             let intact_bonus = if item.is_intact { 10 } else { 0 };
-            let len_bonus = if item.is_ascii || item.char_len == 2 || (item.char_len == 4 && item.is_intact) {
-                6
-            } else {
-                0
-            };
+            let len_bonus =
+                if item.is_ascii || item.char_len == 2 || (item.char_len == 4 && item.is_intact) {
+                    6
+                } else {
+                    0
+                };
             let stop_penalty = if item.has_stop_edge { 8 } else { 0 };
             let delta = (22u32 + adjacency + intact_bonus + len_bonus).saturating_sub(stop_penalty);
             if delta == 0 {
@@ -815,7 +813,8 @@ fn compute_session_cooccurrences(
     if active_terms.is_empty() || commits.is_empty() {
         return Vec::new();
     }
-    let active_lower: HashSet<String> = active_terms.iter().map(|(t, _)| t.to_lowercase()).collect();
+    let active_lower: HashSet<String> =
+        active_terms.iter().map(|(t, _)| t.to_lowercase()).collect();
     let total = commits.len().max(1) as f32;
     let mut scores: HashMap<String, (String, u32, usize)> = HashMap::new();
 
@@ -947,7 +946,10 @@ fn format_merged_reply(
 }
 
 fn is_safe_wire_term(term: &str) -> bool {
-    !term.is_empty() && term.chars().all(|ch| !ch.is_control() && !ch.is_whitespace())
+    !term.is_empty()
+        && term
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace())
 }
 
 pub(crate) fn format_terms_line(terms: &[(String, u32)]) -> String {
@@ -1109,7 +1111,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(15));
         }
-        assert!(found_timeout, "expected Layer 2 SQLite lookup to boost 超时");
+        assert!(
+            found_timeout,
+            "expected Layer 2 SQLite lookup to boost 超时"
+        );
 
         // Privacy lock must immediately wipe active + cached bg terms and return "\n".
         reranker.set_privacy_locked(true);
@@ -1196,10 +1201,8 @@ mod tests {
     fn empty_sqlite_match_does_not_retrigger_worker_for_same_queries() {
         let dir = crate::test_support::ScratchDir::new().unwrap();
         let _store = MemoryStore::open(dir.path()).unwrap();
-        let reranker = ContextReranker::with_debounce(
-            Some(dir.path().to_owned()),
-            Duration::from_millis(5),
-        );
+        let reranker =
+            ContextReranker::with_debounce(Some(dir.path().to_owned()), Duration::from_millis(5));
         reranker.update_active_for_window((1, 10), "准备讨论量子计算");
         thread::sleep(Duration::from_millis(60));
         let first_gen = reranker.state.inner.lock().unwrap().bg_generation;

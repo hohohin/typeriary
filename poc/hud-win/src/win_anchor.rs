@@ -377,13 +377,13 @@ fn monitor_work_area(monitor: HMONITOR) -> windows::core::Result<WorkArea> {
         .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
     let mut dpi_x = 0u32;
     let mut dpi_y = 0u32;
-    let dpi =
-        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
-            && dpi_x > 0
-        {
-            dpi_x
-        } else {
-            96
-        };
+    let dpi = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        .is_ok()
+        && dpi_x > 0
+    {
+        dpi_x
+    } else {
+        96
+    };
     Ok(WorkArea { rect, dpi })
 }

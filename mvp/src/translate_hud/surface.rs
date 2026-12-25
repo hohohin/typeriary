@@ -15,8 +15,7 @@ use windows::{
             SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
         },
         UI::WindowsAndMessaging::{
-            SPI_GETHIGHCONTRAST, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow,
-            WHEEL_DELTA,
+            SPI_GETHIGHCONTRAST, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WHEEL_DELTA,
         },
     },
     core::w,
@@ -25,9 +24,9 @@ use windows::{
 use crate::config::TranslateEnterMode;
 
 use super::{
-    ACTION_ROW_HEIGHT, BODY_FLAGS, DIVIDER_GAP, FADE_H, ICON_GAP, ICON_SIZE,
-    MAX_CARD_HEIGHT, MAX_CARD_WIDTH, MIN_CARD_HEIGHT, MIN_CARD_WIDTH, PAD_X, PAD_Y, POD_MARGIN,
-    POD_PAD, PRIMARY_GAP, RESIZE_ANIM_MS, SCROLLBAR_W, STATUS_DOT, STATUS_GAP, STATUS_W,
+    ACTION_ROW_HEIGHT, BODY_FLAGS, DIVIDER_GAP, FADE_H, ICON_GAP, ICON_SIZE, MAX_CARD_HEIGHT,
+    MAX_CARD_WIDTH, MIN_CARD_HEIGHT, MIN_CARD_WIDTH, PAD_X, PAD_Y, POD_MARGIN, POD_PAD,
+    PRIMARY_GAP, RESIZE_ANIM_MS, SCROLLBAR_W, STATUS_DOT, STATUS_GAP, STATUS_W,
     THINK_PULSE_PERIOD_MS, TOOL_COUNT, ease_out_cubic, mul_div,
     placement::union_rect,
     rect, scaled,
@@ -233,7 +232,7 @@ impl Panel {
     }
 
     pub(super) fn sync_thinking_pulse(&mut self, view: &View, now: Instant) {
-        if view.status_kind == StatusKind::Thinking {
+        if view.status_kind == StatusKind::Thinking || view.status_kind == StatusKind::Waking {
             if self.thinking_since.is_none() {
                 self.thinking_since = Some(now);
             }
@@ -269,8 +268,7 @@ impl Panel {
             self.stable_stacked = false;
         }
         let toolbar = self.toolbar_width(dpi, view.split_send());
-        let (est_width_px, est_stacked) =
-            estimate_initial_layout(view, max_work_w, dpi, toolbar);
+        let (est_width_px, est_stacked) = estimate_initial_layout(view, max_work_w, dpi, toolbar);
         let floor_width_px = scaled(self.stable_min_width_dip, dpi).max(est_width_px);
         let force_stacked = self.stable_stacked || est_stacked;
         let metrics = measure_card_constrained(
@@ -286,9 +284,7 @@ impl Panel {
             },
             fonts,
         );
-        self.stable_min_width_dip = self
-            .stable_min_width_dip
-            .max(unscaled(metrics.width, dpi));
+        self.stable_min_width_dip = self.stable_min_width_dip.max(unscaled(metrics.width, dpi));
         self.stable_stacked |= metrics.stacked;
         self.metrics = metrics;
     }
@@ -596,8 +592,10 @@ impl Panel {
         }
         let dot = match view.status_kind {
             StatusKind::Ready => palette.status_ready,
-            StatusKind::Failed => palette.status_error,
-            StatusKind::Thinking => palette.status_thinking,
+            StatusKind::Failed | StatusKind::Offline => palette.status_error,
+            StatusKind::Thinking | StatusKind::Waking | StatusKind::Busy | StatusKind::Paused => {
+                palette.status_thinking
+            }
             _ => palette.status_loading,
         };
         let center = (
@@ -607,13 +605,13 @@ impl Panel {
         let radius = px(STATUS_DOT) as f32 / 2.0;
         if layout.status.right >= layout.status.left + px(STATUS_W) {
             match view.status_kind {
-                StatusKind::Thinking => {
+                StatusKind::Thinking | StatusKind::Waking => {
                     let wave = self.thinking_pulse_wave(now, animations_enabled);
                     let halo_r = radius + px(2) as f32 + wave * (px(2) as f32 * 0.6);
                     let halo_alpha = 0.14 + 0.20 * wave;
                     surface.aa_circle(center, halo_r, dot, halo_alpha);
                 }
-                StatusKind::Loading => {
+                StatusKind::Loading | StatusKind::Busy => {
                     surface.aa_circle(center, radius + px(2) as f32, dot, 0.20);
                 }
                 _ => {}
@@ -701,8 +699,14 @@ impl Panel {
             return;
         }
         let color = match view.status_kind {
-            StatusKind::Failed => palette.status_error,
-            StatusKind::Loading | StatusKind::Thinking if view.body.is_empty() => {
+            StatusKind::Failed | StatusKind::Offline => palette.status_error,
+            StatusKind::Loading
+            | StatusKind::Thinking
+            | StatusKind::Waking
+            | StatusKind::Busy
+            | StatusKind::Paused
+                if view.body.is_empty() =>
+            {
                 palette.text_muted
             }
             StatusKind::Sending => palette.text_muted,
@@ -914,9 +918,7 @@ type PointF = (f32, f32);
 
 impl DibSurface {
     pub(crate) fn compatible(reference: HDC, width: i32, height: i32) -> Option<Self> {
-        if width <= 0
-            || height <= 0
-            || i64::from(width) * i64::from(height) > isize::MAX as i64 / 4
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > isize::MAX as i64 / 4
         {
             return None;
         }
@@ -1604,7 +1606,14 @@ fn paint_button(surface: &mut DibSurface, ctx: &ButtonPaint<'_>) {
         } else {
             p.pod_bg
         };
-        (bg, if hot { p.pod_btn_hover_fg } else { p.pod_btn_fg })
+        (
+            bg,
+            if hot {
+                p.pod_btn_hover_fg
+            } else {
+                p.pod_btn_fg
+            },
+        )
     };
     if p.high_contrast && enabled && hot && button != Button::Close {
         std::mem::swap(&mut fg, &mut bg);

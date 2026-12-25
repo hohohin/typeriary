@@ -17,8 +17,8 @@ use windows::core::{Error, HSTRING};
 
 use crate::Result;
 use crate::crop::{
-    HeaderCropConfig, LeftAnchor, MIN_HEADER_WIDTH_DIP, Rect, WindowRect, bgra_len,
-    crop_bgra_rect, detect_header_content_top_y, detect_narrow_header_anchor_with_top,
+    HeaderCropConfig, LeftAnchor, MIN_HEADER_WIDTH_DIP, Rect, WindowRect, bgra_len, crop_bgra_rect,
+    detect_header_content_top_y, detect_narrow_header_anchor_with_top,
     detect_right_pane_splitter_x_with_top, detect_sidebar_splitter_x_with_top, dip_to_px_i32,
     fallback_left_offset_px, median_bgr,
 };

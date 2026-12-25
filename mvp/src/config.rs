@@ -1,13 +1,15 @@
 use std::{
-    fs, io,
+    collections::BTreeMap,
+    fmt, fs, io,
     path::Path,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use typeriary_poc_privacy_gateway::{
-    gateway::{InferenceBackend, OllamaBackend, PromptOverrides, parse_http_url},
+    gateway::PromptOverrides,
     password::{DEFAULT_PBKDF2_ITERATIONS, hash_password, verify_password},
 };
 use zeroize::Zeroizing;
@@ -16,6 +18,66 @@ use zeroize::Zeroizing;
 use crate::keystore::protected_api_key;
 pub(crate) use crate::keystore::{atomic_write, existing_vault_key};
 pub use crate::keystore::{load_or_create_vault_key, open_vault, vault_key_storage_status};
+use crate::net_util::{
+    acquire_named_mutex, normalize_origin, parse_base_url, scoped_object_name, signal_named_event,
+};
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const VALID_IDLE_MINUTES: &[u32] = &[5, 10, 30, 60];
+pub const DEFAULT_BUILTIN_IDLE_MINUTES: Option<u32> = Some(10);
+pub const DEFAULT_BUILTIN_CTX_SIZE: u32 = 32_768;
+pub const MIN_BUILTIN_CTX_SIZE: u32 = 2_048;
+pub const MAX_BUILTIN_CTX_SIZE: u32 = 262_144;
+pub const DEFAULT_DAILY_REVIEW_TIME: &str = "21:00";
+
+/// Top-level config fields restricted to the memory/review domain while the privacy lock is active.
+pub const LOCKED_MEMORY_CONFIG_DENYLIST: &[&str] = &[
+    "prompts",
+    "daily_review",
+    "analysis_think",
+    "register_peers",
+    "retention_days",
+    "clear_retention_days",
+];
+
+/// Deprecated independent translation API fields rejected on update (RFC §2, §9.2 -> HTTP 400).
+pub const REMOVED_TRANSLATE_API_FIELDS: &[&str] = &[
+    "provider_mode",
+    "local_model",
+    "api_endpoint",
+    "api_model",
+    "api_key",
+    "clear_api_key",
+];
+
+pub fn is_locked_config_key_allowed(key: &str) -> bool {
+    !LOCKED_MEMORY_CONFIG_DENYLIST.contains(&key)
+}
+
+/// Validates that a JSON config update patch only touches fields permitted under privacy lock.
+pub fn check_locked_update_allowed(patch: &Value) -> Result<()> {
+    let Some(obj) = patch.as_object() else {
+        bail!("configuration update must be a JSON object");
+    };
+    if let Some(bad) = obj.keys().find(|key| !is_locked_config_key_allowed(key)) {
+        bail!("privacy lock active: config field '{bad}' cannot be modified while locked");
+    }
+    Ok(())
+}
+
+/// Rejects removed independent translation API fields without echoing credential values.
+pub fn reject_legacy_translate_api_fields(patch: &Value) -> Result<()> {
+    if let Some(translate) = patch.get("translate").and_then(Value::as_object) {
+        for field in REMOVED_TRANSLATE_API_FIELDS {
+            if translate.contains_key(*field) {
+                bail!(
+                    "translate.{field} has been removed: translation uses only a verified local model"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WindowBounds {
@@ -27,12 +89,439 @@ pub struct WindowBounds {
     pub maximized: bool,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendMode {
     #[default]
-    LocalOllama,
-    CustomApi,
+    BuiltinLocal,
+    ExternalLocal,
+    RemoteApi,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum BuiltinPreset {
+    #[default]
+    #[serde(rename = "qwen3.5-9b")]
+    Qwen35_9B,
+    #[serde(rename = "qwen3.5-4b")]
+    Qwen35_4B,
+}
+
+impl BuiltinPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen35_9B => "qwen3.5-9b",
+            Self::Qwen35_4B => "qwen3.5-4b",
+        }
+    }
+
+    pub fn from_legacy_tag(tag: &str) -> Option<Self> {
+        let normalized = tag.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "qwen3.5:9b" | "qwen3.5-9b" | "qwen3.5:9b-q4_k_m" | "qwen3.5-9b-q4_k_m" => {
+                Some(Self::Qwen35_9B)
+            }
+            "qwen3.5:4b" | "qwen3.5-4b" | "qwen3.5:4b-q4_k_m" | "qwen3.5-4b-q4_k_m" => {
+                Some(Self::Qwen35_4B)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BuiltinLlmConfig {
+    pub preset: BuiltinPreset,
+    pub llm_root: Option<String>,
+    /// `Some(5 | 10 | 30 | 60)` minutes, or `None` for never unload.
+    pub idle_minutes: Option<u32>,
+    pub ctx_size: u32,
+}
+
+impl Default for BuiltinLlmConfig {
+    fn default() -> Self {
+        Self {
+            preset: BuiltinPreset::default(),
+            llm_root: None,
+            idle_minutes: DEFAULT_BUILTIN_IDLE_MINUTES,
+            ctx_size: DEFAULT_BUILTIN_CTX_SIZE,
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BuiltinLlmUpdate {
+    pub preset: Option<BuiltinPreset>,
+    pub llm_root: Option<String>,
+    pub clear_llm_root: Option<bool>,
+    /// Double-option allows distinguishing omitted vs explicit `null` (never unload).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub idle_minutes: Option<Option<u32>>,
+    pub ctx_size: Option<u32>,
+}
+
+fn deserialize_double_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+impl BuiltinLlmConfig {
+    fn updated(&self, update: BuiltinLlmUpdate) -> Self {
+        Self {
+            preset: update.preset.unwrap_or(self.preset),
+            llm_root: if update.clear_llm_root == Some(true) {
+                None
+            } else if let Some(root) = update.llm_root {
+                let root = root.trim();
+                (!root.is_empty()).then(|| root.to_owned())
+            } else {
+                self.llm_root.clone()
+            },
+            idle_minutes: update.idle_minutes.unwrap_or(self.idle_minutes),
+            ctx_size: update.ctx_size.unwrap_or(self.ctx_size),
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ExternalLocalConfig {
+    pub base_url: String,
+    pub model: String,
+    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
+    pub api_key: Option<String>,
+    pub api_key_origin: Option<String>,
+    pub local_confirmed_identity: Option<String>,
+    pub trusted_unknown_log_policy_identity: Option<String>,
+    pub strata_unload_authorized_identity: Option<String>,
+}
+
+impl fmt::Debug for ExternalLocalConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalLocalConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("api_key_origin", &self.api_key_origin)
+            .field("local_confirmed_identity", &self.local_confirmed_identity)
+            .field(
+                "trusted_unknown_log_policy_identity",
+                &self.trusted_unknown_log_policy_identity,
+            )
+            .field(
+                "strata_unload_authorized_identity",
+                &self.strata_unload_authorized_identity,
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PublicExternalLocalConfig {
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub api_key_origin: Option<String>,
+    pub local_confirmed_identity: Option<String>,
+    pub trusted_unknown_log_policy_identity: Option<String>,
+    pub strata_unload_authorized_identity: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExternalLocalUpdate {
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub local_confirmed_identity: Option<String>,
+    pub clear_local_confirmed_identity: Option<bool>,
+    pub trusted_unknown_log_policy_identity: Option<String>,
+    pub clear_trusted_unknown_log_policy_identity: Option<bool>,
+    pub strata_unload_authorized_identity: Option<String>,
+    pub clear_strata_unload_authorized_identity: Option<bool>,
+}
+
+impl ExternalLocalConfig {
+    fn origin(&self) -> Option<String> {
+        let trimmed = self.base_url.trim();
+        (!trimmed.is_empty())
+            .then(|| normalize_origin(trimmed).ok())
+            .flatten()
+    }
+
+    /// Clears DPAPI key if `api_key_origin` does not match the current `base_url` origin.
+    fn enforce_origin_binding(&mut self) {
+        if self.api_key.is_none() {
+            self.api_key_origin = None;
+            return;
+        }
+        let current_origin = self.origin();
+        match (current_origin.as_deref(), self.api_key_origin.as_deref()) {
+            (Some(cur), Some(bound)) if cur == bound => {}
+            _ => {
+                self.api_key = None;
+                self.api_key_origin = None;
+            }
+        }
+    }
+
+    fn updated(&self, update: ExternalLocalUpdate) -> Self {
+        let old_origin = self.origin();
+        let base_url = update
+            .base_url
+            .map(|u| u.trim().to_owned())
+            .unwrap_or_else(|| self.base_url.clone());
+        let new_origin = (!base_url.trim().is_empty())
+            .then(|| normalize_origin(base_url.trim()).ok())
+            .flatten();
+        let origin_changed = new_origin != old_origin;
+
+        let (api_key, api_key_origin) = if let Some(new_key) = update.api_key {
+            let trimmed_origin = new_origin.clone();
+            (Some(new_key), trimmed_origin)
+        } else if update.clear_api_key == Some(true) || origin_changed {
+            (None, None)
+        } else {
+            (self.api_key.clone(), self.api_key_origin.clone())
+        };
+
+        let clear_trust = origin_changed;
+        let local_confirmed_identity = if update.clear_local_confirmed_identity == Some(true) {
+            None
+        } else if let Some(id) = update.local_confirmed_identity {
+            nonempty_opt(id)
+        } else if clear_trust {
+            None
+        } else {
+            self.local_confirmed_identity.clone()
+        };
+        let trusted_unknown_log_policy_identity =
+            if update.clear_trusted_unknown_log_policy_identity == Some(true) {
+                None
+            } else if let Some(id) = update.trusted_unknown_log_policy_identity {
+                nonempty_opt(id)
+            } else if clear_trust {
+                None
+            } else {
+                self.trusted_unknown_log_policy_identity.clone()
+            };
+        let strata_unload_authorized_identity =
+            if update.clear_strata_unload_authorized_identity == Some(true) {
+                None
+            } else if let Some(id) = update.strata_unload_authorized_identity {
+                nonempty_opt(id)
+            } else if clear_trust {
+                None
+            } else {
+                self.strata_unload_authorized_identity.clone()
+            };
+
+        let mut next = Self {
+            base_url,
+            model: update
+                .model
+                .map(|m| m.trim().to_owned())
+                .unwrap_or_else(|| self.model.clone()),
+            api_key,
+            api_key_origin,
+            local_confirmed_identity,
+            trusted_unknown_log_policy_identity,
+            strata_unload_authorized_identity,
+        };
+        next.enforce_origin_binding();
+        next
+    }
+
+    fn public(&self) -> PublicExternalLocalConfig {
+        PublicExternalLocalConfig {
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            has_api_key: self.api_key.is_some(),
+            api_key_hint: api_key_hint(self.api_key.as_deref()),
+            api_key_origin: self.api_key_origin.clone(),
+            local_confirmed_identity: self.local_confirmed_identity.clone(),
+            trusted_unknown_log_policy_identity: self.trusted_unknown_log_policy_identity.clone(),
+            strata_unload_authorized_identity: self.strata_unload_authorized_identity.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct RemoteApiConfig {
+    pub endpoint: String,
+    pub model: String,
+    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
+    pub api_key: Option<String>,
+    pub api_key_origin: Option<String>,
+}
+
+impl fmt::Debug for RemoteApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteApiConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("api_key_origin", &self.api_key_origin)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PublicRemoteApiConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub api_key_origin: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RemoteApiUpdate {
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+}
+
+impl RemoteApiConfig {
+    fn origin(&self) -> Option<String> {
+        let trimmed = self.endpoint.trim();
+        (!trimmed.is_empty())
+            .then(|| normalize_origin(trimmed).ok())
+            .flatten()
+    }
+
+    fn enforce_origin_binding(&mut self) {
+        if self.api_key.is_none() {
+            self.api_key_origin = None;
+            return;
+        }
+        let current_origin = self.origin();
+        match (current_origin.as_deref(), self.api_key_origin.as_deref()) {
+            (Some(cur), Some(bound)) if cur == bound => {}
+            _ => {
+                self.api_key = None;
+                self.api_key_origin = None;
+            }
+        }
+    }
+
+    fn updated(&self, update: RemoteApiUpdate) -> Self {
+        let old_origin = self.origin();
+        let endpoint = update
+            .endpoint
+            .map(|e| e.trim().to_owned())
+            .unwrap_or_else(|| self.endpoint.clone());
+        let new_origin = (!endpoint.trim().is_empty())
+            .then(|| normalize_origin(endpoint.trim()).ok())
+            .flatten();
+        let origin_changed = new_origin != old_origin;
+
+        let (api_key, api_key_origin) = if let Some(new_key) = update.api_key {
+            (Some(new_key), new_origin)
+        } else if update.clear_api_key == Some(true) || origin_changed {
+            (None, None)
+        } else {
+            (self.api_key.clone(), self.api_key_origin.clone())
+        };
+
+        let mut next = Self {
+            endpoint,
+            model: update
+                .model
+                .map(|m| m.trim().to_owned())
+                .unwrap_or_else(|| self.model.clone()),
+            api_key,
+            api_key_origin,
+        };
+        next.enforce_origin_binding();
+        next
+    }
+
+    fn public(&self) -> PublicRemoteApiConfig {
+        PublicRemoteApiConfig {
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            has_api_key: self.api_key.is_some(),
+            api_key_hint: api_key_hint(self.api_key.as_deref()),
+            api_key_origin: self.api_key_origin.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LastLocalTarget {
+    Builtin {
+        preset: BuiltinPreset,
+    },
+    External {
+        base_url: String,
+        model: String,
+        service_identity: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DailyReviewTarget {
+    #[default]
+    FollowMain,
+    Builtin {
+        preset: BuiltinPreset,
+    },
+    ExternalLocal,
+    RemoteApi,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DailyReviewConfig {
+    pub enabled: bool,
+    pub local_time: String,
+    pub target: DailyReviewTarget,
+}
+
+impl Default for DailyReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            local_time: DEFAULT_DAILY_REVIEW_TIME.into(),
+            target: DailyReviewTarget::FollowMain,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DailyReviewUpdate {
+    pub enabled: Option<bool>,
+    pub local_time: Option<String>,
+    pub target: Option<DailyReviewTarget>,
+}
+
+impl DailyReviewConfig {
+    fn updated(&self, update: DailyReviewUpdate) -> Self {
+        Self {
+            enabled: update.enabled.unwrap_or(self.enabled),
+            local_time: update
+                .local_time
+                .map(|t| t.trim().to_owned())
+                .unwrap_or_else(|| self.local_time.clone()),
+            target: update.target.unwrap_or(self.target),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -191,16 +680,8 @@ pub enum TranslateTarget {
     Korean,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TranslateProviderMode {
-    #[default]
-    FollowMain,
-    LocalOllama,
-    CustomApi,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
+/// Cleaned translation preferences (RFC §2: independent translation API fields removed).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct TranslateConfig {
     #[serde(default)]
@@ -208,12 +689,6 @@ pub struct TranslateConfig {
     pub enabled: bool,
     pub enter_mode: TranslateEnterMode,
     pub target: TranslateTarget,
-    pub provider_mode: TranslateProviderMode,
-    pub local_model: String,
-    pub api_endpoint: String,
-    pub api_model: String,
-    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
-    pub api_key: Option<String>,
     pub debounce_ms: u64,
     #[serde(default = "default_think_delay_ms")]
     pub think_delay_ms: u64,
@@ -232,11 +707,6 @@ impl Default for TranslateConfig {
             think: false,
             enter_mode: TranslateEnterMode::Original,
             target: TranslateTarget::AutoZhEn,
-            provider_mode: TranslateProviderMode::FollowMain,
-            local_model: String::new(),
-            api_endpoint: String::new(),
-            api_model: String::new(),
-            api_key: None,
             debounce_ms: 200,
             think_delay_ms: default_think_delay_ms(),
             pinned_position: None,
@@ -244,38 +714,26 @@ impl Default for TranslateConfig {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PublicTranslateConfig {
     #[serde(default)]
     pub think: bool,
     pub enabled: bool,
     pub enter_mode: TranslateEnterMode,
     pub target: TranslateTarget,
-    pub provider_mode: TranslateProviderMode,
-    pub local_model: String,
-    pub api_endpoint: String,
-    pub api_model: String,
-    pub has_api_key: bool,
-    pub api_key_hint: Option<String>,
     pub debounce_ms: u64,
     pub think_delay_ms: u64,
     #[serde(default)]
     pub pinned_position: Option<(i32, i32)>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct TranslateUpdate {
     #[serde(default)]
     pub think: Option<bool>,
     pub enabled: Option<bool>,
     pub enter_mode: Option<TranslateEnterMode>,
     pub target: Option<TranslateTarget>,
-    pub provider_mode: Option<TranslateProviderMode>,
-    pub local_model: Option<String>,
-    pub api_endpoint: Option<String>,
-    pub api_model: Option<String>,
-    pub api_key: Option<String>,
-    pub clear_api_key: Option<bool>,
     pub debounce_ms: Option<u64>,
     pub think_delay_ms: Option<u64>,
     pub pinned_position: Option<(i32, i32)>,
@@ -289,15 +747,6 @@ impl TranslateConfig {
             think: update.think.unwrap_or(self.think),
             enter_mode: update.enter_mode.unwrap_or(self.enter_mode),
             target: update.target.unwrap_or(self.target),
-            provider_mode: update.provider_mode.unwrap_or(self.provider_mode),
-            local_model: update
-                .local_model
-                .unwrap_or_else(|| self.local_model.clone()),
-            api_endpoint: update
-                .api_endpoint
-                .unwrap_or_else(|| self.api_endpoint.clone()),
-            api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
-            api_key: updated_key(&self.api_key, update.api_key, update.clear_api_key),
             debounce_ms: update.debounce_ms.unwrap_or(self.debounce_ms),
             think_delay_ms: update.think_delay_ms.unwrap_or(self.think_delay_ms),
             pinned_position: if update.clear_pinned_position == Some(true) {
@@ -314,12 +763,6 @@ impl TranslateConfig {
             think: self.think,
             enter_mode: self.enter_mode,
             target: self.target,
-            provider_mode: self.provider_mode,
-            local_model: self.local_model.clone(),
-            api_endpoint: self.api_endpoint.clone(),
-            api_model: self.api_model.clone(),
-            has_api_key: self.api_key.is_some(),
-            api_key_hint: api_key_hint(self.api_key.as_deref()),
             debounce_ms: self.debounce_ms,
             think_delay_ms: self.think_delay_ms,
             pinned_position: self.pinned_position,
@@ -327,18 +770,9 @@ impl TranslateConfig {
     }
 }
 
-fn updated_key(
-    current: &Option<String>,
-    key: Option<String>,
-    clear: Option<bool>,
-) -> Option<String> {
-    key.or_else(|| {
-        if clear == Some(true) {
-            None
-        } else {
-            current.clone()
-        }
-    })
+fn nonempty_opt(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn valid_api_key(key: Option<&str>) -> bool {
@@ -410,9 +844,34 @@ impl PrivacyLockConfig {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+fn default_recall_hotkey() -> String {
+    "Alt+Shift+Space".into()
+}
+
+fn default_ui_theme() -> String {
+    crate::theme::DEFAULT_UI_THEME.into()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GuiConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub config_revision: u64,
+    #[serde(default)]
+    pub routing_revision: u64,
+    /// Per-field modification revision stamps for optimistic concurrent merge vs 409 conflict.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    field_revisions: BTreeMap<String, u64>,
     #[serde(default)]
     pub privacy_lock: PrivacyLockConfig,
     #[serde(default)]
@@ -441,16 +900,20 @@ pub struct GuiConfig {
     pub window_bounds: Option<WindowBounds>,
     pub mode: BackendMode,
     #[serde(default)]
+    pub builtin: BuiltinLlmConfig,
+    #[serde(default)]
+    pub external_local: ExternalLocalConfig,
+    #[serde(default)]
+    pub remote_api: RemoteApiConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_local_target: Option<LastLocalTarget>,
+    #[serde(default)]
+    pub daily_review: DailyReviewConfig,
+    #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
     #[serde(default)]
     pub voice_input: VoiceInputConfig,
     pub translate: TranslateConfig,
-    pub local_model: String,
-    pub ollama_base_url: String,
-    pub api_endpoint: String,
-    pub api_model: String,
-    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
-    pub api_key: Option<String>,
     pub timeout_secs: u64,
     pub disable_wechat: bool,
     pub register_peers: bool,
@@ -461,6 +924,10 @@ pub struct GuiConfig {
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            config_revision: 0,
+            routing_revision: 0,
+            field_revisions: BTreeMap::new(),
             privacy_lock: PrivacyLockConfig::disabled(),
             analysis_think: false,
             blocked_processes: Vec::new(),
@@ -474,15 +941,15 @@ impl Default for GuiConfig {
             ui_color_mode: crate::theme::UiColorMode::default(),
             onboarding_dismissed: false,
             window_bounds: None,
-            mode: BackendMode::LocalOllama,
+            mode: BackendMode::BuiltinLocal,
+            builtin: BuiltinLlmConfig::default(),
+            external_local: ExternalLocalConfig::default(),
+            remote_api: RemoteApiConfig::default(),
+            last_local_target: None,
+            daily_review: DailyReviewConfig::default(),
             rime_fuzzy: RimeFuzzyConfig::default(),
             voice_input: VoiceInputConfig::default(),
             translate: TranslateConfig::default(),
-            local_model: "qwen3.5:9b".into(),
-            ollama_base_url: "http://127.0.0.1:11434".into(),
-            api_endpoint: String::new(),
-            api_model: String::new(),
-            api_key: None,
             timeout_secs: 180,
             disable_wechat: false,
             register_peers: true,
@@ -493,6 +960,9 @@ impl Default for GuiConfig {
 
 #[derive(Serialize)]
 pub struct PublicConfig {
+    pub schema_version: u32,
+    pub config_revision: u64,
+    pub routing_revision: u64,
     pub privacy_lock_enabled: bool,
     #[serde(default)]
     pub analysis_think: bool,
@@ -517,17 +987,16 @@ pub struct PublicConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_bounds: Option<WindowBounds>,
     pub mode: BackendMode,
+    pub builtin: BuiltinLlmConfig,
+    pub external_local: PublicExternalLocalConfig,
+    pub remote_api: PublicRemoteApiConfig,
+    pub last_local_target: Option<LastLocalTarget>,
+    pub daily_review: DailyReviewConfig,
     #[serde(default)]
     pub rime_fuzzy: RimeFuzzyConfig,
     #[serde(default)]
     pub voice_input: VoiceInputConfig,
     pub translate: PublicTranslateConfig,
-    pub local_model: String,
-    pub ollama_base_url: String,
-    pub api_endpoint: String,
-    pub api_model: String,
-    pub has_api_key: bool,
-    pub api_key_hint: Option<String>,
     pub timeout_secs: u64,
     pub disable_wechat: bool,
     pub register_peers: bool,
@@ -567,50 +1036,84 @@ pub struct ConfigUpdate {
     pub clear_adapters_path: Option<bool>,
     pub mode: Option<BackendMode>,
     #[serde(default)]
+    pub builtin: Option<BuiltinLlmUpdate>,
+    #[serde(default)]
+    pub external_local: Option<ExternalLocalUpdate>,
+    #[serde(default)]
+    pub remote_api: Option<RemoteApiUpdate>,
+    #[serde(default)]
+    pub last_local_target: Option<LastLocalTarget>,
+    #[serde(default)]
+    pub clear_last_local_target: Option<bool>,
+    #[serde(default)]
+    pub daily_review: Option<DailyReviewUpdate>,
+    #[serde(default)]
     pub rime_fuzzy: Option<RimeFuzzyUpdate>,
     #[serde(default)]
     pub voice_input: Option<VoiceInputUpdate>,
     pub translate: Option<TranslateUpdate>,
-    pub local_model: Option<String>,
-    pub ollama_base_url: Option<String>,
-    pub api_endpoint: Option<String>,
-    pub api_model: Option<String>,
-    pub api_key: Option<String>,
-    pub clear_api_key: Option<bool>,
     pub timeout_secs: Option<u64>,
     pub disable_wechat: Option<bool>,
     pub register_peers: Option<bool>,
     pub prompts: Option<PromptOverrides>,
 }
 
-fn enabled_by_default() -> bool {
-    true
+impl ConfigUpdate {
+    /// Parses a JSON patch strictly, rejecting removed independent translate API fields (RFC §9.2).
+    pub fn from_json_value(patch: Value) -> Result<Self> {
+        reject_legacy_translate_api_fields(&patch)?;
+        // Also reject unknown legacy top-level mode values cleanly.
+        if let Some(mode) = patch.get("mode").and_then(Value::as_str)
+            && !matches!(mode, "builtin_local" | "external_local" | "remote_api")
+        {
+            bail!("unsupported backend mode '{mode}'");
+        }
+        serde_json::from_value(patch).map_err(|_| anyhow!("invalid configuration update JSON"))
+    }
 }
-fn default_recall_hotkey() -> String {
-    "Alt+Shift+Space".into()
-}
-fn default_ui_theme() -> String {
-    crate::theme::DEFAULT_UI_THEME.into()
+
+/// Outcome of a serialized cross-process config update (RFC §8.5).
+#[derive(Clone, Debug)]
+pub enum ConfigSaveOutcome {
+    Saved {
+        config: Box<GuiConfig>,
+        routing_changed: bool,
+        merged_unrelated: bool,
+    },
+    /// Returned when `expected_revision` is stale and at least one field touched by `apply`
+    /// changed after `expected_revision` (maps to HTTP 409 Conflict).
+    Conflict {
+        current_revision: u64,
+        current_routing_revision: u64,
+        conflicting_fields: Vec<String>,
+    },
 }
 
 impl GuiConfig {
-    pub fn analysis_backend(&self) -> Result<Box<dyn InferenceBackend>> {
-        match self.mode {
-            BackendMode::LocalOllama => {
-                crate::ollama::parse_base_url(&self.ollama_base_url)
-                    .map_err(|_| anyhow!("invalid Ollama base URL"))?;
-                Ok(Box::new(
-                    OllamaBackend::new(
-                        &self.ollama_base_url,
-                        &self.local_model,
-                        Duration::from_secs(self.timeout_secs),
-                    )?
-                    .with_think(self.analysis_think)
-                    .with_prompts(self.prompts.clone()),
-                ))
-            }
-            BackendMode::CustomApi => crate::compile::custom_api_backend(self),
+    /// Parses configuration bytes using strict v2 schema validation (RFC §8.1).
+    pub fn load_from_bytes(content: &[u8]) -> Result<Self> {
+        // Parse as generic JSON first so error messages never leak secret values.
+        let value: Value = serde_json::from_slice(content)
+            .map_err(|_| anyhow!("invalid GUI configuration JSON"))?;
+        Self::load_from_value(value)
+    }
+
+    pub fn load_from_value(value: Value) -> Result<Self> {
+        reject_legacy_translate_api_fields(&value)?;
+        if let Some(mode) = value.get("mode").and_then(Value::as_str)
+            && !matches!(mode, "builtin_local" | "external_local" | "remote_api")
+        {
+            bail!("unknown backend mode in configuration: '{mode}'");
         }
+        let mut config = serde_json::from_value::<Self>(value)
+            .map_err(|_| anyhow!("invalid GUI configuration JSON"))?;
+        if config.ui_theme.trim().is_empty() {
+            config.ui_theme = default_ui_theme();
+        }
+        config.external_local.enforce_origin_binding();
+        config.remote_api.enforce_origin_binding();
+        config.validate()?;
+        Ok(config)
     }
 
     pub fn load(data_dir: &Path) -> Result<Self> {
@@ -619,14 +1122,7 @@ impl GuiConfig {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error).context("read GUI configuration"),
         };
-        // A JSON parsing error may quote a malformed value that contains the credential.
-        let mut config: Self = serde_json::from_slice(&content)
-            .map_err(|_| anyhow!("invalid GUI configuration JSON"))?;
-        if config.ui_theme.trim().is_empty() {
-            config.ui_theme = default_ui_theme();
-        }
-        config.validate()?;
-        Ok(config)
+        Self::load_from_bytes(&content)
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
@@ -634,6 +1130,110 @@ impl GuiConfig {
         let content = Zeroizing::new(serde_json::to_vec_pretty(self)?);
         atomic_write(&data_dir.join("config.json"), &content, true)
             .context("save GUI configuration")
+    }
+
+    /// Returns the `config_revision` at which `field` was last changed.
+    pub fn field_revision(&self, field: &str) -> u64 {
+        self.field_revisions.get(field).copied().unwrap_or(0)
+    }
+
+    /// Serialized cross-process configuration update (RFC §8.5):
+    /// 1. Acquires `(SID, normalized data_dir)` named Windows mutex.
+    /// 2. Reloads latest `config.json` from disk.
+    /// 3. Runs `check_permission(&latest)?` inside the lock (e.g. privacy lock 423 check).
+    /// 4. Applies `apply(&latest)?` and validates the candidate.
+    /// 5. Diffs touched fields; if `expected_revision` is stale:
+    ///    - returns `Conflict` (409) if any touched field changed since `expected_revision`,
+    ///    - otherwise merges cleanly on unrelated fields.
+    /// 6. Bumps `config_revision` on change, bumps `routing_revision` ONLY on routing/credential/auth changes.
+    /// 7. Atomically writes `config.json` and signals the named Windows change event.
+    pub fn update_serialized(
+        data_dir: &Path,
+        expected_revision: Option<u64>,
+        check_permission: impl FnOnce(&GuiConfig) -> Result<()>,
+        apply: impl FnOnce(&GuiConfig) -> Result<GuiConfig>,
+    ) -> Result<ConfigSaveOutcome> {
+        fs::create_dir_all(data_dir).context("create data directory for config update")?;
+        let mutex_name = scoped_object_name("config-mutex", data_dir)?;
+        let _guard = acquire_named_mutex(&mutex_name, 10_000)?;
+
+        let latest = Self::load(data_dir)?;
+        check_permission(&latest)?;
+
+        let mut next = apply(&latest)?;
+        next.external_local.enforce_origin_binding();
+        next.remote_api.enforce_origin_binding();
+        next.schema_version = CONFIG_SCHEMA_VERSION;
+        next.validate()?;
+
+        let (touched_fields, routing_changed) = diff_config_fields(&latest, &next);
+
+        let mut merged_unrelated = false;
+        if let Some(expected) = expected_revision {
+            if expected > latest.config_revision {
+                return Ok(ConfigSaveOutcome::Conflict {
+                    current_revision: latest.config_revision,
+                    current_routing_revision: latest.routing_revision,
+                    conflicting_fields: touched_fields,
+                });
+            }
+            if expected < latest.config_revision {
+                let conflicts: Vec<String> = touched_fields
+                    .iter()
+                    .filter(|field| latest.field_revision(field) > expected)
+                    .cloned()
+                    .collect();
+                if !conflicts.is_empty() {
+                    return Ok(ConfigSaveOutcome::Conflict {
+                        current_revision: latest.config_revision,
+                        current_routing_revision: latest.routing_revision,
+                        conflicting_fields: conflicts,
+                    });
+                }
+                merged_unrelated = true;
+            }
+        }
+
+        if touched_fields.is_empty() {
+            next.config_revision = latest.config_revision;
+            next.routing_revision = latest.routing_revision;
+            next.field_revisions = latest.field_revisions;
+            return Ok(ConfigSaveOutcome::Saved {
+                config: Box::new(next),
+                routing_changed: false,
+                merged_unrelated,
+            });
+        }
+
+        let new_rev = latest.config_revision.saturating_add(1);
+        let new_routing_rev = if routing_changed {
+            latest.routing_revision.saturating_add(1)
+        } else {
+            latest.routing_revision
+        };
+        let mut field_revisions = latest.field_revisions.clone();
+        for field in &touched_fields {
+            field_revisions.insert(field.clone(), new_rev);
+        }
+
+        next.config_revision = new_rev;
+        next.routing_revision = new_routing_rev;
+        next.field_revisions = field_revisions;
+        next.save(data_dir)?;
+
+        if let Ok(event_name) = scoped_object_name("config-changed", data_dir) {
+            signal_named_event(&event_name);
+        }
+
+        Ok(ConfigSaveOutcome::Saved {
+            config: Box::new(next),
+            routing_changed,
+            merged_unrelated,
+        })
+    }
+
+    pub fn config_changed_event_name(data_dir: &Path) -> Result<String> {
+        scoped_object_name("config-changed", data_dir)
     }
 
     pub fn updated(&self, update: ConfigUpdate) -> Result<Self> {
@@ -651,6 +1251,10 @@ impl GuiConfig {
             update_prompt(&mut prompts.handoff, update.handoff);
         }
         let config = Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            config_revision: self.config_revision,
+            routing_revision: self.routing_revision,
+            field_revisions: self.field_revisions.clone(),
             privacy_lock: self.privacy_lock.clone(),
             analysis_think: update.analysis_think.unwrap_or(self.analysis_think),
             blocked_processes: update.blocked_processes.map_or_else(
@@ -693,6 +1297,23 @@ impl GuiConfig {
                 .unwrap_or(self.onboarding_dismissed),
             window_bounds: update.window_bounds.or(self.window_bounds),
             mode: update.mode.unwrap_or(self.mode),
+            builtin: self.builtin.updated(update.builtin.unwrap_or_default()),
+            external_local: self
+                .external_local
+                .updated(update.external_local.unwrap_or_default()),
+            remote_api: self
+                .remote_api
+                .updated(update.remote_api.unwrap_or_default()),
+            last_local_target: if update.clear_last_local_target == Some(true) {
+                None
+            } else {
+                update
+                    .last_local_target
+                    .or_else(|| self.last_local_target.clone())
+            },
+            daily_review: self
+                .daily_review
+                .updated(update.daily_review.unwrap_or_default()),
             rime_fuzzy: self
                 .rime_fuzzy
                 .updated(update.rime_fuzzy.unwrap_or_default()),
@@ -700,17 +1321,6 @@ impl GuiConfig {
                 .voice_input
                 .updated(update.voice_input.unwrap_or_default()),
             translate: self.translate.updated(update.translate.unwrap_or_default()),
-            local_model: update
-                .local_model
-                .unwrap_or_else(|| self.local_model.clone()),
-            ollama_base_url: update
-                .ollama_base_url
-                .unwrap_or_else(|| self.ollama_base_url.clone()),
-            api_endpoint: update
-                .api_endpoint
-                .unwrap_or_else(|| self.api_endpoint.clone()),
-            api_model: update.api_model.unwrap_or_else(|| self.api_model.clone()),
-            api_key: updated_key(&self.api_key, update.api_key, update.clear_api_key),
             timeout_secs: update.timeout_secs.unwrap_or(self.timeout_secs),
             disable_wechat: update.disable_wechat.unwrap_or(self.disable_wechat),
             register_peers: update.register_peers.unwrap_or(self.register_peers),
@@ -720,7 +1330,7 @@ impl GuiConfig {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let lock = &self.privacy_lock;
         if lock.enabled {
             ensure!(
@@ -755,26 +1365,38 @@ impl GuiConfig {
                     .is_some(),
             "timeout_secs must be a positive, representable duration"
         );
-        ensure!(
-            !self.local_model.trim().is_empty(),
-            "local model is required"
-        );
-        ensure!(
-            !self.ollama_base_url.trim().is_empty(),
-            "ollama_base_url must be nonempty"
-        );
-        validate_http_url(&self.ollama_base_url, "ollama_base_url")?;
-        if !self.api_endpoint.trim().is_empty() {
-            validate_http_url(&self.api_endpoint, "api_endpoint")?;
+        if let Some(minutes) = self.builtin.idle_minutes {
+            ensure!(
+                VALID_IDLE_MINUTES.contains(&minutes),
+                "builtin.idle_minutes must be one of 5, 10, 30, 60, or null"
+            );
         }
-        if !self.translate.api_endpoint.trim().is_empty() {
-            validate_http_url(&self.translate.api_endpoint, "translate.api_endpoint")?;
-        }
-        ensure!(valid_api_key(self.api_key.as_deref()), "invalid API key");
         ensure!(
-            valid_api_key(self.translate.api_key.as_deref()),
-            "invalid translation API key"
+            (MIN_BUILTIN_CTX_SIZE..=MAX_BUILTIN_CTX_SIZE).contains(&self.builtin.ctx_size),
+            "builtin.ctx_size must be between {MIN_BUILTIN_CTX_SIZE} and {MAX_BUILTIN_CTX_SIZE}"
         );
+        if !self.external_local.base_url.trim().is_empty() {
+            parse_base_url(&self.external_local.base_url)
+                .map_err(|_| anyhow!("external_local.base_url must be a valid HTTP(S) URL without credentials, query, or fragment"))?;
+        }
+        if !self.remote_api.endpoint.trim().is_empty() {
+            let uri = parse_base_url(&self.remote_api.endpoint)
+                .map_err(|_| anyhow!("remote_api.endpoint must be a valid HTTPS URL without credentials, query, or fragment"))?;
+            ensure!(
+                uri.scheme_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https")),
+                "remote_api.endpoint must use https://"
+            );
+        }
+        ensure!(
+            valid_api_key(self.external_local.api_key.as_deref()),
+            "invalid external local API key"
+        );
+        ensure!(
+            valid_api_key(self.remote_api.api_key.as_deref()),
+            "invalid remote API key"
+        );
+        validate_daily_review_time(&self.daily_review.local_time)?;
         ensure!(
             (100..=3000).contains(&self.translate.debounce_ms),
             "translation debounce_ms must be between 100 and 3000"
@@ -792,6 +1414,9 @@ impl GuiConfig {
 
     pub fn public(&self) -> PublicConfig {
         PublicConfig {
+            schema_version: self.schema_version,
+            config_revision: self.config_revision,
+            routing_revision: self.routing_revision,
             privacy_lock_enabled: self.privacy_lock.enabled,
             analysis_think: self.analysis_think,
             blocked_processes: self.blocked_processes.clone(),
@@ -806,15 +1431,14 @@ impl GuiConfig {
             onboarding_dismissed: self.onboarding_dismissed,
             window_bounds: self.window_bounds,
             mode: self.mode,
+            builtin: self.builtin.clone(),
+            external_local: self.external_local.public(),
+            remote_api: self.remote_api.public(),
+            last_local_target: self.last_local_target.clone(),
+            daily_review: self.daily_review.clone(),
             rime_fuzzy: self.rime_fuzzy,
             voice_input: self.voice_input,
             translate: self.translate.public(),
-            local_model: self.local_model.clone(),
-            ollama_base_url: self.ollama_base_url.clone(),
-            api_endpoint: self.api_endpoint.clone(),
-            api_model: self.api_model.clone(),
-            has_api_key: self.api_key.is_some(),
-            api_key_hint: api_key_hint(self.api_key.as_deref()),
             timeout_secs: self.timeout_secs,
             disable_wechat: self.disable_wechat,
             register_peers: self.register_peers,
@@ -823,12 +1447,266 @@ impl GuiConfig {
     }
 }
 
-fn validate_http_url(value: &str, label: &str) -> Result<()> {
-    let uri = parse_http_url(value)
-        .map_err(|_| anyhow!("{label} must be an HTTP(S) URL without credentials or a fragment"))?;
+/// Computes which granular fields changed between `before` and `after`,
+/// and whether any routing/credential/authorization field changed (`routing_changed`).
+fn diff_config_fields(before: &GuiConfig, after: &GuiConfig) -> (Vec<String>, bool) {
+    let mut touched = Vec::new();
+    let mut routing_changed = false;
+
+    macro_rules! check {
+        ($name:literal, $a:expr, $b:expr, routing = $r:expr) => {
+            if $a != $b {
+                touched.push($name.to_owned());
+                if $r {
+                    routing_changed = true;
+                }
+            }
+        };
+    }
+
+    check!(
+        "privacy_lock",
+        &before.privacy_lock,
+        &after.privacy_lock,
+        routing = false
+    );
+    check!(
+        "analysis_think",
+        before.analysis_think,
+        after.analysis_think,
+        routing = false
+    );
+    check!(
+        "blocked_processes",
+        &before.blocked_processes,
+        &after.blocked_processes,
+        routing = false
+    );
+    check!(
+        "retention_days",
+        before.retention_days,
+        after.retention_days,
+        routing = false
+    );
+    check!(
+        "adapters_path",
+        &before.adapters_path,
+        &after.adapters_path,
+        routing = false
+    );
+    check!(
+        "autostart",
+        before.autostart,
+        after.autostart,
+        routing = false
+    );
+    check!(
+        "minimize_to_tray",
+        before.minimize_to_tray,
+        after.minimize_to_tray,
+        routing = false
+    );
+    check!(
+        "recall_hud_enabled",
+        before.recall_hud_enabled,
+        after.recall_hud_enabled,
+        routing = false
+    );
+    check!(
+        "recall_hud_hotkey",
+        &before.recall_hud_hotkey,
+        &after.recall_hud_hotkey,
+        routing = false
+    );
+    check!(
+        "ui_theme",
+        &before.ui_theme,
+        &after.ui_theme,
+        routing = false
+    );
+    check!(
+        "ui_color_mode",
+        before.ui_color_mode,
+        after.ui_color_mode,
+        routing = false
+    );
+    check!(
+        "onboarding_dismissed",
+        before.onboarding_dismissed,
+        after.onboarding_dismissed,
+        routing = false
+    );
+    check!(
+        "window_bounds",
+        before.window_bounds,
+        after.window_bounds,
+        routing = false
+    );
+
+    // Routing, credential, and authorization fields bump routing_revision.
+    check!("mode", before.mode, after.mode, routing = true);
+    check!(
+        "builtin.preset",
+        before.builtin.preset,
+        after.builtin.preset,
+        routing = true
+    );
+    check!(
+        "builtin.llm_root",
+        &before.builtin.llm_root,
+        &after.builtin.llm_root,
+        routing = false
+    );
+    check!(
+        "builtin.idle_minutes",
+        before.builtin.idle_minutes,
+        after.builtin.idle_minutes,
+        routing = false
+    );
+    check!(
+        "builtin.ctx_size",
+        before.builtin.ctx_size,
+        after.builtin.ctx_size,
+        routing = true
+    );
+
+    check!(
+        "external_local.base_url",
+        &before.external_local.base_url,
+        &after.external_local.base_url,
+        routing = true
+    );
+    check!(
+        "external_local.model",
+        &before.external_local.model,
+        &after.external_local.model,
+        routing = true
+    );
+    check!(
+        "external_local.api_key",
+        &before.external_local.api_key,
+        &after.external_local.api_key,
+        routing = true
+    );
+    check!(
+        "external_local.api_key_origin",
+        &before.external_local.api_key_origin,
+        &after.external_local.api_key_origin,
+        routing = true
+    );
+    check!(
+        "external_local.local_confirmed_identity",
+        &before.external_local.local_confirmed_identity,
+        &after.external_local.local_confirmed_identity,
+        routing = true
+    );
+    check!(
+        "external_local.trusted_unknown_log_policy_identity",
+        &before.external_local.trusted_unknown_log_policy_identity,
+        &after.external_local.trusted_unknown_log_policy_identity,
+        routing = true
+    );
+    check!(
+        "external_local.strata_unload_authorized_identity",
+        &before.external_local.strata_unload_authorized_identity,
+        &after.external_local.strata_unload_authorized_identity,
+        routing = true
+    );
+
+    check!(
+        "remote_api.endpoint",
+        &before.remote_api.endpoint,
+        &after.remote_api.endpoint,
+        routing = true
+    );
+    check!(
+        "remote_api.model",
+        &before.remote_api.model,
+        &after.remote_api.model,
+        routing = true
+    );
+    check!(
+        "remote_api.api_key",
+        &before.remote_api.api_key,
+        &after.remote_api.api_key,
+        routing = true
+    );
+    check!(
+        "remote_api.api_key_origin",
+        &before.remote_api.api_key_origin,
+        &after.remote_api.api_key_origin,
+        routing = true
+    );
+
+    check!(
+        "last_local_target",
+        &before.last_local_target,
+        &after.last_local_target,
+        routing = true
+    );
+    check!(
+        "daily_review",
+        &before.daily_review,
+        &after.daily_review,
+        routing = false
+    );
+
+    check!(
+        "rime_fuzzy",
+        &before.rime_fuzzy,
+        &after.rime_fuzzy,
+        routing = false
+    );
+    check!(
+        "voice_input",
+        &before.voice_input,
+        &after.voice_input,
+        routing = false
+    );
+    check!(
+        "translate",
+        &before.translate,
+        &after.translate,
+        routing = false
+    );
+    check!(
+        "timeout_secs",
+        before.timeout_secs,
+        after.timeout_secs,
+        routing = false
+    );
+    check!(
+        "disable_wechat",
+        before.disable_wechat,
+        after.disable_wechat,
+        routing = false
+    );
+    check!(
+        "register_peers",
+        before.register_peers,
+        after.register_peers,
+        routing = false
+    );
+    check!("prompts", &before.prompts, &after.prompts, routing = false);
+
+    (touched, routing_changed)
+}
+
+fn validate_daily_review_time(time: &str) -> Result<()> {
+    let bytes = time.as_bytes();
     ensure!(
-        uri.query().is_none(),
-        "{label} must be an HTTP(S) URL without credentials, a query or a fragment"
+        bytes.len() == 5 && bytes[2] == b':',
+        "daily_review.local_time must be in HH:MM format"
+    );
+    let hour: u32 = time[..2]
+        .parse()
+        .map_err(|_| anyhow!("daily_review.local_time must be in HH:MM format"))?;
+    let minute: u32 = time[3..]
+        .parse()
+        .map_err(|_| anyhow!("daily_review.local_time must be in HH:MM format"))?;
+    ensure!(
+        hour <= 23 && minute <= 59,
+        "daily_review.local_time must be between 00:00 and 23:59"
     );
     Ok(())
 }
@@ -840,7 +1718,10 @@ fn validate_recall_hud_hotkey(chord: &str) -> Result<()> {
     );
     let mut modifiers = 0u8;
     let mut has_key = false;
-    for part in chord.split('+').map(|part| part.trim().to_ascii_uppercase()) {
+    for part in chord
+        .split('+')
+        .map(|part| part.trim().to_ascii_uppercase())
+    {
         let modifier = match part.as_str() {
             "ALT" => 1,
             "CTRL" | "CONTROL" => 2,
@@ -878,411 +1759,373 @@ fn validate_recall_hud_hotkey(chord: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-
     use super::*;
     use crate::keystore::load_or_create_key_file;
     use crate::test_support::ScratchDir;
 
     #[test]
-    fn thinking_flags_default_independently_and_survive_partial_updates() -> Result<()> {
-        let old: GuiConfig = serde_json::from_str(r#"{"translate":{"enabled":true}}"#)?;
-        assert!(!old.analysis_think && !old.translate.think);
-        let dir = ScratchDir::new()?;
-        let mut config = old;
-        for (patch, analysis, translation) in [
-            (serde_json::json!({"analysis_think":true}), true, false),
-            (serde_json::json!({"translate":{"think":true}}), true, true),
-            (
-                serde_json::json!({"translate":{"enabled":false}}),
-                true,
-                true,
-            ),
-            (serde_json::json!({"analysis_think":false}), false, true),
-            (
-                serde_json::json!({"translate":{"think":false}}),
-                false,
-                false,
-            ),
+    fn rejects_unknown_modes_and_legacy_translate_api_fields_on_load() {
+        for bad_mode in ["future_magic_mode", "custom_api", "legacy_local"] {
+            let err = GuiConfig::load_from_value(serde_json::json!({
+                "mode": bad_mode,
+                "api_key": "sk-super-secret"
+            }))
+            .unwrap_err();
+            assert!(err.to_string().contains(bad_mode));
+            assert!(!err.to_string().contains("sk-super-secret"));
+        }
+
+        for field in REMOVED_TRANSLATE_API_FIELDS {
+            let err = GuiConfig::load_from_value(serde_json::json!({
+                "mode": "builtin_local",
+                "translate": {
+                    (*field): "sk-secret-value"
+                }
+            }))
+            .unwrap_err();
+            assert!(err.to_string().contains(field));
+            assert!(!err.to_string().contains("sk-secret-value"));
+        }
+    }
+
+    #[test]
+    fn accepts_strict_v2_modes() -> Result<()> {
+        for (mode, expected) in [
+            ("builtin_local", BackendMode::BuiltinLocal),
+            ("external_local", BackendMode::ExternalLocal),
+            ("remote_api", BackendMode::RemoteApi),
         ] {
-            config
-                .updated(serde_json::from_value(patch)?)?
-                .save(dir.path())?;
-            config = GuiConfig::load(dir.path())?;
-            assert_eq!(
-                (config.analysis_think, config.translate.think),
-                (analysis, translation)
-            );
-            let public = config.public();
-            assert_eq!(
-                (public.analysis_think, public.translate.think),
-                (analysis, translation)
-            );
+            let cfg = GuiConfig::load_from_value(serde_json::json!({
+                "schema_version": CONFIG_SCHEMA_VERSION,
+                "mode": mode
+            }))?;
+            assert_eq!(cfg.mode, expected);
+            assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
         }
         Ok(())
     }
 
     #[test]
-    fn think_delay_defaults_validates_and_survives_partial_updates() -> Result<()> {
-        let legacy: GuiConfig = serde_json::from_str(r#"{"translate":{"enabled":true}}"#)?;
-        assert_eq!(GuiConfig::default().translate.think_delay_ms, 600);
-        assert_eq!(legacy.translate.think_delay_ms, 600);
-        let dir = ScratchDir::new()?;
-        for ms in [199, 200, 600, 5000, 5001] {
-            let patch = serde_json::json!({"translate":{"think_delay_ms":ms}});
-            let result = legacy.updated(serde_json::from_value(patch)?);
-            if (200..=5000).contains(&ms) {
-                let config =
-                    result?.updated(serde_json::from_str(r#"{"translate":{"think":true}}"#)?)?;
-                config.save(dir.path())?;
-                let saved = GuiConfig::load(dir.path())?;
-                assert!(saved.translate.enabled && saved.translate.think);
-                assert_eq!(saved.public().translate.think_delay_ms, ms);
-            } else {
-                assert_eq!(
-                    result.err().unwrap().to_string(),
-                    "translation think_delay_ms must be between 200 and 5000"
-                );
-            }
+    fn rejects_legacy_translate_api_fields_on_update() {
+        for field in REMOVED_TRANSLATE_API_FIELDS {
+            let patch = serde_json::json!({
+                "translate": {
+                    (*field): "sk-secret-value"
+                }
+            });
+            let err = ConfigUpdate::from_json_value(patch).err().unwrap();
+            assert!(err.to_string().contains(field));
+            assert!(!err.to_string().contains("sk-secret-value"));
         }
-        Ok(())
     }
 
     #[test]
-    fn legacy_config_defaults_translate_and_dedicated_key_round_trips() -> Result<()> {
-        let dir = ScratchDir::new()?;
-        let path = dir.path().join("config.json");
-        fs::write(&path, r#"{"local_model":"old-model"}"#)?;
-        let initial = GuiConfig::load(dir.path())?;
+    fn origin_bound_keys_clear_when_origin_changes() -> Result<()> {
+        let cfg = GuiConfig::default().updated(ConfigUpdate {
+            external_local: Some(ExternalLocalUpdate {
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                model: Some("m1".into()),
+                api_key: Some("sk-ext-123456".into()),
+                local_confirmed_identity: Some("id-a".into()),
+                strata_unload_authorized_identity: Some("id-a".into()),
+                ..Default::default()
+            }),
+            remote_api: Some(RemoteApiUpdate {
+                endpoint: Some("https://api.openai.com/v1".into()),
+                model: Some("r1".into()),
+                api_key: Some("sk-rem-654321".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert_eq!(cfg.external_local.api_key.as_deref(), Some("sk-ext-123456"));
+        assert_eq!(cfg.remote_api.api_key.as_deref(), Some("sk-rem-654321"));
+
+        // Same origin path change keeps key & identity.
+        let same_origin = cfg.updated(ConfigUpdate {
+            external_local: Some(ExternalLocalUpdate {
+                base_url: Some("http://127.0.0.1:8080/other/v1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
         assert_eq!(
-            serde_json::to_value(initial.public().translate)?,
-            serde_json::json!({
-                "enabled": false, "think": false, "enter_mode": "original", "target": "auto_zh_en",
-                "provider_mode": "follow_main", "local_model": "", "api_endpoint": "",
-                "api_model": "", "has_api_key": false, "api_key_hint": null, "debounce_ms": 200,
-                "think_delay_ms": 600, "pinned_position": null
-            })
+            same_origin.external_local.api_key.as_deref(),
+            Some("sk-ext-123456")
         );
-        let key = "sk-translate-fixture-4567";
-        let config = initial.updated(ConfigUpdate {
-            api_key: Some("main-fixture".into()),
-            translate: Some(TranslateUpdate {
-                enabled: Some(true),
+
+        // Changing external port clears key + trust + unload auth, leaves remote untouched.
+        let changed_ext = cfg.updated(ConfigUpdate {
+            external_local: Some(ExternalLocalUpdate {
+                base_url: Some("http://127.0.0.1:9090/v1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(changed_ext.external_local.api_key.is_none());
+        assert!(changed_ext.external_local.api_key_origin.is_none());
+        assert!(
+            changed_ext
+                .external_local
+                .local_confirmed_identity
+                .is_none()
+        );
+        assert!(
+            changed_ext
+                .external_local
+                .strata_unload_authorized_identity
+                .is_none()
+        );
+        assert_eq!(
+            changed_ext.remote_api.api_key.as_deref(),
+            Some("sk-rem-654321")
+        );
+
+        // Changing remote host clears remote key, leaves external untouched.
+        let changed_rem = cfg.updated(ConfigUpdate {
+            remote_api: Some(RemoteApiUpdate {
+                endpoint: Some("https://evil.example.com/v1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(changed_rem.remote_api.api_key.is_none());
+        assert!(changed_rem.remote_api.api_key_origin.is_none());
+        assert_eq!(
+            changed_rem.external_local.api_key.as_deref(),
+            Some("sk-ext-123456")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_revision_merge_vs_conflict_and_routing_revision() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let initial = GuiConfig::default();
+        initial.save(dir.path())?;
+
+        // Window bounds update bumps config_revision but NOT routing_revision.
+        let out1 = GuiConfig::update_serialized(
+            dir.path(),
+            Some(0),
+            |_| Ok(()),
+            |cfg| {
+                cfg.updated(ConfigUpdate {
+                    window_bounds: Some(WindowBounds {
+                        x: 10,
+                        y: 20,
+                        width: 1200,
+                        height: 800,
+                        maximized: false,
+                    }),
+                    ..Default::default()
+                })
+            },
+        )?;
+        let (rev1, routing1) = match out1 {
+            ConfigSaveOutcome::Saved {
+                config,
+                routing_changed,
+                merged_unrelated,
+            } => {
+                assert!(!routing_changed);
+                assert!(!merged_unrelated);
+                assert_eq!(config.config_revision, 1);
+                assert_eq!(config.routing_revision, 0);
+                (config.config_revision, config.routing_revision)
+            }
+            ConfigSaveOutcome::Conflict { .. } => panic!("unexpected conflict"),
+        };
+        assert_eq!((rev1, routing1), (1, 0));
+
+        // Stale revision (0) touching UNRELATED field (`builtin.preset`) merges cleanly and bumps routing_revision!
+        let out2 = GuiConfig::update_serialized(
+            dir.path(),
+            Some(0),
+            |_| Ok(()),
+            |cfg| {
+                cfg.updated(ConfigUpdate {
+                    builtin: Some(BuiltinLlmUpdate {
+                        preset: Some(BuiltinPreset::Qwen35_4B),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            },
+        )?;
+        match out2 {
+            ConfigSaveOutcome::Saved {
+                config,
+                routing_changed,
+                merged_unrelated,
+            } => {
+                assert!(routing_changed);
+                assert!(merged_unrelated);
+                assert_eq!(config.config_revision, 2);
+                assert_eq!(config.routing_revision, 1);
+                assert_eq!(config.builtin.preset, BuiltinPreset::Qwen35_4B);
+                // window_bounds from rev 1 must be preserved!
+                assert_eq!(config.window_bounds.unwrap().width, 1200);
+            }
+            ConfigSaveOutcome::Conflict { .. } => panic!("unrelated merge should succeed"),
+        }
+
+        // Stale revision (1) touching SAME field (`builtin.preset`) returns Conflict (409)!
+        let out3 = GuiConfig::update_serialized(
+            dir.path(),
+            Some(1),
+            |_| Ok(()),
+            |cfg| {
+                cfg.updated(ConfigUpdate {
+                    builtin: Some(BuiltinLlmUpdate {
+                        preset: Some(BuiltinPreset::Qwen35_9B),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            },
+        )?;
+        match out3 {
+            ConfigSaveOutcome::Conflict {
+                current_revision,
+                current_routing_revision,
+                conflicting_fields,
+            } => {
+                assert_eq!(current_revision, 2);
+                assert_eq!(current_routing_revision, 1);
+                assert!(conflicting_fields.contains(&"builtin.preset".to_owned()));
+            }
+            ConfigSaveOutcome::Saved { .. } => panic!("same-field stale update must conflict"),
+        }
+
+        // Permission check failure prevents write.
+        let err = GuiConfig::update_serialized(
+            dir.path(),
+            Some(2),
+            |_| bail!("locked"),
+            |cfg| {
+                cfg.updated(ConfigUpdate {
+                    ui_theme: Some("firefly_aster".into()),
+                    ..Default::default()
+                })
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(GuiConfig::load(dir.path())?.config_revision, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_minutes_and_daily_review_validation() -> Result<()> {
+        let base = GuiConfig::default();
+        assert_eq!(base.builtin.idle_minutes, Some(10));
+        assert_eq!(base.builtin.ctx_size, 32_768);
+        assert!(!base.daily_review.enabled);
+        assert_eq!(base.daily_review.local_time, "21:00");
+
+        for valid in [Some(5), Some(10), Some(30), Some(60), None] {
+            let patch = serde_json::json!({ "builtin": { "idle_minutes": valid } });
+            let update = ConfigUpdate::from_json_value(patch)?;
+            let next = base.updated(update)?;
+            assert_eq!(next.builtin.idle_minutes, valid);
+        }
+        for invalid in [0, 1, 15, 120] {
+            let patch = serde_json::json!({ "builtin": { "idle_minutes": invalid } });
+            let update = ConfigUpdate::from_json_value(patch)?;
+            assert!(base.updated(update).is_err());
+        }
+        assert!(
+            base.updated(ConfigUpdate {
+                daily_review: Some(DailyReviewUpdate {
+                    local_time: Some("24:00".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            base.updated(ConfigUpdate {
+                daily_review: Some(DailyReviewUpdate {
+                    enabled: Some(true),
+                    local_time: Some("08:30".into()),
+                    target: Some(DailyReviewTarget::Builtin {
+                        preset: BuiltinPreset::Qwen35_4B
+                    }),
+                }),
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn locked_config_scope_enforcement() {
+        for key in [
+            "prompts",
+            "daily_review",
+            "analysis_think",
+            "register_peers",
+            "retention_days",
+            "clear_retention_days",
+        ] {
+            assert!(
+                check_locked_update_allowed(&serde_json::json!({ key: null })).is_err(),
+                "memory config key '{key}' must be blocked while locked"
+            );
+        }
+        assert!(
+            check_locked_update_allowed(&serde_json::json!({
+                "ui_theme": "firefly_aster",
+                "ui_color_mode": "dark",
+                "onboarding_dismissed": true,
+                "window_bounds": { "x": 0, "y": 0, "width": 800, "height": 600 },
+                "mode": "remote_api",
+                "builtin": { "preset": "qwen3.5-9b" },
+                "external_local": { "base_url": "http://127.0.0.1:8080" },
+                "remote_api": { "model": "gpt-4.1-mini" },
+                "translate": { "enabled": true },
+                "rime_fuzzy": { "horizontal": true },
+                "voice_input": { "enabled": true },
+                "disable_wechat": false,
+                "blocked_processes": ["keepass.exe"],
+                "adapters_path": "",
+                "autostart": false,
+                "minimize_to_tray": true,
+                "recall_hud_enabled": true,
+                "recall_hud_hotkey": "Alt+Shift+Space"
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn dpapi_round_trip_and_public_redaction() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let key = "sk-remote-secret-9876";
+        let cfg = GuiConfig::default().updated(ConfigUpdate {
+            mode: Some(BackendMode::RemoteApi),
+            remote_api: Some(RemoteApiUpdate {
+                endpoint: Some("https://api.example.com/v1".into()),
+                model: Some("model-x".into()),
                 api_key: Some(key.into()),
                 ..Default::default()
             }),
             ..Default::default()
         })?;
-        config.save(dir.path())?;
+        cfg.save(dir.path())?;
         #[cfg(windows)]
         {
-            let disk = fs::read_to_string(&path)?;
+            let disk = fs::read_to_string(dir.path().join("config.json"))?;
             assert!(!disk.contains(key));
-            assert!(
-                serde_json::from_str::<serde_json::Value>(&disk)?["translate"]["api_key"]
-                    .as_str()
-                    .is_some_and(|key| key.starts_with("dpapi:"))
-            );
+            assert!(disk.contains("dpapi:"));
         }
-        let loaded = GuiConfig::load(dir.path())?;
-        assert_eq!(loaded.translate.api_key.as_deref(), Some(key));
-        let public = serde_json::to_value(loaded.public())?;
-        assert!(public["translate"].get("api_key").is_none());
-        assert_eq!(public["translate"]["api_key_hint"], "sk-...4567");
-        let cleared = loaded.updated(ConfigUpdate {
-            translate: Some(TranslateUpdate {
-                clear_api_key: Some(true),
-                enter_mode: Some(TranslateEnterMode::Translation),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })?;
-        cleared.save(dir.path())?;
-        let cleared = GuiConfig::load(dir.path())?;
-        assert_eq!(cleared.api_key.as_deref(), Some("main-fixture"));
-        assert!(cleared.translate.enabled);
-        assert_eq!(
-            cleared.translate.enter_mode,
-            TranslateEnterMode::Translation
-        );
-        assert!(!cleared.public().translate.has_api_key);
-        assert_eq!(cleared.public().translate.api_key_hint, None);
-        Ok(())
-    }
-
-    #[test]
-    fn pinned_position_round_trips_and_explicit_clear_wins() -> Result<()> {
-        let dir = ScratchDir::new()?;
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"translate":{"enabled":true}}"#,
-        )?;
-        let legacy = GuiConfig::load(dir.path())?;
-        assert_eq!(legacy.translate.pinned_position, None);
-        let pinned = legacy.updated(serde_json::from_str(
-            r#"{"translate":{"pinned_position":[-640,80]}}"#,
-        )?)?;
-        pinned.save(dir.path())?;
-        let loaded = GuiConfig::load(dir.path())?;
-        assert_eq!(loaded.public().translate.pinned_position, Some((-640, 80)));
-        let updated = loaded.updated(serde_json::from_str(
-            r#"{"translate":{"debounce_ms":300,"clear_pinned_position":false}}"#,
-        )?)?;
-        assert_eq!(updated.translate.pinned_position, Some((-640, 80)));
-        updated
-            .updated(serde_json::from_str(
-                r#"{"translate":{"pinned_position":[0,0],"clear_pinned_position":true}}"#,
-            )?)?
-            .save(dir.path())?;
-        assert_eq!(GuiConfig::load(dir.path())?.translate.pinned_position, None);
-        Ok(())
-    }
-
-    #[test]
-    fn translation_rejects_invalid_debounce_and_key() {
-        let config = GuiConfig::default();
-        for (ms, valid) in [(99, false), (100, true), (3000, true), (3001, false)] {
-            assert_eq!(
-                config
-                    .updated(ConfigUpdate {
-                        translate: Some(TranslateUpdate {
-                            debounce_ms: Some(ms),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })
-                    .is_ok(),
-                valid
-            );
-        }
-        assert!(
-            config
-                .updated(ConfigUpdate {
-                    translate: Some(TranslateUpdate {
-                        api_key: Some("Bearer invalid key".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn legacy_configuration_gets_conservative_rime_defaults() -> Result<()> {
-        let dir = ScratchDir::new()?;
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"local_model":"old-model","rime_fuzzy":{"word_prediction":true}}"#,
-        )?;
-        let config = GuiConfig::load(dir.path())?;
-        assert_eq!(
-            serde_json::to_value(config.rime_fuzzy)?,
-            serde_json::json!({
-                "enabled": false, "zh_ch_sh": true, "n_l": false, "r_l": false,
-                "f_h": false, "an_ang": true, "en_eng": true, "in_ing": true,
-                "typo_correction": false, "smart_corrector": true, "direct_punct": true,
-                "horizontal_candidates": true, "theme_mode": "firefly_inline",
-                "grammar_model": true, "cantonese_mix": true, "context_rerank": true,
-                "ascii_commit_code": true
-            })
-        );
-        let saved: RimeFuzzyConfig = serde_json::from_str(r#"{"enabled":true,"n_l":true}"#)?;
-        assert_eq!(
-            saved,
-            RimeFuzzyConfig {
-                enabled: true,
-                n_l: true,
-                ..config.rime_fuzzy
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn partial_rime_fuzzy_updates_retain_existing_options() -> Result<()> {
-        let config = GuiConfig {
-            rime_fuzzy: RimeFuzzyConfig {
-                enabled: false,
-                f_h: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let updated = config.updated(serde_json::from_str(
-            r#"{"rime_fuzzy":{"enabled":true,"smart_corrector":false}}"#,
-        )?)?;
-        assert_eq!(
-            updated.public().rime_fuzzy,
-            RimeFuzzyConfig {
-                enabled: true,
-                smart_corrector: false,
-                ..config.rime_fuzzy
-            }
-        );
-        let punct = updated.updated(serde_json::from_str(
-            r#"{"rime_fuzzy":{"direct_punct":false,"horizontal_candidates":false,"theme_mode":"firefly_stacked","grammar_model":false,"cantonese_mix":false,"context_rerank":false,"ascii_commit_code":false}}"#,
-        )?)?;
-        assert_eq!(
-            punct.rime_fuzzy,
-            RimeFuzzyConfig {
-                direct_punct: false,
-                horizontal_candidates: false,
-                theme_mode: RimeThemeMode::FireflyStacked,
-                grammar_model: false,
-                cantonese_mix: false,
-                context_rerank: false,
-                ascii_commit_code: false,
-                ..updated.rime_fuzzy
-            }
-        );
-        let default_theme = punct.updated(serde_json::from_str(
-            r#"{"rime_fuzzy":{"theme_mode":"default"}}"#,
-        )?)?;
-        assert_eq!(
-            default_theme.rime_fuzzy,
-            RimeFuzzyConfig {
-                theme_mode: RimeThemeMode::Default,
-                ..punct.rime_fuzzy
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn prompt_overrides_round_trip_and_can_be_updated_individually() -> Result<()> {
-        let dir = ScratchDir::new()?;
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"local_model":"old-model"}"#,
-        )?;
-        let legacy = GuiConfig::load(dir.path())?;
-        assert_eq!(legacy.prompts, PromptOverrides::default());
-
-        let initial = legacy.updated(serde_json::from_value(serde_json::json!({
-            "prompts": {"daily": "  Highlight decisions.\n", "weekly": "Summarize progress.",
-                        "handoff": "List open questions."}
-        }))?)?;
-        initial.save(dir.path())?;
-        let loaded = GuiConfig::load(dir.path())?;
-        assert_eq!(loaded.prompts, initial.prompts);
-        assert_eq!(
-            loaded.prompts.daily.as_deref(),
-            Some("Highlight decisions.")
-        );
-
-        let updated = loaded.updated(serde_json::from_value(serde_json::json!({
-            "prompts": {"daily": null, "weekly": "  List blockers.  "}
-        }))?)?;
-        assert_eq!(updated.prompts.daily, loaded.prompts.daily);
-        assert_eq!(updated.prompts.weekly.as_deref(), Some("List blockers."));
-        assert_eq!(updated.prompts.handoff, loaded.prompts.handoff);
-
-        let reset = updated.updated(serde_json::from_value(serde_json::json!({
-            "prompts": {"weekly": " \n "}
-        }))?)?;
-        reset.save(dir.path())?;
-        let reset = GuiConfig::load(dir.path())?;
-        assert_eq!(reset.prompts.daily, updated.prompts.daily);
-        assert_eq!(reset.prompts.weekly, None);
-        assert_eq!(reset.prompts.handoff, updated.prompts.handoff);
-        assert_eq!(
-            serde_json::to_value(reset.public())?["prompts"]["weekly"],
-            serde_json::Value::Null
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn configuration_round_trips_and_updates_the_key_privately() -> Result<()> {
-        let dir = ScratchDir::new()?;
-        let key = "sk-fixture-1234";
-        let config = GuiConfig::load(dir.path())?.updated(ConfigUpdate {
-            api_key: Some(key.into()),
-            mode: Some(BackendMode::CustomApi),
-            ..Default::default()
-        })?;
-        config.save(dir.path())?;
-        #[cfg(windows)]
-        assert!(!fs::read_to_string(dir.path().join("config.json"))?.contains(key));
-        let config = GuiConfig::load(dir.path())?.updated(ConfigUpdate {
-            timeout_secs: Some(10),
-            ..Default::default()
-        })?;
-        assert!(config.mode == BackendMode::CustomApi);
-        assert_eq!(config.timeout_secs, 10);
-        assert_eq!(config.api_key.as_deref(), Some(key));
-        let public = serde_json::to_value(config.public())?;
-        assert_eq!(public["api_key_hint"], "sk-...1234");
-        assert!(public.get("api_key").is_none());
-        assert!(!public.to_string().contains(key));
-        let cleared = config.updated(ConfigUpdate {
-            clear_api_key: Some(true),
-            ..Default::default()
-        })?;
-        cleared.save(dir.path())?;
-        assert!(!GuiConfig::load(dir.path())?.public().has_api_key);
-        assert!(
-            cleared
-                .updated(ConfigUpdate {
-                    timeout_secs: Some(0),
-                    ..Default::default()
-                })
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn voice_input_defaults_validates_and_survives_partial_updates() -> Result<()> {
-        let legacy: GuiConfig = serde_json::from_str(r#"{"translate":{"enabled":false}}"#)?;
-        assert_eq!(
-            GuiConfig::default().voice_input,
-            VoiceInputConfig {
-                enabled: true,
-                hold_ms: DEFAULT_VOICE_HOLD_MS,
-            }
-        );
-        assert_eq!(legacy.voice_input, GuiConfig::default().voice_input);
-        let dir = ScratchDir::new()?;
-        let updated = legacy.updated(serde_json::from_value(serde_json::json!({
-            "voice_input": { "enabled": false }
-        }))?)?;
-        assert!(!updated.voice_input.enabled);
-        assert_eq!(updated.voice_input.hold_ms, DEFAULT_VOICE_HOLD_MS);
-        let updated = updated.updated(serde_json::from_value(serde_json::json!({
-            "voice_input": { "hold_ms": 500 }
-        }))?)?;
-        assert!(!updated.voice_input.enabled);
-        assert_eq!(updated.voice_input.hold_ms, 500);
-        updated.save(dir.path())?;
         let reloaded = GuiConfig::load(dir.path())?;
-        assert_eq!(reloaded.voice_input, updated.voice_input);
-        assert_eq!(reloaded.public().voice_input, updated.voice_input);
-        for valid in [MIN_VOICE_HOLD_MS, MAX_VOICE_HOLD_MS] {
-            let checked = legacy.updated(serde_json::from_value(serde_json::json!({
-                "voice_input": { "hold_ms": valid }
-            }))?)?;
-            assert_eq!(checked.voice_input.hold_ms, valid);
-        }
-        let err = legacy
-            .updated(serde_json::from_value(serde_json::json!({
-                "voice_input": { "hold_ms": MAX_VOICE_HOLD_MS + 1 }
-            }))?)
-            .err()
-            .expect("out-of-range hold_ms should fail");
-        assert!(
-            err.to_string()
-                .contains("voice_input.hold_ms must be between"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            serde_json::from_value::<ConfigUpdate>(serde_json::json!({
-                "voice_input": { "hold_ms": -1 }
-            }))
-            .is_err(),
-            "negative hold_ms should fail deserialization"
-        );
+        assert_eq!(reloaded.remote_api.api_key.as_deref(), Some(key));
+        let public = serde_json::to_value(reloaded.public())?;
+        assert!(!public.to_string().contains(key));
+        assert_eq!(public["remote_api"]["api_key_hint"], "sk-...9876");
         Ok(())
     }
 
@@ -1302,253 +2145,6 @@ mod tests {
         assert!(file.starts_with(b"dpapi:"));
         #[cfg(not(windows))]
         assert_eq!(file.len(), 64);
-        Ok(())
-    }
-
-    #[test]
-    fn desktop_defaults_and_exact_config_updates() -> Result<()> {
-        let dir = ScratchDir::new()?;
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"capture_mode":"legacy_uia_ocr","wechat_hud":true}"#,
-        )?;
-        let config = GuiConfig::load(dir.path())?;
-        let public = config.public();
-        let public_json = serde_json::to_value(&public)?;
-        assert!(public_json.get("capture_mode").is_none());
-        assert!(public_json.get("wechat_hud").is_none());
-        assert!(
-            public.blocked_processes.is_empty()
-                && public.adapters_path.is_none()
-                && public.retention_days.is_none()
-        );
-        assert!(!public.autostart && public.minimize_to_tray && public.recall_hud_enabled);
-        assert_eq!(public.recall_hud_hotkey, "Alt+Shift+Space");
-        assert_eq!(public.ui_theme, crate::theme::DEFAULT_UI_THEME);
-        assert_eq!(public.ui_color_mode, crate::theme::UiColorMode::System);
-        let updated = config.updated(serde_json::from_value(serde_json::json!({
-            "blocked_processes":["  blocked.exe "," "], "adapters_path":"  custom.json  ",
-            "retention_days":31, "autostart":true, "minimize_to_tray":false, "recall_hud_enabled":false, "recall_hud_hotkey":"Ctrl+F12"
-        }))?)?;
-        updated.save(dir.path())?;
-        let config = GuiConfig::load(dir.path())?;
-        assert_eq!(config.blocked_processes, ["blocked.exe"]);
-        assert_eq!(config.adapters_path.as_deref(), Some("custom.json"));
-        assert_eq!(config.retention_days, Some(31));
-        assert!(config.autostart && !config.minimize_to_tray && !config.recall_hud_enabled);
-        assert_eq!(config.recall_hud_hotkey, "Ctrl+F12");
-        assert!(
-            config
-                .updated(serde_json::from_str(r#"{"adapters_path":"  "}"#)?)?
-                .adapters_path
-                .is_none()
-        );
-        let cleared = config.updated(serde_json::from_str(r#"{"retention_days":1,"clear_retention_days":true,"adapters_path":"other","clear_adapters_path":true,"blocked_processes":[]}"#)?)?;
-        assert!(
-            cleared.blocked_processes.is_empty()
-                && cleared.adapters_path.is_none()
-                && cleared.retention_days.is_none()
-        );
-        let theme_updated = config.updated(serde_json::from_str(
-            r#"{"ui_theme":"firefly_aster","ui_color_mode":"dark"}"#,
-        )?)?;
-        assert_eq!(theme_updated.ui_theme, "firefly_aster");
-        assert_eq!(theme_updated.ui_color_mode, crate::theme::UiColorMode::Dark);
-        assert!(
-            config
-                .updated(ConfigUpdate {
-                    ui_theme: Some("../bad".into()),
-                    ..Default::default()
-                })
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn enabled_privacy_lock_requires_valid_derivation_parameters() -> Result<()> {
-        let mut config = GuiConfig {
-            privacy_lock: serde_json::from_value(serde_json::json!({
-                "enabled": true, "salt_hex": "01".repeat(16), "hash_hex": "02".repeat(32)
-            }))?,
-            ..Default::default()
-        };
-        assert_eq!(config.privacy_lock.iterations, DEFAULT_PBKDF2_ITERATIONS);
-        config.validate()?;
-        for salt in ["01".repeat(15), "01".repeat(65), "xx".repeat(16)] {
-            config.privacy_lock.salt_hex = Some(salt);
-            assert!(config.validate().is_err());
-        }
-        config.privacy_lock.salt_hex = Some("01".repeat(64));
-        config.validate()?;
-        config.privacy_lock.iterations = 9999;
-        assert!(config.validate().is_err());
-        config.privacy_lock.iterations = 10000;
-        for hash in [None, Some("02".repeat(31)), Some("xx".repeat(32))] {
-            config.privacy_lock.hash_hex = hash;
-            assert!(config.validate().is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn validates_retention_and_hud_hotkey() -> Result<()> {
-        for (days, valid) in [(0, false), (1, true), (3650, true), (3651, false)] {
-            assert_eq!(
-                GuiConfig::default()
-                    .updated(ConfigUpdate {
-                        retention_days: Some(days),
-                        ..Default::default()
-                    })
-                    .is_ok(),
-                valid
-            );
-        }
-        assert!(
-            GuiConfig::default()
-                .updated(ConfigUpdate {
-                    recall_hud_hotkey: Some(" \t ".into()),
-                    ..Default::default()
-                })
-                .is_err()
-        );
-        for valid in ["Alt+Shift+Space", "Ctrl+F12", "Win+K", "Ctrl+F24", "Control+1"] {
-            assert!(
-                GuiConfig::default()
-                    .updated(ConfigUpdate {
-                        recall_hud_hotkey: Some(valid.into()),
-                        ..Default::default()
-                    })
-                    .is_ok(),
-                "{valid} should be valid"
-            );
-        }
-        for invalid in ["Space", "Ctrl+Ctrl+A", "Ctrl+Control+A", "Ctrl+", "Ctrl+F25", "Alt+Unknown"] {
-            assert!(
-                GuiConfig::default()
-                    .updated(ConfigUpdate {
-                        recall_hud_hotkey: Some(invalid.into()),
-                        ..Default::default()
-                    })
-                    .is_err(),
-                "{invalid} should be rejected"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn validates_endpoint_and_ollama_urls() {
-        let base = GuiConfig::default();
-        for invalid in [
-            "",
-            "   ",
-            "ftp://127.0.0.1:11434",
-            "http://user:pass@127.0.0.1:11434",
-            "http://127.0.0.1:11434?x=1",
-            "http://127.0.0.1:11434#frag",
-            "not-a-url",
-        ] {
-            assert!(
-                base.updated(ConfigUpdate {
-                    ollama_base_url: Some(invalid.into()),
-                    ..Default::default()
-                })
-                .is_err(),
-                "ollama_base_url {invalid:?} should be rejected"
-            );
-        }
-        for invalid in [
-            "ftp://api.example.com/v1",
-            "https://user:secret@api.example.com/v1",
-            "https://api.example.com/v1?q=1",
-            "https://api.example.com/v1#frag",
-            "not-a-url",
-        ] {
-            assert!(
-                base.updated(ConfigUpdate {
-                    api_endpoint: Some(invalid.into()),
-                    ..Default::default()
-                })
-                .is_err(),
-                "api_endpoint {invalid:?} should be rejected"
-            );
-            assert!(
-                base.updated(ConfigUpdate {
-                    translate: Some(TranslateUpdate {
-                        api_endpoint: Some(invalid.into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .is_err(),
-                "translate.api_endpoint {invalid:?} should be rejected"
-            );
-        }
-        for valid in ["", "http://127.0.0.1:8080/v1", "https://api.example.com/v1"] {
-            assert!(
-                base.updated(ConfigUpdate {
-                    api_endpoint: Some(valid.into()),
-                    translate: Some(TranslateUpdate {
-                        api_endpoint: Some(valid.into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .is_ok(),
-                "{valid:?} should be valid"
-            );
-        }
-    }
-
-    #[test]
-    fn key_file_formats_and_status() -> Result<()> {
-        // Exercise process-wide environment precedence without changing the parallel test runner.
-        const CHILD: &str = "TYPERIARY_TEST_KEY_STATUS";
-        if env::var_os(CHILD).is_none() {
-            for with_env in [false, true] {
-                let mut cmd = std::process::Command::new(env::current_exe()?);
-                cmd.args(["--exact", "config::tests::key_file_formats_and_status"])
-                    .env(CHILD, "1")
-                    .env_remove("TYPERIARY_VAULT_KEY");
-                if with_env {
-                    cmd.env("TYPERIARY_VAULT_KEY", "0d".repeat(32));
-                }
-                ensure!(
-                    cmd.output()?.status.success(),
-                    "key status subprocess failed"
-                );
-            }
-            return Ok(());
-        }
-        let dir = ScratchDir::new()?;
-        let path = dir.path().join("vault.key");
-        if env::var_os("TYPERIARY_VAULT_KEY").is_some() {
-            fs::write(&path, "invalid file")?;
-            assert_eq!(vault_key_storage_status(dir.path()), "env");
-            assert!(*load_or_create_vault_key(dir.path())? == [13; 32]);
-            return Ok(());
-        }
-        assert_eq!(vault_key_storage_status(dir.path()), "missing");
-        fs::write(&path, format!(" \n{}\r\n", "0c".repeat(32)))?;
-        assert_eq!(vault_key_storage_status(dir.path()), "plaintext_file");
-        assert!(*load_or_create_vault_key(dir.path())? == [12; 32]);
-        fs::write(&path, "dpapi:bad")?;
-        assert_eq!(vault_key_storage_status(dir.path()), "dpapi_file");
-        assert!(load_or_create_vault_key(dir.path()).is_err());
-        #[cfg(windows)]
-        {
-            for plain in [vec![8; 32], "08".repeat(32).into_bytes()] {
-                fs::write(
-                    &path,
-                    format!(
-                        "dpapi:{}",
-                        hex::encode(protected_api_key::transform(&plain, true)?)
-                    ),
-                )?;
-                assert!(*load_or_create_vault_key(dir.path())? == [8; 32]);
-            }
-        }
         Ok(())
     }
 }

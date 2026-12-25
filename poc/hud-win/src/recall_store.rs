@@ -314,7 +314,10 @@ mod tests {
         ]);
         let results = store.search("api");
         assert_eq!(
-            results.iter().map(|entry| entry.title.as_str()).collect::<Vec<_>>(),
+            results
+                .iter()
+                .map(|entry| entry.title.as_str())
+                .collect::<Vec<_>>(),
             ["api", "Other", "Note A"]
         );
     }

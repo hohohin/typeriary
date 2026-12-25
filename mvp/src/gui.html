@@ -147,16 +147,20 @@
     .data-dir { padding-inline: 8px; min-width: 0; }
     .data-dir small { color: var(--sidebar-muted); font-size: .84rem; }
     #data-dir { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sidebar-text); opacity: .85; }
-    .theme-actions { display: grid; gap: 6px; }
+    .theme-actions { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 6px; align-items: center; }
     #theme-picker-open, #theme-toggle {
-      width: 100%; display: flex; align-items: center; gap: 10px; text-align: left;
-      padding: 8px 13px; border-radius: var(--r-pill);
+      display: flex; align-items: center; gap: 9px; text-align: left;
+      min-height: 36px; padding: 6px 12px; border-radius: var(--r-pill);
       background: var(--sidebar-card-bg); color: var(--sidebar-text); border: 1px solid var(--sidebar-card-border);
     }
-    #theme-picker-open { justify-content: space-between; }
+    #theme-picker-open { width: 100%; justify-content: flex-start; min-width: 0; }
+    #theme-toggle { width: 36px; height: 36px; padding: 0; justify-content: center; }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
     .theme-picker-left { display: inline-flex; align-items: center; gap: 9px; min-width: 0; }
     #theme-picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: .88rem; }
-    .theme-picker-tag { font-size: .78rem; color: var(--sidebar-muted); flex: none; }
     #theme-picker-open:hover:enabled, #theme-toggle:hover:enabled { background: var(--sidebar-hover); border-color: var(--sidebar-muted); color: var(--sidebar-text); }
     .theme-swatch-dot {
       flex: none; width: 14px; height: 14px; border-radius: 50%;
@@ -175,6 +179,7 @@
     .canvas { overflow: auto; padding: 20px 24px 32px; }
     [role=tabpanel] { max-width: 1440px; margin-inline: auto; }
     .columns { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); align-items: start; gap: 16px; }
+    .review-columns { grid-template-columns: minmax(300px, 356px) minmax(0, 1fr); }
     .memory-columns { grid-template-columns: minmax(0,1.25fr) minmax(0,1fr); }
     #page-model, #page-translate { max-width: 880px; }
     .panel { min-width: 0; border: 1px solid var(--border-subtle); background: var(--bg-surface); border-radius: var(--r-panel); box-shadow: var(--shadow); padding: 20px; }
@@ -183,8 +188,7 @@
     .segmented button { flex: 1; min-width: 0; padding-inline: 10px; border-radius: var(--r-pill); background: transparent; border-color: transparent; color: var(--text-secondary); }
     .segmented button[aria-pressed=true] { background: var(--bg-surface); color: var(--accent-text); box-shadow: var(--shadow); }
     .segmented.sliding { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0; padding: 3px; }
-    #memory-tabs, #rime-theme-segmented, #theme-color-mode { --seg-count: 3; }
-    #mode-segmented, #report-mode-switch { --seg-count: 2; }
+    #memory-tabs, #rime-theme-segmented, #theme-color-mode, #mode-segmented, #report-mode-switch { --seg-count: 3; }
     .segmented.sliding[data-active="0"] { --seg-index: 0; }
     .segmented.sliding[data-active="1"] { --seg-index: 1; }
     .segmented.sliding[data-active="2"] { --seg-index: 2; }
@@ -277,7 +281,98 @@
     .hud-tip { padding: 7px 10px; border-radius: 8px; background: var(--bg-elevated); display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
     .kbd { display: inline-block; padding: 0 6px; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text-primary); font-size: .85em; line-height: 1.5; }
     .empty-state { display: grid; gap: 6px; justify-items: start; padding: 14px 16px; border-radius: 10px; border: 1px dashed var(--border-strong); background: var(--bg-elevated); }
-    #api-key, #translate-api-key { flex: 1 1 140px; }
+    #api-key, #ext-api-key { flex: 1 1 140px; }
+    .active-engine-banner {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      padding: 10px 14px; border-radius: var(--r-card);
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle); font-size: .9rem;
+    }
+    .engine-active-badge {
+      display: inline-flex; align-items: center; gap: 4px; margin-inline-start: 6px;
+      padding: 1px 7px; border-radius: var(--r-pill);
+      background: var(--success-soft); color: var(--success-text); font-size: .75rem; font-weight: 600;
+    }
+    .policy-badge {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px;
+      border-radius: var(--r-pill); font-size: .82rem; font-weight: 600;
+      background: var(--bg-elevated); color: var(--text-secondary);
+    }
+    .policy-badge.ok { background: var(--success-soft); color: var(--success-text); }
+    .policy-badge.warn { background: var(--warning-soft); color: var(--warning-text); }
+    .policy-badge.danger { background: var(--danger-soft); color: var(--danger-text); }
+    .remote-only-notice {
+      padding: 9px 12px; border-radius: var(--r-card);
+      background: var(--accent-soft); color: var(--accent-text);
+      border: 1px solid var(--border-subtle); font-size: .9rem; font-weight: 600;
+    }
+    .budget-notice {
+      display: grid; gap: 8px; padding: 12px 14px; border-radius: var(--r-card);
+      background: var(--warning-soft); color: var(--warning-text);
+      border: 1px solid var(--warning); font-size: .9rem;
+      animation: panelIn 180ms var(--ease-out);
+    }
+    .impact-warning-banner {
+      display: grid; gap: 4px; padding: 10px 13px; border-radius: var(--r-card);
+      background: var(--warning-soft); color: var(--warning-text);
+      border: 1px solid var(--warning); font-size: .88rem;
+      animation: panelIn var(--dur-fast) var(--ease-out);
+    }
+    .daily-review-card {
+      display: grid; gap: 10px; padding: 12px 14px; border-radius: var(--r-card);
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+      transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+    }
+    .daily-review-lock-note {
+      padding: 7px 10px; border-radius: 8px;
+      background: var(--bg-field); border: 1px solid var(--border-subtle);
+      color: var(--text-secondary); font-size: .84rem;
+    }
+    .daily-review-disclosure {
+      padding: 8px 10px; border-radius: 8px;
+      background: var(--accent-soft); color: var(--accent-text);
+      border: 1px solid var(--border-subtle); font-size: .84rem;
+    }
+    .daily-review-disclosure.warn {
+      background: var(--warning-soft); color: var(--warning-text);
+      border-color: var(--warning);
+    }
+    .daily-review-status-bar {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      padding: 8px 10px; border-radius: 8px;
+      background: var(--bg-field); border: 1px solid var(--border-subtle);
+      font-variant-numeric: tabular-nums;
+    }
+    .chunk-progress-wrap {
+      display: grid; gap: 4px; padding: 8px 10px; border-radius: 8px;
+      background: var(--bg-field); border: 1px solid var(--border-subtle);
+      font-variant-numeric: tabular-nums;
+    }
+    .coverage-gap-notice {
+      padding: 8px 10px; border-radius: 8px;
+      background: var(--warning-soft); color: var(--warning-text);
+      border: 1px solid var(--warning); font-size: .84rem;
+      animation: panelIn var(--dur-fast) var(--ease-out);
+    }
+    .stage-steps { display: flex; flex-wrap: wrap; gap: 6px; font-size: .82rem; }
+    .stage-chip {
+      padding: 2px 9px; border-radius: var(--r-pill);
+      background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle);
+    }
+    .stage-chip.active { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+    .stage-chip.done { background: var(--success-soft); color: var(--success-text); border-color: transparent; }
+    .candidate-list { display: grid; gap: 8px; }
+    .candidate-item {
+      display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 10px;
+      padding: 10px 12px; border-radius: var(--r-card);
+      background: var(--bg-field); border: 1px solid var(--border-subtle);
+    }
+    .candidate-item.selected { border-color: var(--accent); background: var(--accent-soft); }
+    .local-target-card {
+      display: grid; gap: 6px; padding: 12px 14px; border-radius: var(--r-card);
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+    }
+    .job-meta-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-variant-numeric: tabular-nums; }
+    .tabular { font-variant-numeric: tabular-nums; }
     .checkbox, .capture-choice, .switch-row { display: flex; align-items: center; gap: 10px; min-height: 36px; cursor: pointer; }
     .switch-row { justify-content: space-between; }
     .switch-row .small { display: block; font-weight: normal; }
@@ -423,8 +518,93 @@
     #compile[data-running="true"] { animation: softPulse 1.4s ease-in-out infinite; }
     .report-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px 12px; }
     .report-title-group { display: grid; gap: 2px; min-width: 0; }
+    .report-actions { align-items: center; }
     .report-editor { min-height: 280px; line-height: 1.65; padding: 14px; border-radius: 9px; background: var(--bg-field); }
+    .history-section { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+    .history-list-scroll { max-height: 250px; overflow-y: auto; display: grid; gap: 6px; padding-right: 2px; }
+    #history-list li + li { border-top: 0; }
+    #history-list li { padding: 0; }
+    #history-list button {
+      display: grid; gap: 3px; text-align: left; width: 100%; border-radius: var(--r-card);
+      padding: 8px 12px; min-height: 0;
+    }
     #history-list button[aria-current="true"] { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+    .history-item-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; width: 100%; }
+    .history-item-badges { display: inline-flex; align-items: center; gap: 4px; }
+    .history-item-meta { font-size: .8rem; color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: normal; }
+    .trace-live-dot {
+      display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-inline-start: 5px;
+      background: var(--spark); vertical-align: middle; animation: softPulse 1.1s ease-in-out infinite;
+    }
+    .trace-pane { display: grid; gap: 12px; min-width: 0; }
+    .trace-summary-bar {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
+      padding: 10px 14px; border-radius: var(--r-card);
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+      font-size: .86rem; font-variant-numeric: tabular-nums;
+    }
+    .trace-summary-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
+    .trace-steps-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+    .trace-step-chip {
+      min-height: 30px; padding: 3px 12px; border-radius: var(--r-pill); font-size: .82rem;
+      background: var(--bg-field); border: 1px solid var(--border-subtle); color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .trace-step-chip[aria-pressed="true"] {
+      background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); font-weight: 600;
+    }
+    .trace-step-chip.err { border-color: var(--danger); color: var(--danger-text); }
+    .trace-grid { display: grid; gap: 12px; min-width: 0; }
+    .trace-card {
+      display: grid; align-content: start; gap: 8px; padding: 12px 14px;
+      border-radius: var(--r-card); background: var(--bg-app); border: 1px solid var(--border-subtle); min-width: 0;
+    }
+    .trace-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; }
+    .trace-card-head h3 { font-size: .92rem; }
+    .trace-card-actions { display: inline-flex; align-items: center; gap: 6px; }
+    .trace-mini-btn { min-height: 26px; padding: 2px 10px; font-size: .8rem; }
+    .trace-sub-label { font-size: .78rem; font-weight: 600; color: var(--text-secondary); }
+    .trace-pre {
+      margin: 0; padding: 10px 12px; border-radius: 8px;
+      background: var(--bg-field); border: 1px solid var(--border-subtle);
+      font-family: var(--mono); font-size: .82rem; line-height: 1.55;
+      white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto;
+    }
+    .trace-pre.tall { max-height: 44dvh; }
+    .trace-pre.empty-inline { color: var(--text-secondary); font-family: inherit; padding: 8px 10px; }
+    .trace-token {
+      display: inline; padding: 0 5px; border-radius: 6px; font-weight: 600; font-size: .92em;
+      font-family: var(--mono);
+    }
+    .trace-token.entity { background: var(--accent-soft); color: var(--accent-text); }
+    .trace-token.secret { background: var(--danger-soft); color: var(--danger-text); }
+    .trace-error-box {
+      padding: 8px 10px; border-radius: 8px;
+      background: var(--danger-soft); color: var(--danger-text); border: 1px solid var(--danger);
+      font-size: .84rem; overflow-wrap: anywhere;
+    }
+    #trace-dialog {
+      width: min(100% - 28px, 1180px); max-height: 92dvh; overflow: auto;
+      margin: auto; color: var(--text-primary);
+    }
+    #trace-dialog::backdrop { background: rgb(10 15 26 / 58%); }
+    #trace-dialog[open] { animation: dialogIn 180ms var(--ease-spring); }
+    .trace-dialog-layout { display: grid; gap: 12px; min-width: 0; }
+    @media (min-width: 960px) {
+      .trace-dialog-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); align-items: start; }
+      .trace-dialog-right { display: grid; gap: 12px; min-width: 0; }
+    }
+    .trace-dialog-right { display: grid; gap: 12px; min-width: 0; }
+    .trace-dialog-layout .trace-pre { max-height: 62dvh; }
+    .trace-dialog-right .trace-pre { max-height: 30dvh; }
+    .daily-review-body { display: grid; gap: 10px; }
+    .daily-review-body:not([hidden]) { animation: panelIn var(--dur-fast) var(--ease-out); }
+    #report-trace-pane:not([hidden]) { animation: panelIn 180ms var(--ease-out); }
+    #report-mode-trace { white-space: nowrap; }
+    @media (forced-colors: active) {
+      .trace-token { border: 1px solid Highlight; }
+      .trace-step-chip[aria-pressed="true"] { border-color: Highlight; outline: 1px solid Highlight; }
+    }
     #report { min-height: 132px; border-radius: 9px; padding: 14px; background: var(--bg-app); line-height: 1.65; overflow-wrap: anywhere; }
     .report > * { margin: 0; }
     .report > * + * { margin-top: 10px; }
@@ -538,7 +718,8 @@
       .daemon-card strong { display: none; }
       #daemon { width: auto; margin: 0; }
       .theme-actions { display: flex; align-items: center; gap: 6px; }
-      #theme-picker-open, #theme-toggle { width: auto; }
+      #theme-picker-open { width: auto; }
+      #theme-toggle { width: 36px; height: 36px; }
       .data-dir { max-width: 130px; }
       .workspace { display: block; }
       .canvas { overflow: visible; padding: 16px; }
@@ -549,8 +730,8 @@
       .sidebar { display: flex; flex-direction: column; gap: 10px; }
       .sidebar-footer { flex-wrap: wrap; justify-content: flex-start; }
       .data-dir { flex: 1; max-width: none; }
-      .theme-actions { width: 100%; }
-      #theme-picker-open { flex: 1; }
+      .theme-actions { display: grid; grid-template-columns: minmax(0, 1fr) 36px; width: 100%; }
+      #theme-picker-open { width: 100%; }
       .nav-divider { display: none; }
       nav button { flex: 1 0 auto; flex-direction: column; gap: 3px; padding: 6px 4px; font-size: .86rem; white-space: nowrap; }
       .onboarding-steps { grid-template-columns: minmax(0, 1fr); }
@@ -561,6 +742,8 @@
       nav button[aria-selected=true] { outline: 2px solid Highlight; }
       .theme-card[aria-pressed="true"] { border-color: Highlight; }
       .voice-preset.active { outline: 2px solid Highlight; border-color: Highlight; }
+      .impact-warning-banner, .coverage-gap-notice, .daily-review-disclosure.warn { border-color: Highlight; }
+      .daily-review-card, .daily-review-status-bar, .chunk-progress-wrap { border-color: CanvasText; }
     }
     @media (max-width: 460px) {
       #memory-tabs { width: 100%; }
@@ -602,11 +785,10 @@
         </div>
         <div class="data-dir"><small>数据目录</small><span id="data-dir" class="mono small">正在读取…</span></div>
         <div class="theme-actions">
-          <button id="theme-picker-open" type="button" aria-haspopup="dialog" aria-controls="theme-drawer">
+          <button id="theme-picker-open" type="button" aria-haspopup="dialog" aria-controls="theme-drawer" title="切换主题">
             <span class="theme-picker-left"><span id="theme-picker-dot" class="theme-swatch-dot" data-swatch-theme="firefly_cockpit" aria-hidden="true"></span><span id="theme-picker-name">萤光撞色舱</span></span>
-            <span class="theme-picker-tag">主题</span>
           </button>
-          <button id="theme-toggle" type="button"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 2v12m2-9v6m2-4.5v3"/></svg><span id="theme-label">切换主题</span></button>
+          <button id="theme-toggle" type="button" title="切换明暗模式" aria-label="切换明暗模式"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 2v12m2-9v6m2-4.5v3"/></svg><span id="theme-label" class="sr-only">切换主题</span></button>
         </div>
       </div>
     </aside>
@@ -633,52 +815,148 @@
           </div>
         </section>
         <section id="page-model" role="tabpanel" aria-labelledby="tab-model" hidden>
-          <section class="panel stack" aria-labelledby="model-heading">
-            <h2 id="model-heading">模型配置</h2>
+          <section class="panel stack" aria-label="模型配置">
+            <div class="active-engine-banner" id="active-engine-banner">
+              <span>当前生效主引擎：<strong id="active-engine-summary">正在读取…</strong></span>
+            </div>
             <div class="segmented sliding" id="mode-segmented" data-active="0" role="group" aria-label="推理后端">
               <span class="seg-thumb" aria-hidden="true"></span>
-              <button type="button" id="mode-local" aria-pressed="true">本地开源模型（千问）</button>
-              <button type="button" id="mode-api" aria-pressed="false">自定义 API（OpenAI 兼容）</button>
+              <button type="button" id="mode-builtin" aria-pressed="true"><span>内置模型</span><span class="engine-active-badge" id="badge-active-builtin" hidden>使用中</span></button>
+              <button type="button" id="mode-external" aria-pressed="false"><span>本机引擎</span><span class="engine-active-badge" id="badge-active-external" hidden>使用中</span></button>
+              <button type="button" id="mode-remote" aria-pressed="false"><span>远程 API</span><span class="engine-active-badge" id="badge-active-remote" hidden>使用中</span></button>
             </div>
 
-            <section id="local-panel" class="stack">
-              <p class="small muted">首次使用时，先按设备内存与显存选择千问预设，再点「一键安装并拉取模型」。安装进度显示就绪后，即可用本地记忆生成报告。</p>
+            <section id="builtin-panel" class="stack">
               <div class="status-strip">
-                <div class="row spread"><strong>Ollama</strong><span id="ollama-status" class="small muted">正在检测…</span></div>
-                <div id="installed-models" class="small muted wrap"></div>
+                <div class="row spread"><strong>本地推理运行时</strong><span id="builtin-runtime-status" class="small muted">正在检测…</span></div>
+                <div class="row spread small muted tabular"><span id="builtin-backend-info">后端：—</span><span id="builtin-disk-free">可用空间：—</span></div>
+                <div id="builtin-installed-backends" class="row small" aria-label="已安装运行时后端" hidden></div>
                 <p id="model-hardware" class="small muted wrap" hidden></p>
               </div>
-              <div id="model-options" class="model-options" aria-label="千问预设"></div>
-              <p class="small muted">模型体积为预设估算，实际下载量以 Ollama 拉取的标签为准。</p>
-              <div class="controls">
-                <div class="field"><label for="local-model">模型标签</label><input id="local-model" class="mono" placeholder="qwen3.5:9b" spellcheck="false"></div>
-                <button type="button" id="select-model" disabled>设为当前模型</button>
+              <div id="builtin-fallback-notice" class="impact-warning-banner" role="status" hidden>
+                <strong id="builtin-fallback-title">已回退至兼容运行时</strong>
+                <span id="builtin-fallback-detail" class="small"></span>
               </div>
-              <details>
-                <summary>Ollama 服务地址</summary>
-                <div class="field"><label for="ollama-url">Base URL</label><input id="ollama-url" class="mono" type="url" spellcheck="false"></div>
+              <div id="builtin-fallback-confirm" class="budget-notice" role="alert" hidden>
+                <strong id="builtin-fallback-confirm-title">需要确认下载回退运行时</strong>
+                <p id="builtin-fallback-confirm-detail" class="small tabular"></p>
+                <div class="row">
+                  <button type="button" id="builtin-fallback-install" class="primary">确认下载并安装回退后端</button>
+                  <button type="button" id="builtin-fallback-dismiss" class="secondary">暂不安装</button>
+                </div>
+              </div>
+              <div id="model-options" class="model-options" aria-label="内置模型预设"></div>
+              <div class="row">
+                <button type="button" id="setup" class="primary">下载并启用</button>
+                <button type="button" id="builtin-unload" class="secondary" hidden>释放内存</button>
+                <button type="button" id="builtin-remove" class="secondary" hidden>删除模型</button>
+              </div>
+              <details id="builtin-storage-details">
+                <summary>存储目录与空闲释放</summary>
+                <div class="stack">
+                  <div class="filters">
+                    <div class="field">
+                      <label for="builtin-idle-minutes">空闲释放时间</label>
+                      <select id="builtin-idle-minutes">
+                        <option value="5">5 分钟</option>
+                        <option value="10">10 分钟（默认）</option>
+                        <option value="30">30 分钟</option>
+                        <option value="60">60 分钟</option>
+                        <option value="never">永不释放</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="llm-root">模型存储目录</label>
+                      <input id="llm-root" class="mono" placeholder="自动使用默认目录" spellcheck="false">
+                    </div>
+                  </div>
+                  <div class="row">
+                    <button type="button" id="builtin-save-settings">保存存储设置</button>
+                    <button type="button" id="builtin-open-dir" class="secondary">复制目录路径</button>
+                  </div>
+                </div>
               </details>
-              <button type="button" id="setup" class="primary" disabled>一键安装并拉取模型</button>
               <p id="local-message" class="message small" role="status"></p>
-              <section id="setup-result" class="stack" aria-label="安装进度" hidden>
-                <div class="row spread small"><span id="setup-state" role="status"></span><span id="setup-percent" class="mono"></span></div>
-                <progress id="setup-progress" max="100" aria-label="模型拉取进度"></progress>
+              <section id="setup-result" class="stack status-strip" aria-label="安装进度" hidden>
+                <div class="row spread small"><span id="setup-state" role="status"></span><span id="setup-percent" class="mono tabular"></span></div>
+                <div class="stage-steps" id="setup-stages" aria-label="准备阶段">
+                  <span class="stage-chip" data-stage="detecting">1. 检测</span>
+                  <span class="stage-chip" data-stage="downloading">2. 下载</span>
+                  <span class="stage-chip" data-stage="verifying">3. 校验</span>
+                  <span class="stage-chip" data-stage="extracting">4. 解压</span>
+                  <span class="stage-chip" data-stage="placing">5. 就位</span>
+                  <span class="stage-chip" data-stage="ready">6. 就绪</span>
+                </div>
+                <progress id="setup-progress" max="100" aria-label="模型准备进度"></progress>
+                <div class="row">
+                  <button type="button" id="setup-cancel" class="secondary" hidden>取消</button>
+                  <button type="button" id="setup-retry" class="secondary" hidden>重试</button>
+                </div>
                 <p id="setup-error" class="message error small" role="status"></p>
-                <details><summary>安装日志</summary><pre id="setup-logs" class="log" tabindex="0"></pre></details>
               </section>
             </section>
 
+            <section id="external-panel" class="stack" hidden>
+              <p class="small muted">自动检测本机运行中的 <code>/v1</code> 服务（如 Strata），选中后点击「连接并启用」即可同时用于翻译与复盘。</p>
+              <div class="row spread">
+                <span class="small muted" id="ext-discover-status">正在检测本机服务…</span>
+                <button type="button" id="ext-discover" class="secondary">刷新</button>
+              </div>
+              <div id="external-candidates" class="candidate-list" aria-label="发现的本机服务"></div>
+              <div id="ext-monitor-warning" class="impact-warning-banner" role="alert" hidden>
+                <strong>已暂停实时翻译</strong>
+                <span class="small">检测到该服务开启了请求正文监控，为避免留存输入草稿，实时翻译已暂停。</span>
+              </div>
+              <div class="filters">
+                <div class="field"><label for="ext-base-url">服务地址</label><input id="ext-base-url" class="mono" type="url" placeholder="http://127.0.0.1:8080" spellcheck="false"></div>
+                <div class="field">
+                  <label for="ext-model-select">模型</label>
+                  <select id="ext-model-select" class="mono"></select>
+                  <input id="ext-model" class="mono" list="ext-model-list" placeholder="输入模型 ID" spellcheck="false" hidden>
+                  <datalist id="ext-model-list"></datalist>
+                </div>
+              </div>
+              <div class="field" id="ext-api-key-wrap" hidden>
+                <label for="ext-api-key">API Key（该本机服务需要鉴权）</label>
+                <div class="row">
+                  <input id="ext-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴服务的 API Key">
+                  <button type="button" class="secondary" id="ext-key-visibility" aria-pressed="false">显示</button>
+                  <button type="button" class="secondary" id="ext-clear-key" aria-pressed="false">清空</button>
+                </div>
+                <p id="ext-key-status" class="small muted"></p>
+              </div>
+              <div class="row spread status-strip small" id="ext-unload-auth-row" hidden>
+                <span>Strata 共享显存卸载授权：<strong id="ext-unload-auth-state">已授权</strong></span>
+                <div class="row">
+                  <button type="button" id="ext-unload" class="secondary">释放显存（空闲校验）</button>
+                  <button type="button" id="ext-unload-auth-revoke" class="secondary">撤销授权</button>
+                </div>
+              </div>
+              <div class="row spread">
+                <div class="row">
+                  <button type="button" id="ext-switch" class="primary">连接并启用</button>
+                </div>
+                <button type="button" id="ext-toggle-key" class="secondary small">需要 API Key？</button>
+              </div>
+              <p id="ext-message" class="message small" role="status"></p>
+            </section>
+
             <form id="api-panel" class="stack" autocomplete="off" hidden>
+              <p class="remote-only-notice">仅用于复盘（翻译不会使用此服务）</p>
+              <div id="remote-daily-review-impact-warning" class="impact-warning-banner" role="alert" hidden>
+                <strong>影响提示：每日自动复盘当前设为「跟随主模型」</strong>
+                <span class="small">切换主引擎为远程 API 后，后续每日自动复盘将向该公网服务发送脱敏后的当日记录（可能产生 API 费用）。可在「记忆库 → 复盘 → 每日自动复盘」中单独指定本机模型。</span>
+              </div>
               <div class="row" aria-label="API 快捷预设">
                 <button type="button" class="secondary" data-provider="dashscope">阿里云百炼</button>
                 <button type="button" class="secondary" data-provider="deepseek">DeepSeek</button>
                 <button type="button" class="secondary" data-provider="openai">OpenAI</button>
                 <button type="button" class="secondary" data-provider="custom">自定义</button>
               </div>
-              <div class="field"><label for="api-url">Base URL</label><input id="api-url" class="mono" type="url" required spellcheck="false" placeholder="https://api.openai.com/v1"></div>
-              <div class="field"><label for="api-model">Model</label><input id="api-model" class="mono" required spellcheck="false"></div>
+              <div class="field"><label for="api-url">接口地址（HTTPS）</label><input id="api-url" class="mono" type="url" required spellcheck="false" placeholder="https://api.openai.com/v1"></div>
+              <div class="field"><label for="api-model">模型名称</label><input id="api-model" class="mono" required spellcheck="false"></div>
               <div class="field">
-                <label for="api-key">API Key</label>
+                <label for="api-key">API 密钥</label>
                 <div class="row">
                   <input id="api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="key-status">
                   <button type="button" class="secondary" id="key-visibility" aria-pressed="false">显示</button>
@@ -687,12 +965,11 @@
                 <p id="key-status" class="muted small"></p>
               </div>
               <div class="field"><label for="api-timeout">超时秒数</label><input id="api-timeout" type="number" min="1" step="1" required></div>
-              <p id="api-unsaved" class="unsaved-banner" role="status" hidden>有未保存的 API 配置更改，点击「保存配置」生效。</p>
-              <div class="row"><button type="button" id="test-api">测试连接</button><button type="submit" id="save-api" class="primary">保存配置</button></div>
+              <p id="api-unsaved" class="unsaved-banner" role="status" hidden>有未保存的远程 API 配置更改，点击「保存并用于复盘」生效。</p>
+              <div class="row"><button type="button" id="test-api">测试连接</button><button type="submit" id="save-api" class="primary">保存并用于复盘</button></div>
               <p id="api-message" class="message small" role="status"></p>
             </form>
           </section>
-
         </section>
 
         <section id="page-memory" role="tabpanel" aria-labelledby="tab-memory">
@@ -704,7 +981,7 @@
               <button type="button" id="mem-tab-recall" role="tab" aria-controls="mem-pane-recall" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><circle cx="6.5" cy="6.5" r="4.5"/><path d="m10 10 4 4"/></svg>记忆检索</button>
             </div>
             <div class="memory-lock-bar">
-              <span class="lock-status" role="status" id="memory-lock-badge"><svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5 13.5 4v3.5c0 3.2-2.4 5.5-5.5 7-3.1-1.5-5.5-3.8-5.5-7V4z"/><path d="m5.5 8 1.6 1.6 3.4-3.4"/></svg><span>正在读取…</span></span>
+              <span class="lock-status" role="status" id="memory-lock-badge" hidden><svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5 13.5 4v3.5c0 3.2-2.4 5.5-5.5 7-3.1-1.5-5.5-3.8-5.5-7V4z"/><path d="m5.5 8 1.6 1.6 3.4-3.4"/></svg><span>正在读取…</span></span>
               <label class="switch-row">隐私锁<input class="toggle-switch" type="checkbox" id="memory-privacy-switch" disabled></label>
               <button type="button" id="memory-lock-now" hidden>立即锁定</button>
               <button type="button" id="memory-lock-change" hidden>修改密码</button>
@@ -723,36 +1000,100 @@
             </form>
           </section>
           <div id="memory-content" hidden>
-            <section class="columns" id="mem-pane-review" role="tabpanel" aria-labelledby="mem-tab-review">
+            <section class="columns review-columns" id="mem-pane-review" role="tabpanel" aria-labelledby="mem-tab-review">
               <section class="panel stack" aria-labelledby="analysis-heading">
                 <h2 id="analysis-heading">复盘设置</h2>
                 <div class="filters">
                   <div class="field"><label for="perspective">分析视角</label><select id="perspective"><option value="daily">每日复盘</option><option value="weekly">周报</option><option value="handoff">交接文档</option></select></div>
-                  <div class="field"><label for="compile-range">记忆时间范围</label><select id="compile-range"><option value="today">今日</option><option value="yesterday">昨日</option><option value="last_7_days">近 7 天</option><option value="all">全部</option></select></div>
+                  <div class="field"><label for="compile-range">时间范围</label><select id="compile-range"><option value="today">今日</option><option value="yesterday">昨日</option><option value="last_7_days">近 7 天</option><option value="all">全部</option></select></div>
                 </div>
-                <button type="button" id="compile" class="primary" disabled>开始分析</button>
+                <div class="row">
+                  <button type="button" id="compile" class="primary" disabled>开始分析</button>
+                  <button type="button" id="compile-cancel" class="secondary" hidden>取消复盘</button>
+                </div>
+                <div id="compile-job-meta" class="job-meta-bar small muted" hidden>
+                  <span id="compile-job-phase">空闲</span>
+                  <span id="compile-job-elapsed" class="tabular" hidden></span>
+                </div>
+                <div id="compile-chunk-progress-wrap" class="chunk-progress-wrap" hidden>
+                  <div class="row spread small"><span id="compile-chunk-title">分段复盘进度</span><span id="compile-chunk-label" class="muted tabular">—</span></div>
+                  <progress id="compile-chunk-progress" max="100" value="0"></progress>
+                </div>
+                <div id="compile-coverage-gaps" class="coverage-gap-notice" role="status" hidden>
+                  <strong>覆盖缺口提示</strong>
+                  <p id="compile-coverage-gaps-detail" class="small"></p>
+                </div>
+                <div id="compile-budget-notice" class="budget-notice" role="alert" hidden>
+                  <strong id="compile-budget-title">所选范围超出当前上下文预算</strong>
+                  <p id="compile-budget-detail" class="small tabular"></p>
+                  <div class="row">
+                    <button type="button" id="compile-budget-apply" class="secondary">调整至建议范围</button>
+                  </div>
+                </div>
+                <label id="analysis-think-row" class="switch-row" hidden><span>思考推理模式</span><input class="toggle-switch" type="checkbox" id="analysis-think" disabled></label>
+                <label class="switch-row"><span>自动登记联系人假名</span><input class="toggle-switch" id="register-peers" type="checkbox" disabled></label>
                 <details id="prompt-details">
-                  <summary>分析 Prompt 设置 <span id="prompt-badge" class="prompt-badge small" hidden></span></summary>
+                  <summary>自定义视角指令 <span id="prompt-badge" class="prompt-badge custom small" hidden>自定义</span></summary>
                   <fieldset id="prompt-controls" class="stack" disabled>
-                    <p id="prompt-help" class="muted small">底层会自动锁定「保留 [P1]/[SECRET] 隐私占位符」与 JSON 输出结构，你可以放心修改分析重点与风格。</p>
+                    <p id="prompt-help" class="muted small">隐私占位符与 JSON 输出约束由系统自动锁定。</p>
                     <div class="field">
                       <label id="prompt-label" for="prompt-text">分析指令</label>
                       <textarea id="prompt-text" rows="4" aria-describedby="prompt-help"></textarea>
                     </div>
                     <div class="row">
-                      <button type="button" id="save-prompt">保存 Prompt</button>
+                      <button type="button" id="save-prompt">保存指令</button>
                       <button type="button" id="reset-prompt" class="secondary">恢复默认</button>
                     </div>
                   </fieldset>
                   <p id="prompt-message" class="message small" role="status"></p>
                 </details>
-                <label id="analysis-think-row" class="switch-row" hidden><span>复盘思考模式<span class="small muted">深度推理后再生成报告（仅本地 Ollama）</span></span><input class="toggle-switch" type="checkbox" id="analysis-think" disabled></label>
-                <label class="switch-row"><span>自动登记联系人实体</span><input class="toggle-switch" id="register-peers" type="checkbox" disabled></label>
                 <p id="compile-status" class="message small" role="status"></p>
-                <details><summary>近期编译历史</summary>
-                  <ul id="history-list" class="items"></ul>
+                <div id="daily-review-card" class="daily-review-card" aria-labelledby="daily-review-heading">
+                  <div class="row spread">
+                    <strong id="daily-review-heading">每日自动复盘</strong>
+                    <input class="toggle-switch" type="checkbox" id="daily-review-enabled" aria-label="启用每日自动复盘">
+                  </div>
+                  <div id="daily-review-body" class="daily-review-body" hidden>
+                    <p class="daily-review-lock-note">锁定时仍会执行，解锁后可查看报告</p>
+                    <div class="filters">
+                      <div class="field">
+                        <label for="daily-review-time">执行时间</label>
+                        <input id="daily-review-time" class="mono tabular" type="time" value="21:00" required>
+                      </div>
+                      <div class="field">
+                        <label for="daily-review-target">执行目标</label>
+                        <select id="daily-review-target">
+                          <option value="follow_main">跟随主模型</option>
+                          <option value="builtin">指定内置模型</option>
+                          <option value="external_local">指定本机服务</option>
+                          <option value="remote_api">指定远程 API</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="field" id="daily-review-builtin-wrap" hidden>
+                      <label for="daily-review-builtin-preset">内置模型预设</label>
+                      <select id="daily-review-builtin-preset">
+                        <option value="qwen3.5-9b">Qwen3.5 9B Q4_K_M</option>
+                        <option value="qwen3.5-4b">Qwen3.5 4B Q4_K_M</option>
+                      </select>
+                    </div>
+                    <p id="daily-review-disclosure" class="daily-review-disclosure small"></p>
+                    <div class="row">
+                      <button type="button" id="daily-review-save" class="secondary">保存计划</button>
+                      <button type="button" id="daily-review-catch-up" class="secondary">手动补做</button>
+                    </div>
+                    <div id="daily-review-status-bar" class="daily-review-status-bar small" hidden>
+                      <span id="daily-review-last-status" class="muted"></span>
+                      <span id="daily-review-last-date" class="muted tabular"></span>
+                    </div>
+                  </div>
+                  <p id="daily-review-message" class="message small" role="status"></p>
+                </div>
+                <div class="history-section">
+                  <strong class="small muted">历史报告</strong>
+                  <ul id="history-list" class="items history-list-scroll"></ul>
                   <p id="history-message" class="message small" role="status"></p>
-                </details>
+                </div>
               </section>
               <section class="panel stack" aria-labelledby="report-heading">
                 <div class="report-header">
@@ -765,20 +1106,77 @@
                       <span class="seg-thumb" aria-hidden="true"></span>
                       <button type="button" id="report-mode-preview" aria-pressed="true">预览</button>
                       <button type="button" id="report-mode-edit" aria-pressed="false" disabled>编辑</button>
+                      <button type="button" id="report-mode-trace" aria-pressed="false"><span>智能体透视</span><span id="trace-live-dot" class="trace-live-dot" hidden aria-hidden="true"></span></button>
                     </div>
                     <button type="button" id="report-save" class="primary" hidden>保存修改</button>
                     <button type="button" id="report-reset" class="secondary" hidden>恢复原稿</button>
                     <button type="button" id="copy-text" class="secondary" data-label="复制纯文本" disabled>复制纯文本</button>
                     <button type="button" id="copy" class="secondary" data-label="复制 Markdown" disabled>复制 Markdown</button>
+                    <button type="button" id="trace-rehydrate-toggle" class="secondary small" aria-pressed="false" hidden>对照真实名称</button>
+                    <button type="button" id="trace-expand-open" class="secondary small" aria-haspopup="dialog" aria-controls="trace-dialog" hidden>展开大窗</button>
                   </div>
                 </div>
                 <p id="report-copy-status" class="message small" role="status"></p>
                 <div id="report" class="report" tabindex="-1"><p class="muted">选择视角并开始分析后，报告会显示在这里。</p></div>
                 <textarea id="report-editor" class="report-editor mono" rows="14" aria-label="编辑分析报告" spellcheck="false" hidden></textarea>
-                <details id="audit-details">
+                <div id="report-trace-pane" class="trace-pane" hidden>
+                  <div id="trace-empty" class="empty-state">
+                    <strong>暂无推理轨迹</strong>
+                    <p class="small muted">开始分析后，这里会实时展示输入给智能体的指令、思考过程与原始输出。轨迹仅保存在当前运行内存中，不写入磁盘。</p>
+                  </div>
+                  <div id="trace-content" class="stack" hidden>
+                    <div class="trace-summary-bar">
+                      <div class="trace-summary-meta">
+                        <strong id="trace-summary-model" class="mono">—</strong>
+                        <span id="trace-summary-status" class="muted">空闲</span>
+                        <span id="trace-summary-ttft" class="muted" hidden></span>
+                        <span id="trace-summary-duration" class="muted" hidden></span>
+                      </div>
+                      <button type="button" id="trace-view-report-btn" class="secondary trace-mini-btn" hidden>查看分析报告 →</button>
+                    </div>
+                    <div id="trace-steps-bar" class="trace-steps-bar" role="group" aria-label="推理步骤" hidden></div>
+                    <div id="trace-error-banner" class="trace-error-box" role="alert" hidden></div>
+                    <div class="trace-grid">
+                      <section class="trace-card" aria-label="输入给智能体的指令">
+                        <div class="trace-card-head">
+                          <h3>输入指令</h3>
+                          <div class="trace-card-actions">
+                            <span id="trace-params-meta" class="small muted"></span>
+                            <button type="button" id="trace-copy-prompt" class="secondary trace-mini-btn" data-label="复制指令">复制指令</button>
+                          </div>
+                        </div>
+                        <details id="trace-system-details">
+                          <summary class="small">System 系统指令</summary>
+                          <pre id="trace-system-pre" class="trace-pre"></pre>
+                        </details>
+                        <div class="trace-sub-label">User 脱敏记忆载荷</div>
+                        <pre id="trace-user-pre" class="trace-pre"></pre>
+                      </section>
+                      <section class="trace-card" aria-label="智能体思考过程">
+                        <div class="trace-card-head">
+                          <h3>思考过程</h3>
+                          <button type="button" id="trace-copy-thinking" class="secondary trace-mini-btn" data-label="复制思考">复制思考</button>
+                        </div>
+                        <pre id="trace-thinking-pre" class="trace-pre"></pre>
+                        <p id="trace-thinking-empty" class="small muted" hidden></p>
+                      </section>
+                      <section class="trace-card" aria-label="智能体原始输出">
+                        <div class="trace-card-head">
+                          <h3>原始输出</h3>
+                          <div class="trace-card-actions">
+                            <span id="trace-finish-reason" class="small muted" hidden></span>
+                            <button type="button" id="trace-copy-output" class="secondary trace-mini-btn" data-label="复制输出">复制输出</button>
+                          </div>
+                        </div>
+                        <pre id="trace-output-pre" class="trace-pre"></pre>
+                        <p id="trace-output-empty" class="small muted" hidden></p>
+                      </section>
+                    </div>
+                  </div>
+                </div>
+                <details id="audit-details" hidden>
                   <summary id="audit-summary">本地隐私审计 Diff</summary>
-                  <p id="audit-empty" class="muted small">暂无脱敏记录。</p>
-                  <div id="audit-scroll" class="table-scroll" tabindex="0" hidden>
+                  <div id="audit-scroll" class="table-scroll" tabindex="0">
                     <table><thead><tr><th scope="col">会话</th><th scope="col">原文</th><th scope="col">替换为</th><th scope="col">脱敏规则</th></tr></thead><tbody id="audit"></tbody></table>
                   </div>
                 </details>
@@ -790,16 +1188,12 @@
                 <form id="vault-form" class="stack">
                   <div class="filters">
                     <div class="field"><label for="vault-kind">类型</label><select id="vault-kind"><option value="person">人物</option><option value="project">项目</option></select></div>
-                    <div class="field"><label for="vault-canonical">规范名</label><input id="vault-canonical" required></div>
+                    <div class="field"><label for="vault-canonical">规范名</label><input id="vault-canonical" placeholder="例如：张三" required></div>
                   </div>
-                  <div class="field"><label for="vault-aliases">别名（用逗号分隔，可留空）</label><input id="vault-aliases"></div>
-                  <button id="vault-register">登记实体</button>
+                  <div class="field"><label for="vault-aliases">别名（用逗号分隔，可留空）</label><input id="vault-aliases" placeholder="例如：小张, San"></div>
+                  <button id="vault-register" class="primary">登记实体</button>
                 </form>
                 <p id="vault-message" class="message small" role="status"></p>
-                <aside class="status-strip">
-                  <h3>本地假名如何工作</h3>
-                  <p class="small muted">编译前，隐私网关将已登记的人名和别名替换为 <code>[P1]</code>，项目替换为 <code>[PROJ_1]</code>。报告返回本机后还原规范名，凭据始终显示为 <code>[SECRET]</code>。</p>
-                </aside>
               </section>
               <section class="panel stack" aria-labelledby="entities-heading">
                 <h2 id="entities-heading">已登记词表</h2>
@@ -810,10 +1204,7 @@
               <section class="panel stack" aria-labelledby="recall-heading">
                 <h2 id="recall-heading">记忆检索</h2>
                 <form id="recall-form" class="stack">
-                  <div class="controls">
-                    <div class="field"><label for="query">关键词</label><input id="query" type="search" placeholder="搜索记忆内容、联系人或窗口标题"></div>
-                    <button id="search" class="primary" type="submit">查询</button>
-                  </div>
+                  <div class="field"><label for="query">关键词</label><input id="query" type="search" placeholder="搜索记忆内容、联系人或窗口标题"></div>
                   <div class="filters">
                     <div class="field"><label for="peer">联系人</label><select id="peer"><option value="">全部联系人</option></select></div>
                     <div class="field"><label for="app">应用</label><select id="app"><option value="">全部应用</option></select></div>
@@ -829,8 +1220,8 @@
               <section class="panel stack" aria-labelledby="stats-heading">
                 <h2 id="stats-heading">记忆统计</h2>
                 <div id="stats" class="stats"></div>
-                <details><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
-                <details><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
+                <details id="app-stats-details" hidden><summary>各应用</summary><ul id="app-stats" class="items"></ul></details>
+                <details id="peer-stats-details" hidden><summary>联系人</summary><ul id="peer-stats" class="items"></ul></details>
                 <details>
                   <summary id="retention-heading">记忆保留与清理</summary>
                   <form id="retention-form" class="controls">
@@ -865,7 +1256,7 @@
               <section class="panel stack" aria-labelledby="translate-heading">
                 <h2 id="translate-heading">悬浮条与发送</h2>
                 <label class="switch-row"><span>启用实时翻译与悬浮发送条</span><input class="toggle-switch" type="checkbox" id="translate-enabled"></label>
-                <label class="switch-row"><span>实时翻译思考精翻<span class="small muted">实时输入先快翻，停顿后自动思考精翻（本地 Ollama · 与悬浮条同步）</span></span><input class="toggle-switch" type="checkbox" id="translate-think"></label>
+                <label class="switch-row"><span>实时翻译思考精翻<span class="small muted">先快翻，停顿后二次润色</span></span><input class="toggle-switch" type="checkbox" id="translate-think"></label>
                 <div id="translate-pin-row" class="row" hidden>
                   <span class="small">悬浮条位置已钉住</span>
                   <button type="button" id="translate-reset-position" class="secondary">恢复自动跟随输入框</button>
@@ -882,6 +1273,14 @@
               </section>
               <section class="panel stack" aria-labelledby="translate-engine-heading">
                 <h2 id="translate-engine-heading">翻译配置</h2>
+                <div class="local-target-card" id="translate-local-target-card">
+                  <div class="row spread">
+                    <strong class="small">当前本机翻译目标</strong>
+                    <button type="button" id="translate-configure-local" class="secondary small">配置本机模型</button>
+                  </div>
+                  <p id="translate-local-target-summary" class="small mono">正在读取…</p>
+                  <p id="translate-local-target-note" class="small muted"></p>
+                </div>
                 <div class="filters">
                   <div class="field">
                     <label for="translate-target">目标语言</label>
@@ -897,46 +1296,13 @@
                     <label for="translate-debounce">停顿触发快翻（毫秒）</label>
                     <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="200">
                   </div>
-                  <div class="field">
-                    <label for="translate-think-delay">停顿触发思考精翻（毫秒）</label>
+                  <div class="field" id="translate-think-delay-wrap" hidden>
+                    <label for="translate-think-delay">停顿触发精翻（毫秒）</label>
                     <input id="translate-think-delay" type="number" required min="200" max="5000" step="50" value="600">
                   </div>
                 </div>
-                <div class="field">
-                  <label for="translate-provider">翻译引擎</label>
-                  <select id="translate-provider">
-                    <option value="follow_main">复用分析模型</option>
-                    <option value="local_ollama">指定本地 Ollama 模型</option>
-                    <option value="custom_api">专用 OpenAI 兼容 API</option>
-                  </select>
-                </div>
-                <div id="translate-local-fields" class="field" hidden>
-                  <label for="translate-local-model">本地翻译模型</label>
-                  <input id="translate-local-model" placeholder="留空时使用分析模型" autocomplete="off" spellcheck="false">
-                </div>
-                <div id="translate-api-fields" class="stack" hidden>
-                  <div class="field">
-                    <label for="translate-api-url">翻译 API 地址</label>
-                    <input id="translate-api-url" type="url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false">
-                  </div>
-                  <div class="field">
-                    <label for="translate-api-model">翻译 API 模型</label>
-                    <input id="translate-api-model" autocomplete="off" spellcheck="false">
-                  </div>
-                  <div class="field">
-                    <label for="translate-api-key">翻译 API Key</label>
-                    <div class="row">
-                      <input id="translate-api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="translate-key-status">
-                      <button type="button" id="translate-key-visibility" aria-pressed="false">显示</button>
-                      <button type="button" id="translate-clear-key" class="secondary" aria-pressed="false">清空</button>
-                    </div>
-                    <p id="translate-key-status" class="small muted"></p>
-                  </div>
-                </div>
-                <p id="translate-unsaved" class="unsaved-banner" role="status" hidden>有未保存的翻译配置更改，点击「保存翻译设置」生效。</p>
                 <div class="row">
-                  <button type="submit" id="translate-save" class="primary">保存翻译设置</button>
-                  <button type="button" id="translate-test">测试翻译</button>
+                  <button type="button" id="translate-test" class="secondary">测试翻译</button>
                 </div>
                 <p id="translate-message" class="message small" role="status"></p>
               </section>
@@ -945,64 +1311,76 @@
         </section>
 
         <section id="page-capture" role="tabpanel" aria-labelledby="tab-capture" class="columns" hidden>
-          <section class="panel stack" aria-labelledby="rime-heading">
-            <h2 id="rime-heading">小狼毫状态</h2>
-            <dl class="rime-facts small status-strip">
-              <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
-              <div><dt>雾凇拼音 (rime-ice)</dt><dd id="rime-ice-status">正在检测…</dd></div>
-              <div><dt>万象语法模型</dt><dd id="rime-grammar-status">正在检测…</dd></div>
-              <div><dt>离线语音模型</dt><dd id="voice-model-status">正在检测…</dd></div>
-              <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
-              <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
-              <div><dt>采集通道</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
-              <div><dt>已收到事件</dt><dd id="rime-events" class="mono">—</dd></div>
-            </dl>
-            <div class="row">
-              <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
-              <button type="button" id="rime-install-ice" disabled>安装 / 更新雾凇拼音</button>
-              <button type="button" id="rime-install-grammar" disabled>安装 / 更新语法模型</button>
-              <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
-              <button type="button" id="rime-uninstall" class="secondary" disabled>卸载插件</button>
-            </div>
-            <p id="rime-message" class="message small" role="status"></p>
-            <p id="rime-capture-guide" class="capture-guide small" role="status" hidden></p>
-            <label class="switch-row"><span>识别微信对话标题</span><input class="toggle-switch" type="checkbox" id="capture-wechat" disabled></label>
-            <p id="capture-message" class="message small" role="status"></p>
-            <label class="switch-row"><span>小狼毫激活时长按右 Alt 语音输入<span class="small muted">纯本地离线 SenseVoice 识别，不依赖 Windows Win+H 与网络代理；未在组词时纯长按右 Alt 录音，松开自动上屏并接入记忆与实时翻译</span></span><input class="toggle-switch" type="checkbox" id="voice-input-enabled"></label>
-            <div class="field voice-hold-wrap" id="voice-hold-wrap" hidden>
-              <label for="voice-hold-ms">长按触发阈值（右 Alt，0–5000 毫秒）</label>
-              <div class="voice-hold-presets" role="group" aria-label="常用手感预设">
-                <button type="button" class="voice-preset" data-voice-hold="0" aria-pressed="false">即按即录 0ms</button>
-                <button type="button" class="voice-preset" data-voice-hold="200" aria-pressed="false">灵敏 200ms</button>
-                <button type="button" class="voice-preset" data-voice-hold="350" aria-pressed="false">平衡 350ms</button>
-                <button type="button" class="voice-preset" data-voice-hold="600" aria-pressed="false">防误触 600ms</button>
+          <div class="stack">
+            <section class="panel stack" aria-labelledby="rime-heading">
+              <h2 id="rime-heading">小狼毫与采集</h2>
+              <dl class="rime-facts small status-strip">
+                <div><dt>小狼毫</dt><dd id="rime-installed">正在检测…</dd></div>
+                <div><dt>雾凇拼音</dt><dd id="rime-ice-status">正在检测…</dd></div>
+                <div><dt>语法模型</dt><dd id="rime-grammar-status">正在检测…</dd></div>
+                <div><dt>采集通道</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span></dd></div>
+                <div><dt>已收到事件</dt><dd id="rime-events" class="mono tabular">—</dd></div>
+              </dl>
+              <details id="rime-env-details">
+                <summary class="small">目录与已部署方案</summary>
+                <dl class="rime-facts small">
+                  <div><dt>RIME 用户目录</dt><dd id="rime-directory" class="mono">—</dd></div>
+                  <div><dt>已部署方案</dt><dd id="rime-schemas">—</dd></div>
+                </dl>
+              </details>
+              <div class="row">
+                <button type="button" id="rime-install" class="primary" disabled>一键安装小狼毫</button>
+                <button type="button" id="rime-install-ice" disabled>安装 / 更新雾凇拼音</button>
+                <button type="button" id="rime-install-grammar" disabled>安装 / 更新语法模型</button>
+                <button type="button" id="rime-deploy" disabled>部署 / 重装插件</button>
+                <button type="button" id="rime-uninstall" class="secondary" hidden disabled>卸载插件</button>
               </div>
-              <div class="voice-hold-inputs">
-                <input id="voice-hold-range" type="range" min="0" max="1500" step="10" aria-label="长按触发阈值滑块">
-                <input id="voice-hold-ms" type="number" min="0" max="5000" step="1" class="mono">
-                <span class="small muted voice-hold-unit">ms</span>
+              <p id="rime-message" class="message small" role="status"></p>
+              <p id="rime-capture-guide" class="capture-guide small" role="status" hidden></p>
+              <label class="switch-row"><span>识别微信对话标题</span><input class="toggle-switch" type="checkbox" id="capture-wechat" disabled></label>
+              <p id="capture-message" class="message small" role="status"></p>
+              <details id="rime-log-details" hidden>
+                <summary>安装与部署日志</summary>
+                <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
+              </details>
+            </section>
+            <section class="panel stack" aria-labelledby="voice-heading">
+              <div class="row spread">
+                <h2 id="voice-heading">离线语音输入</h2>
+                <span id="voice-model-status" class="small muted">正在检测…</span>
               </div>
-            </div>
-            <div class="row" id="voice-actions">
-              <button type="button" id="voice-install-model">一键安装离线语音模型</button>
-            </div>
-            <p id="voice-message" class="message small" role="status"></p>
-            <details id="voice-log-details" hidden>
-              <summary>离线语音模型安装日志</summary>
-              <pre id="voice-logs" class="log" tabindex="0">等待操作。</pre>
-            </details>
-            <details id="rime-log-details">
-              <summary>安装与部署日志</summary>
-              <pre id="rime-logs" class="log" tabindex="0">等待操作。</pre>
-            </details>
-          </section>
+              <label class="switch-row"><span>长按右 Alt 语音输入<span class="small muted">纯本地离线识别，松开自动上屏</span></span><input class="toggle-switch" type="checkbox" id="voice-input-enabled"></label>
+              <div class="field voice-hold-wrap" id="voice-hold-wrap" hidden>
+                <label for="voice-hold-ms">长按触发阈值（0–5000 毫秒）</label>
+                <div class="voice-hold-presets" role="group" aria-label="常用手感预设">
+                  <button type="button" class="voice-preset" data-voice-hold="0" aria-pressed="false">即按即录 0ms</button>
+                  <button type="button" class="voice-preset" data-voice-hold="200" aria-pressed="false">灵敏 200ms</button>
+                  <button type="button" class="voice-preset" data-voice-hold="350" aria-pressed="false">平衡 350ms</button>
+                  <button type="button" class="voice-preset" data-voice-hold="600" aria-pressed="false">防误触 600ms</button>
+                </div>
+                <div class="voice-hold-inputs">
+                  <input id="voice-hold-range" type="range" min="0" max="1500" step="10" aria-label="长按触发阈值滑块">
+                  <input id="voice-hold-ms" type="number" min="0" max="5000" step="1" class="mono">
+                  <span class="small muted voice-hold-unit">ms</span>
+                </div>
+              </div>
+              <div class="row" id="voice-actions" hidden>
+                <button type="button" id="voice-install-model">一键安装离线语音模型</button>
+              </div>
+              <p id="voice-message" class="message small" role="status"></p>
+              <details id="voice-log-details" hidden>
+                <summary>离线语音模型安装日志</summary>
+                <pre id="voice-logs" class="log" tabindex="0">等待操作。</pre>
+              </details>
+            </section>
+          </div>
           <section class="panel stack" aria-labelledby="fuzzy-heading">
             <h2 id="fuzzy-heading">输入体验与纠错</h2>
             <fieldset id="fuzzy-fields" class="capture-fields" aria-labelledby="fuzzy-heading" disabled>
               <div class="rime-theme-card">
                 <div class="rime-theme-head">
-                  <strong>小狼毫候选条外观（firefly 萤光派对）</strong>
-                  <span class="small muted">紫 × 沉静黑 × 萤光黄绿撞色胶囊，自动跟随系统深浅色；保存并部署后即时生效</span>
+                  <strong>小狼毫候选条外观</strong>
+                  <span class="small muted">跟随系统深浅色，部署后生效</span>
                 </div>
                 <div class="segmented sliding" id="rime-theme-segmented" data-active="0" role="group" aria-label="小狼毫候选条外观">
                   <span class="seg-thumb" aria-hidden="true"></span>
@@ -1021,12 +1399,12 @@
                   </div>
                 </div>
               </div>
-              <label class="switch-row"><span>横排候选条<span class="small muted">通过 weasel.custom.yaml 设为横排显示，贴近主流输入法习惯</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-horizontal" checked></label>
-              <label class="switch-row"><span>启用上下文语法模型<span class="small muted">结合万象 .gram 模型按前文搭配优化长句与候选排序（需先安装语法模型）</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-grammar" checked></label>
-              <label class="switch-row"><span>前文语境候选重排<span class="small muted">结合输入框已有前文与近期本机共现词，本地实时把更贴合当前语境的候选词提权到前排</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-context-rerank" checked></label>
-              <label class="switch-row"><span>切英文时原码直接上屏<span class="small muted">中文输入中按 Shift 或 CapsLock 切换英文时，直接把已敲字母上屏，无需再按回车确认</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-ascii-commit-code" checked></label>
-              <label class="switch-row"><span>粤语口语混打<span class="small muted">普通话拼音下直接夹杂常见粤语字词（如 wugai → 唔该、maowenti → 冇问题、ye → 嘢）</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-cantonese-mix" checked></label>
-              <label class="switch-row"><span>智能错打与漏打纠错<span class="small muted">全拼未能整段成词时，尝试错序（adzi → dazi）、漏打（ceng → cheng）、多打（nihaoo → nihao）与邻键修正。</span></span><input class="toggle-switch" type="checkbox" id="fuzzy-smart-corrector" checked></label>
+              <label class="switch-row"><span>横排候选条</span><input class="toggle-switch" type="checkbox" id="fuzzy-horizontal" checked></label>
+              <label class="switch-row"><span>启用上下文语法模型</span><input class="toggle-switch" type="checkbox" id="fuzzy-grammar" checked></label>
+              <label class="switch-row"><span>前文语境候选重排</span><input class="toggle-switch" type="checkbox" id="fuzzy-context-rerank" checked></label>
+              <label class="switch-row"><span>切英文时原码直接上屏</span><input class="toggle-switch" type="checkbox" id="fuzzy-ascii-commit-code" checked></label>
+              <label class="switch-row"><span>粤语口语混打</span><input class="toggle-switch" type="checkbox" id="fuzzy-cantonese-mix" checked></label>
+              <label class="switch-row"><span>智能错打与漏打纠错</span><input class="toggle-switch" type="checkbox" id="fuzzy-smart-corrector" checked></label>
               <label class="switch-row"><span>标点符号直接上屏</span><input class="toggle-switch" type="checkbox" id="fuzzy-direct-punct" checked></label>
               <label class="switch-row"><span>启用全拼模糊音</span><input class="toggle-switch" type="checkbox" id="fuzzy-enabled" aria-controls="fuzzy-detail-wrap"></label>
               <div id="fuzzy-detail-wrap" class="stack" hidden>
@@ -1058,28 +1436,13 @@
         </section>
 
         <section id="page-privacy" role="tabpanel" aria-labelledby="tab-privacy" class="columns" hidden>
-          <div class="stack">
-            <section class="panel stack" aria-labelledby="appearance-heading">
-              <div class="row spread">
-                <h2 id="appearance-heading">外观与主题</h2>
-                <button type="button" id="privacy-theme-open">打开主题工坊</button>
-              </div>
-              <p id="privacy-theme-status" class="muted">当前使用：萤光撞色舱 · 跟随系统</p>
-              <p class="small muted">支持全端（控制台、图标、翻译悬浮条、记忆检索浮窗）即时热更替，并可自动加载扩展主题包。</p>
-            </section>
-            <section class="panel stack" aria-labelledby="system-lock-heading">
-              <h2 id="system-lock-heading">记忆库隐私锁</h2>
-              <p id="system-lock-status" class="muted">正在读取状态…</p>
-              <button type="button" id="jump-memory-lock">前往记忆库管理</button>
-            </section>
-            <section class="panel stack" aria-labelledby="doctor-heading">
-              <div class="row spread"><h2 id="doctor-heading">系统健康自检</h2><button type="button" id="doctor">运行诊断</button></div>
-              <p id="doctor-message" class="message small" role="status"></p>
-              <ul id="doctor-checks" class="items"></ul>
-            </section>
-          </div>
+          <section class="panel stack" aria-labelledby="doctor-heading">
+            <div class="row spread"><h2 id="doctor-heading">系统健康自检</h2><button type="button" id="doctor">重新自检</button></div>
+            <p id="doctor-message" class="message small" role="status"></p>
+            <ul id="doctor-checks" class="items"></ul>
+          </section>
           <section class="panel stack" aria-labelledby="advanced-heading">
-            <h2 id="advanced-heading">高级采集与桌面设置</h2>
+            <h2 id="advanced-heading">桌面行为与采集黑名单</h2>
             <fieldset class="capture-fields" id="advanced-toggles" disabled>
               <label class="switch-row"><span>启用记忆检索浮窗</span><input class="toggle-switch" type="checkbox" id="recall-hud-enabled"></label>
               <label class="switch-row"><span>关闭窗口时保留在系统托盘</span><input class="toggle-switch" type="checkbox" id="minimize-to-tray"></label>
@@ -1088,10 +1451,10 @@
             <div class="setting-divider" aria-hidden="true"></div>
             <form id="advanced-form">
               <fieldset class="capture-fields" id="advanced-fields" disabled>
-                <div class="field"><label for="recall-hud-hotkey">记忆检索浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
+                <div class="field" id="recall-hud-hotkey-wrap"><label for="recall-hud-hotkey">记忆检索浮窗快捷键</label><input id="recall-hud-hotkey" class="mono" required></div>
                 <div class="field"><label for="blocked-processes">屏蔽的进程（每行一个 .exe 名称）</label><textarea id="blocked-processes" class="mono" rows="3" spellcheck="false"></textarea></div>
-                <div class="field"><label for="adapters-path">自定义适配器 JSON 路径（留空使用内置规则）</label><input id="adapters-path" class="mono" spellcheck="false"></div>
-                <p id="advanced-unsaved" class="unsaved-banner" role="status" hidden>有未保存的高级设置更改，点击「保存设置」生效。</p>
+                <div class="field"><label for="adapters-path">自定义语境规则文件（可选）</label><input id="adapters-path" class="mono" spellcheck="false" placeholder="留空使用内置规则"></div>
+                <p id="advanced-unsaved" class="unsaved-banner" role="status" hidden>有未保存的设置更改，点击「保存设置」生效。</p>
                 <button id="save-advanced" class="primary">保存设置</button>
               </fieldset>
             </form>
@@ -1162,6 +1525,59 @@
     </div>
   </dialog>
 
+  <dialog id="trace-dialog" class="panel" aria-labelledby="trace-dialog-heading">
+    <div class="stack">
+      <div class="row spread">
+        <div class="row">
+          <h2 id="trace-dialog-heading">智能体透视</h2>
+          <span id="trace-dialog-meta" class="small muted tabular"></span>
+        </div>
+        <div class="row">
+          <button type="button" id="trace-dialog-rehydrate" class="secondary small" aria-pressed="false" hidden>对照真实名称</button>
+          <button type="button" id="trace-dialog-close" class="secondary small">关闭</button>
+        </div>
+      </div>
+      <div id="trace-dialog-steps" class="trace-steps-bar" role="group" aria-label="推理步骤" hidden></div>
+      <div id="trace-dialog-error" class="trace-error-box" role="alert" hidden></div>
+      <div class="trace-dialog-layout">
+        <section class="trace-card" aria-label="输入指令">
+          <div class="trace-card-head">
+            <h3>输入指令</h3>
+            <div class="trace-card-actions">
+              <span id="trace-dialog-params" class="small muted"></span>
+              <button type="button" id="trace-dialog-copy-prompt" class="secondary trace-mini-btn" data-label="复制指令">复制指令</button>
+            </div>
+          </div>
+          <div class="trace-sub-label">System 系统指令</div>
+          <pre id="trace-dialog-system-pre" class="trace-pre"></pre>
+          <div class="trace-sub-label">User 脱敏记忆载荷</div>
+          <pre id="trace-dialog-user-pre" class="trace-pre"></pre>
+        </section>
+        <div class="trace-dialog-right">
+          <section class="trace-card" aria-label="思考过程">
+            <div class="trace-card-head">
+              <h3>思考过程</h3>
+              <button type="button" id="trace-dialog-copy-thinking" class="secondary trace-mini-btn" data-label="复制思考">复制思考</button>
+            </div>
+            <pre id="trace-dialog-thinking-pre" class="trace-pre"></pre>
+            <p id="trace-dialog-thinking-empty" class="small muted" hidden></p>
+          </section>
+          <section class="trace-card" aria-label="原始输出">
+            <div class="trace-card-head">
+              <h3>原始输出</h3>
+              <div class="trace-card-actions">
+                <span id="trace-dialog-finish" class="small muted" hidden></span>
+                <button type="button" id="trace-dialog-copy-output" class="secondary trace-mini-btn" data-label="复制输出">复制输出</button>
+              </div>
+            </div>
+            <pre id="trace-dialog-output-pre" class="trace-pre"></pre>
+            <p id="trace-dialog-output-empty" class="small muted" hidden></p>
+          </section>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <script nonce="__TYPERIARY_NONCE__">
     'use strict';
     const sessionToken = '__TYPERIARY_TOKEN__';
@@ -1178,12 +1594,41 @@
     const promptDrafts = new Map();
     const reportDrafts = new Map();
     const copyTimers = new WeakMap();
-    const phases = { installing_ollama: '安装 Ollama', starting_service: '启动服务', pulling_model: '拉取模型', ready: '已就绪', error: '配置失败' };
+    const phases = {
+      idle: '空闲',
+      detecting: '正在检测',
+      downloading: '正在下载',
+      verifying: '正在校验',
+      extracting: '正在解压',
+      placing: '正在就位',
+      cancelling: '正在取消',
+      cancelled: '已取消',
+      ready: '已就绪',
+      error: '准备失败',
+    };
+    const stageOrder = ['detecting', 'downloading', 'verifying', 'extracting', 'placing', 'ready'];
+    const compilePhaseLabels = {
+      idle: '空闲',
+      acquiring: '申请独占租约',
+      preparing: '准备脱敏',
+      running: '正在生成报告',
+      cancelling: '正在取消收尾',
+      cancelled: '已取消',
+      ready: '已完成',
+      budget_exceeded: '超出上下文预算',
+      error: '执行失败',
+    };
+    const logPolicyLabels = {
+      disabled: ['记录策略：已关闭', 'ok'],
+      enabled: ['记录策略：已开启（已暂停自动翻译）', 'danger'],
+      unknown: ['记录策略：未知', 'warn'],
+    };
     const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
     const onboardingDismissedKey = 'typeriary.onboardingDismissed';
     let onboardingDismissed = false;
     try { onboardingDismissed = localStorage.getItem(onboardingDismissedKey) === '1'; } catch { /* Keep in-memory state. */ }
     let config;
+    let configRevision = 0;
     let defaultPrompts, savedPrompts;
     const tabs = ['memory', 'translate', 'model', 'capture', 'privacy'];
     const serverInitialTab = document.documentElement.dataset.initialTab;
@@ -1192,14 +1637,39 @@
     let userSelectedTab = false;
     let initialTabApplied = tabs.includes(serverInitialTab);
     let initialStateLoaded = false;
-    let latestOllama, latestStats;
+    let latestLocalLlm, latestExternalLocal, latestActiveLocalTarget, latestStats;
     let privacyLock = { enabled: false, unlocked: false, locked: false };
     let privacyVersion = 0;
     let daemonRunning = false;
     let clearKey = false;
+    let extClearKey = false;
+    let extAutoDiscovered = false;
+    let extKeyForcedVisible = false;
+    let extKnownModels = [];
     let apiDirty = false;
     let advancedDirty = false;
-    let selectedLocalTag = '';
+    let selectedBuiltinPreset = 'qwen3.5-9b';
+    let pendingFallbackBackend = null;
+    const runtimeBackendLabels = {
+      cuda13_5: 'CUDA 13.5',
+      'cuda-13.5': 'CUDA 13.5',
+      cuda12_4: 'CUDA 12.4',
+      'cuda-12.4': 'CUDA 12.4',
+      vulkan: 'Vulkan',
+      cpu: 'CPU',
+    };
+    const runtimeBackendApiNames = {
+      cuda13_5: 'cuda-13.5',
+      'cuda-13.5': 'cuda-13.5',
+      cuda12_4: 'cuda-12.4',
+      'cuda-12.4': 'cuda-12.4',
+      vulkan: 'vulkan',
+      cpu: 'cpu',
+    };
+    let discoveredCandidates = [];
+    let currentCompileJobId = null;
+    let suggestedBudgetRange = null;
+    let activeSetupTaskId = null;
     let latestReport;
     let historyReports = [];
     let reportId;
@@ -1215,7 +1685,20 @@
     let historyVersion = 0;
     let vaultVersion = 0;
     let setupPhase = 'idle';
+    let setupRunning = false;
     let compileRunning = false;
+    let compileStartedAtMs = null;
+    let compileElapsedTimer = null;
+    let doctorAutoRan = false;
+    let traceReportIds = new Set();
+    const traceCacheByReportId = new Map();
+    let activeTraceData = null;
+    let activeTraceEmptyMsg = '开始分析后，这里会实时展示输入给智能体的指令、思考过程与原始输出。轨迹仅保存在当前运行内存中，不写入磁盘。';
+    let activeTraceErrorMsg = '';
+    let selectedTraceStepIdx = null;
+    let traceStepPinned = false;
+    let traceRehydrate = false;
+    let tracePollTimer = null;
     let setupRefreshPending = false;
     let stateRequest = 0;
     let headerVersion = 0;
@@ -1250,7 +1733,6 @@
     let fuzzyDeploying = false;
     let savedTranslate;
     let translateDirty = false;
-    let translateClearKey = false;
     const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
     function prefersReducedMotion() { return reducedMotionQuery.matches; }
     function setSlideDirection(panel, prevIdx, nextIdx) {
@@ -1357,7 +1839,7 @@
       finally {
         delete button.dataset.busy;
         button.disabled = false;
-        if (button.id === 'setup') button.disabled = isSetupRunning();
+        if (button.id === 'setup') syncPresetSelection();
       }
     }
 
@@ -1447,10 +1929,12 @@
     }
     function updateThemeUi() {
       const info = findThemeInfo(uiTheme);
-      el('theme-label').textContent = currentTheme() === 'light' ? '切换至深色' : '切换至浅色';
+      const toggleText = currentTheme() === 'light' ? '切换至深色' : '切换至浅色';
+      el('theme-label').textContent = toggleText;
+      el('theme-toggle').title = toggleText;
+      el('theme-toggle').setAttribute('aria-label', toggleText);
       el('theme-picker-name').textContent = info?.name || uiTheme;
       el('theme-picker-dot').dataset.swatchTheme = uiTheme;
-      el('privacy-theme-status').textContent = `当前使用：${info?.name || uiTheme} · ${colorModeLabels[uiColorMode] || '跟随系统'}`;
       const modeIndex = Math.max(0, themeColorModes.indexOf(uiColorMode));
       el('theme-color-mode').dataset.active = String(modeIndex);
       for (const btn of el('theme-color-mode').querySelectorAll('button[data-color-mode]')) {
@@ -1509,7 +1993,6 @@
       refreshThemeCatalog(false).catch(error => message('theme-drawer-message', error.message, true));
     }
     listen('theme-picker-open', 'click', openThemeDrawer);
-    listen('privacy-theme-open', 'click', openThemeDrawer);
     listen('theme-drawer-close', 'click', () => themeDrawer.close());
     themeDrawer.addEventListener('click', event => {
       if (event.target === themeDrawer) themeDrawer.close();
@@ -1561,6 +2044,10 @@
         else loadMemoryPane();
       }
       if (name === 'capture' && !initial) { refreshRime(); refreshVoice(); }
+      if (name === 'privacy' && !doctorAutoRan && !el('doctor-checks').children.length) {
+        doctorAutoRan = true;
+        runDoctorCheck();
+      }
     }
     selectTab(currentTab, { initial: true });
     for (const [index, tab] of tabs.entries()) {
@@ -1622,7 +2109,7 @@
       }
       const stepRimeDone = Boolean(rimeStatus?.plugin_deployed);
       const stepMemoryDone = (latestStats?.active_commits ?? 0) > 0 || (rimeStatus?.events_received ?? 0) > 0;
-      const stepModelDone = isModelReady(config, latestOllama);
+      const stepModelDone = isModelReady(config, latestLocalLlm, latestExternalLocal);
       const doneCount = Number(stepRimeDone) + Number(stepMemoryDone) + Number(stepModelDone);
       if (doneCount === 3) {
         banner.hidden = true;
@@ -1676,6 +2163,15 @@
       ++vaultVersion;
       latestReport = reportId = auditReportId = compileSignature = statsSignature = savedPrompts = latestStats = undefined;
       historyReports = [];
+      traceReportIds.clear();
+      traceCacheByReportId.clear();
+      activeTraceData = null;
+      selectedTraceStepIdx = null;
+      traceStepPinned = false;
+      traceRehydrate = false;
+      compileStartedAtMs = null;
+      stopCompileElapsedTimer();
+      if (traceDialog && traceDialog.open) traceDialog.close();
       persistedEditedMarkdown = null;
       originalMarkdown = markdown = '';
       clearTimeout(reportSaveTimer);
@@ -1689,7 +2185,9 @@
       el('onboarding-banner').hidden = true;
       delete el('report').dataset.emptyState;
       for (const id of ['memories', 'stats', 'app-stats', 'peer-stats', 'report', 'report-meta', 'audit',
-        'history-list', 'vault-list', 'peer', 'app', 'prompt-badge']) el(id).replaceChildren();
+        'history-list', 'vault-list', 'peer', 'app', 'prompt-badge',
+        'trace-system-pre', 'trace-user-pre', 'trace-thinking-pre', 'trace-output-pre', 'trace-steps-bar',
+        'trace-dialog-system-pre', 'trace-dialog-user-pre', 'trace-dialog-thinking-pre', 'trace-dialog-output-pre', 'trace-dialog-steps']) el(id).replaceChildren();
       for (const id of ['prompt-text', 'report-editor', 'query', 'import-path', 'vault-canonical', 'vault-aliases']) el(id).value = '';
       for (const field of el('memory-content').querySelectorAll('.message')) field.textContent = '';
       for (const id of ['copy', 'copy-text']) {
@@ -1699,9 +2197,18 @@
         btn.classList.remove('copied');
         btn.textContent = btn.dataset.label;
       }
+      el('audit-details').hidden = true;
       el('audit-summary').textContent = '本地隐私审计 Diff';
       el('compile').dataset.running = 'false';
+      el('compile-chunk-progress-wrap').hidden = true;
+      el('compile-coverage-gaps').hidden = true;
+      el('daily-review-status-bar').hidden = true;
+      el('daily-review-last-status').textContent = '';
+      el('daily-review-last-date').textContent = '';
+      el('daily-review-catch-up').hidden = true;
+      el('remote-daily-review-impact-warning').hidden = true;
       el('prompt-controls').disabled = true;
+      renderTraceView();
       setReportMode('preview');
       syncReportEditState();
     }
@@ -1710,8 +2217,8 @@
       if (changed) ++privacyVersion;
       privacyLock = status;
       const label = status.locked ? '已锁定' : status.enabled ? '已解锁' : '未开启';
+      el('memory-lock-badge').hidden = !status.enabled;
       el('memory-lock-badge').lastElementChild.textContent = label;
-      el('system-lock-status').textContent = '当前状态 · ' + label;
       el('memory-privacy-switch').disabled = false;
       el('memory-privacy-switch').checked = status.enabled;
       el('memory-lock-now').hidden = el('memory-lock-change').hidden = !status.unlocked;
@@ -1792,11 +2299,6 @@
     listen('memory-lock-now', 'click', () => withButton(el('memory-lock-now'), 'global-message', async () => {
       applyPrivacy(await api('/api/privacy-lock/lock', {}));
     }));
-    listen('jump-memory-lock', 'click', () => {
-      userSelectedTab = true;
-      selectTab('memory');
-      el(privacyLock.locked ? 'memory-unlock-password' : 'memory-privacy-switch').focus();
-    });
     window.addEventListener('typeriary-tray-hidden', () => {
       trayHidden = true;
       ++privacyVersion;
@@ -1819,25 +2321,42 @@
       if (currentTab === 'capture' || voiceJob?.running) refreshVoice();
     });
 
-    let currentModelMode = 'local_ollama';
-    function showMode(mode, animateSlide = false) {
-      const prevIdx = currentModelMode === 'local_ollama' ? 0 : 1;
-      const local = mode === 'local_ollama';
-      const nextIdx = local ? 0 : 1;
-      currentModelMode = mode;
-      el('mode-segmented').dataset.active = local ? '0' : '1';
-      el('mode-local').setAttribute('aria-pressed', String(local));
-      el('mode-api').setAttribute('aria-pressed', String(!local));
-      const incoming = local ? el('local-panel') : el('api-panel');
-      const outgoing = local ? el('api-panel') : el('local-panel');
-      delete outgoing.dataset.slide;
-      if (animateSlide) setSlideDirection(incoming, prevIdx, nextIdx);
-      else delete incoming.dataset.slide;
-      el('local-panel').hidden = !local;
-      el('api-panel').hidden = local;
+    const modelModes = ['builtin_local', 'external_local', 'remote_api'];
+    let currentModelMode = 'builtin_local';
+    function formatBytes(bytes) {
+      if (bytes == null || !Number.isFinite(bytes)) return '—';
+      if (bytes >= 1024 ** 3) return `${(bytes / (1024 ** 3)).toFixed(2)} GiB`;
+      if (bytes >= 1024 ** 2) return `${(bytes / (1024 ** 2)).toFixed(0)} MiB`;
+      return `${bytes} B`;
     }
-    listen('mode-local', 'click', () => showMode('local_ollama', true));
-    listen('mode-api', 'click', () => showMode('custom_api', true));
+    function showMode(mode, animateSlide = false) {
+      const normalized = modelModes.includes(mode) ? mode : 'builtin_local';
+      const prevIdx = modelModes.indexOf(currentModelMode);
+      const nextIdx = modelModes.indexOf(normalized);
+      currentModelMode = normalized;
+      el('mode-segmented').dataset.active = String(nextIdx);
+      const map = [
+        ['builtin_local', 'mode-builtin', 'builtin-panel'],
+        ['external_local', 'mode-external', 'external-panel'],
+        ['remote_api', 'mode-remote', 'api-panel'],
+      ];
+      for (const [key, btnId, panelId] of map) {
+        const active = key === normalized;
+        el(btnId).setAttribute('aria-pressed', String(active));
+        const panel = el(panelId);
+        if (active && animateSlide) setSlideDirection(panel, prevIdx, nextIdx);
+        else delete panel.dataset.slide;
+        panel.hidden = !active;
+      }
+      renderDailyReviewImpactWarning();
+      if (normalized === 'external_local' && !extAutoDiscovered) {
+        extAutoDiscovered = true;
+        discoverExternalServices({ silent: true }).catch(() => {});
+      }
+    }
+    listen('mode-builtin', 'click', () => showMode('builtin_local', true));
+    listen('mode-external', 'click', () => showMode('external_local', true));
+    listen('mode-remote', 'click', () => showMode('remote_api', true));
 
     function renderRecallHudTip() {
       const tip = el('recall-hud-tip');
@@ -1854,32 +2373,243 @@
       );
     }
 
-    function isLocalModelInstalled(tag) {
-      const models = latestOllama?.installed_models;
-      if (!tag || !Array.isArray(models)) return false;
-      return models.some(m => m === tag || (!tag.includes(':') && m === `${tag}:latest`));
+    function presetById(id) {
+      return (latestLocalLlm?.presets || []).find(p => p.id === id);
     }
     function syncPresetSelection() {
-      const activeTag = selectedLocalTag || config?.local_model || '';
-      const localMode = !config || config.mode === 'local_ollama';
+      const activePreset = selectedBuiltinPreset || config?.builtin?.preset || 'qwen3.5-9b';
+      const activeInfo = presetById(activePreset);
+      const isInstalled = Boolean(activeInfo?.installed);
+      const isCurrentActive = Boolean(config?.mode === 'builtin_local' && config?.builtin?.preset === activePreset);
       for (const button of el('model-options').children) {
-        const tag = button.dataset.tag;
-        button.setAttribute('aria-pressed', String(localMode && tag === activeTag));
+        const id = button.dataset.preset;
+        button.setAttribute('aria-pressed', String(id === activePreset));
         const installedBadge = button.querySelector('.model-installed-badge');
-        if (installedBadge) installedBadge.hidden = !isLocalModelInstalled(tag);
+        const info = presetById(id);
+        if (installedBadge) installedBadge.hidden = !info?.installed;
+      }
+      const setupBtn = el('setup');
+      if (!isSetupRunning() && !setupBtn.dataset.busy) {
+        if (isInstalled && isCurrentActive) {
+          setupBtn.textContent = '当前已启用';
+          setupBtn.disabled = true;
+        } else if (isInstalled) {
+          setupBtn.textContent = '启用此模型';
+          setupBtn.disabled = false;
+        } else {
+          setupBtn.textContent = '下载并启用';
+          setupBtn.disabled = false;
+        }
+      }
+      el('builtin-remove').hidden = !isInstalled;
+      el('builtin-unload').hidden = !latestLocalLlm?.runtime?.running;
+    }
+
+    function renderActiveEngineSummary(saved) {
+      const mode = saved.mode;
+      let summary = '未配置';
+      if (mode === 'builtin_local') summary = `内置模型 · ${saved.builtin?.preset || 'qwen3.5-9b'}`;
+      else if (mode === 'external_local') summary = `本机引擎 · ${saved.external_local?.model || '未选择模型'}`;
+      else if (mode === 'remote_api') summary = `远程 API（仅复盘） · ${saved.remote_api?.model || '未配置'}`;
+      el('active-model').textContent = summary;
+      el('active-engine-summary').textContent = summary;
+      el('badge-active-builtin').hidden = mode !== 'builtin_local';
+      el('badge-active-external').hidden = mode !== 'external_local';
+      el('badge-active-remote').hidden = mode !== 'remote_api';
+      renderDailyReviewImpactWarning();
+    }
+
+    const dailyReviewSkipLabels = {
+      no_records: '今日无有效记录',
+      already_compiled: '今日已有完整复盘',
+      target_unavailable: '目标模型不可用',
+      auth_invalid: '服务鉴权失效',
+      engine_conflict: '与当前本机引擎冲突（未强行切换）',
+      compile_busy: '已有复盘正在执行',
+      cancelled: '执行已取消',
+    };
+    let latestDailyReviewImpactWarning = false;
+
+    function dailyReviewTargetPayload() {
+      const kind = el('daily-review-target').value;
+      if (kind === 'builtin') {
+        return { kind: 'builtin', preset: el('daily-review-builtin-preset').value || 'qwen3.5-9b' };
+      }
+      return { kind };
+    }
+
+    function renderDailyReviewDisclosure() {
+      const kind = el('daily-review-target').value;
+      el('daily-review-builtin-wrap').hidden = kind !== 'builtin';
+      const box = el('daily-review-disclosure');
+      const mainMode = config?.mode || 'builtin_local';
+      if (kind === 'remote_api') {
+        const model = config?.remote_api?.model || '未配置模型';
+        box.classList.add('warn');
+        box.textContent = `数据去向：远程 API（${model}）。发送前将在本机完成脱敏与占位符替换，但仍存在残余隐私风险，且可能产生 API 费用。自动复盘不会更改翻译目标。`;
+      } else if (kind === 'follow_main') {
+        const isRemote = mainMode === 'remote_api';
+        box.classList.toggle('warn', isRemote);
+        if (isRemote) {
+          box.textContent = `当前主模型为远程 API（${config?.remote_api?.model || '未配置'}）。发送前将在本机脱敏，但仍存在残余隐私风险与可能费用；若不想自动上传，请改选「指定内置模型」或「指定本机服务」。`;
+        } else {
+          box.textContent = `跟随主模型：触发时按当时生效的主模型执行（当前为${mainMode === 'external_local' ? '本机引擎' : '内置模型'}）。若后续将主模型切到远程 API，计划会同步跟随，可能产生费用及脱敏后残余隐私风险。`;
+        }
+      } else if (kind === 'builtin') {
+        const preset = el('daily-review-builtin-preset').value || 'qwen3.5-9b';
+        box.classList.remove('warn');
+        box.textContent = `数据去向：内置本地模型（${preset}）。仅在已安装且不与当前本机外部引擎冲突时唤醒，不会替换正在使用的外部服务或改变翻译目标。`;
+      } else {
+        const model = config?.external_local?.model || '未选择';
+        box.classList.remove('warn');
+        box.textContent = `数据去向：已确认的本机服务（${model}）。服务离线、忙碌或身份未确认时跳过，不自动切换至公网或内置模型。`;
       }
     }
+
+    function renderDailyReviewImpactWarning() {
+      const banner = el('remote-daily-review-impact-warning');
+      if (!banner) return;
+      if (privacyLock.locked) {
+        banner.hidden = true;
+        return;
+      }
+      const dr = config?.daily_review;
+      const followsMain = Boolean(dr?.enabled && (!dr.target || dr.target.kind === 'follow_main'));
+      const viewingRemote = currentModelMode === 'remote_api';
+      banner.hidden = !(latestDailyReviewImpactWarning || (followsMain && viewingRemote));
+    }
+
+    function renderDailyReviewConfig(dr) {
+      if (!dr) return;
+      const enabled = Boolean(dr.enabled);
+      el('daily-review-enabled').checked = enabled;
+      el('daily-review-body').hidden = !enabled;
+      if (document.activeElement !== el('daily-review-time')) {
+        el('daily-review-time').value = dr.local_time || '21:00';
+      }
+      const kind = dr.target?.kind || 'follow_main';
+      if (document.activeElement !== el('daily-review-target')) {
+        el('daily-review-target').value = kind;
+      }
+      if (kind === 'builtin' && dr.target?.preset && document.activeElement !== el('daily-review-builtin-preset')) {
+        el('daily-review-builtin-preset').value = dr.target.preset;
+      }
+      el('daily-review-catch-up').hidden = privacyLock.locked;
+      renderDailyReviewDisclosure();
+      renderDailyReviewImpactWarning();
+    }
+
+    function renderDailyReviewStatus(status) {
+      if (!status) return;
+      const bar = el('daily-review-status-bar');
+      if (privacyLock.locked) {
+        bar.hidden = !status.has_last_run;
+        el('daily-review-last-status').textContent = status.has_last_run
+          ? `最近状态：${status.last_status === 'completed' ? '已完成' : status.last_status === 'running' ? '执行中' : '已记录'}`
+          : '';
+        el('daily-review-last-date').textContent = '';
+        el('daily-review-catch-up').hidden = true;
+        return;
+      }
+      el('daily-review-catch-up').hidden = false;
+      const stateLabel = {
+        completed: '已完成',
+        running: '执行中',
+        skipped: '已跳过',
+        failed: '执行失败',
+      }[status.last_status];
+      if (!status.last_status || !stateLabel) {
+        bar.hidden = true;
+        el('daily-review-last-status').textContent = '';
+        el('daily-review-last-date').textContent = '';
+        return;
+      }
+      bar.hidden = false;
+      const parts = [`最近：${stateLabel}`];
+      if (status.last_skip_reason) {
+        parts.push(dailyReviewSkipLabels[status.last_skip_reason] || status.last_skip_reason);
+      }
+      if (status.is_complete === false) {
+        parts.push('覆盖不完整');
+      }
+      if (Array.isArray(status.coverage_gaps) && status.coverage_gaps.length > 0) {
+        parts.push(`缺口 ${status.coverage_gaps.length} 项`);
+      }
+      el('daily-review-last-status').textContent = parts.join(' · ');
+      el('daily-review-last-date').textContent = status.last_run_date || '';
+    }
+
+    listen('daily-review-enabled', 'change', async () => {
+      const checked = el('daily-review-enabled').checked;
+      el('daily-review-body').hidden = !checked;
+      if (checked) {
+        message('daily-review-message');
+        return;
+      }
+      if (!config?.daily_review?.enabled) return;
+      withButton(el('daily-review-enabled'), 'daily-review-message', async () => {
+        const local_time = (el('daily-review-time').value || config.daily_review.local_time || '21:00').trim();
+        try {
+          const saved = await api('/api/config', {
+            expected_revision: configRevision,
+            daily_review: {
+              enabled: false,
+              local_time,
+              target: dailyReviewTargetPayload(),
+            },
+          });
+          latestDailyReviewImpactWarning = Boolean(saved.daily_review_impact_warning);
+          renderConfig(saved);
+          message('daily-review-message', '每日自动复盘已关闭');
+          await refreshState();
+        } catch (error) {
+          el('daily-review-enabled').checked = true;
+          el('daily-review-body').hidden = false;
+          throw error;
+        }
+      });
+    });
+    listen('daily-review-target', 'change', renderDailyReviewDisclosure);
+    listen('daily-review-builtin-preset', 'change', renderDailyReviewDisclosure);
+    listen('daily-review-save', 'click', () => withButton(el('daily-review-save'), 'daily-review-message', async () => {
+      const local_time = (el('daily-review-time').value || '').trim();
+      if (!/^\d{2}:\d{2}$/.test(local_time)) {
+        throw new Error('请输入 HH:MM 格式的本地执行时间');
+      }
+      const saved = await api('/api/config', {
+        expected_revision: configRevision,
+        daily_review: {
+          enabled: el('daily-review-enabled').checked,
+          local_time,
+          target: dailyReviewTargetPayload(),
+        },
+      });
+      latestDailyReviewImpactWarning = Boolean(saved.daily_review_impact_warning);
+      renderConfig(saved);
+      message('daily-review-message', saved.daily_review?.enabled ? '每日自动复盘计划已保存（锁定时仍会执行）' : '每日自动复盘已关闭');
+      await refreshState();
+    }));
+    listen('daily-review-catch-up', 'click', () => withButton(el('daily-review-catch-up'), 'daily-review-message', async () => {
+      viewingHistory = false;
+      traceStepPinned = false;
+      selectedTraceStepIdx = null;
+      const job = await api('/api/daily-review/catch-up', {});
+      renderCompile(job);
+      setReportMode('trace', true);
+      startTracePolling();
+      message('daily-review-message', '已发起今日手动补做复盘');
+    }));
 
     function renderConfig(saved) {
       const wasLoaded = config !== undefined;
       config = saved;
+      configRevision = saved.config_revision ?? configRevision;
       onboardingDismissed = Boolean(saved.onboarding_dismissed);
-      const local = saved.mode === 'local_ollama';
-      const model = local ? saved.local_model : saved.api_model;
-      el('active-model').textContent = model ? (local ? `本地 · ${model}` : `API · ${model}`) : '未配置模型';
-      el('analysis-think-row').hidden = !local;
+      renderActiveEngineSummary(saved);
+      const localThinkCapable = saved.mode === 'builtin_local' || saved.mode === 'external_local';
+      el('analysis-think-row').hidden = !localThinkCapable;
       el('analysis-think').checked = saved.analysis_think;
-      if (!el('analysis-think').dataset.busy) el('analysis-think').disabled = !local;
+      if (!el('analysis-think').dataset.busy) el('analysis-think').disabled = !localThinkCapable;
       el('register-peers').checked = saved.register_peers;
       el('capture-wechat').checked = !saved.disable_wechat;
       const voice = saved.voice_input || { enabled: true, hold_ms: 350 };
@@ -1892,9 +2622,11 @@
       }
       el('voice-hold-wrap').hidden = !voice.enabled;
       if (!el('recall-hud-enabled').dataset.busy) el('recall-hud-enabled').checked = saved.recall_hud_enabled;
+      el('recall-hud-hotkey-wrap').hidden = !saved.recall_hud_enabled;
       if (!el('minimize-to-tray').dataset.busy) el('minimize-to-tray').checked = saved.minimize_to_tray;
       if (!el('autostart').dataset.busy) el('autostart').checked = saved.autostart;
       renderFuzzyConfig(saved.rime_fuzzy);
+      if (!privacyLock.locked) renderDailyReviewConfig(saved.daily_review);
       if (saved.ui_theme && (saved.ui_theme !== uiTheme || saved.ui_color_mode !== uiColorMode)) {
         applyVisualTheme(saved.ui_theme, saved.ui_color_mode || 'system', { animate: wasLoaded, saveLocal: true });
       }
@@ -1903,31 +2635,34 @@
       } else {
         updateThemeRimeHint();
       }
-      if (!selectedLocalTag) selectedLocalTag = saved.local_model;
+      if (saved.builtin?.preset) selectedBuiltinPreset = saved.builtin.preset;
       syncPresetSelection();
       renderKeyStatus();
+      renderExtKeyStatus();
       renderRecallHudTip();
       if (savedTranslate) renderTranslateFields();
       renderOnboarding();
     }
 
     function loadConfig(saved) {
-      selectedLocalTag = saved.local_model;
-      el('local-model').value = saved.local_model;
-      el('ollama-url').value = saved.ollama_base_url;
-      el('api-url').value = saved.api_endpoint;
-      el('api-model').value = saved.api_model;
+      selectedBuiltinPreset = saved.builtin?.preset || 'qwen3.5-9b';
+      el('builtin-idle-minutes').value = saved.builtin?.idle_minutes == null ? 'never' : String(saved.builtin.idle_minutes);
+      el('llm-root').value = saved.builtin?.llm_root || '';
+      el('ext-base-url').value = saved.external_local?.base_url || '';
+      syncExtModelOptions(latestExternalLocal?.models || [], saved.external_local?.model || '');
+      el('api-url').value = saved.remote_api?.endpoint || '';
+      el('api-model').value = saved.remote_api?.model || '';
       el('api-timeout').value = saved.timeout_secs;
       apiDirty = false;
       setUnsaved('api-unsaved', false);
       renderConfig(saved);
       showMode(saved.mode, false);
-      el('select-model').disabled = false;
       el('capture-wechat').disabled = false;
       el('blocked-processes').value = saved.blocked_processes.join('\n');
       el('adapters-path').value = saved.adapters_path ?? '';
       el('recall-hud-hotkey').value = saved.recall_hud_hotkey;
       el('recall-hud-enabled').checked = saved.recall_hud_enabled;
+      el('recall-hud-hotkey-wrap').hidden = !saved.recall_hud_enabled;
       el('minimize-to-tray').checked = saved.minimize_to_tray;
       el('autostart').checked = saved.autostart;
       advancedDirty = false;
@@ -1986,7 +2721,7 @@
         message('compile-status', saved.analysis_think ? '复盘思考模式已开启' : '复盘思考模式已关闭');
       } catch (error) { el('analysis-think').checked = config.analysis_think; throw error; }
     }).finally(() => {
-      if (config) el('analysis-think').disabled = config.mode !== 'local_ollama';
+      if (config) el('analysis-think').disabled = config.mode === 'remote_api';
     }));
     listen('register-peers', 'change', () => withButton(el('register-peers'), 'compile-status', async () => {
       const enabled = el('register-peers').checked;
@@ -2086,6 +2821,9 @@
       if (!confirmed) return;
       withButton(el('purge'), 'retention-message', async () => {
         const { deleted } = await api('/api/commits/purge', { older_than_days: days });
+        traceCacheByReportId.clear();
+        traceReportIds.clear();
+        if (!compileRunning) { activeTraceData = null; renderTraceView(); }
         message('retention-message', `已删除 ${deleted} 条记忆。`);
         await refreshState();
         await loadRecall(false);
@@ -2109,6 +2847,11 @@
           if (!confirmed) return;
           withButton(forget, 'vault-message', async () => {
             const result = await api('/api/vault/forget', { selector: entity.token });
+            if (result.removed) {
+              traceCacheByReportId.clear();
+              traceReportIds.clear();
+              if (!compileRunning) { activeTraceData = null; renderTraceView(); }
+            }
             await animateItemRemoval(li);
             ++vaultVersion;
             renderVault(result.entities);
@@ -2126,7 +2869,16 @@
         if (entity.aliases.length) li.append(node('p', `别名 · ${entity.aliases.join('、')}`, 'small'));
         return li;
       });
-      el('vault-list').replaceChildren(...(items.length ? items : [node('li', '尚未登记实体。', 'small muted')]));
+      if (!items.length) {
+        const empty = node('li', null, 'empty-state');
+        empty.append(
+          node('strong', '尚未登记受保护实体'),
+          node('p', '复盘前，已登记人物与项目会自动替换为 [P1] / [PROJ_1]，返回本机后还原；凭据始终显示为 [SECRET]。', 'small muted')
+        );
+        el('vault-list').replaceChildren(empty);
+      } else {
+        el('vault-list').replaceChildren(...items);
+      }
     }
     async function refreshVault() {
       if (privacyLock.locked) return;
@@ -2169,9 +2921,6 @@
       'Configuration is valid.': '配置文件格式正常。',
       'Cannot load config.json.': '无法读取配置文件。',
       'Configuration unavailable.': '配置文件异常，暂无法检查此项。',
-      'Ollama is unreachable.': '未连接到本地 Ollama 服务。',
-      'The selected Ollama model is unavailable.': '当前选定的本地模型尚未下载。',
-      'Ollama is serving the selected model.': '本地 Ollama 服务运行正常，当前模型已就绪。',
       'Custom API endpoint, model and credential are configured.': '自定义 API 地址、模型与密钥已就绪。',
       'Custom API settings are incomplete.': '自定义 API 地址、模型或密钥尚未填写完整。',
       'Using built-in adapters.': '正在使用内置应用语境识别规则。',
@@ -2189,31 +2938,36 @@
       'Installed.': '已安装就绪。',
       'Installation not detected.': '尚未安装或未检测到。',
     };
-    listen('doctor', 'click', () => withButton(el('doctor'), 'doctor-message', async () => {
-      message('doctor-message', '正在检查本机环境…');
-      const report = await api('/api/doctor');
-      el('doctor-checks').replaceChildren(...report.checks.map(check => {
-        const meta = doctorCheckMeta[check.name] || { label: check.name };
-        const li = node('li');
-        const head = node('div', null, 'doctor-check-head');
-        const title = node('div', null, 'doctor-check-title');
-        title.append(node('span', doctorStatusLabels[check.status] || check.status, `check-status ${check.status}`), node('strong', meta.label));
-        head.append(title);
-        if (check.status !== 'ok' && meta.action && meta.actionLabel) {
-          const btn = node('button', meta.actionLabel, 'secondary doctor-action');
-          btn.type = 'button';
-          btn.addEventListener('click', meta.action);
-          head.append(btn);
-        }
-        li.append(head, node('p', doctorSummaryMap[check.summary] || check.summary, 'small'));
-        if (check.status !== 'ok' && meta.hint) {
-          li.append(node('p', `建议 · ${meta.hint}`, 'small muted'));
-        }
-        return li;
-      }));
-      const issueCount = report.checks.filter(c => c.status !== 'ok').length;
-      message('doctor-message', issueCount ? `检查完成，共 ${report.checks.length} 项，其中 ${issueCount} 项需关注。` : `检查完成，全部 ${report.checks.length} 项均正常。`);
-    }));
+    async function runDoctorCheck() {
+      const btn = el('doctor');
+      if (btn.disabled) return;
+      await withButton(btn, 'doctor-message', async () => {
+        message('doctor-message', '正在检查本机环境…');
+        const report = await api('/api/doctor');
+        el('doctor-checks').replaceChildren(...report.checks.map(check => {
+          const meta = doctorCheckMeta[check.name] || { label: check.name };
+          const li = node('li');
+          const head = node('div', null, 'doctor-check-head');
+          const title = node('div', null, 'doctor-check-title');
+          title.append(node('span', doctorStatusLabels[check.status] || check.status, `check-status ${check.status}`), node('strong', meta.label));
+          head.append(title);
+          if (check.status !== 'ok' && meta.action && meta.actionLabel) {
+            const btnAct = node('button', meta.actionLabel, 'secondary doctor-action');
+            btnAct.type = 'button';
+            btnAct.addEventListener('click', meta.action);
+            head.append(btnAct);
+          }
+          li.append(head, node('p', doctorSummaryMap[check.summary] || check.summary, 'small'));
+          if (check.status !== 'ok' && meta.hint) {
+            li.append(node('p', `建议 · ${meta.hint}`, 'small muted'));
+          }
+          return li;
+        }));
+        const issueCount = report.checks.filter(c => c.status !== 'ok').length;
+        message('doctor-message', issueCount ? `检查完成，共 ${report.checks.length} 项，其中 ${issueCount} 项需关注。` : `检查完成，全部 ${report.checks.length} 项均正常。`);
+      });
+    }
+    listen('doctor', 'click', runDoctorCheck);
 
     function setRimeThemeMode(mode, markDirty) {
       const normalized = rimeThemeModes.includes(mode) ? mode : 'firefly_inline';
@@ -2300,9 +3054,10 @@
         modelEl.classList.remove('good');
       }
       const busy = voiceStarting || Boolean(voiceJob?.running);
+      el('voice-actions').hidden = Boolean(voiceStatus.ready && !busy);
       const installBtn = el('voice-install-model');
       installBtn.disabled = busy || voiceStatus.ready;
-      installBtn.textContent = busy ? '正在安装离线语音模型…' : (voiceStatus.ready ? '离线语音模型已就绪' : '一键安装离线语音模型');
+      installBtn.textContent = busy ? '正在安装离线语音模型…' : '一键安装离线语音模型';
       if (voiceJob) {
         const feedback = voiceJob.error || (voiceJob.running ? '正在下载并安装 sherpa-onnx 与 SenseVoice 模型…' : (voiceJob.completed ? '离线语音模型已安装完成，可直接长按 Alt 试用。' : ''));
         if (feedback) message('voice-message', feedback, Boolean(voiceJob.error));
@@ -2419,11 +3174,15 @@
       el('rime-events').textContent = events_received.toLocaleString('zh-CN');
       el('rime-events').title = last_event_ms ? '最近收到  ' + dateFormat.format(last_event_ms) : '';
       const busy = rimeStarting || rimeJob.running;
+      el('rime-install').hidden = weasel_installed && !busy;
       el('rime-install').disabled = busy || weasel_installed;
       el('rime-install-ice').disabled = busy || !weasel_installed;
       el('rime-install-grammar').disabled = busy || !weasel_installed;
       el('rime-deploy').disabled = busy || !weasel_installed;
-      el('rime-uninstall').disabled = busy || (!plugin_deployed && !patched_schemas.length);
+      const canUninstall = Boolean(plugin_deployed || patched_schemas.length);
+      el('rime-uninstall').hidden = !canUninstall;
+      el('rime-uninstall').disabled = busy || !canUninstall;
+      el('rime-log-details').hidden = !rimeJob.running && !rimeJob.error && !(rimeJob.logs || []).length;
       el('rime-install').classList.toggle('primary', !weasel_installed);
       el('rime-install-ice').classList.toggle('primary', weasel_installed && !rime_ice_installed && !plugin_deployed);
       el('rime-deploy').classList.toggle('primary', weasel_installed && rime_ice_installed && !plugin_deployed);
@@ -2525,66 +3284,87 @@
       return startRimeAction('deploy', fuzzy);
     });
 
-    function localFields(model) {
-      const base = el('ollama-url').value.trim();
-      if (!model) throw new Error('请输入模型标签。');
-      if (!base || !el('ollama-url').checkValidity()) throw new Error('请输入有效的 Ollama 服务地址。');
-      return { model, base };
-    }
-    async function selectLocalModel(model) {
-      const { base } = localFields(model);
-      selectedLocalTag = model;
-      renderConfig(await api('/api/config', { mode: 'local_ollama', local_model: model, ollama_base_url: base }));
-      el('local-model').value = model;
-      message('local-message', `当前模型已设为 ${model}`);
-    }
-    listen('select-model', 'click', () => withButton(el('select-model'), 'local-message', () => selectLocalModel(el('local-model').value.trim())));
-    listen('local-model', 'input', () => {
-      selectedLocalTag = el('local-model').value.trim();
-      syncPresetSelection();
-    });
+    function renderLocalLlm(localLlm) {
+      if (!localLlm) return;
+      latestLocalLlm = localLlm;
+      const rt = localLlm.runtime;
+      const rtStatus = rt?.running ? (rt.health === 'sleeping' ? '已休眠（按需唤醒）' : `运行中（${rt.model_id}）`) : '未运行（按需启动）';
+      el('builtin-runtime-status').textContent = rtStatus;
+      el('builtin-runtime-status').classList.toggle('good', Boolean(rt?.running && rt.health === 'ready'));
+      const recRt = localLlm.recommended_runtime;
+      el('builtin-backend-info').textContent = recRt
+        ? `推荐后端：${recRt.display_name}${recRt.installed ? '（已安装）' : `（待下载 ${formatBytes(recRt.download_bytes)}）`}`
+        : '推荐后端：—';
+      const installedBox = el('builtin-installed-backends');
+      const installedList = Array.isArray(localLlm.installed_backends) ? localLlm.installed_backends : [];
+      if (installedList.length) {
+        installedBox.hidden = false;
+        installedBox.replaceChildren(
+          node('span', '已安装后端：', 'muted'),
+          ...installedList.map(b => node('span', runtimeBackendLabels[b] || b, 'prompt-badge small model-installed-badge'))
+        );
+      } else {
+        installedBox.hidden = true;
+        installedBox.replaceChildren();
+      }
+      const fallback = rt?.fallback;
+      const fbNotice = el('builtin-fallback-notice');
+      if (fallback && fallback.active_backend) {
+        fbNotice.hidden = false;
+        const fromLabel = runtimeBackendLabels[fallback.from_backend] || fallback.from_backend;
+        const activeLabel = runtimeBackendLabels[fallback.active_backend] || fallback.active_backend;
+        el('builtin-fallback-title').textContent = `已从 ${fromLabel} 回退至 ${activeLabel}`;
+        el('builtin-fallback-detail').textContent = fallback.reason || '当前使用兼容回退后端运行。';
+      } else {
+        fbNotice.hidden = true;
+        el('builtin-fallback-detail').textContent = '';
+      }
+      el('builtin-disk-free').textContent = `可用空间：${formatBytes(localLlm.disk_free_bytes)}`;
+      if (!el('llm-root').value && localLlm.llm_root) el('llm-root').placeholder = localLlm.llm_root;
+      const rec = localLlm.hardware_recommendation;
+      const reasonParts = [rec?.backend_reason, rec?.model_reason].filter(Boolean);
+      el('model-hardware').hidden = reasonParts.length === 0;
+      el('model-hardware').textContent = reasonParts.length ? `硬件建议 · ${reasonParts.join('；')}` : '';
 
-    function renderOllama(status) {
-      latestOllama = status;
-      const label = status.running ? '服务运行中' : status.installed ? '已安装 · 服务未运行' : '尚未安装';
-      el('ollama-status').textContent = label;
-      el('ollama-status').classList.toggle('good', status.running);
-      el('installed-models').textContent = status.installed_models.length ? `已下载 · ${status.installed_models.join('、')}` : '尚未检测到已下载模型';
-      const hint = status.hardware_hint;
-      const hardwareText = hint?.advice ?? '';
-      el('model-hardware').hidden = !hardwareText;
-      el('model-hardware').textContent = hardwareText ? `本机建议 · ${hardwareText}` : '';
-      if (!el('model-options').children.length) {
-        for (const preset of status.presets) {
+      const presets = localLlm.presets || [];
+      if (!el('model-options').children.length && presets.length) {
+        for (const preset of presets) {
           const button = node('button', null, 'model-option');
           button.type = 'button';
-          button.dataset.tag = preset.tag;
+          button.dataset.preset = preset.id;
           const titleRow = node('span', null, 'model-title-row');
-          titleRow.append(node('strong', preset.label));
+          titleRow.append(node('strong', preset.display_name));
           const recBadge = node('span', '推荐本机', 'prompt-badge custom small model-rec-badge');
           recBadge.hidden = true;
-          const installedBadge = node('span', '已下载', 'prompt-badge small model-installed-badge');
+          const installedBadge = node('span', '已就绪', 'prompt-badge small model-installed-badge');
           installedBadge.hidden = true;
           titleRow.append(recBadge, installedBadge);
-          button.append(titleRow, node('span', preset.size, 'model-size mono'));
-          button.append(node('span', preset.description, 'model-desc'));
+          button.append(titleRow, node('span', formatBytes(preset.download_bytes), 'model-size mono tabular'));
+          button.append(node('span', `${preset.quantization} · ${preset.filename}（最低显存 ${formatBytes(preset.min_vram_bytes)} / 内存 ${formatBytes(preset.min_ram_bytes)}）`, 'model-desc'));
           button.addEventListener('click', () => {
-            selectedLocalTag = preset.tag;
-            el('local-model').value = preset.tag;
+            selectedBuiltinPreset = preset.id;
             syncPresetSelection();
-            if (isLocalModelInstalled(preset.tag)) {
-              withButton(button, 'local-message', () => selectLocalModel(preset.tag));
+            const info = presetById(preset.id);
+            if (info?.installed) {
+              withButton(button, 'local-message', async () => {
+                const saved = await api('/api/config', {
+                  expected_revision: configRevision,
+                  mode: 'builtin_local',
+                  builtin: { preset: preset.id },
+                });
+                renderConfig(saved);
+                message('local-message', `已切换内置模型至 ${preset.display_name}`);
+              });
             } else {
-              message('local-message', `已选中 ${preset.tag}（尚未下载）。点击下方「一键安装并拉取模型」下载并启用，或点击「设为当前模型」仅保存标签。`);
+              message('local-message', `已选中 ${preset.display_name}（尚未下载）。点击「一键下载并启用」准备运行时与权重。`);
             }
           });
           el('model-options').append(button);
         }
-        if (config) renderConfig(config);
       }
-      const recommended = hint?.recommended_preset;
+      const recommendedId = rec?.recommended_model_id;
       for (const button of el('model-options').children) {
-        const isRec = Boolean(recommended && button.dataset.tag === recommended);
+        const isRec = Boolean(recommendedId && button.dataset.preset === recommendedId);
         const badge = button.querySelector('.model-rec-badge');
         if (badge) badge.hidden = !isRec;
         button.classList.toggle('recommended', isRec);
@@ -2593,46 +3373,426 @@
       renderOnboarding();
     }
 
-    function isSetupRunning() { return ['installing_ollama', 'starting_service', 'pulling_model'].includes(setupPhase); }
+    function formatCtxLabel(ctx) {
+      if (!ctx || ctx <= 0) return '';
+      return ctx >= 1024 ? `${Math.round(ctx / 1024)}K` : `${ctx}`;
+    }
+
+    function syncExtModelOptions(models, selectedModel) {
+      extKnownModels = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+      const select = el('ext-model-select');
+      const input = el('ext-model');
+      const list = el('ext-model-list');
+      const desired = (selectedModel ?? selectedExtModelValue()).trim();
+      const options = [];
+      const seen = new Set();
+      for (const m of extKnownModels) {
+        if (seen.has(m.id)) continue;
+        seen.add(m.id);
+        const ctx = formatCtxLabel(m.context_length);
+        const tag = m.loaded ? ' · 已加载' : '';
+        options.push(new Option(ctx ? `${m.id} (${ctx}${tag})` : `${m.id}${tag}`, m.id));
+      }
+      if (desired && !seen.has(desired)) {
+        seen.add(desired);
+        options.unshift(new Option(desired, desired));
+      }
+      options.push(new Option('自动（使用服务当前加载模型）', ''));
+      options.push(new Option('手动输入其他模型…', '__custom__'));
+      select.replaceChildren(...options);
+      list.replaceChildren(...extKnownModels.map(m => new Option(m.id, m.id)));
+      if (desired && seen.has(desired)) {
+        select.value = desired;
+        input.value = desired;
+        input.hidden = true;
+      } else {
+        select.value = '';
+        input.value = '';
+        input.hidden = true;
+      }
+    }
+
+    function selectedExtModelValue() {
+      const sel = el('ext-model-select').value;
+      if (sel === '__custom__') return el('ext-model').value.trim();
+      return sel.trim();
+    }
+
+    function renderExternalLocal(ext) {
+      if (!ext) return;
+      latestExternalLocal = ext;
+      el('ext-monitor-warning').hidden = ext.log_policy !== 'enabled';
+      const needsKey = Boolean(ext.auth_required || ext.reachability === 'auth_required');
+      const showKeyBox = Boolean(extKeyForcedVisible || ext.has_api_key || needsKey);
+      el('ext-api-key-wrap').hidden = !showKeyBox;
+      el('ext-toggle-key').hidden = showKeyBox;
+      el('ext-unload-auth-row').hidden = !ext.is_strata && !ext.strata_unload_authorized;
+      el('ext-unload-auth-state').textContent = ext.strata_unload_authorized ? '已授权' : '未授权';
+      el('ext-unload-auth-revoke').hidden = !ext.strata_unload_authorized;
+      if (Array.isArray(ext.models) && ext.models.length > 0 && document.activeElement !== el('ext-model-select') && document.activeElement !== el('ext-model')) {
+        syncExtModelOptions(ext.models, el('ext-model-select').value === '__custom__' ? el('ext-model').value : (el('ext-model-select').value || config?.external_local?.model || ext.models[0].id));
+      }
+      renderExtKeyStatus();
+    }
+
+    function renderExtKeyStatus() {
+      if (!config) return;
+      const extCfg = config.external_local || {};
+      el('ext-clear-key').setAttribute('aria-pressed', String(extClearKey));
+      el('ext-clear-key').textContent = extClearKey ? '撤销清空' : '清空';
+      el('ext-key-status').textContent = extClearKey ? '保存后将清空已存密钥。'
+        : !extCfg.has_api_key ? '未保存本机服务密钥。'
+        : `已保存 · ${extCfg.api_key_hint || '已加密绑定来源'}`;
+    }
+
+    function renderActiveLocalTarget(target) {
+      latestActiveLocalTarget = target;
+      if (!target) return;
+      const summary = el('translate-local-target-summary');
+      const note = el('translate-local-target-note');
+      if (target.kind === 'builtin_local') {
+        summary.textContent = `内置模型 · ${target.model || target.preset}`;
+      } else if (target.kind === 'external_local') {
+        summary.textContent = `本机引擎 · ${target.model} (${target.origin || ''})`;
+      } else {
+        summary.textContent = '未配置可用本机目标（翻译已暂停）';
+      }
+      note.textContent = target.reason || '实时翻译仅使用已验证的本机模型，不使用远程 API。';
+    }
+
+    function isSetupRunning() { return setupRunning; }
 
     function renderSetup(job) {
+      if (!job) return;
       const signature = JSON.stringify(job);
       if (signature === setupSignature) return;
       const becameReady = job.phase === 'ready' && setupPhase !== 'ready';
       setupSignature = signature;
-      setupPhase = job.phase;
-      el('setup').disabled = job.running || !!el('setup').dataset.busy;
-      el('setup-result').hidden = job.phase === 'idle';
-      el('setup-state').textContent = [phases[job.phase], job.status_message].filter(Boolean).join(' · ');
-      if (job.progress_pct == null && job.running) el('setup-progress').removeAttribute('value');
-      else el('setup-progress').value = job.progress_pct ?? 0;
-      el('setup-percent').textContent = job.progress_pct == null ? '' : `${job.progress_pct}%`;
+      setupPhase = job.phase || 'idle';
+      setupRunning = Boolean(job.running);
+      activeSetupTaskId = job.task_id || activeSetupTaskId;
+      el('setup').disabled = setupRunning || !!el('setup').dataset.busy;
+      el('setup-cancel').hidden = !setupRunning;
+      el('setup-retry').hidden = setupRunning || !['error', 'cancelled'].includes(setupPhase);
+      el('setup-result').hidden = setupPhase === 'idle';
+      el('setup-state').textContent = [phases[setupPhase] || setupPhase, job.message].filter(Boolean).join(' · ');
+      const done = job.progress_bytes_done || 0;
+      const total = job.progress_bytes_total;
+      if (total && total > 0) {
+        const pct = Math.min(100, Math.round((done * 100) / total));
+        el('setup-progress').value = pct;
+        el('setup-percent').textContent = `${pct}% (${formatBytes(done)} / ${formatBytes(total)})`;
+      } else if (setupRunning) {
+        el('setup-progress').removeAttribute('value');
+        el('setup-percent').textContent = done > 0 ? formatBytes(done) : '';
+      } else {
+        el('setup-progress').value = setupPhase === 'ready' ? 100 : 0;
+        el('setup-percent').textContent = setupPhase === 'ready' ? '100%' : '';
+      }
+      const curIdx = stageOrder.indexOf(setupPhase);
+      for (const chip of el('setup-stages').children) {
+        const idx = stageOrder.indexOf(chip.dataset.stage);
+        chip.classList.toggle('done', curIdx > idx || (setupPhase === 'ready' && idx >= 0));
+        chip.classList.toggle('active', curIdx === idx && setupPhase !== 'ready');
+      }
       message('setup-error', job.error || '', true);
-      const logs = el('setup-logs');
-      const follow = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 8;
-      logs.textContent = job.logs.join('\n');
-      if (follow) logs.scrollTop = logs.scrollHeight;
       if (becameReady) {
         setupRefreshPending = true;
         refreshState();
       }
     }
-    listen('setup', 'click', () => withButton(el('setup'), 'local-message', async () => {
-      const { model, base } = localFields(el('local-model').value.trim());
-      renderSetup(await api('/api/ollama/setup', { model, base_url: base }));
+
+    function renderFallbackDownloadPrompt(payload) {
+      const card = el('builtin-fallback-confirm');
+      if (!payload || !payload.next_backend) {
+        pendingFallbackBackend = null;
+        card.hidden = true;
+        return;
+      }
+      const apiName = runtimeBackendApiNames[payload.next_backend] || payload.next_backend;
+      const nextLabel = runtimeBackendLabels[payload.next_backend] || apiName;
+      const failedLabel = runtimeBackendLabels[payload.failed_backend] || payload.failed_backend || '当前后端';
+      pendingFallbackBackend = apiName;
+      el('builtin-fallback-confirm-title').textContent = `${failedLabel} 启动失败，需下载回退后端 ${nextLabel}`;
+      const sizeText = payload.download_bytes ? `（约 ${formatBytes(payload.download_bytes)}）` : '';
+      el('builtin-fallback-confirm-detail').textContent = `${payload.reason || '检测到驱动或算子不兼容'}。确认后将下载并安装 ${nextLabel}${sizeText}。`;
+      el('builtin-fallback-install').textContent = `确认下载并安装 ${nextLabel}`;
+      card.hidden = false;
+    }
+
+    function startBuiltinInstall(backendOverride) {
+      if (!backendOverride) {
+        const info = presetById(selectedBuiltinPreset);
+        if (info?.installed) {
+          if (config?.mode === 'builtin_local' && config?.builtin?.preset === selectedBuiltinPreset) return;
+          return withButton(el('setup'), 'local-message', async () => {
+            const saved = await api('/api/config', {
+              expected_revision: configRevision,
+              mode: 'builtin_local',
+              builtin: { preset: selectedBuiltinPreset },
+            });
+            renderConfig(saved);
+            message('local-message', `已启用内置模型：${info.display_name}`);
+          });
+        }
+      }
+      return withButton(backendOverride ? el('builtin-fallback-install') : el('setup'), 'local-message', async () => {
+        const llmRoot = el('llm-root').value.trim();
+        const suffix = backendOverride ? `-${backendOverride}` : '';
+        const taskId = `gui-${Date.now()}-${selectedBuiltinPreset}${suffix}`;
+        activeSetupTaskId = taskId;
+        const job = await api('/api/llm/setup', {
+          action: 'install',
+          task_id: taskId,
+          preset: selectedBuiltinPreset,
+          ...(backendOverride ? { backend: backendOverride } : {}),
+          ...(llmRoot ? { llm_root: llmRoot } : {}),
+        });
+        if (backendOverride) renderFallbackDownloadPrompt(null);
+        renderSetup(job);
+      });
+    }
+    listen('setup', 'click', () => startBuiltinInstall(null));
+    listen('setup-retry', 'click', () => startBuiltinInstall(null));
+    listen('builtin-fallback-install', 'click', () => {
+      if (pendingFallbackBackend) startBuiltinInstall(pendingFallbackBackend);
+    });
+    listen('builtin-fallback-dismiss', 'click', () => renderFallbackDownloadPrompt(null));
+    listen('setup-cancel', 'click', () => withButton(el('setup-cancel'), 'local-message', async () => {
+      const job = await api('/api/llm/setup', {
+        action: 'cancel',
+        ...(activeSetupTaskId ? { task_id: activeSetupTaskId } : {}),
+      });
+      renderSetup(job);
+    }));
+    listen('builtin-save-settings', 'click', () => withButton(el('builtin-save-settings'), 'local-message', async () => {
+      const idleRaw = el('builtin-idle-minutes').value;
+      const idle_minutes = idleRaw === 'never' ? null : Number(idleRaw);
+      const llmRoot = el('llm-root').value.trim();
+      const saved = await api('/api/config', {
+        expected_revision: configRevision,
+        builtin: {
+          preset: selectedBuiltinPreset,
+          idle_minutes,
+          ...(llmRoot ? { llm_root: llmRoot } : { clear_llm_root: true }),
+        },
+      });
+      renderConfig(saved);
+      message('local-message', '模型库目录与空闲策略已保存');
+    }));
+    listen('builtin-unload', 'click', () => withButton(el('builtin-unload'), 'local-message', async () => {
+      const res = await api('/api/llm/unload', { target: 'builtin' });
+      message('local-message', res.stopped ? '已释放内置模型内存' : '当前没有运行中的内置模型');
+      await refreshState();
+    }));
+    listen('builtin-open-dir', 'click', () => withButton(el('builtin-open-dir'), 'local-message', async () => {
+      const dir = el('llm-root').value.trim() || latestLocalLlm?.llm_root || '';
+      if (!dir) throw new Error('尚未确定模型库目录');
+      await copyToClipboard(dir);
+      message('local-message', `已复制目录路径：${dir}`);
+    }));
+    listen('builtin-remove', 'click', async () => {
+      const info = presetById(selectedBuiltinPreset);
+      if (!info?.installed) {
+        message('local-message', '该预设模型尚未下载，无需删除。', true);
+        return;
+      }
+      const confirmed = await confirmAction({
+        title: '删除受管模型文件',
+        body: `确认删除「${info.display_name}」（${info.filename}）？此操作仅移除受管模型库内的权重文件，使用中的模型会先被阻止删除。`,
+        confirmLabel: '确认删除',
+        returnFocusTo: el('builtin-remove'),
+      });
+      if (!confirmed) return;
+      withButton(el('builtin-remove'), 'local-message', async () => {
+        await api('/api/llm/remove', { filename: info.filename });
+        message('local-message', `已删除 ${info.filename}`);
+        await refreshState();
+      });
+    });
+
+    function applyCandidateSelection(svc, cardEl, { preserveUrl = false } = {}) {
+      if (!preserveUrl) el('ext-base-url').value = svc.base_url;
+      const preferredModel = (svc.models || []).find(m => m.loaded)?.id || svc.models?.[0]?.id || '';
+      const currentModel = preserveUrl ? selectedExtModelValue() : '';
+      syncExtModelOptions(svc.models || [], preferredModel || currentModel || config?.external_local?.model || '');
+      const needsKey = Boolean(svc.auth_required || svc.reachability === 'auth_required');
+      const showKeyBox = Boolean(extKeyForcedVisible || needsKey || config?.external_local?.has_api_key);
+      el('ext-api-key-wrap').hidden = !showKeyBox;
+      el('ext-toggle-key').hidden = showKeyBox;
+      el('ext-monitor-warning').hidden = svc.request_log_policy !== 'enabled';
+      for (const child of el('external-candidates').children) child.classList.remove('selected');
+      if (cardEl) cardEl.classList.add('selected');
+    }
+
+    function renderDiscoveredCandidates(candidates) {
+      discoveredCandidates = candidates || [];
+      el('ext-discover-status').textContent = discoveredCandidates.length
+        ? `已发现 ${discoveredCandidates.length} 个本机服务`
+        : '未发现运行中的本机服务';
+      const cards = discoveredCandidates.map(svc => {
+        const item = node('div', null, 'candidate-item');
+        const info = node('div', null, 'stack');
+        const title = node('div', null, 'row');
+        title.append(node('strong', svc.is_strata ? '本机 Strata' : '本机服务'));
+        title.append(node('code', svc.base_url, 'mono small muted'));
+        const needsKey = Boolean(svc.auth_required || svc.reachability === 'auth_required');
+        title.append(node('span', needsKey ? '需填写 API Key' : '已就绪', `policy-badge ${needsKey ? 'warn' : 'ok'}`));
+        const modelText = (svc.models || []).map(m => {
+          const ctx = formatCtxLabel(m.context_length);
+          return ctx ? `${m.id} · ${ctx}` : m.id;
+        }).join('、');
+        info.append(title, node('span', modelText ? `模型：${modelText}` : '模型将在连接时自动识别', 'small muted wrap'));
+        const pick = node('button', '选用', 'secondary');
+        pick.type = 'button';
+        pick.addEventListener('click', () => {
+          applyCandidateSelection(svc, item);
+          message('ext-message', needsKey ? '已填入服务信息，请填写 API Key 后点击「连接并启用」。' : '已填入服务信息，点击「连接并启用」即可使用。');
+        });
+        item.append(info, pick);
+        return item;
+      });
+      el('external-candidates').replaceChildren(...cards);
+      const currentUrl = el('ext-base-url').value.trim();
+      if (currentUrl) {
+        const currentOrigin = origin(currentUrl);
+        if (currentOrigin) {
+          const matchIdx = discoveredCandidates.findIndex(svc => origin(svc.base_url) === currentOrigin);
+          if (matchIdx >= 0) {
+            applyCandidateSelection(discoveredCandidates[matchIdx], cards[matchIdx], { preserveUrl: true });
+          }
+        }
+      } else if (discoveredCandidates.length > 0) {
+        let pickIdx = discoveredCandidates.findIndex(svc => svc.source === 'saved');
+        if (pickIdx < 0) pickIdx = discoveredCandidates.findIndex(svc => svc.is_strata);
+        if (pickIdx < 0) pickIdx = discoveredCandidates.findIndex(svc => Array.isArray(svc.models) && svc.models.length > 0);
+        if (pickIdx < 0 && discoveredCandidates.length === 1) pickIdx = 0;
+        if (pickIdx >= 0) {
+          applyCandidateSelection(discoveredCandidates[pickIdx], cards[pickIdx]);
+        }
+      }
+    }
+
+    async function discoverExternalServices({ silent = false } = {}) {
+      if (!silent) message('ext-message', '正在检测本机服务…');
+      const res = await api('/api/llm/discover', {});
+      renderDiscoveredCandidates(res.candidates);
+      if (!silent) {
+        message('ext-message', res.candidates.length ? `发现 ${res.candidates.length} 个本机服务。` : '未发现运行中的本机服务，请先启动后刷新。');
+      }
+    }
+
+    listen('ext-model-select', 'change', () => {
+      const custom = el('ext-model-select').value === '__custom__';
+      el('ext-model').hidden = !custom;
+      if (custom) el('ext-model').focus();
+    });
+    listen('ext-toggle-key', 'click', () => {
+      extKeyForcedVisible = true;
+      el('ext-api-key-wrap').hidden = false;
+      el('ext-toggle-key').hidden = true;
+      el('ext-api-key').focus();
+    });
+    listen('ext-discover', 'click', () => withButton(el('ext-discover'), 'ext-message', () => discoverExternalServices({ silent: false })));
+    listen('ext-key-visibility', 'click', () => showKey(el('ext-key-visibility').getAttribute('aria-pressed') !== 'true', 'ext-'));
+    listen('ext-clear-key', 'click', () => {
+      el('ext-api-key').value = '';
+      showKey(false, 'ext-');
+      extClearKey = !extClearKey;
+      renderExtKeyStatus();
+    });
+    listen('ext-switch', 'click', () => withButton(el('ext-switch'), 'ext-message', async () => {
+      const base_url = el('ext-base-url').value.trim();
+      if (!base_url) throw new Error('请填写本机服务地址或先点击刷新检测');
+      const model = selectedExtModelValue();
+      const apiKey = el('ext-api-key').value.trim();
+      const extReq = { base_url, ...(model ? { model } : {}), ...(apiKey ? { api_key: apiKey } : {}) };
+      const syncMeta = (meta) => {
+        if (!meta) return;
+        if (Array.isArray(meta.models) && meta.models.length > 0) {
+          syncExtModelOptions(meta.models, meta.resolved_model || model || meta.models[0].id);
+        } else if (meta.resolved_model) {
+          syncExtModelOptions(extKnownModels, meta.resolved_model);
+        }
+        if (meta.log_policy === 'enabled') el('ext-monitor-warning').hidden = false;
+        else if (meta.log_policy === 'disabled') el('ext-monitor-warning').hidden = true;
+        if (meta.auth_required) {
+          extKeyForcedVisible = true;
+          el('ext-api-key-wrap').hidden = false;
+          el('ext-toggle-key').hidden = true;
+        }
+      };
+      message('ext-message', '正在校验本机连接与推理…');
+      let res = await api('/api/test-connection', {
+        mode: 'external_local',
+        external_local: extReq,
+      });
+      syncMeta(res.meta);
+      if (res.meta?.requires_wake_confirm) {
+        const confirmed = await confirmAction({
+          title: '加载模型到显存',
+          body: res.message || `模型「${res.meta?.resolved_model || model || '本机模型'}」当前未加载进显存，继续校验将触发模型加载。`,
+          confirmLabel: '加载并启用',
+          danger: false,
+          returnFocusTo: el('ext-switch'),
+        });
+        if (!confirmed) {
+          message('ext-message', '已取消加载，未启用该本机服务。');
+          return;
+        }
+        message('ext-message', '正在加载模型并校验推理…');
+        res = await api('/api/test-connection', {
+          mode: 'external_local',
+          external_local: { ...extReq, allow_wake: true },
+        });
+        syncMeta(res.meta);
+      }
+      if (!res.ok) throw new Error(res.message || '连接或推理校验失败');
+      const resolvedModel = res.meta?.resolved_model || model;
+      const extPatch = { base_url };
+      if (resolvedModel) extPatch.model = resolvedModel;
+      if (apiKey) extPatch.api_key = apiKey;
+      else if (extClearKey) extPatch.clear_api_key = true;
+      const saved = await api('/api/config', {
+        expected_revision: configRevision,
+        mode: 'external_local',
+        external_local: extPatch,
+      });
+      el('ext-api-key').value = '';
+      extClearKey = false;
+      showKey(false, 'ext-');
+      renderConfig(saved);
+      syncExtModelOptions(extKnownModels, saved.external_local?.model || resolvedModel);
+      message('ext-message', `已连接并启用：${saved.external_local?.model || resolvedModel || '本机服务'} · 推理就绪（${res.meta?.inference_ms ?? res.latency_ms} ms）`);
+      await refreshState();
+    }));
+    listen('ext-unload', 'click', () => withButton(el('ext-unload'), 'ext-message', async () => {
+      const res = await api('/api/llm/unload', { target: 'external_local' });
+      message('ext-message', res.ok ? '已卸载共享 Strata 模型' : `未卸载：${JSON.stringify(res.outcome)}`, !res.ok);
+      await refreshState();
+    }));
+    listen('ext-unload-auth-revoke', 'click', () => withButton(el('ext-unload-auth-revoke'), 'ext-message', async () => {
+      const saved = await api('/api/config', {
+        expected_revision: configRevision,
+        external_local: { clear_strata_unload_authorized_identity: true },
+      });
+      renderConfig(saved);
+      message('ext-message', '已撤销 Strata 自动卸载授权');
+      await refreshState();
     }));
 
     function origin(value) {
       try { return new URL(value).origin; } catch { return ''; }
     }
-    function changedProvider() { return origin(el('api-url').value) !== origin(config.api_endpoint); }
+    function changedProvider() { return origin(el('api-url').value) !== origin(config.remote_api?.endpoint || ''); }
     function renderKeyStatus() {
       if (!config) return;
+      const remote = config.remote_api || {};
       el('clear-key').setAttribute('aria-pressed', String(clearKey));
       el('clear-key').textContent = clearKey ? '撤销清空' : '清空';
-      el('key-status').textContent = clearKey ? '保存后将清空已存密钥。' : !config.has_api_key ? '未保存密钥。' : changedProvider()
+      el('key-status').textContent = clearKey ? '保存后将清空已存密钥。' : !remote.has_api_key ? '未保存密钥。' : changedProvider()
         ? '服务地址的来源已变更，请填写该服务的密钥。'
-        : `已保存 · ${config.api_key_hint}`;
+        : `已保存 · ${remote.api_key_hint}`;
     }
     function showKey(show, prefix = '') {
       // A revealed key is read-only, so the Windows editable-text sensor still excludes it.
@@ -2665,21 +3825,25 @@
       markApiDirty();
       renderKeyStatus();
     }));
-    function apiFields() {
-      const data = {
-        mode: 'custom_api', api_endpoint: el('api-url').value.trim(), api_model: el('api-model').value.trim(),
-        timeout_secs: Number(el('api-timeout').value),
+    function remoteApiFields() {
+      const remote_api = {
+        endpoint: el('api-url').value.trim(),
+        model: el('api-model').value.trim(),
       };
       const key = el('api-key').value.trim();
-      if (key) data.api_key = key;
-      else if (clearKey || (config.has_api_key && changedProvider())) data.clear_api_key = true;
-      return data;
+      if (key) remote_api.api_key = key;
+      else if (clearKey || (config.remote_api?.has_api_key && changedProvider())) remote_api.clear_api_key = true;
+      return {
+        mode: 'remote_api',
+        remote_api,
+        timeout_secs: Number(el('api-timeout').value),
+      };
     }
     listen('test-api', 'click', () => {
       if (!config || !el('api-panel').reportValidity()) return;
       withButton(el('test-api'), 'api-message', async () => {
-        message('api-message', '正在检查连接…');
-        const result = await api('/api/test-connection', apiFields());
+        message('api-message', '正在检查远程 API 连接…');
+        const result = await api('/api/test-connection', remoteApiFields());
         message('api-message', `${result.message} · ${result.latency_ms} ms`, !result.ok);
       });
     });
@@ -2687,46 +3851,43 @@
       event.preventDefault();
       if (!config) return;
       withButton(el('save-api'), 'api-message', async () => {
-        const saved = await api('/api/config', apiFields());
+        const saved = await api('/api/config', {
+          expected_revision: configRevision,
+          ...remoteApiFields(),
+        });
         el('api-key').value = '';
         clearKey = false;
         apiDirty = false;
         setUnsaved('api-unsaved', false);
         showKey(false);
+        latestDailyReviewImpactWarning = Boolean(saved.daily_review_impact_warning);
         renderConfig(saved);
-        message('api-message', '配置已保存');
+        message(
+          'api-message',
+          saved.daily_review_impact_warning
+            ? '远程 API 配置已保存（注意：每日自动复盘当前跟随主模型，将同步使用远程 API）'
+            : '远程 API 配置已保存（仅用于复盘，翻译不受影响）'
+        );
+        await refreshState();
       });
     });
 
-    function translateEndpointChanged() {
-      return origin(el('translate-api-url').value) !== origin(savedTranslate.api_endpoint);
-    }
     function renderTranslateFields() {
-      const provider = el('translate-provider').value;
-      const local = provider === 'local_ollama';
-      const custom = provider === 'custom_api';
-      el('translate-local-fields').hidden = !local;
-      el('translate-api-fields').hidden = !custom;
-      el('translate-local-model').disabled = !local;
-      const thinkSupported = local || (provider === 'follow_main' && config?.mode === 'local_ollama');
-      el('translate-think').disabled = !!el('translate-think').dataset.busy || !thinkSupported;
-      el('translate-think-delay').disabled = !thinkSupported;
-      el('translate-api-url').disabled = !custom;
-      el('translate-api-model').disabled = !custom;
-      el('translate-api-key').disabled = !custom;
-      const clear = el('translate-clear-key');
-      clear.setAttribute('aria-pressed', String(translateClearKey));
-      clear.textContent = translateClearKey ? '撤销清空' : '清空';
-      el('translate-key-status').textContent = translateClearKey ? '保存后将清空已存密钥。'
-        : !savedTranslate.has_api_key ? '未保存密钥。'
-        : translateEndpointChanged() ? '服务地址的来源已变更，请填写该服务的密钥。'
-        : `已保存 · ${savedTranslate.api_key_hint}`;
+      const thinkSupported = Boolean(latestActiveLocalTarget?.available);
+      el('translate-think').disabled = !!el('translate-think').dataset.busy;
+      el('translate-think-delay').disabled = false;
+      el('translate-think-delay-wrap').hidden = !el('translate-think').checked;
+      if (latestActiveLocalTarget && !thinkSupported) {
+        el('translate-test').title = '需先配置可用的本机推理目标';
+      }
     }
     function renderTranslatePause(pause) {
       const messages = [];
+      if (pause?.compile_paused) messages.push('复盘进行中，实时翻译已自动暂停');
       if (pause?.session_paused) messages.push('实时翻译已暂停（直至下次重启）');
       if (pause?.muted_dialog_count > 0) messages.push(`已有 ${pause.muted_dialog_count} 个对话框暂停翻译`);
       el('translate-pause-row').hidden = messages.length === 0;
+      el('translate-resume').hidden = Boolean(pause?.compile_paused) && !pause?.session_paused && !(pause?.muted_dialog_count > 0);
       const label = el('translate-pause-text');
       const text = messages.join('；');
       if (label.textContent !== text) label.textContent = text;
@@ -2738,46 +3899,65 @@
       el('translate-pin-row').hidden = savedTranslate.pinned_position == null;
       if (!el('translate-enter-original').dataset.busy) el('translate-enter-' + saved.enter_mode).checked = true;
       if (!el('translate-think').dataset.busy) el('translate-think').checked = saved.think;
-      if (!translateDirty) {
-        el('translate-provider').value = saved.provider_mode;
-        el('translate-target').value = saved.target;
-        el('translate-local-model').value = saved.local_model;
-        el('translate-api-url').value = saved.api_endpoint;
-        el('translate-api-model').value = saved.api_model;
-        el('translate-debounce').value = saved.debounce_ms;
-        el('translate-think-delay').value = saved.think_delay_ms;
-      }
+      if (document.activeElement !== el('translate-target')) el('translate-target').value = saved.target;
+      if (document.activeElement !== el('translate-debounce')) el('translate-debounce').value = saved.debounce_ms;
+      if (document.activeElement !== el('translate-think-delay')) el('translate-think-delay').value = saved.think_delay_ms;
       renderTranslateFields();
-      if (!el('translate-save').dataset.busy) el('translate-fields').disabled = false;
+      el('translate-fields').disabled = false;
     }
     function collectTranslate(includeThink = false) {
       const translate = {
         target: el('translate-target').value,
-        provider_mode: el('translate-provider').value, local_model: el('translate-local-model').value.trim(),
-        api_endpoint: el('translate-api-url').value.trim(), api_model: el('translate-api-model').value.trim(),
         debounce_ms: Number(el('translate-debounce').value),
         think_delay_ms: Number(el('translate-think-delay').value),
       };
       if (includeThink) translate.think = el('translate-think').checked;
-      const key = el('translate-api-key').value.trim();
-      if (key) translate.api_key = key;
-      else if (translateClearKey || (savedTranslate.has_api_key && translateEndpointChanged())) translate.clear_api_key = true;
       return translate;
     }
-    listen('translate-fields', 'input', event => {
-      if (['translate-think', 'translate-enabled'].includes(event.target.id) || event.target.name === 'translate-enter') return;
-      translateDirty = true;
-      setUnsaved('translate-unsaved', true);
-      if (event.target.id === 'translate-api-key') translateClearKey = false;
-      renderTranslateFields();
+    async function saveTranslatePatch(patch, feedbackText, rollbackFn) {
+      message('translate-message');
+      try {
+        const saved = await api('/api/config', { expected_revision: configRevision, translate: patch });
+        stateRequest++;
+        configRevision = saved.config_revision ?? configRevision;
+        renderTranslate(saved.translate);
+        message('translate-message', feedbackText);
+      } catch (error) {
+        if (rollbackFn) rollbackFn();
+        message('translate-message', error.message, true);
+      }
+    }
+    listen('translate-configure-local', 'click', () => {
+      userSelectedTab = true;
+      selectTab('model');
+    });
+    listen('translate-target', 'change', () => {
+      if (!savedTranslate) return;
+      const prev = savedTranslate.target;
+      saveTranslatePatch({ target: el('translate-target').value }, '目标语言已保存', () => { el('translate-target').value = prev; });
+    });
+    listen('translate-debounce', 'keydown', e => { if (e.key === 'Enter') { e.preventDefault(); el('translate-debounce').blur(); } });
+    listen('translate-debounce', 'change', () => {
+      if (!savedTranslate) return;
+      if (!el('translate-debounce').reportValidity()) return;
+      const prev = savedTranslate.debounce_ms;
+      saveTranslatePatch({ debounce_ms: Number(el('translate-debounce').value) }, '快翻防抖时间已保存', () => { el('translate-debounce').value = prev; });
+    });
+    listen('translate-think-delay', 'keydown', e => { if (e.key === 'Enter') { e.preventDefault(); el('translate-think-delay').blur(); } });
+    listen('translate-think-delay', 'change', () => {
+      if (!savedTranslate) return;
+      if (!el('translate-think-delay').reportValidity()) return;
+      const prev = savedTranslate.think_delay_ms;
+      saveTranslatePatch({ think_delay_ms: Number(el('translate-think-delay').value) }, '思考精翻延迟已保存', () => { el('translate-think-delay').value = prev; });
     });
     listen('translate-enabled', 'change', () => {
       if (!savedTranslate) return;
       const enabled = el('translate-enabled').checked;
       withButton(el('translate-enabled'), 'translate-message', async () => {
         try {
-          const saved = await api('/api/config', { translate: { enabled } });
+          const saved = await api('/api/config', { expected_revision: configRevision, translate: { enabled } });
           stateRequest++;
+          configRevision = saved.config_revision ?? configRevision;
           renderTranslate(saved.translate);
           message('translate-message', saved.translate.enabled ? '实时翻译已开启' : '实时翻译已关闭');
           if (saved.translate.enabled) refreshState();
@@ -2794,8 +3974,9 @@
         const radios = [el('translate-enter-original'), el('translate-enter-translation')];
         for (const r of radios) { r.disabled = true; r.dataset.busy = 'true'; }
         message('translate-message');
-        api('/api/config', { translate: { enter_mode: enterMode } }).then(saved => {
+        api('/api/config', { expected_revision: configRevision, translate: { enter_mode: enterMode } }).then(saved => {
           stateRequest++;
+          configRevision = saved.config_revision ?? configRevision;
           renderTranslate(saved.translate);
           message('translate-message', saved.translate.enter_mode === 'translation' ? '已设为按回车发送译文' : '已设为按回车发送原文');
         }).catch(error => {
@@ -2811,8 +3992,9 @@
       const enabled = el('translate-think').checked;
       withButton(el('translate-think'), 'translate-message', async () => {
         try {
-          const saved = await api('/api/config', { translate: { think: enabled } });
+          const saved = await api('/api/config', { expected_revision: configRevision, translate: { think: enabled } });
           stateRequest++;
+          configRevision = saved.config_revision ?? configRevision;
           renderTranslate(saved.translate);
           message('translate-message', saved.translate.think ? '实时翻译思考模式已开启' : '实时翻译思考模式已关闭');
         } catch (error) {
@@ -2821,59 +4003,34 @@
         }
       }).finally(renderTranslateFields);
     });
-    listen('translate-key-visibility', 'click', () => {
-      showKey(el('translate-key-visibility').getAttribute('aria-pressed') !== 'true', 'translate-');
-    });
-    listen('translate-clear-key', 'click', () => {
-      el('translate-api-key').value = '';
-      showKey(false, 'translate-');
-      translateDirty = true;
-      setUnsaved('translate-unsaved', true);
-      translateClearKey = !translateClearKey;
-      renderTranslateFields();
-    });
     listen('translate-resume', 'click', () => {
       withButton(el('translate-resume'), 'translate-message', async () => {
         const result = await api('/api/translate/resume', {});
         stateRequest++;
         renderTranslatePause(result.translate_pause);
-        message('translate-message', '已恢复实时翻译');
+        message('translate-message', result.translate_pause?.compile_paused ? '复盘仍在进行中，结束后将自动恢复' : '已恢复实时翻译');
       });
     });
     listen('translate-reset-position', 'click', () => {
       withButton(el('translate-reset-position'), 'translate-message', async () => {
-        const saved = await api('/api/config', { translate: { clear_pinned_position: true } });
+        const saved = await api('/api/config', { expected_revision: configRevision, translate: { clear_pinned_position: true } });
         stateRequest++;
+        configRevision = saved.config_revision ?? configRevision;
         renderTranslate(saved.translate);
         message('translate-message', '悬浮条已恢复自动跟随输入框');
       });
     });
     listen('translate-form', 'submit', event => {
       event.preventDefault();
-      if (!savedTranslate) return;
-      withButton(el('translate-save'), 'translate-message', async () => {
-        const update = collectTranslate(false);
-        el('translate-fields').disabled = true;
-        try {
-          const saved = await api('/api/config', { translate: update });
-          stateRequest++;
-          el('translate-api-key').value = '';
-          showKey(false, 'translate-');
-          translateDirty = translateClearKey = false;
-          setUnsaved('translate-unsaved', false);
-          renderTranslate(saved.translate);
-          message('translate-message', '翻译设置已保存');
-        } finally { el('translate-fields').disabled = false; }
-      });
     });
     listen('translate-test', 'click', () => {
       if (!savedTranslate || !el('translate-form').reportValidity()) return;
       withButton(el('translate-test'), 'translate-message', async () => {
-        message('translate-message', '正在翻译测试文本…');
+        message('translate-message', '正在使用已验证的本机模型测试翻译…');
         const response = await fetch('/api/translate/test/stream', {
           method: 'POST', cache: 'no-store',
           headers: { 'X-Typeriary-Token': sessionToken, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ translate: collectTranslate(true) }),
+          body: JSON.stringify(collectTranslate(true)),
         });
         if (!response.ok) {
           const result = await response.json();
@@ -2894,7 +4051,11 @@
               if (ev.event === 'delta') {
                 message('translate-message', `正在翻译… · 首字 ${ev.ttft_ms ?? '-'} ms\n${ev.translated}`);
               } else if (ev.event === 'done') {
-                message('translate-message', `${ev.message} · 首字 ${ev.ttft_ms ?? '-'} ms / 总计 ${ev.latency_ms} ms${ev.ok ? '\n' + ev.translated : ''}`, !ev.ok);
+                if (ev.fallback_download_required) {
+                  renderFallbackDownloadPrompt(ev.fallback_download_required);
+                }
+                const extra = ev.fallback_download_required ? '\n请前往「模型配置」确认下载兼容回退后端。' : '';
+                message('translate-message', `${ev.message} · 首字 ${ev.ttft_ms ?? '-'} ms / 总计 ${ev.latency_ms} ms${ev.ok ? '\n' + ev.translated : ''}${extra}`, !ev.ok);
                 return;
               }
             }
@@ -2991,16 +4152,367 @@
       return output;
     }
 
+    const traceDialog = el('trace-dialog');
+
+    function formatElapsed(ms) {
+      if (ms == null || !Number.isFinite(ms)) return '';
+      if (ms < 1000) return `${Math.round(ms)} ms`;
+      return `${(ms / 1000).toFixed(1)} s`;
+    }
+
+    function stopCompileElapsedTimer() {
+      if (compileElapsedTimer) {
+        clearInterval(compileElapsedTimer);
+        compileElapsedTimer = null;
+      }
+    }
+
+    function updateCompileElapsedUi() {
+      const target = el('compile-job-elapsed');
+      if (!compileRunning || compileStartedAtMs == null) {
+        target.hidden = true;
+        target.textContent = '';
+        return;
+      }
+      target.hidden = false;
+      target.textContent = formatElapsed(Math.max(0, Date.now() - compileStartedAtMs));
+    }
+
+    function startCompileElapsedTimer(startedAt) {
+      compileStartedAtMs = startedAt || Date.now();
+      updateCompileElapsedUi();
+      if (!compileElapsedTimer) {
+        compileElapsedTimer = setInterval(updateCompileElapsedUi, 200);
+      }
+    }
+
+    function startTracePolling() {
+      if (tracePollTimer) return;
+      tracePollTimer = setInterval(() => {
+        if (document.hidden || trayHidden || privacyLock.locked || !compileRunning) return;
+        if (reportMode !== 'trace' && !traceDialog.open) return;
+        api('/api/compile').then(job => {
+          renderCompile(job);
+          if (!job.running) stopTracePolling();
+        }).catch(() => {});
+      }, 350);
+    }
+
+    function stopTracePolling() {
+      if (tracePollTimer) {
+        clearInterval(tracePollTimer);
+        tracePollTimer = null;
+      }
+    }
+
+    function formatMaybeJson(text) {
+      if (!text) return '';
+      const trimmed = text.trim();
+      if (!((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) {
+        return text;
+      }
+      try { return JSON.stringify(JSON.parse(trimmed), null, 2); }
+      catch { return text; }
+    }
+
+    function renderTraceTokens(container, text, entityMap, rehydrate) {
+      const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 36;
+      const frag = document.createDocumentFragment();
+      const source = text || '';
+      const regex = /(\[(?:P\d+|PROJ_\d+|SECRET)\])/g;
+      let last = 0;
+      let match;
+      while ((match = regex.exec(source)) !== null) {
+        if (match.index > last) {
+          frag.append(document.createTextNode(source.slice(last, match.index)));
+        }
+        const tok = match[1];
+        if (tok === '[SECRET]') {
+          const badge = node('span', '[SECRET]', 'trace-token secret');
+          badge.title = '敏感凭据掩码（不可逆脱敏）';
+          frag.append(badge);
+        } else {
+          const info = entityMap && entityMap[tok];
+          const label = (rehydrate && info?.canonical) ? `${tok} · ${info.canonical}` : tok;
+          const badge = node('span', label, 'trace-token entity');
+          if (info?.canonical) badge.title = `${info.kind === 'project' ? '项目' : '人物'}：${info.canonical}`;
+          else badge.title = '隐私假名代号';
+          frag.append(badge);
+        }
+        last = match.index + tok.length;
+      }
+      if (last < source.length) frag.append(document.createTextNode(source.slice(last)));
+      container.replaceChildren(frag);
+      if (nearBottom) container.scrollTop = container.scrollHeight;
+    }
+
+    function currentTraceStep(trace) {
+      if (!trace || !Array.isArray(trace.steps) || !trace.steps.length) return null;
+      if (traceStepPinned && selectedTraceStepIdx != null) {
+        const found = trace.steps.find(s => s.step_index === selectedTraceStepIdx);
+        if (found) return found;
+      }
+      const latest = trace.steps[trace.steps.length - 1];
+      selectedTraceStepIdx = latest.step_index;
+      return latest;
+    }
+
+    function renderTraceStepButtons(container, steps, activeIdx) {
+      if (!steps || steps.length <= 1) {
+        container.hidden = true;
+        container.replaceChildren();
+        return;
+      }
+      container.hidden = false;
+      container.replaceChildren(...steps.map(step => {
+        const btn = node('button', `${step.step_index}. ${step.stage_label}`, 'trace-step-chip');
+        btn.type = 'button';
+        btn.setAttribute('aria-pressed', String(step.step_index === activeIdx));
+        if (step.status === 'error' || step.status === 'cancelled') btn.classList.add('err');
+        btn.addEventListener('click', () => {
+          selectedTraceStepIdx = step.step_index;
+          traceStepPinned = true;
+          renderTraceView();
+        });
+        return btn;
+      }));
+    }
+
+    const traceStepStatusLabels = {
+      running: '执行中…',
+      done: '已完成',
+      error: '出错',
+      cancelled: '已取消',
+    };
+
+    function populateTraceSurface(prefix, trace, step) {
+      const entityMap = trace?.entity_map || {};
+      const modelEl = el(prefix + '-model');
+      if (modelEl) modelEl.textContent = step?.model || trace?.model_id || '—';
+      const metaParts = [step?.model || trace?.model_id || '—', traceStepStatusLabels[step?.status] || '空闲'];
+      if (step?.ttft_ms != null) metaParts.push(`首字 ${formatElapsed(step.ttft_ms)}`);
+      if (step?.duration_ms > 0) metaParts.push(`耗时 ${formatElapsed(step.duration_ms)}`);
+      if (prefix === 'trace-dialog') {
+        el('trace-dialog-meta').textContent = metaParts.join(' · ');
+        el('trace-dialog-params').textContent = step?.request_meta || '';
+        const errBox = el('trace-dialog-error');
+        errBox.hidden = !step?.error;
+        errBox.textContent = step?.error || '';
+        renderTraceStepButtons(el('trace-dialog-steps'), trace?.steps, step?.step_index);
+      } else {
+        el('trace-summary-status').textContent = traceStepStatusLabels[step?.status] || '空闲';
+        const ttftEl = el('trace-summary-ttft');
+        ttftEl.hidden = step?.ttft_ms == null;
+        ttftEl.textContent = step?.ttft_ms != null ? `首字 ${formatElapsed(step.ttft_ms)}` : '';
+        const durEl = el('trace-summary-duration');
+        durEl.hidden = !(step?.duration_ms > 0);
+        durEl.textContent = step?.duration_ms > 0 ? `耗时 ${formatElapsed(step.duration_ms)}` : '';
+        el('trace-params-meta').textContent = step?.request_meta || '';
+        const errBox = el('trace-error-banner');
+        errBox.hidden = !step?.error;
+        errBox.textContent = step?.error || '';
+        renderTraceStepButtons(el('trace-steps-bar'), trace?.steps, step?.step_index);
+      }
+
+      const sysPre = el(prefix + '-system-pre');
+      const userPre = el(prefix + '-user-pre');
+      const thinkPre = el(prefix + '-thinking-pre');
+      const thinkEmpty = el(prefix + '-thinking-empty');
+      const outPre = el(prefix + '-output-pre');
+      const outEmpty = el(prefix + '-output-empty');
+      const finishEl = el(prefix === 'trace-dialog' ? 'trace-dialog-finish' : 'trace-finish-reason');
+
+      renderTraceTokens(sysPre, step?.system_prompt || '', entityMap, traceRehydrate);
+      renderTraceTokens(userPre, formatMaybeJson(step?.user_payload || ''), entityMap, traceRehydrate);
+
+      const thinkText = step?.thinking || '';
+      if (thinkText) {
+        thinkPre.hidden = false;
+        thinkEmpty.hidden = true;
+        renderTraceTokens(thinkPre, thinkText, entityMap, traceRehydrate);
+      } else {
+        thinkPre.hidden = true;
+        thinkPre.replaceChildren();
+        thinkEmpty.hidden = false;
+        if (step?.status === 'running') {
+          thinkEmpty.textContent = '正在等待思考推理流…';
+        } else if (!trace?.thinking_requested && config?.mode !== 'remote_api') {
+          thinkEmpty.textContent = '本次未产生思考推理流（可在左侧开启「思考推理模式」）。';
+        } else {
+          thinkEmpty.textContent = '本次未产生思考推理流。';
+        }
+      }
+
+      const rawOut = step?.raw_output || '';
+      const outText = step?.status === 'done' ? formatMaybeJson(rawOut) : rawOut;
+      if (outText) {
+        outPre.hidden = false;
+        outEmpty.hidden = true;
+        renderTraceTokens(outPre, outText, entityMap, traceRehydrate);
+      } else {
+        outPre.hidden = true;
+        outPre.replaceChildren();
+        outEmpty.hidden = false;
+        outEmpty.textContent = step?.status === 'running' ? '正在等待模型输出…' : '暂无原始输出。';
+      }
+
+      finishEl.hidden = !step?.finish_reason;
+      finishEl.textContent = step?.finish_reason ? `结束：${step.finish_reason}` : '';
+    }
+
+    function renderTraceView() {
+      const hasEntities = Boolean(activeTraceData?.entity_map && Object.keys(activeTraceData.entity_map).length > 0);
+      const hasSteps = Boolean(activeTraceData?.steps?.length);
+      const showTraceTools = reportMode === 'trace';
+      el('trace-rehydrate-toggle').hidden = !showTraceTools || !hasEntities;
+      el('trace-rehydrate-toggle').setAttribute('aria-pressed', String(traceRehydrate));
+      el('trace-rehydrate-toggle').textContent = traceRehydrate ? '隐藏真实名称' : '对照真实名称';
+      el('trace-expand-open').hidden = !showTraceTools || !hasSteps;
+      el('trace-dialog-rehydrate').hidden = !hasEntities;
+      el('trace-dialog-rehydrate').setAttribute('aria-pressed', String(traceRehydrate));
+      el('trace-dialog-rehydrate').textContent = traceRehydrate ? '隐藏真实名称' : '对照真实名称';
+      el('trace-live-dot').hidden = !compileRunning;
+
+      if (!hasSteps) {
+        el('trace-empty').hidden = false;
+        el('trace-content').hidden = true;
+        const msg = activeTraceErrorMsg || activeTraceEmptyMsg;
+        el('trace-empty').lastElementChild.textContent = msg;
+        if (traceDialog.open) traceDialog.close();
+        return;
+      }
+      el('trace-empty').hidden = true;
+      el('trace-content').hidden = false;
+      const step = currentTraceStep(activeTraceData);
+      el('trace-view-report-btn').hidden = compileRunning || reportId == null;
+      populateTraceSurface('trace', activeTraceData, step);
+      if (traceDialog.open) populateTraceSurface('trace-dialog', activeTraceData, step);
+    }
+
+    function bindTraceCopy(btnId, getter) {
+      listen(btnId, 'click', async () => {
+        const button = el(btnId);
+        const text = getter();
+        if (!text) return;
+        try {
+          await copyToClipboard(text);
+          clearTimeout(copyTimers.get(button));
+          button.classList.add('copied');
+          button.textContent = '已复制 ✓';
+          copyTimers.set(button, setTimeout(() => {
+            button.classList.remove('copied');
+            button.textContent = button.dataset.label;
+            copyTimers.delete(button);
+          }, 1500));
+        } catch (error) {
+          message('report-copy-status', error.message, true);
+        }
+      });
+    }
+    const currentPromptCopy = () => {
+      const step = currentTraceStep(activeTraceData);
+      if (!step) return '';
+      return `=== System ===\n${step.system_prompt || ''}\n\n=== User ===\n${formatMaybeJson(step.user_payload || '')}`;
+    };
+    const currentThinkingCopy = () => currentTraceStep(activeTraceData)?.thinking || '';
+    const currentOutputCopy = () => {
+      const step = currentTraceStep(activeTraceData);
+      return step ? formatMaybeJson(step.raw_output || '') : '';
+    };
+    bindTraceCopy('trace-copy-prompt', currentPromptCopy);
+    bindTraceCopy('trace-dialog-copy-prompt', currentPromptCopy);
+    bindTraceCopy('trace-copy-thinking', currentThinkingCopy);
+    bindTraceCopy('trace-dialog-copy-thinking', currentThinkingCopy);
+    bindTraceCopy('trace-copy-output', currentOutputCopy);
+    bindTraceCopy('trace-dialog-copy-output', currentOutputCopy);
+
+    function toggleTraceRehydrate() {
+      traceRehydrate = !traceRehydrate;
+      renderTraceView();
+    }
+    listen('trace-rehydrate-toggle', 'click', toggleTraceRehydrate);
+    listen('trace-dialog-rehydrate', 'click', toggleTraceRehydrate);
+    listen('trace-view-report-btn', 'click', () => setReportMode('preview', true));
+    listen('trace-expand-open', 'click', () => {
+      if (!activeTraceData?.steps?.length) return;
+      renderTraceView();
+      if (!traceDialog.open) traceDialog.showModal();
+      populateTraceSurface('trace-dialog', activeTraceData, currentTraceStep(activeTraceData));
+    });
+    listen('trace-dialog-close', 'click', () => traceDialog.close());
+    traceDialog.addEventListener('click', event => {
+      if (event.target === traceDialog) traceDialog.close();
+    });
+
+    async function fetchTraceForCurrentSelection() {
+      if (privacyLock.locked) return;
+      if (compileRunning) {
+        try {
+          const job = await api('/api/compile');
+          if (job.trace) {
+            activeTraceData = job.trace;
+            activeTraceErrorMsg = '';
+            renderTraceView();
+          }
+        } catch { /* ignore transient poll errors */ }
+        return;
+      }
+      if (viewingHistory && reportId != null) {
+        if (traceCacheByReportId.has(reportId)) {
+          activeTraceData = traceCacheByReportId.get(reportId);
+          activeTraceErrorMsg = '';
+          renderTraceView();
+          return;
+        }
+        try {
+          const job = await api(`/api/compile?report_id=${encodeURIComponent(reportId)}`);
+          if (job.trace) {
+            traceCacheByReportId.set(reportId, job.trace);
+            traceReportIds.add(reportId);
+            activeTraceData = job.trace;
+            activeTraceErrorMsg = '';
+          } else {
+            activeTraceData = null;
+            activeTraceErrorMsg = '该报告生成于更早会话（推理轨迹仅保留在当次运行内存中，不写入磁盘）。';
+          }
+        } catch {
+          activeTraceData = null;
+          activeTraceErrorMsg = '该报告生成于更早会话（推理轨迹仅保留在当次运行内存中，不写入磁盘）。';
+        }
+        renderTraceView();
+        return;
+      }
+      try {
+        const job = await api('/api/compile');
+        if (job.trace) {
+          activeTraceData = job.trace;
+          activeTraceErrorMsg = '';
+          if (job.report?.id != null) {
+            traceCacheByReportId.set(job.report.id, job.trace);
+            traceReportIds.add(job.report.id);
+          }
+        } else {
+          activeTraceData = null;
+          activeTraceErrorMsg = '';
+        }
+      } catch {
+        activeTraceData = null;
+      }
+      renderTraceView();
+    }
+
     function syncReportEditState() {
       const hasReport = reportId != null;
+      const inTrace = reportMode === 'trace';
       const baseline = persistedEditedMarkdown ?? originalMarkdown;
       const hasUnsaved = hasReport && markdown !== baseline;
       const edited = hasReport && (markdown !== originalMarkdown || persistedEditedMarkdown != null);
       el('report-edited-badge').hidden = !edited;
-      el('report-reset').hidden = !edited;
-      el('report-save').hidden = !hasUnsaved;
+      el('report-reset').hidden = inTrace || !edited;
+      el('report-save').hidden = inTrace || !hasUnsaved;
       el('report-save').disabled = !hasUnsaved || reportSaving;
       el('report-mode-edit').disabled = !hasReport;
+      el('copy').hidden = el('copy-text').hidden = inTrace;
       el('copy').disabled = el('copy-text').disabled = !hasReport;
     }
 
@@ -3041,38 +4553,46 @@
       }
     }
 
+    const reportModes = ['preview', 'edit', 'trace'];
     function setReportMode(mode, animateSlide = false) {
       if (mode === 'edit' && reportId == null) mode = 'preview';
-      const prevIdx = reportMode === 'edit' ? 1 : 0;
-      const nextIdx = mode === 'edit' ? 1 : 0;
-      if (reportMode === 'edit' && mode === 'preview' && reportId != null) {
+      if (!reportModes.includes(mode)) mode = 'preview';
+      const prevIdx = reportModes.indexOf(reportMode);
+      const nextIdx = reportModes.indexOf(mode);
+      if (reportMode === 'edit' && mode !== 'edit' && reportId != null) {
         const baseline = persistedEditedMarkdown ?? originalMarkdown;
         if (markdown !== baseline) {
           persistReportEdit(reportId, markdown, originalMarkdown, { auto: true });
         }
       }
       reportMode = mode;
-      const editing = mode === 'edit';
-      el('report-mode-switch').dataset.active = editing ? '1' : '0';
-      el('report-mode-preview').setAttribute('aria-pressed', String(!editing));
-      el('report-mode-edit').setAttribute('aria-pressed', String(editing));
-      const incoming = editing ? el('report-editor') : el('report');
-      const outgoing = editing ? el('report') : el('report-editor');
-      delete outgoing.dataset.slide;
-      if (animateSlide) setSlideDirection(incoming, prevIdx, nextIdx);
-      else delete incoming.dataset.slide;
-      el('report').hidden = editing;
-      el('report-editor').hidden = !editing;
-      if (editing) {
+      const paneMap = { preview: el('report'), edit: el('report-editor'), trace: el('report-trace-pane') };
+      el('report-mode-switch').dataset.active = String(nextIdx);
+      el('report-mode-preview').setAttribute('aria-pressed', String(mode === 'preview'));
+      el('report-mode-edit').setAttribute('aria-pressed', String(mode === 'edit'));
+      el('report-mode-trace').setAttribute('aria-pressed', String(mode === 'trace'));
+      for (const [key, pane] of Object.entries(paneMap)) {
+        const active = key === mode;
+        if (active && animateSlide) setSlideDirection(pane, prevIdx, nextIdx);
+        else delete pane.dataset.slide;
+        pane.hidden = !active;
+      }
+      syncReportEditState();
+      renderTraceView();
+      if (mode === 'edit') {
         el('report-editor').value = markdown;
         el('report-editor').focus();
-      } else if (reportId != null) {
+      } else if (mode === 'preview' && reportId != null) {
         el('report').replaceChildren(renderMarkdown(markdown));
+      } else if (mode === 'trace') {
+        fetchTraceForCurrentSelection();
+        if (compileRunning) startTracePolling();
       }
     }
 
     listen('report-mode-preview', 'click', () => setReportMode('preview', true));
     listen('report-mode-edit', 'click', () => setReportMode('edit', true));
+    listen('report-mode-trace', 'click', () => setReportMode('trace', true));
     listen('report-editor', 'input', () => {
       markdown = el('report-editor').value;
       const capturedId = reportId;
@@ -3148,7 +4668,7 @@
       el('report-editor').value = markdown;
       el('report').replaceChildren(renderMarkdown(markdown));
       el('report-meta').textContent = `${perspectiveLabels[report.perspective]} · ${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`;
-      el('audit-details').hidden = viewingHistory && reportId !== auditReportId;
+      el('audit-details').hidden = (viewingHistory && reportId !== auditReportId) || !el('audit').children.length;
       message('report-copy-status');
       syncReportEditState();
       updateHistorySelection();
@@ -3163,14 +4683,32 @@
         historyReports = reports;
         el('history-list').replaceChildren(...reports.map(report => {
           const li = node('li');
-          const button = node('button', `${perspectiveLabels[report.perspective]} · ${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`, 'secondary');
+          const button = node('button', null, 'secondary');
           button.type = 'button';
           button.dataset.reportId = String(report.id);
+          const head = node('span', null, 'history-item-head');
+          head.append(node('strong', perspectiveLabels[report.perspective] || report.perspective, 'small'));
+          const badges = node('span', null, 'history-item-badges');
+          if (traceReportIds.has(report.id) || traceCacheByReportId.has(report.id)) {
+            badges.append(node('span', '含透视', 'prompt-badge custom small'));
+          }
+          if (report.edited_markdown != null) {
+            badges.append(node('span', '已编辑', 'prompt-badge small'));
+          }
+          head.append(badges);
+          const meta = node('span', `${dateFormat.format(report.created_at_ms)} · ${report.commit_count} 条记忆`, 'history-item-meta');
+          button.append(head, meta);
           button.addEventListener('click', () => {
             viewingHistory = true;
+            traceStepPinned = false;
+            selectedTraceStepIdx = null;
             const latest = historyReports.find(r => r.id === report.id) || report;
             renderReport(latest);
-            el(reportMode === 'edit' ? 'report-editor' : 'report').focus();
+            if (reportMode === 'trace') {
+              fetchTraceForCurrentSelection();
+            } else {
+              el(reportMode === 'edit' ? 'report-editor' : 'report').focus();
+            }
           });
           li.append(button);
           return li;
@@ -3200,24 +4738,100 @@
     function renderCompile(job) {
       const signature = JSON.stringify(job);
       if (signature === compileSignature) return;
+      const wasRunning = compileRunning;
       compileSignature = signature;
-      compileRunning = job.running;
-      el('compile').disabled = job.running;
-      el('compile').dataset.running = String(job.running);
-      el('compile').textContent = job.running ? '分析中…' : '开始分析';
-      if (job.phase === 'running') message('compile-status', '正在本地脱敏并生成报告…');
-      else if (job.phase === 'error') message('compile-status', job.error, true);
-      else if (job.phase === 'ready') message('compile-status', '分析完成');
+      compileRunning = Boolean(job.running);
+      currentCompileJobId = job.job_id || currentCompileJobId;
+      el('compile').disabled = compileRunning;
+      el('compile').dataset.running = String(compileRunning);
+      el('compile').textContent = compileRunning ? (job.cancelling ? '正在取消…' : '分析中…') : '开始分析';
+      el('compile-cancel').hidden = !compileRunning || !job.job_id;
+      el('compile-cancel').disabled = Boolean(job.cancelling);
+
+      if (compileRunning) {
+        startCompileElapsedTimer(job.started_at_ms || Date.now());
+        if (reportMode === 'trace' || traceDialog.open) startTracePolling();
+      } else {
+        stopCompileElapsedTimer();
+        stopTracePolling();
+      }
+
+      const showMeta = Boolean(job.phase && job.phase !== 'idle' && (compileRunning || job.job_id));
+      el('compile-job-meta').hidden = !showMeta;
+      if (showMeta) {
+        el('compile-job-phase').textContent = compilePhaseLabels[job.phase] || job.phase;
+        if (!compileRunning && job.started_at_ms && job.completed_at_ms) {
+          el('compile-job-elapsed').hidden = false;
+          el('compile-job-elapsed').textContent = `总计 ${formatElapsed(Math.max(0, job.completed_at_ms - job.started_at_ms))}`;
+        }
+      }
+
+      if (job.trace) {
+        activeTraceData = job.trace;
+        activeTraceErrorMsg = '';
+        if (job.report?.id != null) {
+          traceCacheByReportId.set(job.report.id, job.trace);
+          traceReportIds.add(job.report.id);
+        }
+      } else if (wasRunning && !compileRunning && job.has_trace && reportMode === 'trace') {
+        fetchTraceForCurrentSelection();
+      }
+
+      const chunkTotal = Number(job.chunk_total || 0);
+      const chunkIndex = Number(job.chunk_index || 0);
+      const showChunkBar = chunkTotal > 1;
+      el('compile-chunk-progress-wrap').hidden = !showChunkBar;
+      if (showChunkBar) {
+        const clamped = Math.max(0, Math.min(chunkTotal, chunkIndex));
+        const pct = Math.round((clamped * 100) / chunkTotal);
+        el('compile-chunk-progress').value = pct;
+        el('compile-chunk-label').textContent = `第 ${clamped}/${chunkTotal} 段 (${pct}%)`;
+      }
+      const gaps = Array.isArray(job.coverage_gaps) ? job.coverage_gaps : [];
+      el('compile-coverage-gaps').hidden = gaps.length === 0;
+      if (gaps.length > 0) {
+        el('compile-coverage-gaps-detail').textContent = gaps.join('；');
+      }
+
+      const budget = job.budget_error;
+      el('compile-budget-notice').hidden = !budget;
+      if (job.fallback_download_required) {
+        renderFallbackDownloadPrompt(job.fallback_download_required);
+      }
+      suggestedBudgetRange = null;
+      if (budget) {
+        const rangeText = budget.suggested_since_ms != null && budget.suggested_until_ms != null
+          ? `建议可覆盖区间：${dateFormat.format(budget.suggested_since_ms)} 至 ${dateFormat.format(budget.suggested_until_ms)}`
+          : '请缩短时间范围后再试';
+        el('compile-budget-detail').textContent = `所需约 ${budget.required_tokens} tokens，当前上下文可用 ${budget.allowed_input_tokens} tokens（有效窗口 ${budget.effective_ctx}）。${rangeText}`;
+        if (budget.suggested_since_ms != null || budget.suggested_until_ms != null) {
+          suggestedBudgetRange = { since_ms: budget.suggested_since_ms, until_ms: budget.suggested_until_ms };
+        }
+        el('compile-budget-apply').hidden = !suggestedBudgetRange;
+      }
+
+      if (job.phase === 'acquiring' || job.phase === 'preparing' || job.phase === 'running') {
+        message('compile-status', '正在本地脱敏并生成报告（期间已自动暂停实时翻译）…');
+      } else if (job.phase === 'cancelling') {
+        message('compile-status', '正在取消复盘并收尾，收尾完成前保持翻译暂停…');
+      } else if (job.phase === 'cancelled') {
+        message('compile-status', '复盘已取消');
+      } else if (job.phase === 'budget_exceeded') {
+        message('compile-status', '所选范围超出当前上下文预算（未静默截断）', true);
+      } else if (job.phase === 'error') {
+        message('compile-status', job.error || '复盘失败', true);
+      } else if (job.phase === 'ready') {
+        message('compile-status', '分析完成');
+      }
       auditReportId = job.report?.id;
       if (job.report) {
         latestReport = job.report;
         if (currentTab === 'memory' && memoryTab === 'review') refreshHistory();
       }
       if (!viewingHistory) renderReport(latestReport);
-      el('audit-details').hidden = viewingHistory && reportId !== auditReportId;
-      el('audit-summary').textContent = job.audit.length ? `本地隐私审计 Diff · ${job.audit.length} 条` : '本地隐私审计 Diff';
-      el('audit-empty').hidden = !!job.audit.length;
-      el('audit-scroll').hidden = !job.audit.length;
+      const auditRows = job.audit || [];
+      el('audit-details').hidden = (viewingHistory && reportId !== auditReportId) || !auditRows.length;
+      el('audit-summary').textContent = auditRows.length ? `本地隐私审计 Diff · ${auditRows.length} 条` : '本地隐私审计 Diff';
       const auditRuleLabels = {
         REGEX_SECRET: '敏感凭据规则',
         ENTROPY_SECRET: '高熵密钥识别',
@@ -3225,7 +4839,7 @@
         ENTITY_PROJECT: '隐私词表 · 项目',
       };
       const table = document.createDocumentFragment();
-      for (const entry of job.audit) {
+      for (const entry of auditRows) {
         const tr = node('tr');
         const hiddenCred = entry.original_span === '[credential hidden]';
         const origTd = node('td', hiddenCred ? '凭据已隐藏' : entry.original_span, hiddenCred ? 'muted' : '');
@@ -3240,13 +4854,49 @@
         table.append(tr);
       }
       el('audit').replaceChildren(table);
+      renderTraceView();
     }
     listen('compile', 'click', async () => {
       el('compile').disabled = true;
       el('compile').dataset.running = 'true';
       viewingHistory = false;
-      try { renderCompile(await api('/api/compile', compilePayload())); }
-      catch (error) {
+      traceStepPinned = false;
+      selectedTraceStepIdx = null;
+      activeTraceData = null;
+      activeTraceErrorMsg = '';
+      try {
+        renderCompile(await api('/api/compile', compilePayload()));
+        setReportMode('trace', true);
+        startTracePolling();
+      } catch (error) {
+        el('compile').disabled = false;
+        el('compile').dataset.running = 'false';
+        message('compile-status', error.message, true);
+      }
+    });
+    listen('compile-cancel', 'click', () => withButton(el('compile-cancel'), 'compile-status', async () => {
+      if (!currentCompileJobId) return;
+      renderCompile(await api('/api/compile/cancel', { job_id: currentCompileJobId }));
+    }));
+    listen('compile-budget-apply', 'click', async () => {
+      if (!suggestedBudgetRange) return;
+      el('compile').disabled = true;
+      el('compile').dataset.running = 'true';
+      viewingHistory = false;
+      traceStepPinned = false;
+      selectedTraceStepIdx = null;
+      activeTraceData = null;
+      activeTraceErrorMsg = '';
+      try {
+        renderCompile(await api('/api/compile', {
+          perspective: el('perspective').value,
+          range: 'all',
+          ...(suggestedBudgetRange.since_ms != null ? { since_ms: suggestedBudgetRange.since_ms } : {}),
+          ...(suggestedBudgetRange.until_ms != null ? { until_ms: suggestedBudgetRange.until_ms } : {}),
+        }));
+        setReportMode('trace', true);
+        startTracePolling();
+      } catch (error) {
         el('compile').disabled = false;
         el('compile').dataset.running = 'false';
         message('compile-status', error.message, true);
@@ -3339,10 +4989,12 @@
         card.append(node('strong', value), node('span', label, 'muted small'));
         return card;
       }));
+      el('app-stats-details').hidden = !stats.by_app.length;
       el('app-stats').replaceChildren(...stats.by_app.map(item => {
         const dwell = item.total_dwell_ms > 0 ? ` · 停留 ${formatDuration(item.total_dwell_ms)}（${item.dwell_sessions} 次）` : '';
         return node('li', `${item.app} · ${item.active_count} 条当前 / ${item.raw_count} 条历史${dwell}`, 'small');
       }));
+      el('peer-stats-details').hidden = !stats.peers.length;
       el('peer-stats').replaceChildren(...stats.peers.map(peer => node('li', peer, 'small')));
       replaceOptions('peer', stats.peers, '全部联系人');
       replaceOptions('app', stats.by_app.map(item => item.app), '全部应用');
@@ -3403,6 +5055,9 @@
             || li.previousElementSibling?.querySelector('.memory-remove')
             || el('query');
           await api('/api/commits/delete', { id: commit.id });
+          traceCacheByReportId.clear();
+          traceReportIds.clear();
+          if (!compileRunning) { activeTraceData = null; renderTraceView(); }
           await animateItemRemoval(li);
           li.remove();
           recallLoaded = Math.max(0, recallLoaded - 1);
@@ -3491,15 +5146,15 @@
     });
     listen('recall-more', 'click', () => loadRecall(true));
 
-    function isModelReady(cfg, ollama) {
+    function isModelReady(cfg, localLlm, extLocal) {
       if (!cfg) return false;
-      if (cfg.mode === 'custom_api') return Boolean(cfg.api_endpoint && cfg.api_model);
-      if (cfg.mode === 'local_ollama') {
-        const models = ollama?.installed_models;
-        return Boolean(
-          ollama?.running && cfg.local_model && Array.isArray(models) &&
-          models.some(m => m === cfg.local_model || (!cfg.local_model.includes(':') && m === `${cfg.local_model}:latest`))
-        );
+      if (cfg.mode === 'remote_api') return Boolean(cfg.remote_api?.endpoint && cfg.remote_api?.model);
+      if (cfg.mode === 'external_local') {
+        return Boolean(cfg.external_local?.base_url && cfg.external_local?.model && (extLocal?.trust_confirmed || cfg.external_local?.local_confirmed_identity));
+      }
+      if (cfg.mode === 'builtin_local') {
+        const presetId = cfg.builtin?.preset || 'qwen3.5-9b';
+        return Boolean((localLlm?.presets || []).some(p => p.id === presetId && p.installed));
       }
       return false;
     }
@@ -3546,15 +5201,23 @@
         renderTranslatePause(data.translate_pause);
         if (refreshSetup) {
           setupRefreshPending = false;
-          selectedLocalTag = data.config.local_model;
-          el('local-model').value = data.config.local_model;
-          el('ollama-url').value = data.config.ollama_base_url;
+          selectedBuiltinPreset = data.config.builtin?.preset || 'qwen3.5-9b';
+          el('llm-root').value = data.config.builtin?.llm_root || '';
           renderConfig(data.config);
         }
         el('data-dir').textContent = el('data-dir').title = data.data_dir;
         if (version === headerVersion) renderHeader(data.daemon_running, data.daemon_error);
-        renderOllama(data.ollama);
+        renderLocalLlm(data.local_llm);
+        renderExternalLocal(data.external_local);
+        renderActiveLocalTarget(data.active_local_target);
+        latestDailyReviewImpactWarning = Boolean(data.daily_review_impact_warning);
+        if (Array.isArray(data.trace_report_ids)) {
+          traceReportIds = new Set(data.trace_report_ids);
+        }
+        renderDailyReviewStatus(data.daily_review_status);
+        renderDailyReviewImpactWarning();
         if (!privacyLock.locked) {
+          renderDailyReviewConfig(data.config.daily_review);
           const entering = !savedPrompts;
           if (entering) {
             savedPrompts = data.config.prompts;
@@ -3577,22 +5240,24 @@
         if (!initialTabApplied) {
           initialTabApplied = true;
           if (!userSelectedTab) {
-            selectTab(isModelReady(data.config, data.ollama) || privacyLock.locked ? 'memory' : 'model');
+            selectTab(isModelReady(data.config, data.local_llm, data.external_local) || privacyLock.locked ? 'memory' : 'model');
           }
         }
-        if (first || (!data.setup_job.running && data.setup_job.phase === setupPhase)) {
+        if (data.setup_job && (first || data.setup_job.running || data.setup_job.phase !== setupPhase)) {
           renderSetup(data.setup_job);
         }
       } catch (error) { if (request === stateRequest) message('global-message', error.message, true); }
       finally { refreshingState = false; }
     }
     async function pollJobs() {
-      if (!config || checkingJobs || (!isSetupRunning() && !compileRunning)) return;
+      const pollSetup = isSetupRunning();
+      const pollCompile = !privacyLock.locked && compileRunning;
+      if (!config || checkingJobs || (!pollSetup && !pollCompile)) return;
       checkingJobs = true;
       try {
         await Promise.all([
-          isSetupRunning() ? api('/api/ollama/setup').then(renderSetup) : null,
-          compileRunning ? api('/api/compile').then(renderCompile) : null,
+          pollSetup ? api('/api/llm/setup').then(renderSetup) : null,
+          pollCompile ? api('/api/compile').then(renderCompile) : null,
         ]);
       } catch (error) { message('global-message', error.message, true); }
       finally { checkingJobs = false; }

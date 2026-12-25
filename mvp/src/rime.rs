@@ -58,6 +58,7 @@ pub enum RimeOp {
     Enter,
     Clear,
     Cancel,
+    Resync,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,7 +117,8 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
         | RimeOp::Context
         | RimeOp::Enter
         | RimeOp::Clear
-        | RimeOp::Cancel => event.text.is_empty(),
+        | RimeOp::Cancel
+        | RimeOp::Resync => event.text.is_empty(),
     };
     ensure!(valid, "invalid text for RIME event operation");
     Ok(wire)
@@ -260,16 +262,9 @@ impl RimeComposerEngine {
         if let Some(text) = uia_text {
             self.sync_from_uia_edit(context.clone(), text, focus);
         } else {
-            let key = scope_key(context, focus);
-            if let Some(index) = self
-                .suspended
-                .iter()
-                .position(|(saved, _, _)| *saved == key)
-            {
-                let (_, _, mut draft) = self.suspended.remove(index).unwrap();
-                draft.context = context.clone();
-                self.draft = Some(draft);
-            }
+            // Never resurrect a suspended draft in blind mode (no live UIA text);
+            // purge stale suspended entries for this window so old text cannot glue onto fresh typing.
+            self.clear_window((context.window_id, context.process_id));
         }
     }
 
@@ -305,6 +300,18 @@ impl RimeComposerEngine {
             self.suspended.retain(|(saved, _, _)| saved != &key);
         }
         self.draft = None;
+    }
+
+    pub fn clear_window(&mut self, window: (u64, u32)) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| (draft.context.window_id, draft.context.process_id) == window)
+        {
+            self.draft = None;
+        }
+        self.suspended
+            .retain(|((hwnd, pid, _, _), _, _)| (*hwnd, *pid) != window);
     }
 
     pub(crate) fn forget_suspended(&mut self, context: &RimeContext, focus: Option<usize>) {
@@ -350,7 +357,10 @@ impl RimeComposerEngine {
         focus: Option<usize>,
         _now: Instant,
     ) -> Option<NewCommit> {
-        if matches!(event.op, RimeOp::Composing | RimeOp::Context) {
+        if matches!(
+            event.op,
+            RimeOp::Composing | RimeOp::Context | RimeOp::Resync
+        ) {
             return None;
         }
         self.switch_context(&context);
@@ -380,6 +390,7 @@ impl RimeComposerEngine {
             }
             RimeOp::Composing
             | RimeOp::Context
+            | RimeOp::Resync
             | RimeOp::Paste
             | RimeOp::Enter
             | RimeOp::Clear
@@ -486,12 +497,10 @@ fn normalize(text: &str) -> String {
 }
 
 pub const RIME_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_capture.lua");
-pub const RIME_ASCII_LUA_SCRIPT: &str =
-    include_str!("../assets/rime/typeriary_capture_ascii.lua");
+pub const RIME_ASCII_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_capture_ascii.lua");
 pub const RIME_CONTEXT_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_context.lua");
 pub const RIME_CANTONESE_DICT: &str = include_str!("../assets/rime/typeriary_cantonese.txt");
-pub const RIME_CORRECTOR_LUA_SCRIPT: &str =
-    include_str!("../assets/rime/typeriary_corrector.lua");
+pub const RIME_CORRECTOR_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_corrector.lua");
 
 pub fn is_fuzzy_pinyin_schema(schema: &str) -> bool {
     schema == "rime_ice" || (schema.contains("pinyin") && !schema.contains("double_pinyin"))
@@ -771,7 +780,10 @@ fn has_nested_style_horizontal(yaml: &str) -> bool {
         if indent == child_indent {
             style_indent = None;
             if let Some(("style", value)) = yaml_entry(trimmed) {
-                if value.starts_with('{') && flow_mapping_end(value, Some("horizontal")).is_some_and(|(_, _, pos)| pos.is_some()) {
+                if value.starts_with('{')
+                    && flow_mapping_end(value, Some("horizontal"))
+                        .is_some_and(|(_, _, pos)| pos.is_some())
+                {
                     return true;
                 }
                 if value.is_empty() || value.starts_with('#') {
@@ -867,7 +879,10 @@ pub fn patch_weasel_custom_yaml_with_theme(
     theme: RimeThemeMode,
 ) -> (Option<String>, bool) {
     let base = existing.unwrap_or("");
-    let stripped = remove_patch_lines(base, &[WEASEL_STYLE_PATCH_MARKER, WEASEL_THEME_PATCH_MARKER]);
+    let stripped = remove_patch_lines(
+        base,
+        &[WEASEL_STYLE_PATCH_MARKER, WEASEL_THEME_PATCH_MARKER],
+    );
     let mut yaml = restore_weasel_theme_backups(&stripped);
     match theme {
         RimeThemeMode::Default => {
@@ -882,7 +897,10 @@ pub fn patch_weasel_custom_yaml_with_theme(
                 ("style/color_scheme", "firefly_glow_light"),
                 ("style/color_scheme_dark", "firefly_glow_dark"),
                 ("style/horizontal", "true"),
-                ("style/inline_preedit", if inline { "true" } else { "false" }),
+                (
+                    "style/inline_preedit",
+                    if inline { "true" } else { "false" },
+                ),
                 ("style/preedit_type", "composition"),
                 ("style/antialias_mode", "default"),
                 ("style/hover_type", "semi_light"),
@@ -892,7 +910,10 @@ pub fn patch_weasel_custom_yaml_with_theme(
                     "style/font_face",
                     "\"Segoe UI Variable, Noto Sans SC, Microsoft YaHei UI\"",
                 ),
-                ("style/label_font_face", "\"Segoe UI Variable, Noto Sans SC\""),
+                (
+                    "style/label_font_face",
+                    "\"Segoe UI Variable, Noto Sans SC\"",
+                ),
                 (
                     "style/comment_font_face",
                     "\"Segoe UI Variable, Noto Sans SC\"",
@@ -1087,7 +1108,10 @@ pub fn patch_weasel_custom_yaml_with_theme(
     (result, changed)
 }
 
-pub fn patch_weasel_custom_yaml(existing: Option<&str>, horizontal: bool) -> (Option<String>, bool) {
+pub fn patch_weasel_custom_yaml(
+    existing: Option<&str>,
+    horizontal: bool,
+) -> (Option<String>, bool) {
     patch_weasel_custom_yaml_with_theme(existing, horizontal, RimeThemeMode::Default)
 }
 
@@ -1505,6 +1529,10 @@ mod tests {
             event(RimeOp::Cancel, "")
         );
         assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"resync"}"#)?,
+            event(RimeOp::Resync, "")
+        );
+        assert_eq!(
             parse_rime_event(r#"{"v":1,"op":"composing","text":"1"}"#)?,
             event(RimeOp::Composing, "1")
         );
@@ -1534,6 +1562,7 @@ mod tests {
             r#"{"v":1,"op":"context","text":"hello"}"#,
             r#"{"v":1,"op":"clear","text":"x"}"#,
             r#"{"v":1,"op":"cancel","text":"x"}"#,
+            r#"{"v":1,"op":"resync","text":"x"}"#,
             r#"{"v":1,"op":"paste","text":"x"}"#,
             r#"{"v":1,"op":"composing"}"#,
             r#"{"v":1,"op":"composing","text":"true"}"#,
@@ -1617,13 +1646,16 @@ mod tests {
     }
 
     #[test]
-    fn suspended_drafts_restore_only_matching_window_pid_control_and_peer() {
+    fn suspended_drafts_are_not_resurrected_in_blind_mode_and_clear_window_purges_all_tuples() {
         let now = Instant::now();
         let original = context(11, Some("甲"));
         let focus = Some(12);
         let mut drafts = RimeComposerEngine::new();
         drafts.ingest(original.clone(), event(RimeOp::Commit, "旧稿"), now);
         drafts.suspend(focus, now);
+        assert_eq!(drafts.suspended_text(&original, focus, now), Some("旧稿"));
+
+        // Different window/pid/control/peer never match suspended_text.
         let mut other_pid = original.clone();
         other_pid.process_id += 1;
         for (other, hwnd) in [
@@ -1632,19 +1664,47 @@ mod tests {
             (other_pid, focus),
             (original.clone(), Some(14)),
         ] {
-            drafts.restore_or_seed(&other, hwnd, None, now);
-            assert_eq!(drafts.draft_text(), None);
+            assert_eq!(drafts.suspended_text(&other, hwnd, now), None);
         }
-        let mut updated = original;
+
+        // Blind restore_or_seed (uia_text == None) MUST NOT resurrect stale drafts,
+        // and must purge suspended entries for that window so old text cannot glue onto fresh typing.
+        let mut other_window = context(99, Some("丙"));
+        other_window.window_title = "Other".into();
+        drafts.ingest(other_window.clone(), event(RimeOp::Commit, "他窗"), now);
+        drafts.suspend(Some(20), now);
+
+        let mut updated = original.clone();
         updated.window_title = "新标题".into();
         drafts.restore_or_seed(&updated, focus, None, now);
-        drafts.ingest(updated.clone(), event(RimeOp::Commit, "继续"), now);
-        let commit = drafts
-            .ingest_focused(updated, event(RimeOp::Enter, ""), focus, now)
-            .unwrap();
+        assert_eq!(drafts.draft_text(), None);
+        assert_eq!(drafts.suspended_text(&original, focus, now), None);
+        // Other window remains untouched.
         assert_eq!(
-            (commit.window_title.as_str(), commit.text.as_str()),
-            ("新标题", "旧稿继续")
+            drafts.suspended_text(&other_window, Some(20), now),
+            Some("他窗")
+        );
+
+        // clear_window clears active draft AND all suspended tuples across peer/focus keys for that window.
+        let w = (11, 34);
+        drafts.ingest(context(11, Some("甲")), event(RimeOp::Commit, "甲稿"), now);
+        drafts.suspend(Some(1), now);
+        drafts.ingest(context(11, Some("乙")), event(RimeOp::Commit, "乙稿"), now);
+        drafts.suspend(Some(2), now);
+        drafts.ingest(context(11, None), event(RimeOp::Commit, "活跃"), now);
+        drafts.clear_window(w);
+        assert_eq!(drafts.draft_text(), None);
+        assert_eq!(
+            drafts.suspended_text(&context(11, Some("甲")), Some(1), now),
+            None
+        );
+        assert_eq!(
+            drafts.suspended_text(&context(11, Some("乙")), Some(2), now),
+            None
+        );
+        assert_eq!(
+            drafts.suspended_text(&other_window, Some(20), now),
+            Some("他窗")
         );
     }
 
@@ -1691,10 +1751,51 @@ mod tests {
             drafts.suspend(None, now);
         }
         assert_eq!(drafts.suspended.len(), MAX_SUSPENDED);
-        drafts.restore_or_seed(&context(0, None), None, None, now);
-        assert!(drafts.draft_text().is_none());
+        assert_eq!(drafts.suspended_text(&context(0, None), None, now), None);
+        assert_eq!(
+            drafts.suspended_text(&context(1, None), None, now),
+            Some("a")
+        );
         drafts.restore_or_seed(&context(1, None), None, None, now + DRAFT_TTL);
         assert!(drafts.draft_text().is_none() && drafts.suspended.is_empty());
+    }
+
+    #[test]
+    fn resync_is_ignored_by_composer_and_lua_emits_resync_and_clear_shortcuts() {
+        let now = Instant::now();
+        let scope = context(1, Some("A"));
+        let mut engine = RimeComposerEngine::new();
+        engine.ingest(scope.clone(), event(RimeOp::Commit, "你好"), now);
+        assert!(
+            engine
+                .ingest_focused(scope, event(RimeOp::Resync, ""), None, now)
+                .is_none()
+        );
+        assert_eq!(engine.draft_text(), Some("你好"));
+
+        let script = RIME_LUA_SCRIPT.replace("\r\n", "\n");
+        let processor = script
+            .split_once("local function handle_key_inner(key, env)")
+            .unwrap()
+            .1;
+        let composing_pos = processor
+            .find("if env.engine.context:is_composing() then return 2 end")
+            .expect("is_composing guard");
+        let alt_s_pos = processor
+            .find("if key:alt() and (code == 0x73 or code == 0x53) then")
+            .expect("Alt+S handler");
+        assert!(composing_pos < alt_s_pos);
+        assert!(processor.contains(
+            "if key:alt() and (code == 0x73 or code == 0x53) then\n    select_all = false\n    send(\"clear\")\n    return 2\n  end"
+        ));
+        assert!(processor.contains(
+            "elseif code == 0xff0d or code == 0xff8d then\n      select_all = false\n      send(\"clear\")"
+        ));
+        assert!(processor.contains("send(\"resync\")"));
+        assert!(processor.contains("code == 0x7a or code == 0x5a"));
+        assert!(processor.contains("code == 0x79 or code == 0x59"));
+        assert!(processor.contains("code == 0x78 or code == 0x58"));
+        assert!(processor.contains("code == 0xffff or (code >= 0xff50 and code <= 0xff57)"));
     }
 
     #[test]
@@ -1755,13 +1856,29 @@ mod tests {
         let now = Instant::now();
         let scope = context(1, Some("A"));
         let mut engine = RimeComposerEngine::new();
-        assert!(engine.ingest(scope.clone(), event(RimeOp::Composing, "1"), now).is_none());
+        assert!(
+            engine
+                .ingest(scope.clone(), event(RimeOp::Composing, "1"), now)
+                .is_none()
+        );
         assert!(engine.draft_text().is_none());
         engine.ingest(scope.clone(), event(RimeOp::Commit, "你好"), now);
-        assert!(engine.ingest(scope.clone(), event(RimeOp::Composing, "1"), now).is_none());
+        assert!(
+            engine
+                .ingest(scope.clone(), event(RimeOp::Composing, "1"), now)
+                .is_none()
+        );
         assert_eq!(engine.draft_text(), Some("你好"));
-        assert!(engine.ingest(scope.clone(), event(RimeOp::Composing, "0"), now).is_none());
-        assert!(engine.ingest(scope, event(RimeOp::Context, ""), now).is_none());
+        assert!(
+            engine
+                .ingest(scope.clone(), event(RimeOp::Composing, "0"), now)
+                .is_none()
+        );
+        assert!(
+            engine
+                .ingest(scope, event(RimeOp::Context, ""), now)
+                .is_none()
+        );
         assert_eq!(engine.draft_text(), Some("你好"));
         assert!(RIME_LUA_SCRIPT.contains("update_notifier:connect"));
         assert!(RIME_LUA_SCRIPT.contains("ctx:is_composing()"));
@@ -2138,7 +2255,9 @@ mod tests {
             assert!(yaml.contains("punctuator/full_shape"));
             assert!(yaml.contains("\"punctuator/import_preset\": null # typeriary-punct"));
             assert!(yaml.contains("\"punctuator/digit_separators\": \".:\" # typeriary-punct"));
-            assert!(yaml.contains("\"punctuator/digit_separator_action\": commit # typeriary-punct"));
+            assert!(
+                yaml.contains("\"punctuator/digit_separator_action\": commit # typeriary-punct")
+            );
             assert_eq!(patch_schema_punct_yaml(&yaml, true), (yaml.clone(), false));
             let (unpatched, _) = unpatch_schema_custom_yaml(&yaml);
             assert_eq!(unpatched.unwrap().replace("\n}", "}"), original);
@@ -2168,7 +2287,9 @@ mod tests {
         let (created, changed) = patch_weasel_custom_yaml(None, true);
         assert!(changed);
         let created = created.unwrap();
-        assert!(created.contains(&format!("\"style/horizontal\": true {WEASEL_STYLE_PATCH_MARKER}")));
+        assert!(created.contains(&format!(
+            "\"style/horizontal\": true {WEASEL_STYLE_PATCH_MARKER}"
+        )));
         assert_eq!(
             patch_weasel_custom_yaml(Some(&created), true),
             (Some(created.clone()), false)
@@ -2211,18 +2332,19 @@ mod tests {
         assert!(inline.contains("\"style/layout/hilite_padding_x\": 9"));
         assert!(inline.contains("\"style/layout/corner_radius\": 20"));
         assert!(inline.contains("\"style/layout/round_corner\": 15"));
-        assert!(inline.contains("\"preset_color_schemes/firefly_glow_light/border_color\": 0xF5C1CB"));
-        assert!(inline.contains("\"preset_color_schemes/firefly_glow_dark/hilited_candidate_back_color\": 0x42F5D4"));
+        assert!(
+            inline.contains("\"preset_color_schemes/firefly_glow_light/border_color\": 0xF5C1CB")
+        );
+        assert!(inline.contains(
+            "\"preset_color_schemes/firefly_glow_dark/hilited_candidate_back_color\": 0x42F5D4"
+        ));
         assert_eq!(
             patch_weasel_custom_yaml_with_theme(Some(&inline), true, RimeThemeMode::FireflyInline),
             (Some(inline.clone()), false)
         );
 
-        let (stacked, changed) = patch_weasel_custom_yaml_with_theme(
-            Some(&inline),
-            true,
-            RimeThemeMode::FireflyStacked,
-        );
+        let (stacked, changed) =
+            patch_weasel_custom_yaml_with_theme(Some(&inline), true, RimeThemeMode::FireflyStacked);
         assert!(changed);
         let stacked = stacked.unwrap();
         assert!(stacked.contains("\"style/inline_preedit\": false"));
@@ -2318,7 +2440,10 @@ mod tests {
             .unwrap();
         let mut seen = std::collections::HashSet::new();
         for (idx, line) in RIME_CANTONESE_DICT.lines().enumerate().skip(marker_pos + 1) {
-            assert!(!line.is_empty() && !line.starts_with('#'), "line {idx}: {line}");
+            assert!(
+                !line.is_empty() && !line.starts_with('#'),
+                "line {idx}: {line}"
+            );
             let cols: Vec<_> = line.split('\t').collect();
             assert!((2..=3).contains(&cols.len()), "line {idx}: {line}");
             assert!(!cols[0].trim().is_empty(), "empty text on line {idx}");
@@ -2341,7 +2466,11 @@ mod tests {
         assert!(changed);
         assert!(yaml.contains(CORRECTOR_TRANSLATOR));
         assert!(yaml.contains(CANTONESE_TRANSLATOR));
-        assert!(yaml.contains("\"engine/translators/@after last\": table_translator@typeriary_cantonese"));
+        assert!(
+            yaml.contains(
+                "\"engine/translators/@after last\": table_translator@typeriary_cantonese"
+            )
+        );
         assert!(yaml.contains("\"typeriary_cantonese/user_dict\": typeriary_cantonese"));
         assert_eq!(
             patch_schema_cantonese_yaml(&yaml, "rime_ice", true),
@@ -2446,7 +2575,9 @@ mod tests {
             "ascii_composer/switch_key/Caps_Lock",
         ] {
             assert!(
-                created.contains(&format!("\"{key}\": commit_code {ASCII_SWITCH_PATCH_MARKER}")),
+                created.contains(&format!(
+                    "\"{key}\": commit_code {ASCII_SWITCH_PATCH_MARKER}"
+                )),
                 "missing {key}"
             );
         }
@@ -2528,8 +2659,14 @@ mod tests {
         let padded = "patch: { }\n";
         let (step1, changed1) = patch_schema_custom_yaml(Some(padded));
         assert!(changed1 && !step1.contains("{ ,"));
-        let (step2, changed2) =
-            patch_schema_fuzzy_yaml(&step1, "rime_ice", &RimeFuzzyConfig { enabled: true, ..Default::default() });
+        let (step2, changed2) = patch_schema_fuzzy_yaml(
+            &step1,
+            "rime_ice",
+            &RimeFuzzyConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
         assert!(changed2 && !step2.contains("{ ,"));
         let after_remove_first = remove_patch_lines(&step2, &[PATCH_MARKER]);
         assert!(!after_remove_first.contains("{ ,") && !after_remove_first.contains("{\n  ,"));

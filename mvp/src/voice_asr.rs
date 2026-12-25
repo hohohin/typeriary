@@ -86,8 +86,7 @@ fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        meta.file_attributes()
-            & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+        meta.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
             != 0
     }
     #[cfg(not(windows))]
@@ -268,7 +267,9 @@ pub fn validate_tar_entries(listing: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub use win::{LocalAsrEngine, MicRecorder, VoiceSetupJob, VoiceSetupManager, install_voice_assets};
+pub use win::{
+    LocalAsrEngine, MicRecorder, VoiceSetupJob, VoiceSetupManager, install_voice_assets,
+};
 
 #[cfg(windows)]
 mod win {
@@ -320,7 +321,7 @@ mod win {
     };
     use zeroize::Zeroizing;
 
-    use crate::ollama::{is_loopback, parse_windows_proxy_server, windows_proxy_server};
+    use crate::net_util::{is_loopback, parse_windows_proxy_server, windows_proxy_server};
 
     // ---------------------------------------------------------------------
     // VoiceSetupManager & installer
@@ -463,7 +464,11 @@ mod win {
         let path = Path::new(raw).components().as_path();
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("无法访问{label}本地源 {}", path.display()))?;
-        ensure!(!is_link(&meta), "{label}本地源不能是符号链接：{}", path.display());
+        ensure!(
+            !is_link(&meta),
+            "{label}本地源不能是符号链接：{}",
+            path.display()
+        );
         if meta.is_dir() {
             return Ok(AssetSource::LocalDir(path.into()));
         }
@@ -473,7 +478,9 @@ mod win {
             .unwrap_or_default()
             .to_ascii_lowercase();
         ensure!(
-            meta.is_file() && meta.len() > 0 && (lower.ends_with(".tar.bz2") || lower.ends_with(".tar")),
+            meta.is_file()
+                && meta.len() > 0
+                && (lower.ends_with(".tar.bz2") || lower.ends_with(".tar")),
             "{label}本地源必须是目录或非空 .tar.bz2/.tar 文件：{}",
             path.display()
         );
@@ -534,11 +541,7 @@ mod win {
 
     fn check_dest(path: &Path) -> Result<()> {
         match fs::symlink_metadata(path) {
-            Ok(meta) => ensure!(
-                !is_link(&meta),
-                "目标路径不能是链接：{}",
-                path.display()
-            ),
+            Ok(meta) => ensure!(!is_link(&meta), "目标路径不能是链接：{}", path.display()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -552,14 +555,12 @@ mod win {
         check_dest(dest)?;
         let temp = parent.join(format!(
             ".{}.{}.tmp",
-            dest.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("asset"),
+            dest.file_name().and_then(|n| n.to_str()).unwrap_or("asset"),
             hex::encode(Vault::generate_key().as_ref())
         ));
         let copy_res = (|| -> Result<()> {
-            let mut input = fs::File::open(src)
-                .with_context(|| format!("无法读取源文件 {}", src.display()))?;
+            let mut input =
+                fs::File::open(src).with_context(|| format!("无法读取源文件 {}", src.display()))?;
             let mut out = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -726,7 +727,11 @@ mod win {
 
     fn collect_regular_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let meta = fs::symlink_metadata(dir)?;
-        ensure!(!is_link(&meta) && meta.is_dir(), "目录异常：{}", dir.display());
+        ensure!(
+            !is_link(&meta) && meta.is_dir(),
+            "目录异常：{}",
+            dir.display()
+        );
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -1051,9 +1056,8 @@ mod win {
                 let _ = ready.send(Err(anyhow!("初始化录音缓冲区失败（错误码 {res}）")));
                 return Zeroizing::new(Vec::new());
             }
-            let add_res = unsafe {
-                waveInAddBuffer(hwi, &mut *slots[idx].1, size_of::<WAVEHDR>() as u32)
-            };
+            let add_res =
+                unsafe { waveInAddBuffer(hwi, &mut *slots[idx].1, size_of::<WAVEHDR>() as u32) };
             if add_res != MMSYSERR_NOERROR {
                 unsafe {
                     let _ = waveInReset(hwi);
@@ -1095,11 +1099,8 @@ mod win {
                             hdr.dwBytesRecorded = 0;
                             hdr.dwFlags &= !WHDR_DONE;
                             unsafe {
-                                let _ = waveInAddBuffer(
-                                    hwi,
-                                    &mut **hdr,
-                                    size_of::<WAVEHDR>() as u32,
-                                );
+                                let _ =
+                                    waveInAddBuffer(hwi, &mut **hdr, size_of::<WAVEHDR>() as u32);
                             }
                         }
                     }
@@ -1541,8 +1542,8 @@ mod win {
             let status = detect_voice_status(&self.data_dir);
             ensure!(status.ready, "尚未安装离线语音运行时或 SenseVoice 模型");
 
-            let abs_dll = fs::canonicalize(&paths.api_dll)
-                .unwrap_or_else(|_| paths.api_dll.clone());
+            let abs_dll =
+                fs::canonicalize(&paths.api_dll).unwrap_or_else(|_| paths.api_dll.clone());
             let wide_dll = path_wide(&abs_dll);
             let module = unsafe {
                 LoadLibraryExW(
@@ -1616,8 +1617,7 @@ mod win {
                 .context("模型路径包含空字节")?;
             let tokens_c = CString::new(paths.tokens_file.to_string_lossy().as_bytes())
                 .context("词表路径包含空字节")?;
-            let threads = thread::available_parallelism()
-                .map_or(2, |n| n.get().clamp(2, 4)) as i32;
+            let threads = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)) as i32;
 
             let mut config: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
             config.feat_config = SherpaOnnxFeatureConfig {
@@ -1640,7 +1640,9 @@ mod win {
                 unsafe {
                     let _ = FreeLibrary(module);
                 }
-                return Err(anyhow!("创建 SenseVoice 离线识别器失败，请检查模型文件是否完整"));
+                return Err(anyhow!(
+                    "创建 SenseVoice 离线识别器失败，请检查模型文件是否完整"
+                ));
             }
 
             self.loaded = Some(LoadedRecognizer {
@@ -1668,12 +1670,7 @@ mod win {
 
             let n = i32::try_from(samples.len()).context("音频长度超出限制")?;
             unsafe {
-                (loaded.api.accept_waveform)(
-                    stream,
-                    VOICE_SAMPLE_RATE as i32,
-                    samples.as_ptr(),
-                    n,
-                );
+                (loaded.api.accept_waveform)(stream, VOICE_SAMPLE_RATE as i32, samples.as_ptr(), n);
                 (loaded.api.decode_stream)(loaded.recognizer, stream);
             }
             let result = unsafe { (loaded.api.get_result)(stream) };
@@ -1728,7 +1725,10 @@ mod win {
         fn sherpa_config_structs_are_nonzero_and_pointer_aligned() {
             assert!(size_of::<SherpaOnnxOfflineModelConfig>() > 0);
             assert!(size_of::<SherpaOnnxOfflineRecognizerConfig>() > 0);
-            assert_eq!(std::mem::offset_of!(SherpaOnnxOfflineRecognizerResult, text), 0);
+            assert_eq!(
+                std::mem::offset_of!(SherpaOnnxOfflineRecognizerResult, text),
+                0
+            );
             assert_eq!(
                 std::mem::align_of::<SherpaOnnxOfflineRecognizerConfig>(),
                 std::mem::align_of::<*const u8>()
@@ -1752,7 +1752,11 @@ mod win {
             let mut files = Vec::new();
             fs::create_dir_all(&extracted).unwrap();
             fs::copy(rt_src.join(SHERPA_API_DLL), extracted.join(SHERPA_API_DLL)).unwrap();
-            fs::copy(rt_src.join(ONNXRUNTIME_DLL), extracted.join(ONNXRUNTIME_DLL)).unwrap();
+            fs::copy(
+                rt_src.join(ONNXRUNTIME_DLL),
+                extracted.join(ONNXRUNTIME_DLL),
+            )
+            .unwrap();
             collect_regular_files(&extracted, &mut files).unwrap();
             assert_eq!(files.len(), 2);
 
@@ -1814,7 +1818,10 @@ mod tests {
             clean_sense_voice_text("<|zh|><|NEUTRAL|><|Speech|><|withitn|>你好，\r\n世界\t!"),
             "你好， 世界 !"
         );
-        assert_eq!(clean_sense_voice_text("<|en|>Hello\0\u{07} world\n"), "Hello world");
+        assert_eq!(
+            clean_sense_voice_text("<|en|>Hello\0\u{07} world\n"),
+            "Hello world"
+        );
         assert_eq!(clean_sense_voice_text("<|nospeech|>   "), "");
         assert_eq!(clean_sense_voice_text("  直接保留文本  "), "直接保留文本");
     }
@@ -1832,9 +1839,7 @@ mod tests {
         click[1200] = 0.2;
         assert!(!audio_has_speech(&click));
         // Steady flat low-amplitude fan hum (±0.009, no modulation).
-        let hum: Vec<f32> = (0..4800)
-            .map(|i| 0.009 * (i as f32 * 0.15).sin())
-            .collect();
+        let hum: Vec<f32> = (0..4800).map(|i| 0.009 * (i as f32 * 0.15).sin()).collect();
         // Wait: verify amplitude/RMS of steady sine: peak 0.009 < MIN_FRAME_PEAK (0.015),
         // also test a steady square/hum right above RMS/peak gate with flat envelope.
         assert!(!audio_has_speech(&hum));
@@ -1851,15 +1856,15 @@ mod tests {
         assert!(audio_has_speech(&soft_burst));
 
         // Continuous loud speech-level sine.
-        let loud: Vec<f32> = (0..4800)
-            .map(|i| 0.08 * (i as f32 * 0.18).sin())
-            .collect();
+        let loud: Vec<f32> = (0..4800).map(|i| 0.08 * (i as f32 * 0.18).sin()).collect();
         assert!(audio_has_speech(&loud));
     }
 
     #[test]
     fn validate_tar_entries_blocks_traversal_and_absolute_paths() {
-        assert!(validate_tar_entries("./sherpa-onnx/lib/sherpa-onnx-c-api.dll\nfoo/bar.txt\n").is_ok());
+        assert!(
+            validate_tar_entries("./sherpa-onnx/lib/sherpa-onnx-c-api.dll\nfoo/bar.txt\n").is_ok()
+        );
         assert!(validate_tar_entries("../evil.dll\n").is_err());
         assert!(validate_tar_entries("dir/../../evil.dll\n").is_err());
         assert!(validate_tar_entries("/etc/passwd\n").is_err());

@@ -62,7 +62,11 @@ impl ThemeIconSpec {
                 self.bottom[1] as f32,
                 self.bottom[2] as f32,
             ],
-            mark: [self.mark[0] as f32, self.mark[1] as f32, self.mark[2] as f32],
+            mark: [
+                self.mark[0] as f32,
+                self.mark[1] as f32,
+                self.mark[2] as f32,
+            ],
             rim: [self.rim[0] as f32, self.rim[1] as f32, self.rim[2] as f32],
         }
     }
@@ -211,9 +215,9 @@ pub fn is_valid_theme_id(id: &str) -> bool {
         && bytes.len() <= MAX_THEME_ID_LEN
         && bytes[0].is_ascii_alphanumeric()
         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes.iter().all(|&b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
-        })
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 pub fn is_safe_css_color(value: &str) -> bool {
@@ -545,7 +549,10 @@ impl ThemeRegistry {
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CUSTOM_THEME_BYTES {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.len() > MAX_CUSTOM_THEME_BYTES
+                {
                     continue;
                 }
                 let Ok(bytes) = fs::read(&path) else {
@@ -1313,7 +1320,10 @@ mod tests {
 
     fn assert_contrast(label: &str, fg: [u8; 3], bg: [u8; 3]) {
         let ratio = contrast(fg, bg);
-        assert!(ratio >= 4.5, "{label} contrast {ratio:.2} < 4.5 ({fg:?} vs {bg:?})");
+        assert!(
+            ratio >= 4.5,
+            "{label} contrast {ratio:.2} < 4.5 ({fg:?} vs {bg:?})"
+        );
     }
 
     #[test]
@@ -1337,37 +1347,125 @@ mod tests {
                 let spark = parse_hex_rgb(&colors.spark).unwrap();
                 let spark_on = parse_hex_rgb(&colors.spark_on).unwrap();
 
-                assert_contrast(&format!("{}:{mode}:text_primary/app", def.id), text_primary, bg_app);
-                assert_contrast(&format!("{}:{mode}:text_primary/surface", def.id), text_primary, bg_surface);
-                assert_contrast(&format!("{}:{mode}:text_secondary/surface", def.id), text_secondary, bg_surface);
-                assert_contrast(&format!("{}:{mode}:text_muted/elevated", def.id), text_muted, bg_elevated);
-                assert_contrast(&format!("{}:{mode}:on_accent/accent", def.id), on_accent, accent);
-                assert_contrast(&format!("{}:{mode}:on_accent/accent_hover", def.id), on_accent, accent_hover);
-                assert_contrast(&format!("{}:{mode}:accent_text/elevated", def.id), accent_text, bg_elevated);
-                assert_contrast(&format!("{}:{mode}:sidebar_text/sidebar", def.id), sidebar_text, bg_sidebar);
-                assert_contrast(&format!("{}:{mode}:sidebar_muted/card", def.id), sidebar_muted, sidebar_card_bg);
-                assert_contrast(&format!("{}:{mode}:spark_on/spark", def.id), spark_on, spark);
+                assert_contrast(
+                    &format!("{}:{mode}:text_primary/app", def.id),
+                    text_primary,
+                    bg_app,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:text_primary/surface", def.id),
+                    text_primary,
+                    bg_surface,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:text_secondary/surface", def.id),
+                    text_secondary,
+                    bg_surface,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:text_muted/elevated", def.id),
+                    text_muted,
+                    bg_elevated,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:on_accent/accent", def.id),
+                    on_accent,
+                    accent,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:on_accent/accent_hover", def.id),
+                    on_accent,
+                    accent_hover,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:accent_text/elevated", def.id),
+                    accent_text,
+                    bg_elevated,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:sidebar_text/sidebar", def.id),
+                    sidebar_text,
+                    bg_sidebar,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:sidebar_muted/card", def.id),
+                    sidebar_muted,
+                    sidebar_card_bg,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:spark_on/spark", def.id),
+                    spark_on,
+                    spark,
+                );
                 let mark_fg = parse_hex_rgb(colors.resolved_mark_fg()).unwrap();
                 let mark_bg = parse_hex_rgb(colors.resolved_mark_bg()).unwrap();
-                assert_contrast(&format!("{}:{mode}:mark_fg/mark_bg", def.id), mark_fg, mark_bg);
+                assert_contrast(
+                    &format!("{}:{mode}:mark_fg/mark_bg", def.id),
+                    mark_fg,
+                    mark_bg,
+                );
                 if let Some(active_bg) = parse_hex_rgb(&colors.sidebar_active_bg) {
                     let active_fg = parse_hex_rgb(&colors.sidebar_active_text).unwrap();
-                    assert_contrast(&format!("{}:{mode}:sidebar_active", def.id), active_fg, active_bg);
+                    assert_contrast(
+                        &format!("{}:{mode}:sidebar_active", def.id),
+                        active_fg,
+                        active_bg,
+                    );
                 }
             }
 
             for (mode, p) in [("hud_light", &def.hud_light), ("hud_dark", &def.hud_dark)] {
-                assert_contrast(&format!("{}:{mode}:text_primary", def.id), p.text_primary, p.surface);
-                assert_contrast(&format!("{}:{mode}:text_muted", def.id), p.text_muted, p.surface);
-                assert_contrast(&format!("{}:{mode}:on_accent", def.id), p.on_accent, p.accent);
-                assert_contrast(&format!("{}:{mode}:on_accent_hover", def.id), p.on_accent, p.accent_hover);
-                assert_contrast(&format!("{}:{mode}:on_accent_pressed", def.id), p.on_accent, p.accent_pressed);
+                assert_contrast(
+                    &format!("{}:{mode}:text_primary", def.id),
+                    p.text_primary,
+                    p.surface,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:text_muted", def.id),
+                    p.text_muted,
+                    p.surface,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:on_accent", def.id),
+                    p.on_accent,
+                    p.accent,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:on_accent_hover", def.id),
+                    p.on_accent,
+                    p.accent_hover,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:on_accent_pressed", def.id),
+                    p.on_accent,
+                    p.accent_pressed,
+                );
                 assert_contrast(&format!("{}:{mode}:pod_fg", def.id), p.pod_btn_fg, p.pod_bg);
-                assert_contrast(&format!("{}:{mode}:pod_hover", def.id), p.pod_btn_hover_fg, p.pod_btn_hover);
-                assert_contrast(&format!("{}:{mode}:pod_disabled", def.id), p.pod_btn_disabled_text, p.pod_bg);
-                assert_contrast(&format!("{}:{mode}:think_on", def.id), p.think_on_fg, p.think_on_bg);
-                assert_contrast(&format!("{}:{mode}:active_tint", def.id), p.active_tint_fg, p.active_tint_bg);
-                assert_contrast(&format!("{}:{mode}:close_hover", def.id), p.close_hover_fg, p.close_hover_bg);
+                assert_contrast(
+                    &format!("{}:{mode}:pod_hover", def.id),
+                    p.pod_btn_hover_fg,
+                    p.pod_btn_hover,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:pod_disabled", def.id),
+                    p.pod_btn_disabled_text,
+                    p.pod_bg,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:think_on", def.id),
+                    p.think_on_fg,
+                    p.think_on_bg,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:active_tint", def.id),
+                    p.active_tint_fg,
+                    p.active_tint_bg,
+                );
+                assert_contrast(
+                    &format!("{}:{mode}:close_hover", def.id),
+                    p.close_hover_fg,
+                    p.close_hover_bg,
+                );
             }
         }
     }
@@ -1409,7 +1507,10 @@ mod tests {
         let registry = ThemeRegistry::load(&dir);
         let list = registry.public_list();
         assert_eq!(list.len(), 4);
-        assert!(list.iter().any(|item| item.id == "mint_studio" && !item.builtin));
+        assert!(
+            list.iter()
+                .any(|item| item.id == "mint_studio" && !item.builtin)
+        );
         assert!(!list.iter().any(|item| item.id == "bad_theme"));
         assert_eq!(registry.resolve("firefly_cockpit").name, "萤光撞色舱");
 
@@ -1432,7 +1533,8 @@ mod tests {
     }
 
     #[test]
-    fn render_all_themes_css_emits_mark_tokens_and_handles_omitted_mark_fields() -> anyhow::Result<()> {
+    fn render_all_themes_css_emits_mark_tokens_and_handles_omitted_mark_fields()
+    -> anyhow::Result<()> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
