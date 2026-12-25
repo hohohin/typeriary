@@ -186,13 +186,18 @@ fn self_integrity_level() -> Option<u32> {
     *LEVEL.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }).ok())
 }
 
+const HIGH_INTEGRITY: u32 = 0x3000;
+
+fn integrity_is_accessible(target: u32, current: u32) -> bool {
+    target < HIGH_INTEGRITY && target <= current
+}
+
 fn process_accessible_name(pid: u32) -> Option<String> {
     let process =
         OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
     let target = integrity_level(process.0).ok()?;
     let current = self_integrity_level()?;
-    const HIGH_INTEGRITY: u32 = 0x3000;
-    if target >= HIGH_INTEGRITY || target > current {
+    if !integrity_is_accessible(target, current) {
         return None;
     }
     let mut stack = [0u16; 512];
@@ -241,8 +246,7 @@ fn is_accessible_integrity(pid: u32) -> bool {
     let Some(current) = self_integrity_level() else {
         return false;
     };
-    const HIGH_INTEGRITY: u32 = 0x3000;
-    target < HIGH_INTEGRITY && target <= current
+    integrity_is_accessible(target, current)
 }
 
 pub fn foreground_wechat(process: &str) -> Option<Window> {
@@ -325,9 +329,18 @@ mod tests {
 
     #[test]
     fn integrity_check_allows_current_process_and_fails_closed_for_invalid_pid() {
+        assert!(integrity_is_accessible(0x2000, 0x2000));
+        assert!(integrity_is_accessible(0x1000, 0x2000));
+        assert!(!integrity_is_accessible(0x2000, 0x1000));
+        assert!(!integrity_is_accessible(0x3000, 0x3000));
+        assert!(!integrity_is_accessible(0x4000, 0x4000));
+
         let current = integrity_level(unsafe { GetCurrentProcess() }).unwrap();
         assert!(current > 0);
-        assert!(is_accessible_integrity(std::process::id()));
+        assert_eq!(
+            is_accessible_integrity(std::process::id()),
+            current < HIGH_INTEGRITY
+        );
         assert!(!is_accessible_integrity(0));
     }
 }
