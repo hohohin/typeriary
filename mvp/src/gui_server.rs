@@ -1549,10 +1549,33 @@ impl AppState {
             return active_local.clone();
         }
         let provider = cfg.translate.cloud.provider;
-        let slot = cfg.translate.cloud.slot(provider);
-        let has_key = slot
-            .api_key
-            .as_deref()
+        if provider.is_custom() {
+            let custom = &cfg.translate.cloud.custom;
+            let endpoint = custom.endpoint.trim();
+            let model = custom.model.trim();
+            let available = !endpoint.is_empty() && !model.is_empty();
+            let reason = if endpoint.is_empty() {
+                Some("请先填写自定义节点的地址".to_owned())
+            } else if model.is_empty() {
+                Some("请先填写自定义节点的模型名称".to_owned())
+            } else {
+                None
+            };
+            return json!({
+                "available": available,
+                "kind": "cloud",
+                "provider": provider.id(),
+                "provider_name": provider.display_name(),
+                "model": model,
+                "origin": custom.origin(),
+                "reason": reason,
+            });
+        }
+        let has_key = cfg
+            .translate
+            .cloud
+            .builtin_slot(provider)
+            .and_then(|s| s.api_key.as_deref())
             .map(str::trim)
             .is_some_and(|k| !k.is_empty());
         json!({
@@ -1560,7 +1583,7 @@ impl AppState {
             "kind": "cloud",
             "provider": provider.id(),
             "provider_name": provider.display_name(),
-            "model": slot.effective_model(provider),
+            "model": provider.fixed_model().unwrap_or(""),
             "origin": provider.official_origin(),
             "reason": (!has_key).then(|| format!("请先为「{}」填写或复用 API 密钥", provider.display_name())),
         })
@@ -1574,13 +1597,10 @@ impl AppState {
                     json!({
                         "id": p.id(),
                         "name": p.display_name(),
+                        "pill_label": p.pill_label(),
+                        "is_custom": p.is_custom(),
                         "official_origin": p.official_origin(),
-                        "default_model": p.default_model(),
-                        "preset_models": p
-                            .preset_models()
-                            .iter()
-                            .map(|(id, label)| json!({ "id": id, "label": label }))
-                            .collect::<Vec<_>>(),
+                        "fixed_model": p.fixed_model(),
                     })
                 })
                 .collect(),

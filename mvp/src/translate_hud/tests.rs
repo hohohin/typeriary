@@ -3809,7 +3809,7 @@ fn cloud_translate_loop_waits_full_1000ms_and_blocks_secret_without_hitting_serv
         crate::config::TranslateCloudProvider::Glm,
         &base_url,
         "glm-4.5-flash",
-        "sk-hud-idle-test-5678",
+        Some("sk-hud-idle-test-5678"),
         1,
     )
     .unwrap();

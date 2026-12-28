@@ -485,10 +485,18 @@ pub fn resolve_translation_target(
 
 fn resolve_cloud_translation_target(config: &GuiConfig) -> TranslationTargetResolution {
     let provider = config.translate.cloud.provider;
-    let slot = config.translate.cloud.slot(provider);
-    if slot
-        .api_key
-        .as_deref()
+    if provider.is_custom() {
+        if config.translate.cloud.custom.endpoint.trim().is_empty() {
+            return TranslationTargetResolution::Blocked("请先填写自定义节点的地址".into());
+        }
+        if config.translate.cloud.custom.model.trim().is_empty() {
+            return TranslationTargetResolution::Blocked("请先填写自定义节点的模型名称".into());
+        }
+    } else if config
+        .translate
+        .cloud
+        .builtin_slot(provider)
+        .and_then(|s| s.api_key.as_deref())
         .map(str::trim)
         .is_none_or(str::is_empty)
     {
@@ -908,12 +916,14 @@ pub(crate) fn provider_tag(config: &GuiConfig, think: bool) -> u64 {
     let mut tag = DefaultHasher::new();
     if config.translate.is_cloud() {
         let provider = config.translate.cloud.provider;
-        let model = config
-            .translate
-            .cloud
-            .slot(provider)
-            .effective_model(provider);
-        (10u8, provider.id(), model, config.routing_revision).hash(&mut tag);
+        (
+            10u8,
+            provider.id(),
+            config.translate.cloud.active_endpoint(),
+            config.translate.cloud.active_model(),
+            config.routing_revision,
+        )
+            .hash(&mut tag);
         return tag.finish();
     }
     think.hash(&mut tag);
@@ -1238,13 +1248,12 @@ fn classify_http_status_error(
     if let Some(provider) = cloud_provider {
         return match status {
             401 | 403 => StreamError::Failed(anyhow!("云端 API 密钥无效或无权限（HTTP {status}）")),
-            404 if provider == TranslateCloudProvider::Doubao
-                || lower.contains("invalidendpointormodel") =>
-            {
-                StreamError::Failed(anyhow!(
-                    "未找到模型或接入点，请检查火山方舟模型 ID / ep- 接入点"
-                ))
-            }
+            404 if provider == TranslateCloudProvider::Doubao => StreamError::Failed(anyhow!(
+                "未找到模型，请检查火山方舟是否已开通 doubao-seed-2-1-lite-260915"
+            )),
+            404 if provider == TranslateCloudProvider::Custom => StreamError::Failed(anyhow!(
+                "未找到该模型或接口路径，请检查自定义节点地址与模型名称"
+            )),
             429 | 503 => StreamError::Busy(anyhow!("云端服务限流或繁忙（HTTP {status}）")),
             code => StreamError::Failed(anyhow!("云端翻译服务返回 HTTP {code}")),
         };
@@ -1310,7 +1319,7 @@ fn request_translation(
     if let Some(provider) = cloud_provider {
         // Cloud endpoints never receive local `chat_template_kwargs` or `reasoning_effort`.
         // Explicitly disable vendor default CoT when applicable and supported.
-        let send_thinking_disabled = provider.sends_thinking_disabled_for_model(target.model())
+        let send_thinking_disabled = provider.sends_thinking_disabled()
             && cached_caps
                 .as_ref()
                 .is_none_or(|c| c.supports_thinking_param != Some(false));
@@ -3102,8 +3111,8 @@ mod tests {
         let cloud = VerifiedCloudTranslateTarget::from_test_loopback(
             TranslateCloudProvider::Doubao,
             &base_url,
-            "doubao-seed-1-6-flash-250828",
-            "sk-cloud-test-9999",
+            "doubao-seed-2-1-lite-260915",
+            Some("sk-cloud-test-9999"),
             3,
         )?;
         let target = VerifiedTranslationTarget::Cloud(cloud);
@@ -3191,6 +3200,60 @@ mod tests {
             caps.get(&key).and_then(|c| c.supports_thinking_param),
             Some(false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_http_cloud_target_works_without_api_key_or_thinking_param() -> Result<()> {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+        let cloud = VerifiedCloudTranslateTarget::from_test_loopback(
+            TranslateCloudProvider::Custom,
+            &base_url,
+            "custom-translate-model",
+            None,
+            4,
+        )?;
+        let target = VerifiedTranslationTarget::Cloud(cloud);
+        let agent = translation_agent_for_translation_target(&target, true)?;
+        let caps = CapabilityCache::new();
+
+        let mock = std::thread::spawn(move || -> Result<()> {
+            let mut req = server.recv()?;
+            assert_eq!(req.url(), "/v1/chat/completions");
+            assert!(!req.headers().iter().any(|h| h.field.equiv("Authorization")));
+            let mut raw = String::new();
+            req.as_reader().read_to_string(&mut raw)?;
+            let body: Value = serde_json::from_str(&raw)?;
+            assert_eq!(body["model"], "custom-translate-model");
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("chat_template_kwargs").is_none());
+            assert!(body.get("reasoning_effort").is_none());
+            req.respond(
+                Response::from_string(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n",
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                ),
+            )?;
+            Ok(())
+        });
+
+        let ok_res = translate_with_agent_draft_and_caps_unified(
+            &agent,
+            &target,
+            TranslateTarget::AutoZhEn,
+            true,
+            "你好",
+            None,
+            &caps,
+            target.origin(),
+            |_| StreamControl::Continue,
+        )?;
+        assert_eq!(ok_res.translated, "Hi");
+        mock.join().unwrap()?;
         Ok(())
     }
 }

@@ -1387,15 +1387,21 @@
                   <p id="translate-local-target-note" class="small muted"></p>
                 </div>
                 <div class="translate-cloud-panel" id="translate-cloud-panel" hidden>
-                  <div class="cloud-provider-pills" id="translate-cloud-providers" role="group" aria-label="内置云端翻译链路"></div>
-                  <div class="field">
-                    <label for="translate-cloud-model-select">模型</label>
-                    <select id="translate-cloud-model-select" class="mono"></select>
-                    <input id="translate-cloud-model-custom" class="mono" spellcheck="false" placeholder="输入模型 ID" hidden>
+                  <div class="cloud-provider-pills" id="translate-cloud-providers" role="group" aria-label="云端翻译链路"></div>
+                  <p id="translate-cloud-fixed-model" class="small muted mono"></p>
+                  <div id="translate-cloud-custom-fields" class="stack" hidden>
+                    <div class="field">
+                      <label for="translate-cloud-custom-endpoint">节点地址（HTTP / HTTPS）</label>
+                      <input id="translate-cloud-custom-endpoint" class="mono" type="url" spellcheck="false" placeholder="http://127.0.0.1:8080/v1 或 https://api.example.com/v1">
+                    </div>
+                    <div class="field">
+                      <label for="translate-cloud-custom-model">模型名称</label>
+                      <input id="translate-cloud-custom-model" class="mono" spellcheck="false" placeholder="输入模型名称">
+                    </div>
                   </div>
                   <div class="field">
                     <div class="row spread">
-                      <label for="translate-cloud-api-key">API 密钥</label>
+                      <label id="translate-cloud-api-key-label" for="translate-cloud-api-key">API 密钥</label>
                       <button type="button" class="secondary small" id="translate-cloud-reuse-key" hidden>复用「模型配置」密钥</button>
                     </div>
                     <div class="row">
@@ -1409,7 +1415,7 @@
                   <div class="row">
                     <button type="button" id="translate-cloud-save" class="primary">保存云端配置</button>
                   </div>
-                  <p class="small muted cloud-privacy-note">停止输入满 1 秒后直连官方 HTTPS 单段翻译；本机自动拦截密码框、黑名单应用及疑似密钥/手机号/卡号。</p>
+                  <p class="small muted cloud-privacy-note">停止输入满 1 秒后发起单段翻译；本机自动拦截密码框、黑名单应用及疑似密钥/手机号/卡号。</p>
                 </div>
                 <div class="filters">
                   <div class="field">
@@ -1801,7 +1807,7 @@
     const el = id => document.getElementById(id);
     const listen = (id, event, fn) => el(id).addEventListener(event, fn);
     const providers = {
-      doubao: ['https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-1-6-flash-250828'],
+      doubao: ['https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-2-1-lite-260915'],
       deepseek: ['https://api.deepseek.com/v1', 'deepseek-chat'],
       glm: ['https://open.bigmodel.cn/api/paas/v4', 'glm-4.5-flash'],
       dashscope: ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'],
@@ -4405,57 +4411,29 @@
       el('translate-cloud-key-visibility').setAttribute('aria-pressed', String(show));
       el('translate-cloud-key-visibility').textContent = show ? '隐藏' : '显示';
     }
-    function renderTranslateCloudModelOptions(providerId, desiredModel) {
-      const meta = cloudProviderMeta(providerId);
-      const select = el('translate-cloud-model-select');
-      const customInput = el('translate-cloud-model-custom');
-      const presets = Array.isArray(meta?.preset_models) ? meta.preset_models : [];
-      const options = presets.map(m => new Option(m.label, m.id));
-      options.push(new Option('手动输入模型 ID / 接入点…', '__custom__'));
-      select.replaceChildren(...options);
-      const modelValue = (desiredModel ?? cloudSlot(providerId).model ?? '').trim();
-      const matchedPreset = modelValue && presets.some(m => m.id === modelValue);
-      if (!modelValue && presets.length > 0) {
-        select.value = presets[0].id;
-        customInput.hidden = true;
-        customInput.value = '';
-      } else if (matchedPreset) {
-        select.value = modelValue;
-        customInput.hidden = true;
-        customInput.value = modelValue;
-      } else {
-        select.value = '__custom__';
-        customInput.hidden = false;
-        customInput.value = modelValue;
-      }
-      customInput.placeholder = providerId === 'doubao'
-        ? '例如：doubao-seed-1-6-flash-250828 或 ep- 接入点 ID'
-        : '输入模型 ID';
-    }
-    function selectedTranslateCloudModel() {
-      const sel = el('translate-cloud-model-select').value;
-      if (sel === '__custom__') return el('translate-cloud-model-custom').value.trim();
-      return sel.trim();
-    }
     function renderTranslateCloudPanel() {
       if (!savedTranslate) return;
       const providersBox = el('translate-cloud-providers');
       const list = latestTranslateCloudProviders.length ? latestTranslateCloudProviders : [
-        { id: 'doubao', name: '火山豆包', default_model: 'doubao-seed-1-6-flash-250828', preset_models: [] },
-        { id: 'deepseek', name: 'DeepSeek', default_model: 'deepseek-chat', preset_models: [] },
-        { id: 'glm', name: '智谱 GLM', default_model: 'glm-4.5-flash', preset_models: [] },
+        { id: 'doubao', name: '火山豆包', pill_label: '火山豆包', is_custom: false, fixed_model: 'doubao-seed-2-1-lite-260915' },
+        { id: 'deepseek', name: 'DeepSeek', pill_label: 'DeepSeek', is_custom: false, fixed_model: 'deepseek-chat' },
+        { id: 'glm', name: '智谱 GLM', pill_label: '智谱 GLM', is_custom: false, fixed_model: 'glm-4.5-flash' },
+        { id: 'custom', name: '自定义', pill_label: '+ 自定义', is_custom: true, fixed_model: null },
       ];
       providersBox.replaceChildren(...list.map(p => {
         const slot = cloudSlot(p.id);
+        const ready = p.is_custom
+          ? Boolean((slot.endpoint || '').trim() && (slot.model || '').trim())
+          : Boolean(slot.has_api_key);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'cloud-provider-pill' + (p.id === translateCloudSelectedProvider ? ' active' : '');
         btn.setAttribute('aria-pressed', String(p.id === translateCloudSelectedProvider));
         const dot = document.createElement('span');
-        dot.className = 'dot' + (slot.has_api_key ? ' on' : '');
+        dot.className = 'dot' + (ready ? ' on' : '');
         dot.setAttribute('aria-hidden', 'true');
         const label = document.createElement('span');
-        label.textContent = p.name;
+        label.textContent = p.pill_label || p.name;
         btn.append(dot, label);
         btn.addEventListener('click', async () => {
           if (p.id === translateCloudSelectedProvider) return;
@@ -4469,19 +4447,37 @@
         });
         return btn;
       }));
+      const isCustom = translateCloudSelectedProvider === 'custom';
+      const meta = cloudProviderMeta(translateCloudSelectedProvider);
       const activeSlot = cloudSlot(translateCloudSelectedProvider);
-      if (!translateCloudDirty && document.activeElement !== el('translate-cloud-model-select') && document.activeElement !== el('translate-cloud-model-custom')) {
-        renderTranslateCloudModelOptions(translateCloudSelectedProvider, activeSlot.model || '');
+      el('translate-cloud-fixed-model').hidden = isCustom;
+      el('translate-cloud-custom-fields').hidden = !isCustom;
+      if (!isCustom) {
+        const fixedModel = meta?.fixed_model || activeSlot.effective_model || '';
+        el('translate-cloud-fixed-model').textContent = fixedModel ? `内置模型：${fixedModel}` : '';
+      } else if (!translateCloudDirty) {
+        if (document.activeElement !== el('translate-cloud-custom-endpoint')) {
+          el('translate-cloud-custom-endpoint').value = activeSlot.endpoint || '';
+        }
+        if (document.activeElement !== el('translate-cloud-custom-model')) {
+          el('translate-cloud-custom-model').value = activeSlot.model || '';
+        }
       }
-      el('translate-cloud-reuse-key').hidden = !activeSlot.can_reuse_review_key;
+      el('translate-cloud-api-key-label').textContent = isCustom ? 'API 密钥（可选）' : 'API 密钥';
+      el('translate-cloud-api-key').placeholder = isCustom ? '如节点需要鉴权，请粘贴 API Key' : '粘贴该平台的 API Key';
+      const customOriginChanged = isCustom
+        && origin(el('translate-cloud-custom-endpoint').value) !== origin(activeSlot.endpoint || '');
+      el('translate-cloud-reuse-key').hidden = !activeSlot.can_reuse_review_key || customOriginChanged;
       el('translate-cloud-clear-key').setAttribute('aria-pressed', String(translateCloudClearKey));
       el('translate-cloud-clear-key').textContent = translateCloudClearKey ? '撤销清空' : '清空';
       el('translate-cloud-clear-key').hidden = !activeSlot.has_api_key && !translateCloudClearKey;
       el('translate-cloud-key-status').textContent = translateCloudClearKey
         ? '保存后将清空当前链路的已存密钥。'
-        : activeSlot.has_api_key
-          ? `已加密保存 · ${activeSlot.api_key_hint || 'DPAPI'}`
-          : '未保存 API 密钥。';
+        : !activeSlot.has_api_key
+          ? (isCustom ? '未保存密钥（免鉴权节点可留空）。' : '未保存 API 密钥。')
+          : customOriginChanged
+            ? '节点地址来源已变更，保存后需重新填写密钥。'
+            : `已加密保存 · ${activeSlot.api_key_hint || 'DPAPI'}`;
     }
     function renderTranslateFields() {
       const cloudMode = isCloudTranslateMode();
@@ -4498,12 +4494,19 @@
       el('translate-think-delay-wrap').hidden = cloudMode || !el('translate-think').checked;
       el('translate-think').disabled = cloudMode || !!el('translate-think').dataset.busy;
       el('translate-think-delay').disabled = cloudMode;
+      const isCustom = translateCloudSelectedProvider === 'custom';
+      const customSlot = cloudSlot('custom');
       const targetReady = cloudMode
-        ? Boolean(cloudSlot(translateCloudSelectedProvider).has_api_key || el('translate-cloud-api-key').value.trim())
+        ? (isCustom
+            ? Boolean((el('translate-cloud-custom-endpoint').value.trim() || customSlot.endpoint || '').trim()
+                && (el('translate-cloud-custom-model').value.trim() || customSlot.model || '').trim())
+            : Boolean(cloudSlot(translateCloudSelectedProvider).has_api_key || el('translate-cloud-api-key').value.trim()))
         : Boolean(latestActiveLocalTarget?.available);
       el('translate-test').title = targetReady
         ? ''
-        : (cloudMode ? '请先填写或复用 API 密钥' : '需先配置可用的本机推理目标');
+        : (cloudMode
+            ? (isCustom ? '请先填写自定义节点地址与模型名称' : '请先填写或复用 API 密钥')
+            : '需先配置可用的本机推理目标');
       if (cloudMode) renderTranslateCloudPanel();
     }
     function renderTranslatePause(pause) {
@@ -4566,8 +4569,11 @@
     function collectTranslateCloudUpdate() {
       const cloud = {
         provider: translateCloudSelectedProvider,
-        model: selectedTranslateCloudModel(),
       };
+      if (translateCloudSelectedProvider === 'custom') {
+        cloud.endpoint = el('translate-cloud-custom-endpoint').value.trim();
+        cloud.model = el('translate-cloud-custom-model').value.trim();
+      }
       const key = el('translate-cloud-api-key').value.trim();
       if (key) cloud.api_key = key;
       else if (translateCloudClearKey) cloud.clear_api_key = true;
@@ -4593,13 +4599,11 @@
       translateCloudSelectedProvider = savedTranslate.cloud?.provider || translateCloudSelectedProvider || 'doubao';
       saveTranslatePatch({ backend: 'cloud' }, '已切换为云端 API 翻译（停止输入满 1 秒后触发）');
     });
-    listen('translate-cloud-model-select', 'change', () => {
-      const isCustom = el('translate-cloud-model-select').value === '__custom__';
-      el('translate-cloud-model-custom').hidden = !isCustom;
-      if (isCustom) el('translate-cloud-model-custom').focus();
+    listen('translate-cloud-custom-endpoint', 'input', () => {
       markTranslateCloudDirty(true);
+      renderTranslateCloudPanel();
     });
-    listen('translate-cloud-model-custom', 'input', () => markTranslateCloudDirty(true));
+    listen('translate-cloud-custom-model', 'input', () => markTranslateCloudDirty(true));
     listen('translate-cloud-api-key', 'input', () => {
       translateCloudClearKey = false;
       markTranslateCloudDirty(true);

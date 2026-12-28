@@ -16,6 +16,8 @@ use std::{
 
 pub const CONTEXT_QUERY_BUDGET: Duration = Duration::from_millis(50);
 const CONTEXT_TTL: Duration = Duration::from_millis(500);
+const CONTEXT_MISS_TTL: Duration = Duration::from_secs(15);
+const CONTEXT_TIMEOUT_TTL: Duration = Duration::from_secs(15);
 const APP_SESSION: &str = "[App-Session]";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -158,11 +160,18 @@ pub(crate) struct TitleRequest {
     pub(crate) reply: SyncSender<Option<String>>,
 }
 
+enum TitleQueryOutcome {
+    Hit(String),
+    Miss,
+    TimedOut,
+}
+
 struct CachedTitle {
     process_id: u32,
     window_title: String,
     expires: Instant,
     label: String,
+    hit: bool,
 }
 
 pub(crate) struct ContextResolver {
@@ -210,21 +219,26 @@ impl ContextResolver {
             let match_cached = self.cache.get(&context.window_id).filter(|entry| {
                 entry.process_id == context.process_id
                     && entry.window_title == context.window_title
-                    && !(refresh_peer && rule.target == Target::PeerName)
+                    && !(refresh_peer && rule.target == Target::PeerName && entry.hit)
             });
             let label = if let Some(entry) = match_cached {
                 entry.label.clone()
             } else {
-                let label = self
-                    .query(context, &rule.paths)
-                    .unwrap_or_else(|| APP_SESSION.to_owned());
+                let (label, ttl, hit) = match self.query(context, &rule.paths) {
+                    TitleQueryOutcome::Hit(name) => (name, CONTEXT_TTL, true),
+                    TitleQueryOutcome::Miss => (APP_SESSION.to_owned(), CONTEXT_MISS_TTL, false),
+                    TitleQueryOutcome::TimedOut => {
+                        (APP_SESSION.to_owned(), CONTEXT_TIMEOUT_TTL, false)
+                    }
+                };
                 self.cache.insert(
                     context.window_id,
                     CachedTitle {
                         process_id: context.process_id,
                         window_title: context.window_title.clone(),
-                        expires: Instant::now() + CONTEXT_TTL,
+                        expires: Instant::now() + ttl,
                         label: label.clone(),
+                        hit,
                     },
                 );
                 label
@@ -243,10 +257,11 @@ impl ContextResolver {
         context.session_label = label;
     }
 
-    fn query(&self, context: &ContextSnapshot, paths: &Arc<[TitlePath]>) -> Option<String> {
+    fn query(&self, context: &ContextSnapshot, paths: &Arc<[TitlePath]>) -> TitleQueryOutcome {
         let deadline = Instant::now() + CONTEXT_QUERY_BUDGET;
         let (reply, response) = mpsc::sync_channel(1);
-        self.requests
+        if self
+            .requests
             .try_send(TitleRequest {
                 window_id: context.window_id,
                 process_id: context.process_id,
@@ -254,14 +269,21 @@ impl ContextResolver {
                 deadline,
                 reply,
             })
-            .ok()?;
-        let answer = response
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()?;
-        if Instant::now() >= deadline {
-            return None;
+            .is_err()
+        {
+            return TitleQueryOutcome::TimedOut;
         }
-        answer.and_then(|name| nonempty(&name).map(str::to_owned))
+        let Ok(answer) = response.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        else {
+            return TitleQueryOutcome::TimedOut;
+        };
+        if Instant::now() >= deadline {
+            return TitleQueryOutcome::TimedOut;
+        }
+        match answer.and_then(|name| nonempty(&name).map(str::to_owned)) {
+            Some(name) => TitleQueryOutcome::Hit(name),
+            None => TitleQueryOutcome::Miss,
+        }
     }
 }
 
@@ -385,6 +407,71 @@ mod tests {
         resolver.resolve(&mut cleared, true);
         assert_eq!(cleared.peer_name.as_deref(), Some("新群"));
         assert!(!first.same_session_key(&cleared));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn negative_and_timeout_caches_skip_refresh_peer_while_pid_or_title_changes_requery() {
+        let (mut resolver, worker) = ContextResolver::new(Adapters::built_in().unwrap());
+        let server = thread::spawn(move || {
+            // 1. Initial query returns Miss (Ok(None)).
+            let req = worker.recv().unwrap();
+            let _ = req.reply.send(None);
+            // 2. PID change bypasses negative cache -> returns Hit.
+            let req = worker.recv().unwrap();
+            assert_eq!(req.process_id, 12);
+            let _ = req.reply.send(Some("甲群".into()));
+            // 3. refresh_peer on Hit re-queries -> returns Hit.
+            let req = worker.recv().unwrap();
+            let _ = req.reply.send(Some("乙群".into()));
+            // 4. Title change triggers query that times out (ignore reply).
+            let _timed_out = worker.recv().unwrap();
+            // 5. Title change again bypasses timeout cache -> returns Hit.
+            let req = worker.recv().unwrap();
+            assert_eq!(req.process_id, 12);
+            let _ = req.reply.send(Some("丙群".into()));
+        });
+
+        let mut miss = snapshot("dingtalk.exe", "钉钉");
+        resolver.resolve(&mut miss, false);
+        assert!(miss.peer_name.is_none());
+        assert_eq!(miss.session_label, APP_SESSION);
+
+        // refresh_peer must NOT re-query a cached Miss.
+        let mut miss_refresh = snapshot("dingtalk.exe", "钉钉");
+        resolver.resolve(&mut miss_refresh, true);
+        assert!(miss_refresh.peer_name.is_none());
+        assert_eq!(miss_refresh.session_label, APP_SESSION);
+
+        // PID change bypasses Miss cache.
+        let mut pid_changed = snapshot("dingtalk.exe", "钉钉");
+        pid_changed.process_id = 12;
+        resolver.resolve(&mut pid_changed, false);
+        assert_eq!(pid_changed.peer_name.as_deref(), Some("甲群"));
+
+        // refresh_peer DOES re-query a cached Hit.
+        let mut hit_refresh = snapshot("dingtalk.exe", "钉钉");
+        hit_refresh.process_id = 12;
+        resolver.resolve(&mut hit_refresh, true);
+        assert_eq!(hit_refresh.peer_name.as_deref(), Some("乙群"));
+
+        // Window title change triggers timeout.
+        let mut title_a = snapshot("dingtalk.exe", "钉钉 A");
+        title_a.process_id = 12;
+        resolver.resolve(&mut title_a, false);
+        assert!(title_a.peer_name.is_none());
+
+        // refresh_peer must NOT re-query a cached TimedOut entry.
+        let mut title_a_refresh = snapshot("dingtalk.exe", "钉钉 A");
+        title_a_refresh.process_id = 12;
+        resolver.resolve(&mut title_a_refresh, true);
+        assert!(title_a_refresh.peer_name.is_none());
+
+        // New window title bypasses timeout cache.
+        let mut title_b = snapshot("dingtalk.exe", "钉钉 B");
+        title_b.process_id = 12;
+        resolver.resolve(&mut title_b, false);
+        assert_eq!(title_b.peer_name.as_deref(), Some("丙群"));
         server.join().unwrap();
     }
 

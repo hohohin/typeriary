@@ -527,6 +527,7 @@ fn check_config_credentials(dir: &Path) -> DoctorCheck {
             || is_plaintext(root.pointer("/translate/cloud/doubao/api_key"))
             || is_plaintext(root.pointer("/translate/cloud/deepseek/api_key"))
             || is_plaintext(root.pointer("/translate/cloud/glm/api_key"))
+            || is_plaintext(root.pointer("/translate/cloud/custom/api_key"))
             || is_plaintext(root.get("external_local").and_then(|e| e.get("api_key")))
             || is_plaintext(root.get("remote_api").and_then(|r| r.get("api_key")))
         {
@@ -968,7 +969,7 @@ mod tests {
     fn plaintext_cloud_translate_api_keys_warn_without_exposing_secrets() -> anyhow::Result<()> {
         let dir = ScratchDir::new()?;
         let secret = "sk-cloud-plaintext-doctor-5566";
-        for provider in ["doubao", "deepseek", "glm"] {
+        for provider in ["doubao", "deepseek", "glm", "custom"] {
             let mut cloud = serde_json::Map::new();
             cloud.insert(provider.into(), serde_json::json!({ "api_key": secret }));
             fs::write(

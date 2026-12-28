@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.1 — 2026-12-28
+
+- **实时翻译云端链路升级与 `+ 自定义` 通道**：内置 3 链路（火山豆包 / DeepSeek / 智谱 GLM）改为固定只读模型（火山豆包升级至 `doubao-seed-2-1-lite-260915`、DeepSeek `deepseek-chat`、智谱 GLM `glm-4.5-flash`），移除内置链路模型下拉覆盖；新增 `+ 自定义` 通道支持 HTTP/HTTPS 节点地址、自定义模型与可选来源绑定 DPAPI 密钥（禁用重定向），同样仅在停止输入满 1000 ms 后执行单段直译并在出站前执行本机秘密拦截。
+- **UIA 卡顿防护、钉钉会话采集隔离与实时翻译瞬态容错**：`poc/capture-win`（`win_sensor.rs` / `adapter.rs`）引入 `IUIAutomationCacheRequest` 缓存读取、窗口级卡顿退避与重操作冷却（`WindowUiaHealth`）、未命中/超时 15 s 负缓存（`CONTEXT_MISS_TTL` / `CONTEXT_TIMEOUT_TTL`），并将钉钉独立 UIA 线程预算收敛至 35 ms、增加 `5 s → 15 s → 60 s` 指数退避（超时保留已有联系人）；`mvp/src/rime_pipe.rs` 为 `ForegroundInspector` 增加 100 ms COM 超时、150 ms 总预算与 400 ms 瞬态冷却，`InspectOutcome::Transient` 瞬态卡顿不再清空活跃译文，同时放宽 `focused_control` 对 `focus = None` 的容错并支持跨进程嵌套控件校验。
+
 ## v1.2.0 — 2026-12-28
 
 - **实时翻译新增内置官方云端链路（火山豆包 / DeepSeek / 智谱 GLM）**：`translate.backend` 支持独立于主引擎在 `local`（默认）与 `cloud` 之间切换。内置 3 个官方 HTTPS 域名硬编码链路（`deny_unknown_fields` 禁止写入任意自定义云端地址），各槽位独立存储模型与 DPAPI 加密 `api_key`，支持一键复用同厂商复盘密钥且明文绝不回传前端。

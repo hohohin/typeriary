@@ -62,15 +62,28 @@ const POLL_MIN_SLEEP: Duration = Duration::from_millis(25);
 const PID_IDENTITY_TTL: Duration = Duration::from_secs(2);
 const PID_CACHE_MAX: usize = 64;
 const HIGH_INTEGRITY: u32 = 0x3000;
-const MAX_ANCESTORS: usize = 48;
+const MAX_ANCESTORS: usize = 96;
 const FOCUS_BECAME_PASSWORD: windows::core::HRESULT = windows::core::HRESULT(0x8004_F001u32 as i32);
 const MAX_SCOPE_BYTES: usize = 4096;
 const MAX_TEXT_UNITS: usize = 32_768;
 const PLACEHOLDER_MAX_DEPTH: usize = 2;
 const PLACEHOLDER_MAX_NODES: usize = 8;
-const DINGTALK_PEER_TTL: Duration = Duration::from_millis(500);
-const DINGTALK_HEADER_MAX_DEPTH: usize = 6;
-const DINGTALK_HEADER_MAX_NODES: usize = 48;
+const FOCUS_UIA_TIMEOUT_MS: u32 = 80;
+const FOCUS_SAMPLE_BUDGET: Duration = Duration::from_millis(100);
+const STALL_THRESHOLD: Duration = Duration::from_millis(60);
+const HEAVY_SKIP_COOLDOWN: Duration = Duration::from_secs(30);
+const WINDOW_BACKOFF_MS: &[u64] = &[400, 800, 1_500, 3_000];
+const DINGTALK_PEER_TTL: Duration = Duration::from_secs(2);
+const DINGTALK_NOT_FOUND_TTL: Duration = Duration::from_secs(3);
+const DINGTALK_QUERY_BUDGET: Duration = Duration::from_millis(35);
+const DINGTALK_HEADER_MAX_DEPTH: usize = 4;
+const DINGTALK_HEADER_MAX_NODES: usize = 24;
+const DINGTALK_HEADER_MAX_ANCESTORS: usize = 32;
+const DINGTALK_BACKOFF_MS: &[u64] = &[5_000, 15_000, 60_000];
+const UIA_ERROR_TIMEOUT: windows::core::HRESULT = windows::core::HRESULT(0x8007_05B4u32 as i32);
+const UIA_TIMEOUT_HR: windows::core::HRESULT = windows::core::HRESULT(UIA_E_TIMEOUT as i32);
+const UIA_GONE_HR: windows::core::HRESULT =
+    windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SensorMode {
@@ -114,21 +127,59 @@ impl WindowsSensor {
             .spawn(move || {
                 let mut state: Option<LazyDingTalkUia> = None;
                 for request in dingtalk_rx {
+                    if Instant::now() >= request.deadline {
+                        let _ = request.reply.send(DingTalkHeaderOutcome::BusyOrTimedOut);
+                        continue;
+                    }
                     if state.is_none() {
                         state = Apartment::enter().ok().and_then(|apartment| {
-                            create_automation_with_walker(CONTEXT_QUERY_BUDGET.as_millis() as u32)
-                                .ok()
-                                .map(|(client, walker)| LazyDingTalkUia {
-                                    walker,
-                                    client,
-                                    _apartment: apartment,
-                                })
+                            let (client, raw_walker) = create_automation_with_walker(
+                                DINGTALK_QUERY_BUDGET.as_millis() as u32,
+                            )
+                            .ok()?;
+                            let control_walker = unsafe { client.ControlViewWalker() }.ok()?;
+                            let ancestor_cache = create_cache_request(
+                                &client,
+                                &[
+                                    UIA_ProcessIdPropertyId,
+                                    UIA_ControlTypePropertyId,
+                                    UIA_IsPasswordPropertyId,
+                                    UIA_NativeWindowHandlePropertyId,
+                                    UIA_AutomationIdPropertyId,
+                                    UIA_ClassNamePropertyId,
+                                    UIA_BoundingRectanglePropertyId,
+                                ],
+                            )
+                            .ok()?;
+                            let node_cache = create_cache_request(
+                                &client,
+                                &[
+                                    UIA_ProcessIdPropertyId,
+                                    UIA_ControlTypePropertyId,
+                                    UIA_AutomationIdPropertyId,
+                                    UIA_ClassNamePropertyId,
+                                    UIA_BoundingRectanglePropertyId,
+                                    UIA_IsPasswordPropertyId,
+                                    UIA_NamePropertyId,
+                                ],
+                            )
+                            .ok()?;
+                            Some(LazyDingTalkUia {
+                                client,
+                                raw_walker,
+                                control_walker,
+                                ancestor_cache,
+                                node_cache,
+                                _apartment: apartment,
+                            })
                         });
                     }
-                    let peer = state.as_ref().and_then(|lazy| {
-                        read_dingtalk_header_isolated(&lazy.client, &lazy.walker, &request)
-                    });
-                    let _ = request.reply.send(peer);
+                    let outcome = state
+                        .as_ref()
+                        .map_or(DingTalkHeaderOutcome::BusyOrTimedOut, |lazy| {
+                            read_dingtalk_header_isolated(lazy, &request)
+                        });
+                    let _ = request.reply.send(outcome);
                 }
             })?;
 
@@ -174,10 +225,13 @@ impl WindowsSensor {
                             _ => POLL_INTERVAL,
                         }
                     };
-                    // Always yield at least POLL_MIN_SLEEP so a slow app never causes a tight RPC flood.
-                    let sleep = target_interval
-                        .saturating_sub(start.elapsed())
-                        .max(POLL_MIN_SLEEP);
+                    let elapsed = start.elapsed();
+                    // Always yield at least POLL_MIN_SLEEP, and back off proportionally
+                    // when a sample stalls so a slow window never enters a tight RPC flood.
+                    let mut sleep = target_interval.saturating_sub(elapsed).max(POLL_MIN_SLEEP);
+                    if elapsed >= STALL_THRESHOLD {
+                        sleep = sleep.max(elapsed.min(Duration::from_millis(500)));
+                    }
                     thread::sleep(sleep);
                 }
             })?;
@@ -192,8 +246,11 @@ struct LazyTitleUia {
 }
 
 struct LazyDingTalkUia {
-    walker: IUIAutomationTreeWalker,
     client: IUIAutomation,
+    raw_walker: IUIAutomationTreeWalker,
+    control_walker: IUIAutomationTreeWalker,
+    ancestor_cache: IUIAutomationCacheRequest,
+    node_cache: IUIAutomationCacheRequest,
     _apartment: Apartment,
 }
 
@@ -487,20 +544,153 @@ fn error_access(error: &Error) -> Access {
     }
 }
 
+fn create_cache_request(
+    client: &IUIAutomation,
+    props: &[UIA_PROPERTY_ID],
+) -> WinResult<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = client.CreateCacheRequest()?;
+        req.SetTreeScope(TreeScope_Element)?;
+        for &prop in props {
+            req.AddProperty(prop)?;
+        }
+        Ok(req)
+    }
+}
+
+fn is_uia_stall_error(error: &Error) -> bool {
+    let code = error.code();
+    code == UIA_TIMEOUT_HR
+        || code == RPC_E_CALL_REJECTED
+        || code == RPC_E_SERVERCALL_RETRYLATER
+        || code == UIA_ERROR_TIMEOUT
+}
+
+fn is_element_gone_error(error: &Error) -> bool {
+    error.code() == UIA_GONE_HR
+}
+
+fn is_password_cached(element: &IUIAutomationElement) -> WinResult<bool> {
+    let value = unsafe { element.GetCachedPropertyValue(UIA_IsPasswordPropertyId)? };
+    strict_bool(&value).ok_or_else(|| Error::from(E_FAIL))
+}
+
+#[derive(Debug, Default)]
+struct WindowUiaHealth {
+    consecutive_stalls: u32,
+    backoff_until: Option<Instant>,
+    skip_heavy_until: Option<Instant>,
+}
+
+impl WindowUiaHealth {
+    fn in_backoff(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    fn skip_heavy(&self, now: Instant) -> bool {
+        self.skip_heavy_until.is_some_and(|until| now < until)
+    }
+
+    fn record_stall(&mut self, now: Instant) {
+        let idx = (self.consecutive_stalls as usize).min(WINDOW_BACKOFF_MS.len() - 1);
+        self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
+        self.backoff_until = Some(now + Duration::from_millis(WINDOW_BACKOFF_MS[idx]));
+        self.skip_heavy_until = Some(now + HEAVY_SKIP_COOLDOWN);
+    }
+
+    fn record_fast_success(&mut self) {
+        self.consecutive_stalls = 0;
+        self.backoff_until = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DingTalkHeaderOutcome {
+    Found(String),
+    NotFound,
+    BusyOrTimedOut,
+}
+
+#[derive(Debug, Default)]
+struct DingTalkBackoff {
+    consecutive_timeouts: u32,
+    backoff_until: Option<Instant>,
+}
+
+impl DingTalkBackoff {
+    fn in_backoff(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    fn record_timeout(&mut self, now: Instant) -> Instant {
+        let idx = (self.consecutive_timeouts as usize).min(DINGTALK_BACKOFF_MS.len() - 1);
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        let until = now + Duration::from_millis(DINGTALK_BACKOFF_MS[idx]);
+        self.backoff_until = Some(until);
+        until
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_timeouts = 0;
+        self.backoff_until = None;
+    }
+}
+
+fn apply_dingtalk_outcome(
+    key: (u64, u32, u64),
+    previous_peer: Option<String>,
+    outcome: DingTalkHeaderOutcome,
+    backoff: &mut DingTalkBackoff,
+    now: Instant,
+) -> (Option<String>, CachedDingTalkPeer) {
+    match outcome {
+        DingTalkHeaderOutcome::Found(peer) => {
+            backoff.reset();
+            let cached = CachedDingTalkPeer {
+                key,
+                expires: now + DINGTALK_PEER_TTL,
+                peer: Some(peer.clone()),
+            };
+            (Some(peer), cached)
+        }
+        DingTalkHeaderOutcome::NotFound => {
+            backoff.reset();
+            let cached = CachedDingTalkPeer {
+                key,
+                expires: now + DINGTALK_NOT_FOUND_TTL,
+                peer: None,
+            };
+            (None, cached)
+        }
+        DingTalkHeaderOutcome::BusyOrTimedOut => {
+            let until = backoff.record_timeout(now);
+            let cached = CachedDingTalkPeer {
+                key,
+                expires: until,
+                peer: previous_peer.clone(),
+            };
+            (previous_peer, cached)
+        }
+    }
+}
+
 struct DingTalkRequest {
     window_id: u64,
     pid: u32,
     deadline: Instant,
-    reply: mpsc::SyncSender<Option<String>>,
+    reply: mpsc::SyncSender<DingTalkHeaderOutcome>,
 }
 
 struct Worker {
     client: IUIAutomation,
     walker: IUIAutomationTreeWalker,
+    ancestor_cache: IUIAutomationCacheRequest,
     dingtalk_requests: mpsc::SyncSender<DingTalkRequest>,
     guard: LocalPrivacyGuard,
     resolver: ContextResolver,
     dingtalk_peer: Option<CachedDingTalkPeer>,
+    dingtalk_backoff: HashMap<(u64, u32), DingTalkBackoff>,
+    window_health: HashMap<(u64, u32), WindowUiaHealth>,
     pid_cache: HashMap<u32, (Instant, String, u32)>,
     integrity: u32,
     focus: Option<TrackedFocus>,
@@ -547,7 +737,20 @@ impl Worker {
         resolver: ContextResolver,
         dingtalk_requests: mpsc::SyncSender<DingTalkRequest>,
     ) -> Result<Self, UiaInitError> {
-        let (client, walker) = create_automation_with_walker(150)?;
+        let (client, walker) = create_automation_with_walker(FOCUS_UIA_TIMEOUT_MS)?;
+        let ancestor_cache = create_cache_request(
+            &client,
+            &[
+                UIA_ProcessIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_NativeWindowHandlePropertyId,
+            ],
+        )
+        .map_err(|source| UiaInitError {
+            stage: "CreateCacheRequest(ancestor)",
+            source,
+        })?;
         let integrity =
             integrity_level(unsafe { GetCurrentProcess() }).map_err(|source| UiaInitError {
                 stage: "integrity_level(GetCurrentProcess())",
@@ -556,15 +759,40 @@ impl Worker {
         Ok(Self {
             client,
             walker,
+            ancestor_cache,
             dingtalk_requests,
             integrity,
             guard,
             resolver,
             dingtalk_peer: None,
+            dingtalk_backoff: HashMap::new(),
+            window_health: HashMap::new(),
             pid_cache: HashMap::new(),
             focus: None,
             next_id: 1,
         })
+    }
+
+    fn is_allowed_element_pid(&mut self, window: Window, elem_pid: u32) -> WinResult<bool> {
+        if elem_pid == window.pid {
+            return Ok(true);
+        }
+        if elem_pid == 0 || elem_pid == std::process::id() {
+            return Ok(false);
+        }
+        let (process, level) = self.cached_process_identity(elem_pid)?;
+        Ok(self.guard.check(&process, false) == Access::Normal
+            && window_access(self.integrity, level, level >= HIGH_INTEGRITY) == Access::Normal)
+    }
+
+    fn prune_window_maps(&mut self, now: Instant) {
+        if self.window_health.len() > 32 {
+            self.window_health
+                .retain(|_, h| h.in_backoff(now) || h.skip_heavy(now));
+        }
+        if self.dingtalk_backoff.len() > 32 {
+            self.dingtalk_backoff.retain(|_, b| b.in_backoff(now));
+        }
     }
 
     fn cached_process_identity(&mut self, pid: u32) -> WinResult<(String, u32)> {
@@ -635,35 +863,80 @@ impl Worker {
             return window.restricted(access);
         }
 
-        match self.read_focus(window, process) {
-            Ok(event) => event,
+        let win_key = (window.id(), window.pid);
+        let now = Instant::now();
+        self.prune_window_maps(now);
+        if self
+            .window_health
+            .get(&win_key)
+            .is_some_and(|h| h.in_backoff(now))
+        {
+            return window.restricted(Access::Unavailable);
+        }
+        let skip_heavy = self
+            .window_health
+            .get(&win_key)
+            .is_some_and(|h| h.skip_heavy(now));
+        let started = Instant::now();
+        match self.read_focus(window, process, skip_heavy, started + FOCUS_SAMPLE_BUDGET) {
+            Ok(event) => {
+                if started.elapsed() >= STALL_THRESHOLD {
+                    self.window_health
+                        .entry(win_key)
+                        .or_default()
+                        .record_stall(Instant::now());
+                } else if let Some(health) = self.window_health.get_mut(&win_key) {
+                    health.record_fast_success();
+                }
+                event
+            }
             Err(error) => {
                 let access = error_access(&error);
+                if access == Access::Unavailable || started.elapsed() >= STALL_THRESHOLD {
+                    self.window_health
+                        .entry(win_key)
+                        .or_default()
+                        .record_stall(Instant::now());
+                }
                 self.clear_focus_for_access(window, access);
                 window.restricted(access)
             }
         }
     }
 
-    fn read_focus(&mut self, window: Window, process: String) -> WinResult<SensorEvent> {
-        let element = unsafe { self.client.GetFocusedElement()? };
-        let privacy = self.guard.check(&process, is_password(&element)?);
+    fn read_focus(
+        &mut self,
+        window: Window,
+        process: String,
+        skip_heavy: bool,
+        deadline: Instant,
+    ) -> WinResult<SensorEvent> {
+        let element = unsafe {
+            self.client
+                .GetFocusedElementBuildCache(&self.ancestor_cache)?
+        };
+        let privacy = self.guard.check(&process, is_password_cached(&element)?);
         if privacy.blocked() {
             self.clear_focus();
             return Ok(window.restricted(privacy));
         }
-        if unsafe { element.CurrentProcessId()? } as u32 != window.pid || !window.is_foreground() {
+        let elem_pid = unsafe { element.CachedProcessId()? } as u32;
+        if !self.is_allowed_element_pid(window, elem_pid)? || !window.is_foreground() {
             self.clear_focus_for_access(window, Access::Unavailable);
             return Ok(window.restricted(Access::Unavailable));
         }
-        // Check same-focus identity BEFORE walking up to 48 UIA ancestors or running placeholder BFS.
+        // Check same-focus identity BEFORE walking UIA ancestors or running placeholder BFS.
+        // Propagate transient COM errors instead of minting a bogus new control_id.
         let same_focus = if let Some(focus) = self
             .focus
             .as_ref()
             .filter(|focus| focus.window.hwnd == window.hwnd && focus.window.pid == window.pid)
         {
-            optional_pattern_call(unsafe { self.client.CompareElements(&focus.element, &element) })?
-                .is_some_and(|equal| equal.as_bool())
+            match unsafe { self.client.CompareElements(&focus.element, &element) } {
+                Ok(equal) => equal.as_bool(),
+                Err(err) if is_element_gone_error(&err) => false,
+                Err(err) => return Err(err),
+            }
         } else {
             false
         };
@@ -671,7 +944,7 @@ impl Worker {
             let focus = self.focus.as_ref().unwrap();
             (focus.control_type, focus.in_collection, None)
         } else {
-            let path = self.focus_path(window, &element)?;
+            let path = self.focus_path(window, &element, deadline)?;
             if path.is_password {
                 self.clear_focus();
                 return Ok(window.restricted(Access::BlockedPassword));
@@ -687,6 +960,9 @@ impl Worker {
         } else {
             writable_source(&element, control_type)?
         };
+        if Instant::now() >= deadline {
+            return Err(Error::from(UIA_TIMEOUT_HR));
+        }
         if let Err(access) = still_focused(&self.client, window, &element)? {
             self.clear_focus_for_access(window, access);
             return Ok(window.restricted(access));
@@ -701,17 +977,19 @@ impl Worker {
 
         let editable = source.is_some();
         let mut text = source.map(TextSource::read).transpose()?.flatten();
-        self.check_focus(window, &element)?;
+        if Instant::now() >= deadline {
+            return Err(Error::from(UIA_TIMEOUT_HR));
+        }
         let empty_value = text
             .as_ref()
             .is_some_and(|text| !text.chars().any(is_meaningful));
         let pattern = if let Some(path) = full_path.as_ref() {
-            self.scope_pattern(window, &element, path, editable)?
+            self.scope_pattern(window, &element, path, editable, deadline)?
         } else {
             self.focus.as_ref().unwrap().scope_pattern.clone()
         };
         let mut text_scope = if let Some(ref pattern) = pattern {
-            let mut scope = self.read_text_scope(window, &element, pattern, editable)?;
+            let mut scope = self.read_text_scope(window, &element, pattern, editable, deadline)?;
             scope.multiline = editable
                 && text.as_ref().is_none_or(|full| {
                     full.contains(['\n', '\r'])
@@ -733,9 +1011,10 @@ impl Worker {
         let previous = same_focus.then(|| self.focus.as_ref().unwrap());
         let current_name = if editable
             && !same_focus
+            && Instant::now() < deadline
             && (control_type == UIA_EditControlTypeId || control_type == UIA_DocumentControlTypeId)
         {
-            self.read_placeholder_data(window, &element, || unsafe { element.CurrentName() })?
+            self.read_placeholder_data(deadline, || unsafe { element.CurrentName() })?
                 .map(|name| name.to_string())
         } else {
             None
@@ -756,7 +1035,11 @@ impl Worker {
             let placeholders = if same_focus {
                 self.focus.as_ref().unwrap().placeholders.clone()
             } else {
-                let mut candidates = self.placeholder_candidates(window, &element)?;
+                let mut candidates = if skip_heavy || Instant::now() >= deadline {
+                    Vec::new()
+                } else {
+                    self.placeholder_candidates(window, &element, deadline)?
+                };
                 candidates.extend(name_candidate);
                 candidates
             };
@@ -785,7 +1068,7 @@ impl Worker {
             self.next_id += 1;
             id
         });
-        self.resolve_context(&mut context, window, id, refresh_peer);
+        self.resolve_context(&mut context, window, id, refresh_peer, skip_heavy, deadline);
         self.check_focus(window, &element)?;
         self.focus = Some(TrackedFocus {
             window,
@@ -821,31 +1104,29 @@ impl Worker {
 
     fn read_placeholder_data<T>(
         &self,
-        _window: Window,
-        _focused: &IUIAutomationElement,
+        deadline: Instant,
         read: impl FnOnce() -> WinResult<T>,
     ) -> WinResult<Option<T>> {
-        optional_pattern_call(read())
+        optional_pattern_call_budget(read(), deadline)
     }
 
     fn placeholder_candidates(
         &self,
         window: Window,
         element: &IUIAutomationElement,
+        deadline: Instant,
     ) -> WinResult<Vec<String>> {
         // Verify focus stability once at entry and once at exit rather than twice per property RPC.
         self.check_focus(window, element)?;
         let property = |id| {
-            self.read_placeholder_data(window, element, || unsafe {
-                element.GetCurrentPropertyValue(id)
-            })
+            self.read_placeholder_data(deadline, || unsafe { element.GetCurrentPropertyValue(id) })
         };
         let mut candidates = property(UIA_AriaPropertiesPropertyId)?
             .as_ref()
             .and_then(variant_string)
             .map_or_else(Vec::new, |aria| parse_aria_placeholders(&aria));
         let help = self
-            .read_placeholder_data(window, element, || unsafe { element.CurrentHelpText() })?
+            .read_placeholder_data(deadline, || unsafe { element.CurrentHelpText() })?
             .map(|help| help.to_string());
         candidates.extend(help.filter(|help| !help.trim().is_empty()));
         let description = property(UIA_FullDescriptionPropertyId)?
@@ -856,12 +1137,18 @@ impl Worker {
         let mut parents = VecDeque::from([(element.clone(), 0)]);
         let mut visited = 0;
         while let Some((parent, depth)) = parents.pop_front() {
-            let mut next = self.read_placeholder_data(window, element, || unsafe {
+            if Instant::now() >= deadline {
+                return Err(Error::from(UIA_TIMEOUT_HR));
+            }
+            let mut next = self.read_placeholder_data(deadline, || unsafe {
                 self.walker.GetFirstChildElement(&parent)
             })?;
             while let Some(node) = next {
+                if Instant::now() >= deadline {
+                    return Err(Error::from(UIA_TIMEOUT_HR));
+                }
                 visited += 1;
-                if self.read_placeholder_child(window, element, &node, &mut candidates)?
+                if self.read_placeholder_child(window, &node, deadline, &mut candidates)?
                     && depth + 1 < PLACEHOLDER_MAX_DEPTH
                 {
                     parents.push_back((node.clone(), depth + 1));
@@ -870,7 +1157,7 @@ impl Worker {
                     self.check_focus(window, element)?;
                     return Ok(candidates);
                 }
-                next = self.read_placeholder_data(window, element, || unsafe {
+                next = self.read_placeholder_data(deadline, || unsafe {
                     self.walker.GetNextSiblingElement(&node)
                 })?;
             }
@@ -883,31 +1170,29 @@ impl Worker {
     fn read_placeholder_child(
         &self,
         window: Window,
-        focused: &IUIAutomationElement,
         node: &IUIAutomationElement,
+        deadline: Instant,
         candidates: &mut Vec<String>,
     ) -> WinResult<bool> {
-        let pid =
-            self.read_placeholder_data(window, focused, || unsafe { node.CurrentProcessId() })?;
+        let pid = self.read_placeholder_data(deadline, || unsafe { node.CurrentProcessId() })?;
         if pid != Some(window.pid as i32)
-            || self.read_placeholder_data(window, focused, || is_password(node))? != Some(false)
+            || self.read_placeholder_data(deadline, || is_password(node))? != Some(false)
         {
             return Ok(false);
         }
         let id = self
-            .read_placeholder_data(window, focused, || unsafe { node.CurrentAutomationId() })?
+            .read_placeholder_data(deadline, || unsafe { node.CurrentAutomationId() })?
             .map_or_else(String::new, |id| id.to_string());
         let class = self
-            .read_placeholder_data(window, focused, || unsafe { node.CurrentClassName() })?
+            .read_placeholder_data(deadline, || unsafe { node.CurrentClassName() })?
             .map_or_else(String::new, |class| class.to_string());
         if is_placeholder_identifier(&id, &class) {
-            let name =
-                self.read_placeholder_data(window, focused, || unsafe { node.CurrentName() })?;
-            let pattern = self.read_placeholder_data(window, focused, || unsafe {
+            let name = self.read_placeholder_data(deadline, || unsafe { node.CurrentName() })?;
+            let pattern = self.read_placeholder_data(deadline, || unsafe {
                 node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             })?;
             let value = if let Some(pattern) = pattern {
-                self.read_placeholder_data(window, focused, || unsafe { pattern.CurrentValue() })?
+                self.read_placeholder_data(deadline, || unsafe { pattern.CurrentValue() })?
             } else {
                 None
             };
@@ -927,8 +1212,9 @@ impl Worker {
         element: &IUIAutomationElement,
         path: &FocusPath,
         editable: bool,
+        deadline: Instant,
     ) -> WinResult<Option<IUIAutomationTextPattern>> {
-        if let Some(pattern) = text_pattern(element)? {
+        if let Some(pattern) = text_pattern(element, deadline)? {
             return Ok(Some(pattern));
         }
         if !editable {
@@ -939,13 +1225,15 @@ impl Worker {
                 .take(path.ancestors.len().saturating_sub(1))
                 .take(8)
             {
-                self.check_focus(window, element)?;
-                if unsafe { ancestor.CurrentProcessId()? } as u32 != window.pid
-                    || is_password(ancestor)?
+                if Instant::now() >= deadline {
+                    return Err(Error::from(UIA_TIMEOUT_HR));
+                }
+                if unsafe { ancestor.CachedProcessId()? } as u32 != window.pid
+                    || is_password_cached(ancestor)?
                 {
                     break;
                 }
-                if let Some(pattern) = text_pattern(ancestor)? {
+                if let Some(pattern) = text_pattern(ancestor, deadline)? {
                     return Ok(Some(pattern));
                 }
                 if *role == UIA_DocumentControlTypeId
@@ -964,22 +1252,28 @@ impl Worker {
         element: &IUIAutomationElement,
         pattern: &IUIAutomationTextPattern,
         editable: bool,
+        deadline: Instant,
     ) -> WinResult<FocusTextScope> {
         let mut scope = FocusTextScope {
             editable,
             ..FocusTextScope::default()
         };
         unsafe {
-            self.check_focus(window, element)?;
-            let ranges = optional_pattern_call(pattern.GetSelection())?;
-            self.check_focus(window, element)?;
+            if Instant::now() >= deadline {
+                return Err(Error::from(UIA_TIMEOUT_HR));
+            }
+            let ranges = optional_pattern_call_budget(pattern.GetSelection(), deadline)?;
             let mut endpoint = None;
             if let Some(ranges) = ranges {
                 for index in 0..ranges.Length()? {
+                    if Instant::now() >= deadline {
+                        return Err(Error::from(UIA_TIMEOUT_HR));
+                    }
                     let range = ranges.GetElement(index)?;
-                    self.check_focus(window, element)?;
-                    let data = optional_pattern_call(range.GetText((MAX_SCOPE_BYTES + 1) as i32))?;
-                    self.check_focus(window, element)?;
+                    let data = optional_pattern_call_budget(
+                        range.GetText((MAX_SCOPE_BYTES + 1) as i32),
+                        deadline,
+                    )?;
                     let Some(data) = data else { continue };
                     if endpoint.is_none() || !data.is_empty() {
                         endpoint = Some(range.clone());
@@ -988,25 +1282,26 @@ impl Worker {
                     if !normalized.trim().is_empty() {
                         if data.len() <= MAX_SCOPE_BYTES && normalized.len() <= MAX_SCOPE_BYTES {
                             scope.selection = Some(normalized);
-                            scope.anchor = selection_bounds(&range, window)?;
-                            self.check_focus(window, element)?;
+                            scope.anchor = selection_bounds(&range, window, deadline)?;
                         }
                         break;
                     }
                 }
             }
-            if editable {
+            if editable && Instant::now() < deadline {
                 // TextPattern2 reports the actual caret, including backward selections.
                 let mut active = BOOL::default();
-                let caret = optional_pattern_call(
+                let caret = optional_pattern_call_budget(
                     element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id),
+                    deadline,
                 )?
-                .map(|pattern| optional_pattern_call(pattern.GetCaretRange(&mut active)))
+                .map(|pattern| {
+                    optional_pattern_call_budget(pattern.GetCaretRange(&mut active), deadline)
+                })
                 .transpose()?
                 .flatten();
-                self.check_focus(window, element)?;
                 if let Some(range) = caret.filter(|_| active.as_bool()).or(endpoint) {
-                    scope.current_line = self.read_logical_line(window, element, &range)?;
+                    scope.current_line = self.read_logical_line(&range, deadline)?;
                 }
             }
         }
@@ -1015,27 +1310,33 @@ impl Worker {
 
     fn read_logical_line(
         &self,
-        window: Window,
-        element: &IUIAutomationElement,
         range: &IUIAutomationTextRange,
+        deadline: Instant,
     ) -> WinResult<Option<String>> {
         unsafe {
-            let paragraph = optional_pattern_call((|| {
-                let paragraph = range.Clone()?;
-                paragraph.MoveEndpointByRange(
-                    TextPatternRangeEndpoint_Start,
-                    range,
-                    TextPatternRangeEndpoint_End,
-                )?;
-                paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph)?;
-                Ok(paragraph)
-            })())?;
-            self.check_focus(window, element)?;
+            if Instant::now() >= deadline {
+                return Err(Error::from(UIA_TIMEOUT_HR));
+            }
+            let paragraph = optional_pattern_call_budget(
+                (|| {
+                    let paragraph = range.Clone()?;
+                    paragraph.MoveEndpointByRange(
+                        TextPatternRangeEndpoint_Start,
+                        range,
+                        TextPatternRangeEndpoint_End,
+                    )?;
+                    paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph)?;
+                    Ok(paragraph)
+                })(),
+                deadline,
+            )?;
             let Some(paragraph) = paragraph else {
                 return Ok(None);
             };
-            let data = optional_pattern_call(paragraph.GetText((MAX_SCOPE_BYTES + 1) as i32))?;
-            self.check_focus(window, element)?;
+            let data = optional_pattern_call_budget(
+                paragraph.GetText((MAX_SCOPE_BYTES + 1) as i32),
+                deadline,
+            )?;
             let Some(data) = data else { return Ok(None) };
             let Some(text) = bounded_logical_line(&data.to_string(), data.len()) else {
                 return Ok(None);
@@ -1049,9 +1350,10 @@ impl Worker {
                 range,
                 TextPatternRangeEndpoint_End,
             )?;
-            self.check_focus(window, element)?;
-            let prefix = optional_pattern_call(paragraph.GetText((MAX_SCOPE_BYTES + 1) as i32))?;
-            self.check_focus(window, element)?;
+            let prefix = optional_pattern_call_budget(
+                paragraph.GetText((MAX_SCOPE_BYTES + 1) as i32),
+                deadline,
+            )?;
             Ok(prefix
                 .filter(|data| data.len() <= MAX_SCOPE_BYTES)
                 .and_then(|data| {
@@ -1066,6 +1368,8 @@ impl Worker {
         window: Window,
         control_id: u64,
         refresh_peer: bool,
+        skip_heavy: bool,
+        deadline: Instant,
     ) {
         self.resolver.resolve(context, refresh_peer);
         if context.peer_name.is_some()
@@ -1076,22 +1380,32 @@ impl Worker {
         {
             return;
         }
-        if refresh_peer {
-            self.dingtalk_peer = None;
-        }
 
         let key = (context.window_id, context.process_id, control_id);
-        let peer = if let Some(cached) = self.dingtalk_peer.as_ref().filter(|cached| {
-            cached.key == key && Instant::now() < cached.expires && window.is_foreground()
-        }) {
-            cached.peer.clone()
+        let win_key = (context.window_id, context.process_id);
+        let now = Instant::now();
+        let previous_peer = self
+            .dingtalk_peer
+            .as_ref()
+            .filter(|cached| cached.key == key)
+            .and_then(|cached| cached.peer.clone());
+        let backoff_active = self
+            .dingtalk_backoff
+            .get(&win_key)
+            .is_some_and(|b| b.in_backoff(now));
+        let fresh_cache = self.dingtalk_peer.as_ref().is_some_and(|cached| {
+            cached.key == key && now < cached.expires && window.is_foreground() && !refresh_peer
+        });
+        let mid_typing = self.dingtalk_peer.as_ref().is_some_and(|cached| {
+            cached.key == key && !refresh_peer && system_idle_ms().is_some_and(|ms| ms < 500)
+        });
+        let peer = if fresh_cache || mid_typing || skip_heavy || now >= deadline || backoff_active {
+            previous_peer
         } else {
-            let peer = self.query_dingtalk_header(window);
-            self.dingtalk_peer = Some(CachedDingTalkPeer {
-                key,
-                expires: Instant::now() + DINGTALK_PEER_TTL,
-                peer: peer.clone(),
-            });
+            let outcome = self.query_dingtalk_header(window);
+            let backoff = self.dingtalk_backoff.entry(win_key).or_default();
+            let (peer, cached) = apply_dingtalk_outcome(key, previous_peer, outcome, backoff, now);
+            self.dingtalk_peer = Some(cached);
             peer
         };
         if let Some(peer) = peer {
@@ -1100,51 +1414,79 @@ impl Worker {
         }
     }
 
-    fn query_dingtalk_header(&self, window: Window) -> Option<String> {
+    fn query_dingtalk_header(&self, window: Window) -> DingTalkHeaderOutcome {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let request = DingTalkRequest {
             window_id: window.id(),
             pid: window.pid,
-            deadline: Instant::now() + CONTEXT_QUERY_BUDGET,
+            deadline: Instant::now() + DINGTALK_QUERY_BUDGET,
             reply: reply_tx,
         };
         if self.dingtalk_requests.try_send(request).is_err() {
-            return None;
+            return DingTalkHeaderOutcome::BusyOrTimedOut;
         }
-        reply_rx.recv_timeout(CONTEXT_QUERY_BUDGET).ok().flatten()
+        reply_rx
+            .recv_timeout(DINGTALK_QUERY_BUDGET)
+            .unwrap_or(DingTalkHeaderOutcome::BusyOrTimedOut)
     }
 
-    fn focus_path(&self, window: Window, element: &IUIAutomationElement) -> WinResult<FocusPath> {
-        focus_path_with(&self.client, &self.walker, window, element)
+    fn focus_path(
+        &self,
+        window: Window,
+        element: &IUIAutomationElement,
+        deadline: Instant,
+    ) -> WinResult<FocusPath> {
+        focus_path_with(
+            &self.client,
+            &self.walker,
+            &self.ancestor_cache,
+            window,
+            element,
+            deadline,
+            MAX_ANCESTORS,
+        )
     }
 }
 
 fn focus_path_with(
     client: &IUIAutomation,
     walker: &IUIAutomationTreeWalker,
+    ancestor_cache: &IUIAutomationCacheRequest,
     window: Window,
     element: &IUIAutomationElement,
+    deadline: Instant,
+    max_ancestors: usize,
 ) -> WinResult<FocusPath> {
     unsafe {
         let root = client.ElementFromHandle(window.hwnd)?;
-        let control_type = element.CurrentControlType()?;
+        let control_type = element.CachedControlType()?;
+        let initial_in_window = element
+            .CachedNativeWindowHandle()
+            .is_ok_and(|h| h == window.hwnd)
+            && client.CompareElements(element, &root)?.as_bool();
         let mut path = FocusPath {
             control_type,
             ancestors: Vec::new(),
-            in_window: client.CompareElements(element, &root)?.as_bool(),
+            in_window: initial_in_window,
             in_collection: collection_role(control_type),
             is_password: false,
         };
         let mut current = element.clone();
-        while !path.in_window && path.ancestors.len() < MAX_ANCESTORS {
-            let parent = walker.GetParentElement(&current)?;
-            let role = parent.CurrentControlType()?;
+        while !path.in_window && path.ancestors.len() < max_ancestors {
+            if Instant::now() >= deadline {
+                return Err(Error::from(UIA_TIMEOUT_HR));
+            }
+            let parent = walker.GetParentElementBuildCache(&current, ancestor_cache)?;
+            let role = parent.CachedControlType()?;
             path.in_collection |= collection_role(role);
-            if is_password(&parent)? {
+            if is_password_cached(&parent)? {
                 path.is_password = true;
                 return Ok(path);
             }
-            path.in_window = client.CompareElements(&parent, &root)?.as_bool();
+            path.in_window = parent
+                .CachedNativeWindowHandle()
+                .is_ok_and(|h| h == window.hwnd)
+                && client.CompareElements(&parent, &root)?.as_bool();
             path.ancestors.push((parent.clone(), role));
             current = parent;
         }
@@ -1153,10 +1495,9 @@ fn focus_path_with(
 }
 
 fn read_dingtalk_header_isolated(
-    client: &IUIAutomation,
-    walker: &IUIAutomationTreeWalker,
+    lazy: &LazyDingTalkUia,
     request: &DingTalkRequest,
-) -> Option<String> {
+) -> DingTalkHeaderOutcome {
     let window = Window {
         hwnd: HWND(request.window_id as usize as _),
         pid: request.pid,
@@ -1166,54 +1507,123 @@ fn read_dingtalk_header_isolated(
         deadline: request.deadline,
     };
     if !query.active() {
-        return None;
+        return DingTalkHeaderOutcome::BusyOrTimedOut;
     }
-    let focused = within(query.deadline, || unsafe { client.GetFocusedElement() })?;
-    if !query
-        .read(&focused, |element| unsafe {
-            element.CurrentHasKeyboardFocus()
-        })
-        .is_some_and(|focused| focused.as_bool())
+    let Some(focused) = within(query.deadline, || unsafe {
+        lazy.client
+            .GetFocusedElementBuildCache(&lazy.ancestor_cache)
+    }) else {
+        return DingTalkHeaderOutcome::BusyOrTimedOut;
+    };
+    if !window.is_foreground() {
+        return DingTalkHeaderOutcome::BusyOrTimedOut;
+    }
+    if unsafe { focused.CachedProcessId() }
+        .ok()
+        .is_none_or(|pid| pid as u32 != window.pid)
+        || is_password_cached(&focused).unwrap_or(true)
     {
-        return None;
+        return DingTalkHeaderOutcome::NotFound;
     }
-    let path = within(query.deadline, || {
-        focus_path_with(client, walker, window, &focused)
-    })?;
-    if path.is_password || !path.in_window {
-        return None;
+    let Ok(root_hwnd_el) = (unsafe { lazy.client.ElementFromHandle(window.hwnd) }) else {
+        return DingTalkHeaderOutcome::BusyOrTimedOut;
+    };
+    if Instant::now() >= query.deadline {
+        return DingTalkHeaderOutcome::BusyOrTimedOut;
     }
-    let (root, splitter) = query.anchors(&path)?;
-    read_dingtalk_header(client, walker, &query, root, splitter)
+    let mut ancestors = Vec::new();
+    let mut current = focused.clone();
+    let mut in_window = unsafe { current.CachedNativeWindowHandle() }
+        .is_ok_and(|h| h == window.hwnd)
+        && unsafe { lazy.client.CompareElements(&current, &root_hwnd_el) }
+            .is_ok_and(|eq| eq.as_bool());
+    while !in_window && ancestors.len() < DINGTALK_HEADER_MAX_ANCESTORS {
+        if !query.active() {
+            return DingTalkHeaderOutcome::BusyOrTimedOut;
+        }
+        let parent = match unsafe {
+            lazy.raw_walker
+                .GetParentElementBuildCache(&current, &lazy.ancestor_cache)
+        } {
+            Ok(parent) => parent,
+            Err(err) if is_uia_stall_error(&err) => {
+                return DingTalkHeaderOutcome::BusyOrTimedOut;
+            }
+            Err(_) => break,
+        };
+        if Instant::now() >= query.deadline {
+            return DingTalkHeaderOutcome::BusyOrTimedOut;
+        }
+        if is_password_cached(&parent).unwrap_or(true) {
+            return DingTalkHeaderOutcome::NotFound;
+        }
+        let role = unsafe { parent.CachedControlType() }.unwrap_or(UIA_CONTROLTYPE_ID(0));
+        let automation_id = unsafe { parent.CachedAutomationId() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let class_name = unsafe { parent.CachedClassName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let rect = unsafe { parent.CachedBoundingRectangle() }.unwrap_or_default();
+        in_window = unsafe { parent.CachedNativeWindowHandle() }.is_ok_and(|h| h == window.hwnd)
+            && unsafe { lazy.client.CompareElements(&parent, &root_hwnd_el) }
+                .is_ok_and(|eq| eq.as_bool());
+        ancestors.push((parent.clone(), role, automation_id, class_name, rect));
+        current = parent;
+    }
+    if !in_window {
+        return if Instant::now() >= query.deadline {
+            DingTalkHeaderOutcome::BusyOrTimedOut
+        } else {
+            DingTalkHeaderOutcome::NotFound
+        };
+    }
+    let Some(((root, root_rect), (splitter, splitter_rect))) = query.anchors_cached(&ancestors)
+    else {
+        return DingTalkHeaderOutcome::NotFound;
+    };
+    read_dingtalk_header(lazy, &query, root, root_rect, splitter, splitter_rect)
 }
 
 fn read_dingtalk_header(
-    client: &IUIAutomation,
-    walker: &IUIAutomationTreeWalker,
+    lazy: &LazyDingTalkUia,
     query: &DingTalkHeaderQuery,
     root: &IUIAutomationElement,
+    root_rect: RECT,
     splitter: &IUIAutomationElement,
-) -> Option<String> {
-    if query
-        .read(root, |element| unsafe {
-            client.CompareElements(element, splitter)
-        })?
-        .as_bool()
-    {
-        return None;
-    }
-    let rows = query.header_rows(root, splitter)?;
+    splitter_rect: RECT,
+) -> DingTalkHeaderOutcome {
+    let rows = if splitter_rect.top < splitter_rect.bottom {
+        i32::MIN..=splitter_rect.top.saturating_add(7)
+    } else if root_rect.top < root_rect.bottom {
+        root_rect.top..=root_rect.top.saturating_add(96)
+    } else {
+        return DingTalkHeaderOutcome::NotFound;
+    };
     let mut candidates = Vec::new();
-    let mut parents = VecDeque::from([(root.clone(), 0)]);
-    let mut visited = 1; // Include the chat module root in the node budget.
+    let mut parents = VecDeque::from([(root.clone(), 0usize)]);
+    let mut visited = 1usize; // Include the chat module root in the node budget.
+    let mut timed_out = false;
     'walk: while let Some((parent, depth)) = parents.pop_front() {
-        let mut next = query.read(&parent, |element| unsafe {
-            walker.GetFirstChildElement(element)
-        });
+        if !query.active() {
+            timed_out = true;
+            break 'walk;
+        }
+        let mut next = match unsafe {
+            lazy.control_walker
+                .GetFirstChildElementBuildCache(&parent, &lazy.node_cache)
+        } {
+            Ok(el) => Some(el),
+            Err(err) if is_uia_stall_error(&err) => {
+                timed_out = true;
+                break 'walk;
+            }
+            Err(_) => None,
+        };
         while let Some(node) = next {
             visited += 1;
-            if let Some((control_type, automation_id, class_name, rect)) =
-                dingtalk_header_node(client, query, &node, splitter, &rows)
+            if let Some((control_type, automation_id, class_name, rect, name)) =
+                dingtalk_header_node_cached(&lazy.client, query, &node, splitter, &rows)
             {
                 let height = rect.bottom.saturating_sub(rect.top);
                 if is_dingtalk_header_label(control_type)
@@ -1221,15 +1631,13 @@ fn read_dingtalk_header(
                     && rect.left < rect.right
                     && rows.contains(&rect.top)
                     && rows.contains(&rect.bottom)
-                    && query.read(&node, is_password) == Some(false)
-                    && let Some(name) =
-                        query.read(&node, |element| unsafe { element.CurrentName() })
+                    && let Some(name) = name
                 {
                     candidates.push(HeaderCandidate {
                         control_type,
                         automation_id,
                         class_name,
-                        name: name.to_string(),
+                        name,
                         left: rect.left,
                         top: rect.top,
                     });
@@ -1238,51 +1646,81 @@ fn read_dingtalk_header(
                     parents.push_back((node.clone(), depth + 1));
                 }
             }
-            if visited >= DINGTALK_HEADER_MAX_NODES || !query.active() {
+            if !query.active() {
+                timed_out = true;
                 break 'walk;
             }
-            next = within(query.deadline, || unsafe {
-                walker.GetNextSiblingElement(&node)
-            });
+            if visited >= DINGTALK_HEADER_MAX_NODES {
+                break 'walk;
+            }
+            next = match unsafe {
+                lazy.control_walker
+                    .GetNextSiblingElementBuildCache(&node, &lazy.node_cache)
+            } {
+                Ok(el) => Some(el),
+                Err(err) if is_uia_stall_error(&err) => {
+                    timed_out = true;
+                    break 'walk;
+                }
+                Err(_) => None,
+            };
         }
     }
     if !query.window.is_foreground() {
-        return None;
+        return DingTalkHeaderOutcome::BusyOrTimedOut;
     }
-    select_dingtalk_header_peer(&candidates)
+    if let Some(peer) = select_dingtalk_header_peer(&candidates) {
+        DingTalkHeaderOutcome::Found(peer)
+    } else if timed_out {
+        DingTalkHeaderOutcome::BusyOrTimedOut
+    } else {
+        DingTalkHeaderOutcome::NotFound
+    }
 }
 
-fn dingtalk_header_node(
+fn dingtalk_header_node_cached(
     client: &IUIAutomation,
     query: &DingTalkHeaderQuery,
     node: &IUIAutomationElement,
     splitter: &IUIAutomationElement,
     rows: &RangeInclusive<i32>,
-) -> Option<(UIA_CONTROLTYPE_ID, String, String, RECT)> {
-    if query
-        .read(node, |element| unsafe {
-            client.CompareElements(element, splitter)
-        })?
-        .as_bool()
-    {
+) -> Option<(UIA_CONTROLTYPE_ID, String, String, RECT, Option<String>)> {
+    if unsafe { node.CachedProcessId() }.ok()? as u32 != query.window.pid {
         return None;
     }
-    let role = query.read(node, |element| unsafe { element.CurrentControlType() })?;
+    if is_password_cached(node).unwrap_or(true) {
+        return None;
+    }
+    let role = unsafe { node.CachedControlType() }.ok()?;
     if dingtalk_blocked_role(role) {
         return None;
     }
-    let (automation_id, class_name) = query.identifiers(node)?;
+    let automation_id = unsafe { node.CachedAutomationId() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let class_name = unsafe { node.CachedClassName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let id_lower = automation_id.to_ascii_lowercase();
+    if (id_lower.contains(".splitter") || class_name == "QSplitter")
+        && unsafe { client.CompareElements(node, splitter) }.is_ok_and(|eq| eq.as_bool())
+    {
+        return None;
+    }
     if dingtalk_blocked_identifiers(&automation_id, &class_name) {
         return None;
     }
-    let rect = query.read(node, |element| unsafe {
-        element.CurrentBoundingRectangle()
-    })?;
+    let rect = unsafe { node.CachedBoundingRectangle() }.ok()?;
     // Empty rectangles can belong to layout wrappers. Only labels need positive area.
     if rect.top < rect.bottom && (rect.top >= *rows.end() || rect.bottom <= *rows.start()) {
         return None;
     }
-    Some((role, automation_id, class_name, rect))
+    let name = if is_dingtalk_header_label(role) {
+        unsafe { node.CachedName() }.ok().map(|b| b.to_string())
+    } else {
+        None
+    };
+    Some((role, automation_id, class_name, rect, name))
 }
 
 struct DingTalkHeaderQuery {
@@ -1290,62 +1728,43 @@ struct DingTalkHeaderQuery {
     deadline: Instant,
 }
 
+type CachedAnchor<'a> = (&'a IUIAutomationElement, RECT);
+
 impl DingTalkHeaderQuery {
     fn active(&self) -> bool {
         Instant::now() < self.deadline && self.window.is_foreground()
     }
 
-    fn read<T>(
+    fn anchors_cached<'a>(
         &self,
-        element: &IUIAutomationElement,
-        read: impl FnOnce(&IUIAutomationElement) -> WinResult<T>,
-    ) -> Option<T> {
-        if !self.active()
-            || within(self.deadline, || unsafe { element.CurrentProcessId() })? as u32
-                != self.window.pid
-            || !self.window.is_foreground()
-        {
-            return None;
-        }
-        let result = within(self.deadline, || read(element))?;
-        self.window.is_foreground().then_some(result)
-    }
-
-    fn identifiers(&self, element: &IUIAutomationElement) -> Option<(String, String)> {
-        let automation_id =
-            self.read(element, |element| unsafe { element.CurrentAutomationId() })?;
-        let class_name = self.read(element, |element| unsafe { element.CurrentClassName() })?;
-        Some((automation_id.to_string(), class_name.to_string()))
-    }
-
-    fn anchors<'a>(
-        &self,
-        path: &'a FocusPath,
-    ) -> Option<(&'a IUIAutomationElement, &'a IUIAutomationElement)> {
+        ancestors: &'a [(
+            IUIAutomationElement,
+            UIA_CONTROLTYPE_ID,
+            String,
+            String,
+            RECT,
+        )],
+    ) -> Option<(CachedAnchor<'a>, CachedAnchor<'a>)> {
         // The last ancestor is the window, which can never be a chat module root.
-        let (_, ancestors) = path.ancestors.split_last()?;
-        let mut splitter = None;
-        let mut module_by_id = None;
-        for (element, role) in ancestors {
-            let Some((automation_id, class_name)) = self.identifiers(element) else {
-                break;
-            };
+        let (_, ancestors) = ancestors.split_last()?;
+        let mut splitter: Option<(&IUIAutomationElement, RECT)> = None;
+        let mut module_by_id: Option<(&IUIAutomationElement, RECT)> = None;
+        for (element, role, automation_id, class_name, rect) in ancestors {
             let id = automation_id.to_ascii_lowercase();
             let Some(chat_splitter) = splitter else {
                 if id.contains(".splitter") || class_name == "QSplitter" {
-                    splitter = Some(element);
+                    splitter = Some((element, *rect));
                 }
                 continue;
             };
-            if dingtalk_blocked_role(*role) || dingtalk_blocked_identifiers(&id, &class_name) {
+            if dingtalk_blocked_role(*role) || dingtalk_blocked_identifiers(&id, class_name) {
                 continue;
             }
-            // A widget nested inside the module may share the module's ID prefix.
             if matches!(
                 class_name.as_str(),
                 "im_chat::DTIMChatModule" | "im_chat::DTIMChatComponent"
             ) {
-                return Some((element, chat_splitter));
+                return Some(((element, *rect), chat_splitter));
             }
             if [
                 "mesasgepage",
@@ -1355,29 +1774,10 @@ impl DingTalkHeaderQuery {
             .iter()
             .any(|marker| id.contains(marker))
             {
-                module_by_id.get_or_insert(element);
+                module_by_id.get_or_insert((element, *rect));
             }
         }
         Some((module_by_id?, splitter?))
-    }
-
-    fn header_rows(
-        &self,
-        root: &IUIAutomationElement,
-        splitter: &IUIAutomationElement,
-    ) -> Option<RangeInclusive<i32>> {
-        let rect = |element| {
-            self.read(element, |element| unsafe {
-                element.CurrentBoundingRectangle()
-            })
-        };
-        if let Some(bounds) = rect(splitter).filter(|bounds| bounds.top < bounds.bottom) {
-            // A label's bottom edge must be strictly above the splitter top plus 8 px.
-            Some(i32::MIN..=bounds.top.saturating_add(7))
-        } else {
-            let bounds = rect(root).filter(|bounds| bounds.top < bounds.bottom)?;
-            Some(bounds.top..=bounds.top.saturating_add(96))
-        }
     }
 }
 
@@ -1630,6 +2030,18 @@ fn writable_source(
     }
 }
 
+fn optional_pattern_call_budget<T>(
+    result: WinResult<T>,
+    deadline: Instant,
+) -> WinResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == E_ACCESSDENIED || is_uia_stall_error(&error) => Err(error),
+        Err(_) if Instant::now() >= deadline => Err(Error::from(UIA_TIMEOUT_HR)),
+        Err(_) => Ok(None),
+    }
+}
+
 fn optional_pattern_call<T>(result: WinResult<T>) -> WinResult<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -1638,8 +2050,14 @@ fn optional_pattern_call<T>(result: WinResult<T>) -> WinResult<Option<T>> {
     }
 }
 
-fn text_pattern(element: &IUIAutomationElement) -> WinResult<Option<IUIAutomationTextPattern>> {
-    optional_pattern_call(unsafe { element.GetCurrentPatternAs(UIA_TextPatternId) })
+fn text_pattern(
+    element: &IUIAutomationElement,
+    deadline: Instant,
+) -> WinResult<Option<IUIAutomationTextPattern>> {
+    optional_pattern_call_budget(
+        unsafe { element.GetCurrentPatternAs(UIA_TextPatternId) },
+        deadline,
+    )
 }
 
 fn normalize_logical_text(text: &str) -> String {
@@ -1778,13 +2196,18 @@ impl Drop for SelectionBounds {
     }
 }
 
-fn selection_bounds(range: &IUIAutomationTextRange, window: Window) -> WinResult<Option<[i32; 4]>> {
+fn selection_bounds(
+    range: &IUIAutomationTextRange,
+    window: Window,
+    deadline: Instant,
+) -> WinResult<Option<[i32; 4]>> {
     unsafe {
         let mut bounds = RECT::default();
         if GetWindowRect(window.hwnd, &mut bounds).is_err() {
             return Ok(None);
         }
-        let Some(raw) = optional_pattern_call(range.GetBoundingRectangles())? else {
+        let Some(raw) = optional_pattern_call_budget(range.GetBoundingRectangles(), deadline)?
+        else {
             return Ok(None);
         };
         if raw.is_null() {
@@ -2396,5 +2819,109 @@ mod tests {
         let sensor =
             WindowsSensor::start(SensorMode::Live, adapters).expect("start WindowsSensor cleanly");
         drop(sensor);
+    }
+
+    #[test]
+    fn window_uia_health_backs_off_skips_heavy_and_resets_on_fast_success() {
+        let t0 = Instant::now();
+        let mut health = WindowUiaHealth::default();
+        assert!(!health.in_backoff(t0));
+        assert!(!health.skip_heavy(t0));
+
+        health.record_stall(t0);
+        assert!(health.in_backoff(t0 + Duration::from_millis(200)));
+        assert!(!health.in_backoff(t0 + Duration::from_millis(450)));
+        assert!(health.skip_heavy(t0 + Duration::from_secs(10)));
+
+        health.record_stall(t0 + Duration::from_secs(1));
+        assert!(health.in_backoff(t0 + Duration::from_millis(1_500)));
+
+        health.record_fast_success();
+        assert!(!health.in_backoff(t0 + Duration::from_millis(1_500)));
+        // Heavy skip stays active until cooldown expires so stalling apps stay fast.
+        assert!(health.skip_heavy(t0 + Duration::from_secs(10)));
+        assert!(!health.skip_heavy(t0 + Duration::from_secs(35)));
+    }
+
+    #[test]
+    fn dingtalk_backoff_preserves_peer_on_timeout_and_resets_on_found_or_not_found() {
+        let t0 = Instant::now();
+        let key = (1, 2, 3);
+        let mut backoff = DingTalkBackoff::default();
+
+        // Found caches peer and resets backoff.
+        let (peer, cached) = apply_dingtalk_outcome(
+            key,
+            None,
+            DingTalkHeaderOutcome::Found("产品群".into()),
+            &mut backoff,
+            t0,
+        );
+        assert_eq!(peer.as_deref(), Some("产品群"));
+        assert_eq!(cached.peer.as_deref(), Some("产品群"));
+        assert_eq!(cached.expires, t0 + DINGTALK_PEER_TTL);
+        assert!(!backoff.in_backoff(t0));
+
+        // BusyOrTimedOut preserves previous Some(peer) and backs off 5s -> 15s -> 60s.
+        let (peer, cached) = apply_dingtalk_outcome(
+            key,
+            Some("产品群".into()),
+            DingTalkHeaderOutcome::BusyOrTimedOut,
+            &mut backoff,
+            t0,
+        );
+        assert_eq!(peer.as_deref(), Some("产品群"));
+        assert_eq!(cached.peer.as_deref(), Some("产品群"));
+        assert!(backoff.in_backoff(t0 + Duration::from_secs(4)));
+        assert!(!backoff.in_backoff(t0 + Duration::from_secs(6)));
+
+        let t1 = t0 + Duration::from_secs(6);
+        let _ = apply_dingtalk_outcome(
+            key,
+            Some("产品群".into()),
+            DingTalkHeaderOutcome::BusyOrTimedOut,
+            &mut backoff,
+            t1,
+        );
+        assert!(backoff.in_backoff(t1 + Duration::from_secs(14)));
+
+        let t2 = t1 + Duration::from_secs(16);
+        let _ = apply_dingtalk_outcome(
+            key,
+            Some("产品群".into()),
+            DingTalkHeaderOutcome::BusyOrTimedOut,
+            &mut backoff,
+            t2,
+        );
+        assert!(backoff.in_backoff(t2 + Duration::from_secs(59)));
+
+        // NotFound clears peer and resets backoff.
+        let (peer, cached) = apply_dingtalk_outcome(
+            key,
+            Some("产品群".into()),
+            DingTalkHeaderOutcome::NotFound,
+            &mut backoff,
+            t2,
+        );
+        assert_eq!(peer, None);
+        assert_eq!(cached.peer, None);
+        assert_eq!(cached.expires, t2 + DINGTALK_NOT_FOUND_TTL);
+        assert!(!backoff.in_backoff(t2));
+    }
+
+    #[test]
+    fn uia_error_classifiers_distinguish_stall_and_gone_errors() {
+        assert!(is_uia_stall_error(&Error::from(UIA_TIMEOUT_HR)));
+        assert!(is_uia_stall_error(&Error::from(UIA_ERROR_TIMEOUT)));
+        assert!(is_uia_stall_error(&Error::from(RPC_E_CALL_REJECTED)));
+        assert!(is_uia_stall_error(&Error::from(
+            RPC_E_SERVERCALL_RETRYLATER
+        )));
+        assert!(!is_uia_stall_error(&Error::from(E_ACCESSDENIED)));
+        assert!(!is_uia_stall_error(&Error::from(UIA_GONE_HR)));
+
+        assert!(is_element_gone_error(&Error::from(UIA_GONE_HR)));
+        assert!(!is_element_gone_error(&Error::from(UIA_TIMEOUT_HR)));
+        assert!(!is_element_gone_error(&Error::from(E_FAIL)));
     }
 }

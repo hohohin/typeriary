@@ -206,7 +206,10 @@ fn authenticates_page_enforces_strict_csp_and_exposes_v1_ui() -> Result<()> {
         "translate-backend-segmented",
         "translate-cloud-panel",
         "translate-cloud-providers",
-        "translate-cloud-model-select",
+        "translate-cloud-fixed-model",
+        "translate-cloud-custom-fields",
+        "translate-cloud-custom-endpoint",
+        "translate-cloud-custom-model",
         "translate-cloud-api-key",
         "translate-cloud-reuse-key",
         "translate-cloud-debounce",
@@ -218,6 +221,9 @@ fn authenticates_page_enforces_strict_csp_and_exposes_v1_ui() -> Result<()> {
     ] {
         assert!(html.contains(&format!(r#"id="{id}""#)), "missing #{id}");
     }
+    assert!(!html.contains(r#"id="translate-cloud-model-select""#));
+    assert!(html.contains("doubao-seed-2-1-lite-260915"));
+    assert!(!html.contains("doubao-seed-1-6-flash-250828"));
     assert!(html.contains("用于隐私复盘（实时翻译可在「实时翻译」页独立切换本机或内置云端链路）"));
     assert!(html.contains("内置模型"));
     assert!(html.contains("本机引擎"));
@@ -2549,10 +2555,12 @@ fn cloud_translate_state_validation_key_reuse_and_redaction() -> Result<()> {
     )?;
     let state = client.get("/api/state")?;
     assert!(!state.to_string().contains(review_key));
-    assert_eq!(
-        state["translate_cloud_providers"].as_array().unwrap().len(),
-        3
-    );
+    let providers = state["translate_cloud_providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 4);
+    assert_eq!(providers[0]["fixed_model"], "doubao-seed-2-1-lite-260915");
+    assert_eq!(providers[3]["id"], "custom");
+    assert_eq!(providers[3]["pill_label"], "+ 自定义");
+    assert_eq!(providers[3]["is_custom"], true);
     assert_eq!(
         state["config"]["translate"]["cloud"]["deepseek"]["can_reuse_review_key"],
         true
@@ -2562,17 +2570,50 @@ fn cloud_translate_state_validation_key_reuse_and_redaction() -> Result<()> {
         false
     );
 
-    // 2. Reject arbitrary URL injection inside translate.cloud with HTTP 400.
+    // 2. Reject endpoint or model override on built-in provider with HTTP 400.
     let (status, _) = client.post_raw(
         "/api/config",
         json!({
             "translate": {
                 "backend": "cloud",
-                "cloud": { "endpoint": "https://evil.example/v1" }
+                "cloud": { "provider": "deepseek", "endpoint": "https://evil.example/v1" }
             }
         }),
     )?;
     assert_eq!(status, 400);
+    let (status, _) = client.post_raw(
+        "/api/config",
+        json!({
+            "translate": {
+                "backend": "cloud",
+                "cloud": { "provider": "doubao", "model": "other-model" }
+            }
+        }),
+    )?;
+    assert_eq!(status, 400);
+
+    // 3. Accept HTTP endpoint & model on `+ 自定义` channel without requiring API key.
+    let custom_saved = client.post(
+        "/api/config",
+        json!({
+            "translate": {
+                "backend": "cloud",
+                "cloud": {
+                    "provider": "custom",
+                    "endpoint": "http://127.0.0.1:8080/v1",
+                    "model": "my-custom-model"
+                }
+            }
+        }),
+    )?;
+    assert_eq!(
+        custom_saved["translate"]["cloud"]["custom"]["endpoint"],
+        "http://127.0.0.1:8080/v1"
+    );
+    assert_eq!(
+        custom_saved["translate"]["cloud"]["custom"]["model"],
+        "my-custom-model"
+    );
 
     // 3. Reuse review key into DeepSeek cloud translation slot & verify active_translate_target.
     let saved = client.post(

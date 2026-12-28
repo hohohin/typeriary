@@ -259,21 +259,22 @@ impl VerifiedLocalTarget {
     }
 }
 
-/// Capability token proving a target is one of the built-in official HTTPS cloud
-/// translation providers (Volcengine Doubao, DeepSeek, Zhipu GLM).
+/// Capability token proving a target is either one of the built-in official HTTPS cloud
+/// translation providers (Volcengine Doubao, DeepSeek, Zhipu GLM) or the user-configured
+/// `+ 自定义` translation endpoint.
 ///
-/// Uses compiled-in official HTTPS hostnames authenticated by TLS certificates
+/// Built-in providers use compiled-in official HTTPS hostnames authenticated by TLS certificates
 /// (compatible with system HTTPS proxies and TUN/Fake-IP resolvers such as `198.18.0.0/15`).
+/// The `Custom` provider accepts HTTP or HTTPS endpoints with optional origin-bound API key.
 #[derive(Clone)]
 pub struct VerifiedCloudTranslateTarget {
     provider: TranslateCloudProvider,
     base_url: String,
     origin: String,
     model: String,
-    api_key: String,
+    api_key: Option<String>,
     routing_revision: u64,
-    #[cfg(test)]
-    allow_http_test: bool,
+    https_only: bool,
 }
 
 impl fmt::Debug for VerifiedCloudTranslateTarget {
@@ -283,8 +284,9 @@ impl fmt::Debug for VerifiedCloudTranslateTarget {
             .field("base_url", &self.base_url)
             .field("origin", &self.origin)
             .field("model", &self.model)
-            .field("has_api_key", &!self.api_key.is_empty())
+            .field("has_api_key", &self.api_key.is_some())
             .field("routing_revision", &self.routing_revision)
+            .field("https_only", &self.https_only)
             .finish()
     }
 }
@@ -292,7 +294,44 @@ impl fmt::Debug for VerifiedCloudTranslateTarget {
 impl VerifiedCloudTranslateTarget {
     pub fn from_config(config: &GuiConfig) -> Result<Self> {
         let provider = config.translate.cloud.provider;
-        let slot = config.translate.cloud.slot(provider);
+        if provider.is_custom() {
+            let custom = &config.translate.cloud.custom;
+            let raw_endpoint = custom.endpoint.trim();
+            ensure!(!raw_endpoint.is_empty(), "请先填写自定义节点的地址");
+            let uri = parse_base_url(raw_endpoint).map_err(|_| {
+                anyhow::anyhow!(
+                    "自定义节点地址须为合法的 HTTP/HTTPS URL（不含凭据、查询参数或锚点）"
+                )
+            })?;
+            let model = custom.model.trim();
+            ensure!(!model.is_empty(), "请先填写自定义节点的模型名称");
+            let base_url = canonical_base_url(raw_endpoint)?;
+            let origin = normalize_origin(raw_endpoint)?;
+            let https_only = uri
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+            let api_key = match (custom.api_key.as_deref(), custom.api_key_origin.as_deref()) {
+                (Some(k), Some(bound)) if bound == origin => {
+                    let stripped = k.strip_prefix("Bearer ").unwrap_or(k).trim();
+                    (!stripped.is_empty()).then(|| stripped.to_owned())
+                }
+                _ => None,
+            };
+            return Ok(Self {
+                provider,
+                base_url,
+                origin,
+                model: model.to_owned(),
+                api_key,
+                routing_revision: config.routing_revision,
+                https_only,
+            });
+        }
+        let slot = config
+            .translate
+            .cloud
+            .builtin_slot(provider)
+            .expect("non-custom provider has builtin slot");
         let raw_key = slot
             .api_key
             .as_deref()
@@ -302,7 +341,10 @@ impl VerifiedCloudTranslateTarget {
             .ok_or_else(|| {
                 anyhow::anyhow!("请先为「{}」填写或复用 API 密钥", provider.display_name())
             })?;
-        let model = slot.effective_model(provider).to_owned();
+        let model = provider
+            .fixed_model()
+            .ok_or_else(|| anyhow::anyhow!("内置链路缺少固定模型定义"))?
+            .to_owned();
         let uri = parse_base_url(provider.base_url())?;
         ensure!(
             uri.scheme_str()
@@ -312,7 +354,7 @@ impl VerifiedCloudTranslateTarget {
         let base_url = canonical_base_url(provider.base_url())?;
         let origin = normalize_origin(provider.base_url())?;
         ensure!(
-            origin == provider.official_origin(),
+            Some(origin.as_str()) == provider.official_origin(),
             "云端翻译服务来源与内置官方域名不匹配"
         );
         Ok(Self {
@@ -320,10 +362,9 @@ impl VerifiedCloudTranslateTarget {
             base_url,
             origin,
             model,
-            api_key: raw_key.to_owned(),
+            api_key: Some(raw_key.to_owned()),
             routing_revision: config.routing_revision,
-            #[cfg(test)]
-            allow_http_test: false,
+            https_only: true,
         })
     }
 
@@ -332,7 +373,7 @@ impl VerifiedCloudTranslateTarget {
         provider: TranslateCloudProvider,
         base_url: &str,
         model: &str,
-        api_key: &str,
+        api_key: Option<&str>,
         routing_revision: u64,
     ) -> Result<Self> {
         let uri = parse_base_url(base_url)?;
@@ -352,9 +393,12 @@ impl VerifiedCloudTranslateTarget {
             base_url: canonical,
             origin,
             model: model.trim().to_owned(),
-            api_key: api_key.trim().to_owned(),
+            api_key: api_key
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned),
             routing_revision,
-            allow_http_test: true,
+            https_only: false,
         })
     }
 
@@ -378,8 +422,8 @@ impl VerifiedCloudTranslateTarget {
         &self.model
     }
 
-    pub fn api_key(&self) -> &str {
-        &self.api_key
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
     }
 
     pub fn routing_revision(&self) -> u64 {
@@ -388,7 +432,11 @@ impl VerifiedCloudTranslateTarget {
 
     pub fn is_still_valid(&self) -> Result<()> {
         ensure!(
-            !self.api_key.is_empty(),
+            !self.base_url.is_empty() && !self.model.is_empty(),
+            "cloud translation target is incomplete"
+        );
+        ensure!(
+            self.provider.is_custom() || self.api_key.is_some(),
             "cloud translation API key missing"
         );
         Ok(())
@@ -396,13 +444,9 @@ impl VerifiedCloudTranslateTarget {
 
     pub fn agent(&self, timeout: Duration) -> Result<Agent> {
         let uri = parse_base_url(&self.base_url)?;
-        #[cfg(test)]
-        let https_only = !self.allow_http_test;
-        #[cfg(not(test))]
-        let https_only = true;
         let proxy = cloud_https_proxy(&uri)?;
         let config = Agent::config_builder()
-            .https_only(https_only)
+            .https_only(self.https_only)
             .proxy(proxy)
             .max_redirects(0)
             .http_status_as_error(false)
@@ -513,7 +557,7 @@ impl VerifiedTranslationTarget {
     pub fn api_key(&self) -> Option<&str> {
         match self {
             Self::Local(t) => t.api_key(),
-            Self::Cloud(t) => Some(t.api_key()),
+            Self::Cloud(t) => t.api_key(),
         }
     }
 

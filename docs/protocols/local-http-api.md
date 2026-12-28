@@ -20,7 +20,7 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/state` | 无请求体。返回 `data_dir`、`config_revision`、`routing_revision`、`daemon_running`、`daemon_error`、`translate_pause`（含 `compile_paused` 与未锁定的 `compile_pause_reason`）、公开 `config`（`translate.cloud.{doubao,deepseek,glm}` 仅含 `model`、`effective_model`、`has_api_key`、`api_key_hint`、`can_reuse_review_key`）、`privacy_lock`、`default_prompts`、`stats`、`local_llm`（含 `installed_backends` 与可选 `runtime.fallback` 回退通知）、`external_local`、`active_local_target`、`active_translate_target`、`translate_cloud_providers`（内置火山豆包、DeepSeek、智谱 GLM 链路与预设模型元数据）、`setup_job`、`compile_job`（解锁态省略重型 `trace` 正文仅保留 `has_trace`；兼容回退需下载时含 `fallback_download_required`）、`trace_report_ids`（仅解锁态，当前运行内存中保留智能体轨迹的报告 ID 列表）、`latest_compilation`、`update`（当前版本、GitHub Release 状态、校验和、进度与策略）、`daily_review_status`（锁定时仅保留非敏感状态摘要）、`daily_review_impact_warning`（锁定时为 `false`）；Windows 另提供 `rime`、`rime_setup_job`、`voice`、`voice_setup_job`。 |
+| `GET /api/state` | 无请求体。返回 `data_dir`、`config_revision`、`routing_revision`、`daemon_running`、`daemon_error`、`translate_pause`（含 `compile_paused` 与未锁定的 `compile_pause_reason`）、公开 `config`（`translate.cloud.{doubao,deepseek,glm}` 仅含固定 `model`、`effective_model`、`has_api_key`、`api_key_hint`、`can_reuse_review_key`；`translate.cloud.custom` 另含 `endpoint` 与 `api_key_origin`）、`privacy_lock`、`default_prompts`、`stats`、`local_llm`（含 `installed_backends` 与可选 `runtime.fallback` 回退通知）、`external_local`、`active_local_target`、`active_translate_target`、`translate_cloud_providers`（火山豆包、DeepSeek、智谱 GLM 与 `+ 自定义` 链路元数据）、`setup_job`、`compile_job`（解锁态省略重型 `trace` 正文仅保留 `has_trace`；兼容回退需下载时含 `fallback_download_required`）、`trace_report_ids`（仅解锁态，当前运行内存中保留智能体轨迹的报告 ID 列表）、`latest_compilation`、`update`（当前版本、GitHub Release 状态、校验和、进度与策略）、`daily_review_status`（锁定时仅保留非敏感状态摘要）、`daily_review_impact_warning`（锁定时为 `false`）；Windows 另提供 `rime`、`rime_setup_job`、`voice`、`voice_setup_job`。 |
 | `GET /api/themes` | 返回 `active_theme`、`color_mode`、`themes_dir`、`themes` 与 `custom_css_rules`。 |
 | `POST /api/themes/reload` | 重新扫描 `<data_dir>/themes/*.json`，通过安全 CSS 颜色校验后刷新服务端注册表与原生窗口/浮窗。 |
 | `GET /api/config` | 返回当前 `PublicConfig`（包含 `config_revision` 与 `routing_revision`）。 |
@@ -33,7 +33,7 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 | `POST /api/llm/unload` | `{"target":"builtin"|"external_local","model_id?":"...","authorize_once?":bool}`。`builtin` 停止经核验的受管实例；`external_local` **严禁使用 20 秒展示缓存**，必须直读实时 Strata 状态，仅在绑定服务身份授权且全部客户端空闲时发出 `POST /v1/unload`。 |
 | `POST /api/llm/remove` | `{"filename":"..."}`。仅允许删除 `<llm_root>/models/` 下已确认且未在使用的受管 GGUF 文件，不接受任意路径。 |
 | `POST /api/translate/resume` | 清除本次运行的会话暂停和已静音对话框；**无法清除活跃的 `compile_paused` 复盘租约**。 |
-| `POST /api/translate/test` | `{"text":"示例","translate":{}}`。使用当前生效的翻译通道（本机 `VerifiedLocalTarget` 或内置云端 `VerifiedCloudTranslateTarget`），禁止请求体覆盖目标/端点/凭据；云端强制单段直译并在出站前执行本机秘密拦截；复盘中拒绝请求。返回 `ok`、`translated`、`ttft_ms`、`latency_ms`、`message`。 |
+| `POST /api/translate/test` | `{"text":"示例","translate":{}}`。使用当前生效的翻译通道（本机 `VerifiedLocalTarget` 或云端 `VerifiedCloudTranslateTarget`），禁止请求体覆盖目标/端点/凭据；云端强制单段直译并在出站前执行本机秘密拦截；复盘中拒绝请求。返回 `ok`、`translated`、`ttft_ms`、`latency_ms`、`message`。 |
 | `POST /api/translate/test/stream` | 同上，返回 `application/x-ndjson`（`event:"delta"` / `event:"done"`；若兼容回退后端尚未安装，`done` 含 `fallback_download_required` 结构化提示）。 |
 
 ## 记忆库隐私锁

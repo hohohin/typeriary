@@ -27,7 +27,7 @@ use windows::{
     Win32::{
         Foundation::{
             E_ACCESSDENIED, E_FAIL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HGLOBAL, HWND,
-            POINT, RECT, WAIT_OBJECT_0,
+            POINT, RECT, RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER, WAIT_OBJECT_0,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_REVISION, ACL, AddAccessAllowedAce, GetLengthSid,
@@ -60,10 +60,12 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-                IUIAutomationValuePattern, UIA_CONTROLTYPE_ID, UIA_DocumentControlTypeId,
-                UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId, UIA_TextPatternId,
-                UIA_ValuePatternId,
+                IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+                IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Element,
+                UIA_BoundingRectanglePropertyId, UIA_CONTROLTYPE_ID, UIA_DocumentControlTypeId,
+                UIA_E_TIMEOUT, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
+                UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+                UIA_TextPatternId, UIA_ValuePatternId,
             },
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
@@ -700,7 +702,7 @@ impl RimeContextSources {
             .as_ref()
             .filter(|c| {
                 c.window == window
-                    && c.focus == focus
+                    && (c.focus == focus || c.focus.is_none() || focus.is_none())
                     && now.saturating_duration_since(c.observed_at) < UIA_CONTEXT_TTL
             })
             .map(|c| c.control_id)
@@ -710,7 +712,7 @@ impl RimeContextSources {
                     .as_ref()
                     .filter(|b| {
                         b.window == window
-                            && b.focus == focus
+                            && (b.focus == focus || b.focus.is_none() || focus.is_none())
                             && now.saturating_duration_since(b.observed_at) < UIA_CONTEXT_TTL
                     })
                     .map(|b| b.control_id)
@@ -1970,6 +1972,7 @@ impl PipeDraft {
         }
     }
 
+    #[cfg(test)]
     fn poll_translation(
         &mut self,
         target: InputFocus,
@@ -1977,6 +1980,19 @@ impl PipeDraft {
         now: Instant,
         bridge: Option<&dyn RimeTranslateBridge>,
         inspect: impl FnOnce() -> Option<InspectedWindow>,
+    ) {
+        self.poll_translation_checked(target, sources, now, bridge, || {
+            inspect().map_or(InspectOutcome::Denied, InspectOutcome::Approved)
+        });
+    }
+
+    fn poll_translation_checked(
+        &mut self,
+        target: InputFocus,
+        sources: &RimeContextSources,
+        now: Instant,
+        bridge: Option<&dyn RimeTranslateBridge>,
+        inspect: impl FnOnce() -> InspectOutcome,
     ) {
         let Some(bridge) = bridge.filter(|_| !self.deferred) else {
             return;
@@ -2117,11 +2133,19 @@ impl PipeDraft {
         {
             return;
         }
-        let Some(inspected) = inspect().filter(|_| !sources.privacy_denied(target.window, now))
-        else {
+        if sources.privacy_denied(target.window, now) {
             self.translation = ScopeTranslation::default();
             bridge.on_clear();
             return;
+        }
+        let inspected = match inspect() {
+            InspectOutcome::Approved(inspected) => inspected,
+            InspectOutcome::Transient => return,
+            InspectOutcome::Denied => {
+                self.translation = ScopeTranslation::default();
+                bridge.on_clear();
+                return;
+            }
         };
         let edited = edited || reconcile_text.is_some();
         if edited && !dragging {
@@ -2426,7 +2450,12 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                             || None,
                         );
                     }
-                    state.poll_translation(target, &sources, now, bridge, inspect);
+                    state.poll_translation_checked(target, &sources, now, bridge, || {
+                        if !target.still_current() {
+                            return InspectOutcome::Denied;
+                        }
+                        inspector.inspect_outcome(target.window)
+                    });
                 }
             }
             Ok(())
@@ -2966,12 +2995,22 @@ fn window_title(window: WindowKey) -> String {
     String::from_utf16_lossy(&title[..length.max(0) as usize])
 }
 
+#[derive(Clone)]
+pub(crate) enum InspectOutcome {
+    Approved(InspectedWindow),
+    Denied,
+    Transient,
+}
+
 pub(crate) struct ForegroundInspector {
     automation: IUIAutomation,
+    focus_cache_req: IUIAutomationCacheRequest,
+    ancestor_cache_req: IUIAutomationCacheRequest,
     integrity: u32,
     guard: LocalPrivacyGuard,
     pid_cache: std::cell::RefCell<std::collections::HashMap<u32, (Instant, Option<String>)>>,
     focus_cache: std::cell::RefCell<Option<CachedFocusInspection>>,
+    transient_cooldown: std::cell::RefCell<Option<(WindowKey, Instant)>>,
 }
 
 struct CachedFocusInspection {
@@ -2981,9 +3020,41 @@ struct CachedFocusInspection {
     at: Instant,
 }
 
+const INSPECTOR_COM_TIMEOUT_MS: u32 = 100;
 const INSPECTOR_PID_TTL: Duration = Duration::from_secs(2);
-const INSPECTOR_FOCUS_TTL: Duration = Duration::from_millis(500);
+const INSPECTOR_FOCUS_TTL: Duration = Duration::from_millis(3000);
+const INSPECTOR_BUDGET: Duration = Duration::from_millis(150);
+const INSPECTOR_TRANSIENT_COOLDOWN: Duration = Duration::from_millis(400);
+const INSPECTOR_MAX_ANCESTORS: usize = 96;
 const INSPECTOR_PID_CACHE_MAX: usize = 32;
+const INSPECTOR_TIMEOUT_HR: windows::core::HRESULT = windows::core::HRESULT(UIA_E_TIMEOUT as i32);
+const INSPECTOR_ERROR_TIMEOUT: windows::core::HRESULT =
+    windows::core::HRESULT(0x8007_05B4u32 as i32);
+
+fn is_inspector_stall_error(error: &Error) -> bool {
+    let code = error.code();
+    code == INSPECTOR_TIMEOUT_HR
+        || code == RPC_E_CALL_REJECTED
+        || code == RPC_E_SERVERCALL_RETRYLATER
+        || code == INSPECTOR_ERROR_TIMEOUT
+}
+
+fn create_inspector_cache_request(
+    automation: &IUIAutomation,
+    props: &[UIA_PROPERTY_ID],
+) -> Result<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = automation
+            .CreateCacheRequest()
+            .context("create UIA cache request")?;
+        req.SetTreeScope(TreeScope_Element)
+            .context("set UIA cache request scope")?;
+        for &prop in props {
+            req.AddProperty(prop).context("add UIA cache property")?;
+        }
+        Ok(req)
+    }
+}
 
 impl ForegroundInspector {
     #[cfg(test)]
@@ -2994,29 +3065,46 @@ impl ForegroundInspector {
     pub(crate) fn with_adapters(path: Option<&Path>, extra_blocked: &[String]) -> Result<Self> {
         let mut blocked = crate::daemon::load_adapters(path, extra_blocked)?.blocked_processes;
         blocked.extend(EXCLUDED_PROCESSES.map(str::to_owned));
-        let automation = create_automation(250).context("create UIA automation (250ms)")?;
+        let automation =
+            create_automation(INSPECTOR_COM_TIMEOUT_MS).context("create UIA automation (100ms)")?;
+        let focus_cache_req = create_inspector_cache_request(
+            &automation,
+            &[
+                UIA_ProcessIdPropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_NativeWindowHandlePropertyId,
+            ],
+        )?;
+        let ancestor_cache_req = create_inspector_cache_request(
+            &automation,
+            &[UIA_IsPasswordPropertyId, UIA_NativeWindowHandlePropertyId],
+        )?;
         unsafe {
             Ok(Self {
                 automation,
+                focus_cache_req,
+                ancestor_cache_req,
                 integrity: integrity_level(GetCurrentProcess()).context("integrity_level")?,
                 guard: LocalPrivacyGuard::new(blocked),
                 pid_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
                 focus_cache: std::cell::RefCell::new(None),
+                transient_cooldown: std::cell::RefCell::new(None),
             })
         }
     }
 
-    fn allowed_process(&self, window: WindowKey) -> WinResult<Option<String>> {
-        if window.1 == 0 || window.1 == std::process::id() {
+    fn allowed_pid(&self, pid: u32) -> WinResult<Option<String>> {
+        if pid == 0 || pid == std::process::id() {
             return Ok(None);
         }
         let now = Instant::now();
-        if let Some((at, allowed)) = self.pid_cache.borrow().get(&window.1)
+        if let Some((at, allowed)) = self.pid_cache.borrow().get(&pid)
             && now.saturating_duration_since(*at) < INSPECTOR_PID_TTL
         {
             return Ok(allowed.clone());
         }
-        let (process, integrity) = process_identity_for_pid(window.1)?;
+        let (process, integrity) = process_identity_for_pid(pid)?;
         let allowed = (integrity < HIGH_INTEGRITY
             && window_access(self.integrity, integrity, false) == Access::Normal
             && self.guard.check(&process, false) == Access::Normal)
@@ -3028,95 +3116,163 @@ impl ForegroundInspector {
                 cache.clear();
             }
         }
-        cache.insert(window.1, (now, allowed.clone()));
+        cache.insert(pid, (now, allowed.clone()));
         Ok(allowed)
     }
 
-    fn element_is_password(&self, element: &IUIAutomationElement) -> WinResult<bool> {
-        let value = unsafe { element.GetCurrentPropertyValue(UIA_IsPasswordPropertyId)? };
+    fn allowed_process(&self, window: WindowKey) -> WinResult<Option<String>> {
+        self.allowed_pid(window.1)
+    }
+
+    fn is_allowed_element_pid(&self, window: WindowKey, elem_pid: u32) -> WinResult<bool> {
+        if elem_pid == window.1 {
+            return Ok(true);
+        }
+        Ok(self.allowed_pid(elem_pid)?.is_some())
+    }
+
+    fn is_password_cached(&self, element: &IUIAutomationElement) -> WinResult<bool> {
+        let value = unsafe { element.GetCachedPropertyValue(UIA_IsPasswordPropertyId)? };
         let value = unsafe { &value.Anonymous.Anonymous };
         Ok(value.vt != VT_BOOL || unsafe { value.Anonymous.boolVal.as_bool() })
     }
 
+    fn in_transient_cooldown(&self, window: WindowKey, now: Instant) -> bool {
+        self.transient_cooldown
+            .borrow()
+            .is_some_and(|(w, until)| w == window && now < until)
+    }
+
+    fn record_transient_cooldown(&self, window: WindowKey) {
+        *self.transient_cooldown.borrow_mut() =
+            Some((window, Instant::now() + INSPECTOR_TRANSIENT_COOLDOWN));
+    }
+
     pub(crate) fn inspect(&self, window: WindowKey) -> WinResult<Option<InspectedWindow>> {
-        let Some(process) = self.allowed_process(window)? else {
-            self.focus_cache.borrow_mut().take();
-            return Ok(None);
+        match self.inspect_outcome(window) {
+            InspectOutcome::Approved(inspected) => Ok(Some(inspected)),
+            InspectOutcome::Denied => Ok(None),
+            InspectOutcome::Transient => Err(Error::from(E_FAIL)),
+        }
+    }
+
+    pub(crate) fn inspect_outcome(&self, window: WindowKey) -> InspectOutcome {
+        let process = match self.allowed_process(window) {
+            Ok(Some(process)) => process,
+            Ok(None) => {
+                self.focus_cache.borrow_mut().take();
+                return InspectOutcome::Denied;
+            }
+            Err(err) if is_inspector_stall_error(&err) => {
+                self.record_transient_cooldown(window);
+                return InspectOutcome::Transient;
+            }
+            Err(_) => {
+                self.focus_cache.borrow_mut().take();
+                return InspectOutcome::Denied;
+            }
         };
         let now = Instant::now();
-        // Fast path: verify password status and CompareElements against the recently approved element
-        // before walking up to 48 UIA ancestors.
-        let mut became_password = false;
-        if let Some(cached) = self.focus_cache.borrow().as_ref()
-            && cached.window == window
-            && now.saturating_duration_since(cached.at) < INSPECTOR_FOCUS_TTL
-            && let Ok(current) = unsafe { self.automation.GetFocusedElement() }
-        {
-            if unsafe { current.CurrentProcessId() }
-                .ok()
-                .is_some_and(|pid| pid as u32 == window.1)
-                && foreground_window() == window
-                && self.element_is_password(&current).unwrap_or(true)
-            {
-                became_password = true;
-            } else if foreground_window() == window
-                && unsafe { current.CurrentProcessId() }
-                    .ok()
-                    .is_some_and(|pid| pid as u32 == window.1)
-                && unsafe { self.automation.CompareElements(&cached.element, &current) }
-                    .ok()
-                    .is_some_and(|same| same.as_bool())
-                && unsafe { current.CurrentHasKeyboardFocus() }
-                    .ok()
-                    .is_some_and(|focused| focused.as_bool())
-            {
-                let mut result = cached.inspected.clone();
-                result.title = window_title(window);
-                return Ok(Some(result));
+        // Fast path: verify password status and CompareElements against the cached element
+        // before walking up to 96 UIA ancestors. Do NOT require CurrentHasKeyboardFocus()
+        // because Qt/CEF input widgets frequently report false while genuinely focused.
+        let cached_hit = {
+            let guard = self.focus_cache.borrow();
+            guard
+                .as_ref()
+                .filter(|cached| {
+                    cached.window == window
+                        && now.saturating_duration_since(cached.at) < INSPECTOR_FOCUS_TTL
+                })
+                .map(|cached| (cached.element.clone(), cached.inspected.clone()))
+        };
+        if let Some((cached_element, cached_inspected)) = cached_hit {
+            match unsafe {
+                self.automation
+                    .GetFocusedElementBuildCache(&self.focus_cache_req)
+            } {
+                Ok(current) => {
+                    let elem_pid = unsafe { current.CachedProcessId() }
+                        .ok()
+                        .map(|pid| pid as u32);
+                    if foreground_window() == window
+                        && elem_pid.is_some_and(|pid| {
+                            self.is_allowed_element_pid(window, pid).unwrap_or(false)
+                        })
+                    {
+                        if self.is_password_cached(&current).unwrap_or(true) {
+                            self.focus_cache.borrow_mut().take();
+                            return InspectOutcome::Denied;
+                        }
+                        if unsafe { self.automation.CompareElements(&cached_element, &current) }
+                            .ok()
+                            .is_some_and(|same| same.as_bool())
+                        {
+                            let mut result = cached_inspected;
+                            result.title = window_title(window);
+                            return InspectOutcome::Approved(result);
+                        }
+                    }
+                }
+                Err(err) if is_inspector_stall_error(&err) => {
+                    self.record_transient_cooldown(window);
+                    return InspectOutcome::Transient;
+                }
+                Err(_) => {}
             }
         }
-        if became_password {
-            self.focus_cache.borrow_mut().take();
-            return Err(Error::from(E_FAIL));
+        if self.in_transient_cooldown(window, Instant::now()) {
+            return InspectOutcome::Transient;
         }
-        let focused = match self.approved_element_checked(window) {
+        let started = Instant::now();
+        let deadline = started + INSPECTOR_BUDGET;
+        let focused = match self.approved_element_checked(window, deadline) {
             Ok(element) => element,
-            Err(ApprovalError::Transient(_)) if foreground_window() == window => {
+            Err(ApprovalError::Transient(_))
+                if started.elapsed() < Duration::from_millis(60)
+                    && foreground_window() == window =>
+            {
                 thread::sleep(Duration::from_millis(10));
-                self.approved_element(window)?
+                match self.approved_element_checked(window, started + INSPECTOR_BUDGET) {
+                    Ok(element) => element,
+                    Err(ApprovalError::Transient(_)) => {
+                        self.record_transient_cooldown(window);
+                        return InspectOutcome::Transient;
+                    }
+                    Err(ApprovalError::Denied) => {
+                        self.focus_cache.borrow_mut().take();
+                        return InspectOutcome::Denied;
+                    }
+                }
             }
-            Err(ApprovalError::Denied | ApprovalError::Transient(_)) => {
+            Err(ApprovalError::Transient(_)) => {
+                self.record_transient_cooldown(window);
+                return InspectOutcome::Transient;
+            }
+            Err(ApprovalError::Denied) => {
                 self.focus_cache.borrow_mut().take();
-                return Err(Error::from(E_FAIL));
+                return InspectOutcome::Denied;
             }
         };
-        let anchor = focused_anchor(&focused, window);
+        let anchor = focused_anchor_cached(&focused, window, deadline);
         let title = window_title(window);
-        let has_focus = unsafe { focused.CurrentHasKeyboardFocus()? }.as_bool()
-            || unsafe { self.automation.GetFocusedElement() }
-                .ok()
-                .and_then(|current| {
-                    unsafe { self.automation.CompareElements(&current, &focused) }
-                        .ok()
-                        .map(|same| same.as_bool())
-                })
-                .unwrap_or(false);
-        if foreground_window() != window || !has_focus {
+        if foreground_window() != window {
             self.focus_cache.borrow_mut().take();
-            return Err(Error::from(E_FAIL));
+            return InspectOutcome::Denied;
         }
         let inspected = InspectedWindow {
             app: process,
             title,
             anchor,
         };
+        *self.transient_cooldown.borrow_mut() = None;
         *self.focus_cache.borrow_mut() = Some(CachedFocusInspection {
             window,
             element: focused,
             inspected: inspected.clone(),
-            at: now,
+            at: Instant::now(),
         });
-        Ok(Some(inspected))
+        InspectOutcome::Approved(inspected)
     }
 
     pub(crate) fn validate_send(
@@ -3236,7 +3392,7 @@ impl ForegroundInspector {
     }
 
     fn approved_element(&self, window: WindowKey) -> WinResult<IUIAutomationElement> {
-        self.approved_element_checked(window)
+        self.approved_element_checked(window, Instant::now() + INSPECTOR_BUDGET)
             .map_err(|error| match error {
                 ApprovalError::Denied => Error::from(E_FAIL),
                 ApprovalError::Transient(error) => error,
@@ -3246,6 +3402,7 @@ impl ForegroundInspector {
     fn approved_element_checked(
         &self,
         window: WindowKey,
+        deadline: Instant,
     ) -> std::result::Result<IUIAutomationElement, ApprovalError> {
         let map_com = |error: Error| {
             if error.code() == E_ACCESSDENIED {
@@ -3255,36 +3412,61 @@ impl ForegroundInspector {
             }
         };
         unsafe {
-            let focused = self.automation.GetFocusedElement().map_err(map_com)?;
-            if focused.CurrentProcessId().map_err(map_com)? as u32 != window.1
+            let focused = self
+                .automation
+                .GetFocusedElementBuildCache(&self.focus_cache_req)
+                .map_err(map_com)?;
+            let elem_pid = focused.CachedProcessId().map_err(map_com)? as u32;
+            if !self
+                .is_allowed_element_pid(window, elem_pid)
+                .map_err(map_com)?
                 || foreground_window() != window
             {
                 return Err(ApprovalError::Denied);
             }
+            if self.is_password_cached(&focused).map_err(map_com)? {
+                return Err(ApprovalError::Denied);
+            }
             // Composite controls can expose IsPassword on the parent of the focused node.
+            let target_hwnd = HWND(window.0 as usize as _);
             let root = self
                 .automation
-                .ElementFromHandle(HWND(window.0 as usize as _))
+                .ElementFromHandle(target_hwnd)
                 .map_err(map_com)?;
-            let walker = self.automation.RawViewWalker().map_err(map_com)?;
-            let mut element = focused.clone();
-            for _ in 0..=48 {
-                let value = element
-                    .GetCurrentPropertyValue(UIA_IsPasswordPropertyId)
-                    .map_err(map_com)?;
-                let value = &value.Anonymous.Anonymous;
-                if value.vt != VT_BOOL || value.Anonymous.boolVal.as_bool() {
-                    return Err(ApprovalError::Denied);
-                }
-                if self
+            if focused
+                .CachedNativeWindowHandle()
+                .is_ok_and(|h| h == target_hwnd)
+                && self
                     .automation
-                    .CompareElements(&element, &root)
+                    .CompareElements(&focused, &root)
                     .map_err(map_com)?
                     .as_bool()
+            {
+                return Ok(focused);
+            }
+            let walker = self.automation.RawViewWalker().map_err(map_com)?;
+            let mut element = focused.clone();
+            for _ in 0..INSPECTOR_MAX_ANCESTORS {
+                if Instant::now() >= deadline {
+                    return Err(ApprovalError::Transient(Error::from(INSPECTOR_TIMEOUT_HR)));
+                }
+                element = walker
+                    .GetParentElementBuildCache(&element, &self.ancestor_cache_req)
+                    .map_err(map_com)?;
+                if self.is_password_cached(&element).map_err(map_com)? {
+                    return Err(ApprovalError::Denied);
+                }
+                if element
+                    .CachedNativeWindowHandle()
+                    .is_ok_and(|h| h == target_hwnd)
+                    && self
+                        .automation
+                        .CompareElements(&element, &root)
+                        .map_err(map_com)?
+                        .as_bool()
                 {
                     return Ok(focused);
                 }
-                element = walker.GetParentElement(&element).map_err(map_com)?;
             }
             Err(ApprovalError::Denied)
         }
@@ -3335,13 +3517,18 @@ fn usable_control_anchor(element: AnchorRect, window: RECT, dpi: u32) -> Option<
     (!too_tall_for_window && !matches_window_frame).then_some(element)
 }
 
-fn focused_anchor(focused: &IUIAutomationElement, window: WindowKey) -> Option<AnchorRect> {
+fn focused_anchor_cached(
+    focused: &IUIAutomationElement,
+    window: WindowKey,
+    deadline: Instant,
+) -> Option<AnchorRect> {
     let _dpi = typeriary_poc_wechat_ocr::window::PerMonitorDpi::enter().ok()?;
     let mut bounds = RECT::default();
     let hwnd = HWND(window.0 as usize as _);
     unsafe { GetWindowRect(hwnd, &mut bounds) }.ok()?;
-    let element = validated_anchor(unsafe { focused.CurrentBoundingRectangle() }.ok()?, bounds)?;
+    let element = validated_anchor(unsafe { focused.CachedBoundingRectangle() }.ok()?, bounds)?;
     if element.bottom.saturating_sub(element.top) > 220
+        && Instant::now() < deadline
         && let Some(line) = selection_anchor(focused, bounds)
     {
         return Some(line);
@@ -5210,6 +5397,108 @@ mod tests {
         state.poll_translation(target, &sources, t10, Some(&bridge), inspected);
         assert!(state.translation.active.is_none());
         assert!(bridge.clears.load(Ordering::Relaxed) > clears_after_peer_b);
+    }
+
+    #[test]
+    fn focused_control_tolerates_none_hwnd_while_separating_distinct_hwnds() {
+        let sources = RimeContextSources::default();
+        let now = Instant::now();
+        let ctx = ContextSnapshot {
+            window_id: 100,
+            process_id: 200,
+            process_name: "dingtalk.exe".into(),
+            window_title: "钉钉".into(),
+            access: Access::Normal,
+            ..Default::default()
+        };
+        sources.publish_uia_scope(
+            &ctx,
+            Some((42, "hello")),
+            Some(42),
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("hello".into()),
+                ..Default::default()
+            }),
+            now,
+        );
+        // Same window with None focus HWND should still resolve control 42.
+        let got_none = sources.focused_control((100, 200), None, now);
+        assert_eq!(got_none, Some(42));
+        // If current focus HWND is explicitly different from a stored non-zero HWND, return None.
+        {
+            let mut edits = sources.editable.lock().unwrap();
+            edits.focused_control.as_mut().unwrap().focus = Some(11);
+            edits.current.as_mut().unwrap().focus = Some(11);
+        }
+        assert_eq!(sources.focused_control((100, 200), Some(11), now), Some(42));
+        assert_eq!(sources.focused_control((100, 200), None, now), Some(42));
+        assert_eq!(sources.focused_control((100, 200), Some(22), now), None);
+    }
+
+    #[test]
+    fn poll_translation_checked_preserves_draft_on_transient_and_clears_on_denied() {
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let mut state = PipeDraft::default();
+        let target = target();
+        let t0 = Instant::now();
+
+        let snap = sample();
+        sources.publish_uia(&snap, t0);
+        sources.publish_uia_scope(
+            &snap,
+            Some((7, "你好")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("你好".into()),
+                ..Default::default()
+            }),
+            t0,
+        );
+        let deduper = Mutex::default();
+        state.edit(
+            hint(RimeOp::Commit, "你好"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            t0,
+            inspected,
+            || None,
+        );
+        assert!(state.translation.active.is_some());
+        let clears_before = bridge.clears.load(Ordering::Relaxed);
+
+        // Trigger a selection update that invokes inspect_outcome during polling.
+        let t1 = t0 + COMPOSING_UIA_SETTLE + Duration::from_millis(50);
+        sources.publish_uia(&snap, t1);
+        sources.publish_uia_scope(
+            &snap,
+            Some((7, "你好世界")),
+            Some(7),
+            Some(FocusTextScope {
+                editable: true,
+                current_line: Some("你好世界".into()),
+                ..Default::default()
+            }),
+            t1,
+        );
+
+        // Transient stall keeps active translation and emits zero clears.
+        state.poll_translation_checked(target, &sources, t1, Some(&bridge), || {
+            InspectOutcome::Transient
+        });
+        assert!(state.translation.active.is_some());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), clears_before);
+
+        // Explicit Denied clears active translation immediately.
+        state.poll_translation_checked(target, &sources, t1, Some(&bridge), || {
+            InspectOutcome::Denied
+        });
+        assert!(state.translation.active.is_none());
+        assert!(bridge.clears.load(Ordering::Relaxed) > clears_before);
     }
 
     #[test]

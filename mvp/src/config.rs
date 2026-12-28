@@ -706,16 +706,19 @@ pub enum TranslateCloudProvider {
     Doubao,
     Deepseek,
     Glm,
+    Custom,
 }
 
 impl TranslateCloudProvider {
-    pub const ALL: [Self; 3] = [Self::Doubao, Self::Deepseek, Self::Glm];
+    pub const BUILTINS: [Self; 3] = [Self::Doubao, Self::Deepseek, Self::Glm];
+    pub const ALL: [Self; 4] = [Self::Doubao, Self::Deepseek, Self::Glm, Self::Custom];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Doubao => "doubao",
             Self::Deepseek => "deepseek",
             Self::Glm => "glm",
+            Self::Custom => "custom",
         }
     }
 
@@ -724,7 +727,19 @@ impl TranslateCloudProvider {
             Self::Doubao => "火山豆包",
             Self::Deepseek => "DeepSeek",
             Self::Glm => "智谱 GLM",
+            Self::Custom => "自定义",
         }
+    }
+
+    pub fn pill_label(self) -> &'static str {
+        match self {
+            Self::Custom => "+ 自定义",
+            other => other.display_name(),
+        }
+    }
+
+    pub fn is_custom(self) -> bool {
+        matches!(self, Self::Custom)
     }
 
     pub fn base_url(self) -> &'static str {
@@ -732,61 +747,43 @@ impl TranslateCloudProvider {
             Self::Doubao => "https://ark.cn-beijing.volces.com/api/v3",
             Self::Deepseek => "https://api.deepseek.com/v1",
             Self::Glm => "https://open.bigmodel.cn/api/paas/v4",
+            Self::Custom => "",
         }
     }
 
-    pub fn official_origin(self) -> &'static str {
+    pub fn official_origin(self) -> Option<&'static str> {
         match self {
-            Self::Doubao => "https://ark.cn-beijing.volces.com:443",
-            Self::Deepseek => "https://api.deepseek.com:443",
-            Self::Glm => "https://open.bigmodel.cn:443",
+            Self::Doubao => Some("https://ark.cn-beijing.volces.com:443"),
+            Self::Deepseek => Some("https://api.deepseek.com:443"),
+            Self::Glm => Some("https://open.bigmodel.cn:443"),
+            Self::Custom => None,
         }
     }
 
-    pub fn default_model(self) -> &'static str {
+    pub fn fixed_model(self) -> Option<&'static str> {
         match self {
-            Self::Doubao => "doubao-seed-1-6-flash-250828",
-            Self::Deepseek => "deepseek-chat",
-            Self::Glm => "glm-4.5-flash",
+            Self::Doubao => Some("doubao-seed-2-1-lite-260915"),
+            Self::Deepseek => Some("deepseek-chat"),
+            Self::Glm => Some("glm-4.5-flash"),
+            Self::Custom => None,
         }
     }
 
-    pub fn preset_models(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Doubao => &[
-                (
-                    "doubao-seed-1-6-flash-250828",
-                    "Doubao Seed 1.6 Flash（极速推荐）",
-                ),
-                (
-                    "doubao-1-5-lite-32k-250115",
-                    "Doubao 1.5 Lite 32K（轻量低延迟）",
-                ),
-            ],
-            Self::Deepseek => &[("deepseek-chat", "DeepSeek Chat（直译推荐）")],
-            Self::Glm => &[
-                ("glm-4.5-flash", "GLM-4.5-Flash（极速推荐）"),
-                ("glm-4-flash", "GLM-4-Flash（经典极速）"),
-                ("glm-4.5-air", "GLM-4.5-Air（均衡高质）"),
-            ],
-        }
-    }
-
-    pub fn sends_thinking_disabled_for_model(self, model: &str) -> bool {
-        match self {
-            Self::Doubao | Self::Glm => true,
-            Self::Deepseek => model.trim() != "deepseek-chat",
-        }
+    pub fn sends_thinking_disabled(self) -> bool {
+        matches!(self, Self::Doubao | Self::Glm)
     }
 
     pub fn matches_origin(self, origin: Option<&str>) -> bool {
-        origin == Some(self.official_origin())
+        self.official_origin().is_some() && origin == self.official_origin()
     }
 }
 
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct TranslateCloudProviderSlot {
+    /// Retained for backward compatibility when reading older config.json files;
+    /// built-in providers always use `TranslateCloudProvider::fixed_model()`.
+    #[serde(default, skip_serializing)]
     pub model: String,
     #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
     pub api_key: Option<String>,
@@ -795,7 +792,6 @@ pub struct TranslateCloudProviderSlot {
 impl fmt::Debug for TranslateCloudProviderSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TranslateCloudProviderSlot")
-            .field("model", &self.model)
             .field("has_api_key", &self.api_key.is_some())
             .finish()
     }
@@ -803,12 +799,7 @@ impl fmt::Debug for TranslateCloudProviderSlot {
 
 impl TranslateCloudProviderSlot {
     pub fn effective_model(&self, provider: TranslateCloudProvider) -> &str {
-        let trimmed = self.model.trim();
-        if trimmed.is_empty() {
-            provider.default_model()
-        } else {
-            trimmed
-        }
+        provider.fixed_model().unwrap_or("")
     }
 
     fn public(
@@ -816,9 +807,10 @@ impl TranslateCloudProviderSlot {
         provider: TranslateCloudProvider,
         remote_api: &RemoteApiConfig,
     ) -> PublicTranslateCloudProviderSlot {
+        let fixed = provider.fixed_model().unwrap_or("").to_owned();
         PublicTranslateCloudProviderSlot {
-            model: self.model.clone(),
-            effective_model: self.effective_model(provider).to_owned(),
+            model: fixed.clone(),
+            effective_model: fixed,
             has_api_key: self.api_key.is_some(),
             api_key_hint: api_key_hint(self.api_key.as_deref()),
             can_reuse_review_key: remote_api.api_key.is_some()
@@ -836,6 +828,77 @@ pub struct PublicTranslateCloudProviderSlot {
     pub can_reuse_review_key: bool,
 }
 
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct TranslateCloudCustomSlot {
+    pub endpoint: String,
+    pub model: String,
+    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
+    pub api_key: Option<String>,
+    pub api_key_origin: Option<String>,
+}
+
+impl fmt::Debug for TranslateCloudCustomSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranslateCloudCustomSlot")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("api_key_origin", &self.api_key_origin)
+            .finish()
+    }
+}
+
+impl TranslateCloudCustomSlot {
+    pub fn origin(&self) -> Option<String> {
+        let trimmed = self.endpoint.trim();
+        (!trimmed.is_empty())
+            .then(|| normalize_origin(trimmed).ok())
+            .flatten()
+    }
+
+    /// Clears DPAPI key if `api_key_origin` does not match the current `endpoint` origin.
+    pub fn enforce_origin_binding(&mut self) {
+        if self.api_key.is_none() {
+            self.api_key_origin = None;
+            return;
+        }
+        let current_origin = self.origin();
+        match (current_origin.as_deref(), self.api_key_origin.as_deref()) {
+            (Some(cur), Some(bound)) if cur == bound => {}
+            _ => {
+                self.api_key = None;
+                self.api_key_origin = None;
+            }
+        }
+    }
+
+    fn public(&self, remote_api: &RemoteApiConfig) -> PublicTranslateCloudCustomSlot {
+        let cur_origin = self.origin();
+        let can_reuse = remote_api.api_key.is_some()
+            && cur_origin.is_some()
+            && cur_origin == remote_api.api_key_origin;
+        PublicTranslateCloudCustomSlot {
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            has_api_key: self.api_key.is_some(),
+            api_key_hint: api_key_hint(self.api_key.as_deref()),
+            api_key_origin: self.api_key_origin.clone(),
+            can_reuse_review_key: can_reuse,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PublicTranslateCloudCustomSlot {
+    pub endpoint: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub api_key_origin: Option<String>,
+    pub can_reuse_review_key: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct TranslateCloudConfig {
@@ -843,30 +906,48 @@ pub struct TranslateCloudConfig {
     pub doubao: TranslateCloudProviderSlot,
     pub deepseek: TranslateCloudProviderSlot,
     pub glm: TranslateCloudProviderSlot,
+    pub custom: TranslateCloudCustomSlot,
 }
 
 impl TranslateCloudConfig {
-    pub fn slot(&self, provider: TranslateCloudProvider) -> &TranslateCloudProviderSlot {
+    pub fn builtin_slot(
+        &self,
+        provider: TranslateCloudProvider,
+    ) -> Option<&TranslateCloudProviderSlot> {
         match provider {
-            TranslateCloudProvider::Doubao => &self.doubao,
-            TranslateCloudProvider::Deepseek => &self.deepseek,
-            TranslateCloudProvider::Glm => &self.glm,
+            TranslateCloudProvider::Doubao => Some(&self.doubao),
+            TranslateCloudProvider::Deepseek => Some(&self.deepseek),
+            TranslateCloudProvider::Glm => Some(&self.glm),
+            TranslateCloudProvider::Custom => None,
         }
     }
 
-    pub fn slot_mut(
+    pub fn builtin_slot_mut(
         &mut self,
         provider: TranslateCloudProvider,
-    ) -> &mut TranslateCloudProviderSlot {
+    ) -> Option<&mut TranslateCloudProviderSlot> {
         match provider {
-            TranslateCloudProvider::Doubao => &mut self.doubao,
-            TranslateCloudProvider::Deepseek => &mut self.deepseek,
-            TranslateCloudProvider::Glm => &mut self.glm,
+            TranslateCloudProvider::Doubao => Some(&mut self.doubao),
+            TranslateCloudProvider::Deepseek => Some(&mut self.deepseek),
+            TranslateCloudProvider::Glm => Some(&mut self.glm),
+            TranslateCloudProvider::Custom => None,
         }
     }
 
-    pub fn active_slot(&self) -> &TranslateCloudProviderSlot {
-        self.slot(self.provider)
+    pub fn active_endpoint(&self) -> &str {
+        if self.provider.is_custom() {
+            self.custom.endpoint.trim()
+        } else {
+            self.provider.base_url()
+        }
+    }
+
+    pub fn active_model(&self) -> &str {
+        if let Some(fixed) = self.provider.fixed_model() {
+            fixed
+        } else {
+            self.custom.model.trim()
+        }
     }
 
     pub fn all_api_keys(&self) -> impl Iterator<Item = &str> {
@@ -874,6 +955,7 @@ impl TranslateCloudConfig {
             self.doubao.api_key.as_deref(),
             self.deepseek.api_key.as_deref(),
             self.glm.api_key.as_deref(),
+            self.custom.api_key.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -889,6 +971,7 @@ impl TranslateCloudConfig {
                 .deepseek
                 .public(TranslateCloudProvider::Deepseek, remote_api),
             glm: self.glm.public(TranslateCloudProvider::Glm, remote_api),
+            custom: self.custom.public(remote_api),
         }
     }
 }
@@ -899,12 +982,14 @@ pub struct PublicTranslateCloudConfig {
     pub doubao: PublicTranslateCloudProviderSlot,
     pub deepseek: PublicTranslateCloudProviderSlot,
     pub glm: PublicTranslateCloudProviderSlot,
+    pub custom: PublicTranslateCloudCustomSlot,
 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TranslateCloudUpdate {
     pub provider: Option<TranslateCloudProvider>,
+    pub endpoint: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub clear_api_key: Option<bool>,
@@ -1012,35 +1097,81 @@ impl TranslateConfig {
             if let Some(provider) = cloud_upd.provider {
                 cloud.provider = provider;
             }
-            let slot = cloud.slot_mut(target_provider);
-            if let Some(model) = cloud_upd.model {
-                slot.model = model.trim().to_owned();
-            }
-            if let Some(key) = cloud_upd.api_key {
-                let trimmed = key.trim();
-                ensure!(
-                    !trimmed.is_empty(),
-                    "请填写「{}」的 API 密钥",
-                    target_provider.display_name()
-                );
-                slot.api_key = Some(trimmed.to_owned());
-            } else if cloud_upd.reuse_review_api_key == Some(true) {
-                match (
-                    remote_api.api_key.as_ref(),
-                    remote_api.api_key_origin.as_deref(),
-                ) {
-                    (Some(key), origin) if target_provider.matches_origin(origin) => {
-                        slot.api_key = Some(key.clone());
-                    }
-                    _ => {
-                        bail!(
-                            "模型配置中未保存「{}」的有效 API 密钥",
-                            target_provider.display_name()
-                        );
-                    }
+            if target_provider.is_custom() {
+                let old_origin = cloud.custom.origin();
+                if let Some(endpoint) = cloud_upd.endpoint {
+                    cloud.custom.endpoint = endpoint.trim().to_owned();
                 }
-            } else if cloud_upd.clear_api_key == Some(true) {
-                slot.api_key = None;
+                let new_origin = cloud.custom.origin();
+                let origin_changed = new_origin != old_origin;
+                if let Some(model) = cloud_upd.model {
+                    cloud.custom.model = model.trim().to_owned();
+                }
+                if let Some(key) = cloud_upd.api_key {
+                    let trimmed = key.trim();
+                    ensure!(!trimmed.is_empty(), "请填写自定义节点的 API 密钥");
+                    cloud.custom.api_key = Some(trimmed.to_owned());
+                    cloud.custom.api_key_origin = new_origin;
+                } else if cloud_upd.reuse_review_api_key == Some(true) {
+                    match (
+                        remote_api.api_key.as_ref(),
+                        remote_api.api_key_origin.as_deref(),
+                        new_origin.as_deref(),
+                    ) {
+                        (Some(key), Some(bound), Some(cur)) if bound == cur => {
+                            cloud.custom.api_key = Some(key.clone());
+                            cloud.custom.api_key_origin = new_origin;
+                        }
+                        _ => {
+                            bail!("模型配置中未保存当前自定义节点来源的有效 API 密钥");
+                        }
+                    }
+                } else if cloud_upd.clear_api_key == Some(true) || origin_changed {
+                    cloud.custom.api_key = None;
+                    cloud.custom.api_key_origin = None;
+                }
+                cloud.custom.enforce_origin_binding();
+            } else {
+                ensure!(
+                    cloud_upd.endpoint.is_none(),
+                    "内置链路使用固定官方地址，如需自定义地址请切换至「+ 自定义」"
+                );
+                if let Some(model) = cloud_upd.model.as_deref() {
+                    let trimmed = model.trim();
+                    ensure!(
+                        trimmed.is_empty() || Some(trimmed) == target_provider.fixed_model(),
+                        "内置链路使用固定模型，如需自定义模型请切换至「+ 自定义」"
+                    );
+                }
+                let slot = cloud
+                    .builtin_slot_mut(target_provider)
+                    .expect("non-custom provider has builtin slot");
+                if let Some(key) = cloud_upd.api_key {
+                    let trimmed = key.trim();
+                    ensure!(
+                        !trimmed.is_empty(),
+                        "请填写「{}」的 API 密钥",
+                        target_provider.display_name()
+                    );
+                    slot.api_key = Some(trimmed.to_owned());
+                } else if cloud_upd.reuse_review_api_key == Some(true) {
+                    match (
+                        remote_api.api_key.as_ref(),
+                        remote_api.api_key_origin.as_deref(),
+                    ) {
+                        (Some(key), origin) if target_provider.matches_origin(origin) => {
+                            slot.api_key = Some(key.clone());
+                        }
+                        _ => {
+                            bail!(
+                                "模型配置中未保存「{}」的有效 API 密钥",
+                                target_provider.display_name()
+                            );
+                        }
+                    }
+                } else if cloud_upd.clear_api_key == Some(true) {
+                    slot.api_key = None;
+                }
             }
         }
         Ok(Self {
@@ -1630,6 +1761,7 @@ impl GuiConfig {
         }
         config.external_local.enforce_origin_binding();
         config.remote_api.enforce_origin_binding();
+        config.translate.cloud.custom.enforce_origin_binding();
         config.validate()?;
         Ok(config)
     }
@@ -1707,6 +1839,7 @@ impl GuiConfig {
         let mut next = apply(&latest)?;
         next.external_local.enforce_origin_binding();
         next.remote_api.enforce_origin_binding();
+        next.translate.cloud.custom.enforce_origin_binding();
         next.schema_version = CONFIG_SCHEMA_VERSION;
         next.validate()?;
 
@@ -1948,13 +2081,27 @@ impl GuiConfig {
             valid_api_key(self.remote_api.api_key.as_deref()),
             "invalid remote API key"
         );
-        for provider in TranslateCloudProvider::ALL {
+        if !self.translate.cloud.custom.endpoint.trim().is_empty() {
+            parse_base_url(&self.translate.cloud.custom.endpoint).map_err(|_| {
+                anyhow!("translate.cloud.custom.endpoint must be a valid HTTP(S) URL without credentials, query, or fragment")
+            })?;
+        }
+        for provider in TranslateCloudProvider::BUILTINS {
             ensure!(
-                valid_api_key(self.translate.cloud.slot(provider).api_key.as_deref()),
+                valid_api_key(
+                    self.translate
+                        .cloud
+                        .builtin_slot(provider)
+                        .and_then(|s| s.api_key.as_deref())
+                ),
                 "invalid cloud translation API key for {}",
                 provider.display_name()
             );
         }
+        ensure!(
+            valid_api_key(self.translate.cloud.custom.api_key.as_deref()),
+            "invalid cloud translation API key for 自定义"
+        );
         validate_daily_review_time(&self.daily_review.local_time)?;
         ensure!(
             (100..=3000).contains(&self.translate.debounce_ms),
@@ -2323,6 +2470,30 @@ fn diff_config_fields(before: &GuiConfig, after: &GuiConfig) -> (Vec<String>, bo
         "translate.cloud.glm.api_key",
         &before.translate.cloud.glm.api_key,
         &after.translate.cloud.glm.api_key,
+        routing = true
+    );
+    check!(
+        "translate.cloud.custom.endpoint",
+        &before.translate.cloud.custom.endpoint,
+        &after.translate.cloud.custom.endpoint,
+        routing = true
+    );
+    check!(
+        "translate.cloud.custom.model",
+        &before.translate.cloud.custom.model,
+        &after.translate.cloud.custom.model,
+        routing = true
+    );
+    check!(
+        "translate.cloud.custom.api_key",
+        &before.translate.cloud.custom.api_key,
+        &after.translate.cloud.custom.api_key,
+        routing = true
+    );
+    check!(
+        "translate.cloud.custom.api_key_origin",
+        &before.translate.cloud.custom.api_key_origin,
+        &after.translate.cloud.custom.api_key_origin,
         routing = true
     );
     check!(
@@ -3019,19 +3190,87 @@ mod tests {
     fn cloud_translate_slots_reuse_key_validation_and_routing_revision() -> Result<()> {
         let dir = ScratchDir::new()?;
 
-        // Reject arbitrary endpoint / base_url inside translate.cloud (deny_unknown_fields).
-        assert!(
-            ConfigUpdate::from_json_value(serde_json::json!({
-                "translate": { "cloud": { "endpoint": "https://evil.example/v1" } }
-            }))
-            .is_err()
+        // Doubao fixed model is strictly pinned to doubao-seed-2-1-lite-260915.
+        assert_eq!(
+            TranslateCloudProvider::Doubao.fixed_model(),
+            Some("doubao-seed-2-1-lite-260915")
         );
+
+        // Built-in providers reject arbitrary endpoint or model overrides.
+        assert!(
+            GuiConfig::default()
+                .updated(ConfigUpdate {
+                    translate: Some(TranslateUpdate {
+                        backend: Some(TranslateBackendMode::Cloud),
+                        cloud: Some(TranslateCloudUpdate {
+                            provider: Some(TranslateCloudProvider::Doubao),
+                            endpoint: Some("https://evil.example/v1".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(
+            GuiConfig::default()
+                .updated(ConfigUpdate {
+                    translate: Some(TranslateUpdate {
+                        backend: Some(TranslateBackendMode::Cloud),
+                        cloud: Some(TranslateCloudUpdate {
+                            provider: Some(TranslateCloudProvider::Doubao),
+                            model: Some("other-model".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // Unknown field inside translate.cloud (e.g. base_url) is rejected by deny_unknown_fields.
         assert!(
             ConfigUpdate::from_json_value(serde_json::json!({
                 "translate": { "cloud": { "base_url": "https://evil.example/v1" } }
             }))
             .is_err()
         );
+
+        // Custom channel accepts http/https endpoint + model + optional origin-bound API key.
+        let custom_cfg = GuiConfig::default().updated(ConfigUpdate {
+            translate: Some(TranslateUpdate {
+                backend: Some(TranslateBackendMode::Cloud),
+                cloud: Some(TranslateCloudUpdate {
+                    provider: Some(TranslateCloudProvider::Custom),
+                    endpoint: Some("http://127.0.0.1:9999/v1".into()),
+                    model: Some("my-local-model".into()),
+                    api_key: Some("sk-custom-origin-1".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert_eq!(
+            custom_cfg.translate.cloud.custom.api_key_origin.as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+        // Changing custom origin clears the bound API key.
+        let custom_moved = custom_cfg.updated(ConfigUpdate {
+            translate: Some(TranslateUpdate {
+                cloud: Some(TranslateCloudUpdate {
+                    provider: Some(TranslateCloudProvider::Custom),
+                    endpoint: Some("https://other.example/v1".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(custom_moved.translate.cloud.custom.api_key.is_none());
+        assert!(custom_moved.translate.cloud.custom.api_key_origin.is_none());
 
         // Reject cloud_debounce_ms < 1000.
         assert!(
