@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.1 — 2026-12-28
+
+- **修复实时翻译点击发送/回车发送译文在全应用静默失败的问题**：根因是发送前调用 `RimeContextSources::set_injecting(true)` 会清空 `focused_control`，同时 `publish_uia_scope()` 在注入期间跳过控件更新且 `daemon.rs` 误调 `publish_uia_non_editable()`，导致 `draft_focus_valid()` 在执行 `Ctrl+A` / `Ctrl+V` / `Enter` 前误判「输入焦点已改变」并让悬浮条静默消失。现改为注入期间仅抑制文本/范围缓冲，继续保持并跟踪最新 `focused_control`（防乱序时间戳覆盖），确保同控件正常发送、真实切焦仍立即中止；新增 2 项回归测试（[rime_pipe.rs](mvp/src/rime_pipe.rs)、[translate_hud/tests.rs](mvp/src/translate_hud/tests.rs)）。
+
 ## v1.1.0 — 2026-12-28
 
 - **「软件更新」侧栏标签页与 GitHub Release 自动更新引擎**：新增 [mvp/src/updater.rs](mvp/src/updater.rs) 与控制台独立第 6 个侧栏标签页 **`软件更新`**（有新版本或下载就绪时侧栏显示微光圆点 `#update-nav-dot`）。自动检测官方 GitHub Release（`hohohin/typeriary`，启动 15 秒后及每 6 小时周期检测，使用 `ETag` `304` 节省配额并在 `403`/`429` 限流时自动回退解析 `/releases/latest` 的 `302` 跳转），严格校验 HTTPS、域名白名单与重定向目标；后台静默流式下载 `Typeriary-Setup-<ver>-x64.exe` 至 `<data_dir>/updates/`，下载完成及启动安装前双重比对 `SHA256SUMS.txt` 校验和，支持持久化断点恢复与重启自动清理过期旧安装包。**下载就绪后绝不自动安装或退出时偷装**，仅在用户主动点击「立即重启更新」时执行（并检测活跃复盘/模型/输入法/语音任务提供 `409` 确认门禁）；`config.json` 新增 `update.{auto_check, auto_download}`（均默认 `true`，不受隐私锁锁定拦截）。

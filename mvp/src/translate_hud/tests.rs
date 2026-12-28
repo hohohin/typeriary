@@ -3663,3 +3663,53 @@ fn focus_target_same_focus_tolerates_zero_control_and_separates_distinct_control
         anchor_window: None,
     }));
 }
+
+#[test]
+fn draft_focus_remains_valid_during_injection_and_aborts_on_real_control_switch() {
+    use typeriary_poc_capture_win::core::{Access, ContextSnapshot};
+
+    let mut config = GuiConfig::default();
+    config.translate.enabled = true;
+    config.translate.target = TranslateTarget::English;
+    let (bar, _) = test_coordinator(config);
+    let window = foreground_window();
+    let sources = bar.shared.sources.clone();
+    let ctx = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "custom.exe".into(),
+        window_title: "Custom".into(),
+        peer_name: None,
+    };
+    let snap = ContextSnapshot {
+        window_id: window.0,
+        process_id: window.1,
+        process_name: "custom.exe".into(),
+        window_title: "Custom".into(),
+        access: Access::Normal,
+        ..Default::default()
+    };
+
+    let t0 = Instant::now();
+    sources.publish_uia(&snap, t0);
+    sources.publish_uia_scope(&snap, Some((7, "你好")), Some(7), None, t0);
+    bar.on_draft_changed(window, &ctx, &input("你好"), None);
+
+    // Confirm draft recorded uia_control == Some(7).
+    let draft_snapshot = bar.shared.state.lock().unwrap().draft.clone().unwrap();
+    assert_eq!(draft_snapshot.uia_control, Some(7));
+
+    // Begin injection: focus must remain valid and HUD view must NOT vanish.
+    sources.set_injecting(true);
+    let t1 = Instant::now();
+    assert!(bar.shared.draft_focus_valid(&draft_snapshot, t1));
+    assert!(bar.shared.view().is_some());
+
+    // Real focus switch to another control mid-injection must immediately invalidate focus.
+    let t2 = t1 + Duration::from_millis(10);
+    sources.publish_uia_scope(&snap, Some((99, "别的框")), Some(99), None, t2);
+    assert!(!bar.shared.draft_focus_valid(&draft_snapshot, t2));
+    assert!(bar.shared.view().is_none());
+
+    sources.set_injecting(false);
+}

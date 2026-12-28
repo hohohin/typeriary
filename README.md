@@ -150,7 +150,7 @@ flowchart LR
 
 ### 安装脚本与哈希核验
 
-普通用户可直接下载 Release 中的 `Typeriary-Setup-1.1.0-x64.exe` 双击一键安装；命令行或便携场景可用下方脚本与压缩包：
+普通用户可直接下载 Release 中的 `Typeriary-Setup-1.1.1-x64.exe` 双击一键安装；命令行或便携场景可用下方脚本与压缩包：
 
 ```powershell
 # 手动校验 Release 压缩包
@@ -158,7 +158,7 @@ Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip
 
 # install.ps1 常用参数
 .\packaging\install.ps1                  # 拉取最新 Release、校验 SHA-256 并创建开始菜单快捷方式
-.\packaging\install.ps1 -Version v1.1.0  # 安装指定 tag 版本
+.\packaging\install.ps1 -Version v1.1.1  # 安装指定 tag 版本
 .\packaging\install.ps1 -NoShortcut      # 安装但跳过开始菜单快捷方式
 .\packaging\install.ps1 -FromLocal       # 从当前本地工作区编译安装
 .\packaging\install.ps1 -Uninstall       # 卸载程序、清理 PATH、快捷方式与自启项（保留个人数据）

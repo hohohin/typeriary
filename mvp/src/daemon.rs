@@ -1173,9 +1173,7 @@ mod windows {
                 {
                     pending.push_back(PendingCapture::Dwell(session));
                 }
-                if event.context.access == Access::Normal
-                    && !voice.sources.ignores_event(event.observed_at)
-                {
+                if event.context.access == Access::Normal {
                     let editable = match &event.input {
                         InputSample::Editable { control_id, text } => {
                             Some((*control_id, text.as_str()))
@@ -1189,16 +1187,19 @@ mod windows {
                         event.text_scope.take(),
                         event.observed_at,
                     );
+                    if voice.sources.ignores_event(event.observed_at) {
+                        // Reset the bulk-input baseline while keys are being injected.
+                        event.input = InputSample::Unavailable;
+                        event.text_scope = None;
+                    }
                 } else {
-                    if voice.sources.ignores_event(event.observed_at)
-                        || event.context.access != Access::Unavailable
-                    {
+                    if event.context.access != Access::Unavailable {
                         voice.sources.publish_uia_non_editable((
                             event.context.window_id,
                             event.context.process_id,
                         ));
                     }
-                    // Reset the bulk-input baseline while keys are being injected or on transient glitches.
+                    // Reset the bulk-input baseline on restricted or transient glitches.
                     event.input = InputSample::Unavailable;
                     event.text_scope = None;
                 }

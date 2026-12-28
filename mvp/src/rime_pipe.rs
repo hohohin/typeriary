@@ -520,19 +520,25 @@ impl RimeContextSources {
         let mut reranker_update: Option<Option<String>> = None;
         {
             let mut edits = self.editable.lock().unwrap();
+            if edits
+                .focused_control
+                .as_ref()
+                .is_none_or(|prev| observed_at >= prev.observed_at)
+            {
+                edits.focused_control =
+                    editable
+                        .map(|(id, _)| id)
+                        .or(scope_control_id)
+                        .map(|control_id| FocusedControl {
+                            window,
+                            focus,
+                            control_id,
+                            observed_at,
+                        });
+            }
             if edits.injecting || edits.ignore_through.is_some_and(|end| observed_at <= end) {
                 return;
             }
-            edits.focused_control =
-                editable
-                    .map(|(id, _)| id)
-                    .or(scope_control_id)
-                    .map(|control_id| FocusedControl {
-                        window,
-                        focus,
-                        control_id,
-                        observed_at,
-                    });
             let suppressed = edits.composing_window == Some(window)
                 || edits
                     .uia_suppress_until
@@ -849,7 +855,6 @@ impl RimeContextSources {
         let mut edits = self.editable.lock().unwrap();
         edits.injecting = injecting;
         edits.current = None;
-        edits.focused_control = None;
         edits.scope = None;
         edits.rime_settle_until = None;
         edits.ignore_through = Some(Instant::now());
@@ -4034,6 +4039,49 @@ mod tests {
         assert!(sources.ignores_event(now));
         assert!(sources.editable.lock().unwrap().current.is_none());
         assert!(bridge.drafts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn injection_preserves_and_tracks_focused_control_while_suppressing_text_edits() {
+        let t0 = Instant::now();
+        let sources = RimeContextSources::default();
+        let snap = sample();
+        let window = (snap.window_id, snap.process_id);
+        let focus = focus_hwnd(window);
+
+        sources.publish_uia(&snap, t0);
+        sources.publish_uia_scope(&snap, Some((7, "原文")), Some(7), None, t0);
+        assert_eq!(sources.focused_control(window, focus, t0), Some(7));
+        assert!(sources.has_fresh_uia(window, t0));
+
+        // Begin injection: text/scope buffers clear, focused_control identity stays intact.
+        sources.set_injecting(true);
+        assert_eq!(sources.focused_control(window, focus, t0), Some(7));
+        {
+            let edits = sources.editable.lock().unwrap();
+            assert!(edits.current.is_none());
+            assert!(edits.scope.is_none());
+        }
+
+        // Same control during injection keeps focused_control and drops text edits.
+        let t1 = t0 + Duration::from_millis(20);
+        sources.publish_uia_scope(&snap, Some((7, "注入译文")), Some(7), None, t1);
+        assert_eq!(sources.focused_control(window, focus, t1), Some(7));
+        assert!(sources.editable.lock().unwrap().current.is_none());
+
+        // Real focus switch during injection updates focused_control so send aborts safely.
+        let t2 = t0 + Duration::from_millis(40);
+        sources.publish_uia_scope(&snap, Some((99, "别的框")), Some(99), None, t2);
+        assert_eq!(sources.focused_control(window, focus, t2), Some(99));
+        assert!(sources.editable.lock().unwrap().current.is_none());
+
+        // Out-of-order stale timestamp must not overwrite control 99.
+        sources.publish_uia_scope(&snap, Some((7, "旧样本")), Some(7), None, t1);
+        assert_eq!(sources.focused_control(window, focus, t2), Some(99));
+
+        sources.set_injecting(false);
+        assert_eq!(sources.focused_control(window, focus, t2), Some(99));
+        assert!(sources.editable.lock().unwrap().current.is_none());
     }
 
     #[test]

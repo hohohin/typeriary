@@ -1142,7 +1142,7 @@ impl Shared {
         }
     }
 
-    fn draft_focus_valid(&self, draft: &Draft, now: Instant) -> bool {
+    pub(super) fn draft_focus_valid(&self, draft: &Draft, now: Instant) -> bool {
         if !draft.target.has_focus() || self.sources.privacy_denied(draft.target.window, now) {
             return false;
         }
