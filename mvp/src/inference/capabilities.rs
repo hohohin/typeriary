@@ -45,6 +45,8 @@ pub struct ModelCapabilities {
     pub supports_enable_thinking: Option<bool>,
     #[serde(default)]
     pub supports_reasoning_effort: Option<bool>,
+    #[serde(default)]
+    pub supports_thinking_param: Option<bool>,
     pub supports_reasoning_content: Option<bool>,
     pub structured_output: Option<StructuredOutputSupport>,
     pub effective_ctx_size: Option<u32>,
@@ -59,6 +61,7 @@ impl Default for ModelCapabilities {
         Self {
             supports_enable_thinking: None,
             supports_reasoning_effort: None,
+            supports_thinking_param: None,
             supports_reasoning_content: None,
             structured_output: None,
             effective_ctx_size: None,
@@ -81,6 +84,10 @@ impl ModelCapabilities {
             }
             "reasoning_effort" => {
                 self.supports_reasoning_effort = Some(false);
+                true
+            }
+            "thinking" => {
+                self.supports_thinking_param = Some(false);
                 true
             }
             "response_format.json_schema" => {

@@ -35,15 +35,17 @@ use crate::{
     },
     config::{
         BackendMode, BuiltinPreset, ConfigSaveOutcome, ConfigUpdate, DailyReviewTarget, GuiConfig,
-        LastLocalTarget, PrivacyLockConfig, PublicConfig, TranslateEnterMode, TranslateTarget,
-        TranslateUpdate, WindowBounds, check_locked_update_allowed, is_locked_config_key_allowed,
-        load_or_create_vault_key, reject_legacy_translate_api_fields,
+        LastLocalTarget, PrivacyLockConfig, PublicConfig, TranslateCloudProvider,
+        TranslateEnterMode, TranslateTarget, TranslateUpdate, WindowBounds,
+        check_locked_update_allowed, is_locked_config_key_allowed, load_or_create_vault_key,
+        reject_legacy_translate_api_fields,
     },
     daemon::{DaemonController, DaemonOptions},
     inference::{
         coordination::{CancelOutcome, CompileCoordinator, CompilePhase},
         routing::{
-            ExecutionSource, LocalTargetSelection, LogRetentionPolicy, VerifiedLocalTarget,
+            ExecutionSource, LocalTargetSelection, LogRetentionPolicy,
+            VerifiedCloudTranslateTarget, VerifiedLocalTarget, VerifiedTranslationTarget,
             resolve_active_local_selection,
         },
     },
@@ -74,7 +76,7 @@ use crate::{
     },
     store::MemoryStore,
     theme::{ThemeRegistry, ThemeVisualSnapshot, UiColorMode},
-    translate::{StreamControl, StreamError, translate_text_stream_with_target},
+    translate::{StreamControl, StreamError, translate_text_stream_for_translation_target},
     updater::{AppUpdateManager, UpdateSourceConfig},
 };
 #[cfg(windows)]
@@ -1542,6 +1544,49 @@ impl AppState {
         }
     }
 
+    fn active_translate_target_summary(&self, cfg: &GuiConfig, active_local: &Value) -> Value {
+        if !cfg.translate.is_cloud() {
+            return active_local.clone();
+        }
+        let provider = cfg.translate.cloud.provider;
+        let slot = cfg.translate.cloud.slot(provider);
+        let has_key = slot
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| !k.is_empty());
+        json!({
+            "available": has_key,
+            "kind": "cloud",
+            "provider": provider.id(),
+            "provider_name": provider.display_name(),
+            "model": slot.effective_model(provider),
+            "origin": provider.official_origin(),
+            "reason": (!has_key).then(|| format!("请先为「{}」填写或复用 API 密钥", provider.display_name())),
+        })
+    }
+
+    fn translate_cloud_providers_json() -> Value {
+        Value::Array(
+            TranslateCloudProvider::ALL
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id(),
+                        "name": p.display_name(),
+                        "official_origin": p.official_origin(),
+                        "default_model": p.default_model(),
+                        "preset_models": p
+                            .preset_models()
+                            .iter()
+                            .map(|(id, label)| json!({ "id": id, "label": label }))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn initial_tab(&self, cfg: &GuiConfig) -> &'static str {
         if cfg.privacy_lock.enabled || cfg.onboarding_dismissed {
             return "memory";
@@ -1585,6 +1630,8 @@ impl AppState {
         let local_llm = self.local_llm_snapshot(&config);
         let external_local = self.external_local_snapshot(&config);
         let active_local_target = self.active_local_target_summary(&config);
+        let active_translate_target =
+            self.active_translate_target_summary(&config, &active_local_target);
 
         let privacy = self.privacy_lock.read().unwrap();
         let locked = config.privacy_lock.enabled && !privacy.unlocked;
@@ -1660,6 +1707,8 @@ impl AppState {
             "local_llm": local_llm,
             "external_local": external_local,
             "active_local_target": active_local_target,
+            "active_translate_target": active_translate_target,
+            "translate_cloud_providers": Self::translate_cloud_providers_json(),
             "setup_job": setup_job,
             "compile_job": job,
             "daily_review_status": daily_review_status,
@@ -3325,11 +3374,25 @@ fn without_key_prefix<'a>(text: &'a str, key: &str) -> &'a str {
     text
 }
 
+#[cfg(test)]
 fn run_translation_test_with_keys(
     text: &str,
     target_lang: TranslateTarget,
     think: bool,
     target: &VerifiedLocalTarget,
+    keys: &[Zeroizing<String>],
+    state: &AppState,
+    delta: impl FnMut(&str, u128, u128) -> LocalStreamControl,
+) -> Value {
+    let wrapped = VerifiedTranslationTarget::Local(target.clone());
+    run_translation_test_unified(text, target_lang, think, &wrapped, keys, state, delta)
+}
+
+fn run_translation_test_unified(
+    text: &str,
+    target_lang: TranslateTarget,
+    think: bool,
+    target: &VerifiedTranslationTarget,
     keys: &[Zeroizing<String>],
     state: &AppState,
     mut delta: impl FnMut(&str, u128, u128) -> LocalStreamControl,
@@ -3341,32 +3404,33 @@ fn run_translation_test_with_keys(
             hide_key(body, key);
         }
     };
-    let result = translate_text_stream_with_target(target, target_lang, think, text, |visible| {
-        if state.closing.load(Ordering::Relaxed)
-            || state.coordinator.is_translation_paused_by_compile()
-        {
-            return StreamControl::Cancel;
-        }
-        if visible.is_empty() {
-            return StreamControl::Continue;
-        }
-        let mut preview = Value::String(visible.to_owned());
-        redact_val(&mut preview);
-        let preview = preview.as_str().unwrap_or_default();
-        let safe_len = keys
-            .iter()
-            .map(|k| without_key_prefix(preview, k).len())
-            .min()
-            .unwrap_or(preview.len());
-        if safe_len == 0 {
-            return StreamControl::Continue;
-        }
-        let latency = started.elapsed().as_millis();
-        match delta(&preview[..safe_len], *ttft.get_or_insert(latency), latency) {
-            LocalStreamControl::Continue => StreamControl::Continue,
-            LocalStreamControl::Cancel => StreamControl::Cancel,
-        }
-    });
+    let result =
+        translate_text_stream_for_translation_target(target, target_lang, think, text, |visible| {
+            if state.closing.load(Ordering::Relaxed)
+                || state.coordinator.is_translation_paused_by_compile()
+            {
+                return StreamControl::Cancel;
+            }
+            if visible.is_empty() {
+                return StreamControl::Continue;
+            }
+            let mut preview = Value::String(visible.to_owned());
+            redact_val(&mut preview);
+            let preview = preview.as_str().unwrap_or_default();
+            let safe_len = keys
+                .iter()
+                .map(|k| without_key_prefix(preview, k).len())
+                .min()
+                .unwrap_or(preview.len());
+            if safe_len == 0 {
+                return StreamControl::Continue;
+            }
+            let latency = started.elapsed().as_millis();
+            match delta(&preview[..safe_len], *ttft.get_or_insert(latency), latency) {
+                LocalStreamControl::Continue => StreamControl::Continue,
+                LocalStreamControl::Cancel => StreamControl::Cancel,
+            }
+        });
 
     let (ok, translated, message) = match result {
         Ok(res) if !state.coordinator.is_translation_paused_by_compile() => {
@@ -3455,6 +3519,8 @@ impl TranslationTest {
         for key in [&saved.external_local.api_key, &saved.remote_api.api_key]
             .into_iter()
             .flatten()
+            .map(String::as_str)
+            .chain(saved.translate.cloud.all_api_keys())
         {
             let key = key.strip_prefix("Bearer ").unwrap_or(key);
             if !key.is_empty() && !keys.iter().any(|k: &Zeroizing<String>| k.as_str() == key) {
@@ -3572,21 +3638,49 @@ impl TranslationTest {
                 "compile_paused": true,
             });
         }
-        let (target, lease) = match self.resolve_verified_local(state) {
-            Ok(pair) => pair,
-            Err(error) => {
-                let mut done = json!({
-                    "ok": false,
-                    "translated": "",
-                    "latency_ms": 0,
-                    "ttft_ms": null,
-                    "message": error.to_string(),
-                });
-                if let Some(fb) = fallback_download_required_json(&error) {
-                    done["fallback_download_required"] = fb;
+        if self.config.translate.is_cloud()
+            && crate::translate::contains_outbound_secret(&self.text)
+        {
+            return json!({
+                "ok": false,
+                "translated": "",
+                "latency_ms": 0,
+                "ttft_ms": null,
+                "message": crate::translate::CLOUD_SECRET_BLOCKED_MSG,
+            });
+        }
+        let (target, lease, effective_think) = if self.config.translate.is_cloud() {
+            match VerifiedCloudTranslateTarget::from_config(&self.config) {
+                Ok(cloud) => (VerifiedTranslationTarget::Cloud(cloud), None, false),
+                Err(error) => {
+                    let mut done = json!({
+                        "ok": false,
+                        "translated": "",
+                        "latency_ms": 0,
+                        "ttft_ms": null,
+                        "message": error.to_string(),
+                    });
+                    self.redact(&mut done);
+                    return done;
                 }
-                self.redact(&mut done);
-                return done;
+            }
+        } else {
+            match self.resolve_verified_local(state) {
+                Ok((local, lease)) => (VerifiedTranslationTarget::Local(local), lease, self.think),
+                Err(error) => {
+                    let mut done = json!({
+                        "ok": false,
+                        "translated": "",
+                        "latency_ms": 0,
+                        "ttft_ms": null,
+                        "message": error.to_string(),
+                    });
+                    if let Some(fb) = fallback_download_required_json(&error) {
+                        done["fallback_download_required"] = fb;
+                    }
+                    self.redact(&mut done);
+                    return done;
+                }
             }
         };
         // Defect #4 (RFC-001 §2.1(5)): include builtin ephemeral lease.api_key() in redaction!
@@ -3603,13 +3697,13 @@ impl TranslationTest {
                 keys.push(Zeroizing::new(k.to_owned()));
             }
         }
-        // Delegate to crate::translate::translate_text_stream_with_target for length rejection,
-        // chat_template_kwargs 400 fallback + CapabilityCache, <notes>/code-fence/source-echo
-        // stripping, and validate_translation_output.
-        run_translation_test_with_keys(
+        // Delegate to crate::translate::translate_text_stream_for_translation_target for length
+        // rejection, optional-field 400 fallback + CapabilityCache, secret pre-flight blocking,
+        // <notes>/code-fence/source-echo stripping, and validate_translation_output.
+        run_translation_test_unified(
             &self.text,
             self.target,
-            self.think,
+            effective_think,
             &target,
             &keys,
             state,
@@ -3955,22 +4049,20 @@ fn handle(mut request: Request, state: &Arc<AppState>) {
     };
     let keys = {
         let controls = state.controls.lock().unwrap();
-        [
-            controls
-                .config
-                .external_local
-                .api_key
-                .clone()
-                .map(Zeroizing::new),
-            controls
-                .config
-                .remote_api
-                .api_key
-                .clone()
-                .map(Zeroizing::new),
+        let mut list = Vec::new();
+        for key in [
+            controls.config.external_local.api_key.as_deref(),
+            controls.config.remote_api.api_key.as_deref(),
         ]
+        .into_iter()
+        .flatten()
+        .chain(controls.config.translate.cloud.all_api_keys())
+        {
+            list.push(Zeroizing::new(key.to_owned()));
+        }
+        list
     };
-    for key in keys.iter().flatten() {
+    for key in &keys {
         hide_key(&mut body, key.strip_prefix("Bearer ").unwrap_or(key));
     }
     send_json(request, status, body);

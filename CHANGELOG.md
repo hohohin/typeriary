@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.0 — 2026-12-28
+
+- **实时翻译新增内置官方云端链路（火山豆包 / DeepSeek / 智谱 GLM）**：`translate.backend` 支持独立于主引擎在 `local`（默认）与 `cloud` 之间切换。内置 3 个官方 HTTPS 域名硬编码链路（`deny_unknown_fields` 禁止写入任意自定义云端地址），各槽位独立存储模型与 DPAPI 加密 `api_key`，支持一键复用同厂商复盘密钥且明文绝不回传前端。
+- **云端单段直译、防抖与本机秘密拦截**：云端翻译仅在停止输入超过 1000 ms（`cloud_debounce_ms`，范围 `1000..=5000`）后触发单段直译（禁用思考精翻），出站前经过本机 `contains_outbound_secret` 拦截（命中凭据/私钥直接阻断并提示，不发送请求）；遇 HTTP 400 不支持 `thinking` 参数自动经 `CapabilityCache` 降级重试；`doctor` 同步检测云端槽位明文密钥残留。
+- **控制台交互升级**：「模型配置 → 远程 API」新增快捷厂商预设，「实时翻译」页顶部新增 `本机模型 | 云端 API` 滑动分段切换，并按模式动态显隐参数控件与云端状态提示（修复 `cloud_translate_loop_waits_full_1000ms_and_blocks_secret_without_hitting_server` mock 服务未排空请求体导致的偶发/必现 RST）。
+
 ## v1.1.1 — 2026-12-28
 
 - **修复实时翻译点击发送/回车发送译文在全应用静默失败的问题**：根因是发送前调用 `RimeContextSources::set_injecting(true)` 会清空 `focused_control`，同时 `publish_uia_scope()` 在注入期间跳过控件更新且 `daemon.rs` 误调 `publish_uia_non_editable()`，导致 `draft_focus_valid()` 在执行 `Ctrl+A` / `Ctrl+V` / `Enter` 前误判「输入焦点已改变」并让悬浮条静默消失。现改为注入期间仅抑制文本/范围缓冲，继续保持并跟踪最新 `focused_control`（防乱序时间戳覆盖），确保同控件正常发送、真实切焦仍立即中止；新增 2 项回归测试（[rime_pipe.rs](mvp/src/rime_pipe.rs)、[translate_hud/tests.rs](mvp/src/translate_hud/tests.rs)）。

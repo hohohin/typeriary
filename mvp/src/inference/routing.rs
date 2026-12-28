@@ -5,10 +5,14 @@ use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::{
-    config::{BackendMode, BuiltinPreset, DailyReviewTarget, GuiConfig, LastLocalTarget},
+    config::{
+        BackendMode, BuiltinPreset, DailyReviewTarget, GuiConfig, LastLocalTarget,
+        TranslateCloudProvider,
+    },
     net_util::{
-        VerifiedLocalSocket, is_loopback_host, parse_base_url, verify_local_service_endpoint,
-        verify_public_https_endpoint,
+        VerifiedLocalSocket, canonical_base_url, is_loopback_host, normalize_origin,
+        parse_base_url, parse_windows_proxy_server, verify_local_service_endpoint,
+        verify_public_https_endpoint, windows_proxy_server,
     },
 };
 
@@ -252,6 +256,286 @@ impl VerifiedLocalTarget {
 
     pub fn agent(&self, timeout: Duration) -> Result<Agent> {
         self.verified_socket.agent(timeout)
+    }
+}
+
+/// Capability token proving a target is one of the built-in official HTTPS cloud
+/// translation providers (Volcengine Doubao, DeepSeek, Zhipu GLM).
+///
+/// Uses compiled-in official HTTPS hostnames authenticated by TLS certificates
+/// (compatible with system HTTPS proxies and TUN/Fake-IP resolvers such as `198.18.0.0/15`).
+#[derive(Clone)]
+pub struct VerifiedCloudTranslateTarget {
+    provider: TranslateCloudProvider,
+    base_url: String,
+    origin: String,
+    model: String,
+    api_key: String,
+    routing_revision: u64,
+    #[cfg(test)]
+    allow_http_test: bool,
+}
+
+impl fmt::Debug for VerifiedCloudTranslateTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedCloudTranslateTarget")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("origin", &self.origin)
+            .field("model", &self.model)
+            .field("has_api_key", &!self.api_key.is_empty())
+            .field("routing_revision", &self.routing_revision)
+            .finish()
+    }
+}
+
+impl VerifiedCloudTranslateTarget {
+    pub fn from_config(config: &GuiConfig) -> Result<Self> {
+        let provider = config.translate.cloud.provider;
+        let slot = config.translate.cloud.slot(provider);
+        let raw_key = slot
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .map(|k| k.strip_prefix("Bearer ").unwrap_or(k).trim())
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("请先为「{}」填写或复用 API 密钥", provider.display_name())
+            })?;
+        let model = slot.effective_model(provider).to_owned();
+        let uri = parse_base_url(provider.base_url())?;
+        ensure!(
+            uri.scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https")),
+            "云端翻译链路必须使用 HTTPS"
+        );
+        let base_url = canonical_base_url(provider.base_url())?;
+        let origin = normalize_origin(provider.base_url())?;
+        ensure!(
+            origin == provider.official_origin(),
+            "云端翻译服务来源与内置官方域名不匹配"
+        );
+        Ok(Self {
+            provider,
+            base_url,
+            origin,
+            model,
+            api_key: raw_key.to_owned(),
+            routing_revision: config.routing_revision,
+            #[cfg(test)]
+            allow_http_test: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn from_test_loopback(
+        provider: TranslateCloudProvider,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        routing_revision: u64,
+    ) -> Result<Self> {
+        let uri = parse_base_url(base_url)?;
+        let host = uri
+            .host()
+            .ok_or_else(|| anyhow::anyhow!("missing host"))?
+            .trim_matches(['[', ']'])
+            .to_owned();
+        ensure!(
+            is_loopback_host(&host),
+            "test cloud target must be loopback"
+        );
+        let origin = normalize_origin(base_url)?;
+        let canonical = canonical_base_url(base_url)?;
+        Ok(Self {
+            provider,
+            base_url: canonical,
+            origin,
+            model: model.trim().to_owned(),
+            api_key: api_key.trim().to_owned(),
+            routing_revision,
+            allow_http_test: true,
+        })
+    }
+
+    pub fn provider(&self) -> TranslateCloudProvider {
+        self.provider
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn service_identity(&self) -> String {
+        format!("cloud:{}|{}", self.provider.id(), self.origin)
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    pub fn routing_revision(&self) -> u64 {
+        self.routing_revision
+    }
+
+    pub fn is_still_valid(&self) -> Result<()> {
+        ensure!(
+            !self.api_key.is_empty(),
+            "cloud translation API key missing"
+        );
+        Ok(())
+    }
+
+    pub fn agent(&self, timeout: Duration) -> Result<Agent> {
+        let uri = parse_base_url(&self.base_url)?;
+        #[cfg(test)]
+        let https_only = !self.allow_http_test;
+        #[cfg(not(test))]
+        let https_only = true;
+        let proxy = cloud_https_proxy(&uri)?;
+        let config = Agent::config_builder()
+            .https_only(https_only)
+            .proxy(proxy)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(timeout))
+            .build();
+        Ok(Agent::new_with_config(config))
+    }
+}
+
+fn cloud_https_proxy(uri: &ureq::http::Uri) -> Result<Option<ureq::Proxy>> {
+    if uri.host().is_some_and(is_loopback_host)
+        || ureq::Proxy::try_from_env().is_some_and(|proxy| proxy.is_no_proxy(uri))
+    {
+        return Ok(None);
+    }
+    let https = uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+    let key = if https { "HTTPS_PROXY" } else { "HTTP_PROXY" };
+    let proxy = [key, "ALL_PROXY"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| {
+            let (http_proxy, https_proxy) = parse_windows_proxy_server(&windows_proxy_server()?);
+            if https { https_proxy } else { http_proxy }
+        });
+    let proxy = proxy
+        .map(|value| ureq::Proxy::new(value.trim()))
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("云端翻译代理地址无效"))?;
+    if let Some(proxy) = &proxy {
+        ensure!(
+            matches!(
+                proxy.protocol(),
+                ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+            ),
+            "云端翻译代理仅支持 HTTP(S)"
+        );
+    }
+    Ok(proxy)
+}
+
+/// Unified verified target for live translation (either local model or built-in cloud provider).
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum VerifiedTranslationTarget {
+    Local(VerifiedLocalTarget),
+    Cloud(VerifiedCloudTranslateTarget),
+}
+
+impl VerifiedTranslationTarget {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Self::Cloud(_))
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        matches!(self, Self::Local(t) if t.is_builtin())
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::Local(t) if t.is_external())
+    }
+
+    pub fn is_strata(&self) -> bool {
+        matches!(self, Self::Local(t) if t.is_strata())
+    }
+
+    pub fn cloud_provider(&self) -> Option<TranslateCloudProvider> {
+        match self {
+            Self::Cloud(t) => Some(t.provider()),
+            Self::Local(_) => None,
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        match self {
+            Self::Local(t) => t.base_url(),
+            Self::Cloud(t) => t.base_url(),
+        }
+    }
+
+    pub fn origin(&self) -> &str {
+        match self {
+            Self::Local(t) => t.origin(),
+            Self::Cloud(t) => t.origin(),
+        }
+    }
+
+    pub fn service_identity(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Local(t) => std::borrow::Cow::Borrowed(t.service_identity()),
+            Self::Cloud(t) => std::borrow::Cow::Owned(t.service_identity()),
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Local(t) => t.model(),
+            Self::Cloud(t) => t.model(),
+        }
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        match self {
+            Self::Local(t) => t.api_key(),
+            Self::Cloud(t) => Some(t.api_key()),
+        }
+    }
+
+    pub fn routing_revision(&self) -> u64 {
+        match self {
+            Self::Local(t) => t.routing_revision(),
+            Self::Cloud(t) => t.routing_revision(),
+        }
+    }
+
+    pub fn is_still_valid(&self) -> Result<()> {
+        match self {
+            Self::Local(t) => t.is_still_valid(),
+            Self::Cloud(t) => t.is_still_valid(),
+        }
+    }
+
+    pub fn agent(&self, timeout: Duration) -> Result<Agent> {
+        match self {
+            Self::Local(t) => t.agent(timeout),
+            Self::Cloud(t) => t.agent(timeout),
+        }
     }
 }
 

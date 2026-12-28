@@ -11,5 +11,6 @@ pub use coordination::{
 };
 pub use routing::{
     CompilationTarget, ExecutionSource, LocalTargetSelection, LogRetentionPolicy,
-    VerifiedLocalTarget, resolve_active_local_selection, resolve_compilation_target,
+    VerifiedCloudTranslateTarget, VerifiedLocalTarget, VerifiedTranslationTarget,
+    resolve_active_local_selection, resolve_compilation_target,
 };

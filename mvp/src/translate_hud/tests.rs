@@ -258,6 +258,7 @@ fn test_coordinator(config: GuiConfig) -> (TranslateCoordinator, Receiver<Action
         compile_coordinator: Mutex::new(None),
         data_dir: Mutex::new(None),
         test_target: Mutex::new(None),
+        test_translation_target: Mutex::new(None),
         commit_tx: mpsc::channel().0,
         deduper: Default::default(),
         sources: Default::default(),
@@ -570,6 +571,7 @@ fn view_with_body(text: &str) -> View {
         scope_label: "",
         selection: false,
         multiline: false,
+        cloud_provider_label: None,
     }
 }
 
@@ -3384,14 +3386,14 @@ fn resolve_target_for_translation_respects_compile_pause() -> Result<()> {
     // Missing files -> BuiltinOffline (never starts or downloads).
     assert!(matches!(
         bar.shared.resolve_target_for_translation(&cfg, 1),
-        crate::translate::LocalTargetResolution::BuiltinOffline
+        crate::translate::TranslationTargetResolution::BuiltinOffline
     ));
 
     // Active compile lease -> NotConfigured.
     let guard = coord.acquire("compile-wake-guard", ExecutionSource::ManualGui)?;
     assert!(matches!(
         bar.shared.resolve_target_for_translation(&cfg, 1),
-        crate::translate::LocalTargetResolution::NotConfigured
+        crate::translate::TranslationTargetResolution::NotConfigured
     ));
     drop(guard);
     Ok(())
@@ -3712,4 +3714,204 @@ fn draft_focus_remains_valid_during_injection_and_aborts_on_real_control_switch(
     assert!(bar.shared.view().is_none());
 
     sources.set_injecting(false);
+}
+
+#[test]
+fn cloud_translate_disables_think_shows_idle_label_and_blocks_secrets() {
+    let mut cfg = GuiConfig::default();
+    cfg.translate.enabled = true;
+    cfg.translate.think = true;
+    cfg.translate.backend = crate::config::TranslateBackendMode::Cloud;
+    cfg.translate.cloud.provider = crate::config::TranslateCloudProvider::Glm;
+    cfg.translate.cloud.glm.api_key = Some("sk-hud-cloud-test-1234".into());
+
+    let (bar, _) = test_coordinator(cfg.clone());
+    let window = (101, 202);
+    let ctx = RimeContext {
+        app: "custom.exe".into(),
+        window_title: "Chat".into(),
+        peer_name: Some("Alice".into()),
+        window_id: window.0,
+        process_id: window.1,
+    };
+
+    // Draft enters Debouncing with cloud idle prompt and think disabled.
+    {
+        let mut state = bar.shared.state.lock().unwrap();
+        state.set_draft(
+            FocusTarget {
+                window,
+                control: 0,
+                anchor: None,
+                anchor_window: None,
+            },
+            ctx,
+            &input("你好世界"),
+            &cfg,
+        );
+        let draft = state.draft.as_ref().unwrap();
+        assert!(draft.settings.is_cloud);
+        assert!(!draft.settings.think);
+        assert!(draft.settings.debounce_ms >= 1000);
+        let view = View::from_draft(draft, &cfg, None);
+        assert!(!view.think_supported);
+        assert!(!view.think_enabled);
+        assert_eq!(view.status_label, "停顿后翻译…");
+        assert_eq!(view.layout_text(), "停顿后翻译…");
+        assert_eq!(view.cloud_provider_label, Some("智谱 GLM"));
+        assert!(tooltip_for(&view, HoverTarget::Button(Button::Think)).contains("仅本机模型支持"));
+    }
+
+    // Secret detection blocks cloud draft before any network call.
+    assert!(crate::translate::contains_outbound_secret(
+        "key=sk-proj-secret1234567890"
+    ));
+}
+
+#[test]
+fn cloud_translate_loop_waits_full_1000ms_and_blocks_secret_without_hitting_server() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}/api/paas/v4");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_server);
+    let mock = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(100)) {
+                let _ = std::io::copy(req.as_reader(), &mut std::io::sink());
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(
+                    tiny_http::Response::from_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+                    )
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                    ),
+                );
+            }
+        }
+    });
+
+    let mut cfg = GuiConfig::default();
+    cfg.translate.enabled = true;
+    cfg.translate.think = true;
+    cfg.translate.backend = crate::config::TranslateBackendMode::Cloud;
+    cfg.translate.cloud.provider = crate::config::TranslateCloudProvider::Glm;
+    cfg.translate.cloud.glm.api_key = Some("sk-hud-idle-test-5678".into());
+    cfg.translate.cloud_debounce_ms = 1000;
+
+    let (bar, _) = test_coordinator(cfg.clone());
+    let cloud = crate::inference::routing::VerifiedCloudTranslateTarget::from_test_loopback(
+        crate::config::TranslateCloudProvider::Glm,
+        &base_url,
+        "glm-4.5-flash",
+        "sk-hud-idle-test-5678",
+        1,
+    )
+    .unwrap();
+    *bar.shared.test_translation_target.lock().unwrap() = Some(
+        crate::inference::routing::VerifiedTranslationTarget::Cloud(cloud),
+    );
+
+    let window = foreground_window();
+    let ctx = RimeContext {
+        app: "custom.exe".into(),
+        window_title: "Chat".into(),
+        peer_name: Some("Bob".into()),
+        window_id: window.0,
+        process_id: window.1,
+    };
+
+    let shared_worker = Arc::clone(&bar.shared);
+    let worker = std::thread::spawn(move || translation_loop(&shared_worker));
+
+    // 1. Normal draft must NOT trigger before 1000ms idle wait, and must fire once (single-stage).
+    bar.on_draft_changed(window, &ctx, &input("你好"), None);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "cloud translation must wait >1000ms after input stops"
+    );
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(d) = bar.shared.state.lock().unwrap().draft.as_ref()
+            && matches!(d.status, Translation::Ready(ref t) if t == "Hello")
+        {
+            break;
+        }
+        if Instant::now() >= ready_deadline {
+            let status_dbg =
+                bar.shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .draft
+                    .as_ref()
+                    .map(|d| match &d.status {
+                        Translation::Debouncing => "Debouncing".into(),
+                        Translation::Waking => "Waking".into(),
+                        Translation::Thinking => "Thinking".into(),
+                        Translation::Translating(s) => format!("Translating({s})"),
+                        Translation::Refining { base, .. } => format!("Refining({base})"),
+                        Translation::Busy => "Busy".into(),
+                        Translation::Offline(m) => format!("Offline({m})"),
+                        Translation::Ready(s) => format!("Ready({s})"),
+                        Translation::Failed(m) => format!("Failed({m})"),
+                    });
+            panic!(
+                "normal cloud draft did not finish after idle wait (hits={}, status={status_dbg:?})",
+                hits.load(Ordering::SeqCst)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. Secret draft with elapsed idle timer is blocked locally with 0 additional requests.
+    {
+        let mut state = bar.shared.state.lock().unwrap();
+        state.set_draft(
+            FocusTarget {
+                window,
+                control: 0,
+                anchor: None,
+                anchor_window: None,
+            },
+            ctx,
+            &input("sk-proj-abc1234567890"),
+            &cfg,
+        );
+        state.draft.as_mut().unwrap().edited_at = Some(Instant::now() - Duration::from_secs(2));
+        bar.shared.wake.notify_all();
+    }
+    let secret_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(d) = bar.shared.state.lock().unwrap().draft.as_ref()
+            && matches!(d.status, Translation::Failed(ref m) if m == crate::translate::CLOUD_SECRET_BLOCKED_MSG)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < secret_deadline,
+            "secret draft was not blocked"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    {
+        let mut state = bar.shared.state.lock().unwrap();
+        bar.shared.stopped.store(true, Ordering::Release);
+        state.clear_draft();
+        bar.shared.wake.notify_all();
+    }
+    stop_server.store(true, Ordering::Release);
+    let _ = worker.join();
+    let _ = mock.join();
 }

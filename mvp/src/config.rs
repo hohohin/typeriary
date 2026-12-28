@@ -29,6 +29,9 @@ pub const DEFAULT_BUILTIN_CTX_SIZE: u32 = 32_768;
 pub const MIN_BUILTIN_CTX_SIZE: u32 = 2_048;
 pub const MAX_BUILTIN_CTX_SIZE: u32 = 262_144;
 pub const DEFAULT_DAILY_REVIEW_TIME: &str = "21:00";
+pub const CLOUD_TRANSLATE_MIN_IDLE_MS: u64 = 1000;
+pub const DEFAULT_CLOUD_TRANSLATE_DEBOUNCE_MS: u64 = 1000;
+pub const MAX_CLOUD_TRANSLATE_DEBOUNCE_MS: u64 = 5000;
 
 /// Top-level config fields restricted to the memory/review domain while the privacy lock is active.
 pub const LOCKED_MEMORY_CONFIG_DENYLIST: &[&str] = &[
@@ -688,92 +691,388 @@ pub enum TranslateTarget {
     Korean,
 }
 
-/// Cleaned translation preferences (RFC §2: independent translation API fields removed).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateBackendMode {
+    #[default]
+    Local,
+    Cloud,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateCloudProvider {
+    #[default]
+    Doubao,
+    Deepseek,
+    Glm,
+}
+
+impl TranslateCloudProvider {
+    pub const ALL: [Self; 3] = [Self::Doubao, Self::Deepseek, Self::Glm];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Doubao => "doubao",
+            Self::Deepseek => "deepseek",
+            Self::Glm => "glm",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Doubao => "火山豆包",
+            Self::Deepseek => "DeepSeek",
+            Self::Glm => "智谱 GLM",
+        }
+    }
+
+    pub fn base_url(self) -> &'static str {
+        match self {
+            Self::Doubao => "https://ark.cn-beijing.volces.com/api/v3",
+            Self::Deepseek => "https://api.deepseek.com/v1",
+            Self::Glm => "https://open.bigmodel.cn/api/paas/v4",
+        }
+    }
+
+    pub fn official_origin(self) -> &'static str {
+        match self {
+            Self::Doubao => "https://ark.cn-beijing.volces.com:443",
+            Self::Deepseek => "https://api.deepseek.com:443",
+            Self::Glm => "https://open.bigmodel.cn:443",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Doubao => "doubao-seed-1-6-flash-250828",
+            Self::Deepseek => "deepseek-chat",
+            Self::Glm => "glm-4.5-flash",
+        }
+    }
+
+    pub fn preset_models(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Doubao => &[
+                (
+                    "doubao-seed-1-6-flash-250828",
+                    "Doubao Seed 1.6 Flash（极速推荐）",
+                ),
+                (
+                    "doubao-1-5-lite-32k-250115",
+                    "Doubao 1.5 Lite 32K（轻量低延迟）",
+                ),
+            ],
+            Self::Deepseek => &[("deepseek-chat", "DeepSeek Chat（直译推荐）")],
+            Self::Glm => &[
+                ("glm-4.5-flash", "GLM-4.5-Flash（极速推荐）"),
+                ("glm-4-flash", "GLM-4-Flash（经典极速）"),
+                ("glm-4.5-air", "GLM-4.5-Air（均衡高质）"),
+            ],
+        }
+    }
+
+    pub fn sends_thinking_disabled_for_model(self, model: &str) -> bool {
+        match self {
+            Self::Doubao | Self::Glm => true,
+            Self::Deepseek => model.trim() != "deepseek-chat",
+        }
+    }
+
+    pub fn matches_origin(self, origin: Option<&str>) -> bool {
+        origin == Some(self.official_origin())
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct TranslateCloudProviderSlot {
+    pub model: String,
+    #[cfg_attr(windows, serde(default, with = "protected_api_key"))]
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for TranslateCloudProviderSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranslateCloudProviderSlot")
+            .field("model", &self.model)
+            .field("has_api_key", &self.api_key.is_some())
+            .finish()
+    }
+}
+
+impl TranslateCloudProviderSlot {
+    pub fn effective_model(&self, provider: TranslateCloudProvider) -> &str {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            provider.default_model()
+        } else {
+            trimmed
+        }
+    }
+
+    fn public(
+        &self,
+        provider: TranslateCloudProvider,
+        remote_api: &RemoteApiConfig,
+    ) -> PublicTranslateCloudProviderSlot {
+        PublicTranslateCloudProviderSlot {
+            model: self.model.clone(),
+            effective_model: self.effective_model(provider).to_owned(),
+            has_api_key: self.api_key.is_some(),
+            api_key_hint: api_key_hint(self.api_key.as_deref()),
+            can_reuse_review_key: remote_api.api_key.is_some()
+                && provider.matches_origin(remote_api.api_key_origin.as_deref()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PublicTranslateCloudProviderSlot {
+    pub model: String,
+    pub effective_model: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub can_reuse_review_key: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct TranslateCloudConfig {
+    pub provider: TranslateCloudProvider,
+    pub doubao: TranslateCloudProviderSlot,
+    pub deepseek: TranslateCloudProviderSlot,
+    pub glm: TranslateCloudProviderSlot,
+}
+
+impl TranslateCloudConfig {
+    pub fn slot(&self, provider: TranslateCloudProvider) -> &TranslateCloudProviderSlot {
+        match provider {
+            TranslateCloudProvider::Doubao => &self.doubao,
+            TranslateCloudProvider::Deepseek => &self.deepseek,
+            TranslateCloudProvider::Glm => &self.glm,
+        }
+    }
+
+    pub fn slot_mut(
+        &mut self,
+        provider: TranslateCloudProvider,
+    ) -> &mut TranslateCloudProviderSlot {
+        match provider {
+            TranslateCloudProvider::Doubao => &mut self.doubao,
+            TranslateCloudProvider::Deepseek => &mut self.deepseek,
+            TranslateCloudProvider::Glm => &mut self.glm,
+        }
+    }
+
+    pub fn active_slot(&self) -> &TranslateCloudProviderSlot {
+        self.slot(self.provider)
+    }
+
+    pub fn all_api_keys(&self) -> impl Iterator<Item = &str> {
+        [
+            self.doubao.api_key.as_deref(),
+            self.deepseek.api_key.as_deref(),
+            self.glm.api_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn public(&self, remote_api: &RemoteApiConfig) -> PublicTranslateCloudConfig {
+        PublicTranslateCloudConfig {
+            provider: self.provider,
+            doubao: self
+                .doubao
+                .public(TranslateCloudProvider::Doubao, remote_api),
+            deepseek: self
+                .deepseek
+                .public(TranslateCloudProvider::Deepseek, remote_api),
+            glm: self.glm.public(TranslateCloudProvider::Glm, remote_api),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PublicTranslateCloudConfig {
+    pub provider: TranslateCloudProvider,
+    pub doubao: PublicTranslateCloudProviderSlot,
+    pub deepseek: PublicTranslateCloudProviderSlot,
+    pub glm: PublicTranslateCloudProviderSlot,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TranslateCloudUpdate {
+    pub provider: Option<TranslateCloudProvider>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub reuse_review_api_key: Option<bool>,
+}
+
+/// Cleaned translation preferences (legacy v1 flat API fields remain rejected;
+/// cloud translation uses only the built-in official HTTPS providers in `cloud`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct TranslateConfig {
+    #[serde(default)]
+    pub backend: TranslateBackendMode,
     #[serde(default)]
     pub think: bool,
     pub enabled: bool,
     pub enter_mode: TranslateEnterMode,
     pub target: TranslateTarget,
     pub debounce_ms: u64,
+    #[serde(default = "default_cloud_translate_debounce_ms")]
+    pub cloud_debounce_ms: u64,
     #[serde(default = "default_think_delay_ms")]
     pub think_delay_ms: u64,
     #[serde(default)]
     pub pinned_position: Option<(i32, i32)>,
+    #[serde(default)]
+    pub cloud: TranslateCloudConfig,
 }
 
 fn default_think_delay_ms() -> u64 {
     600
 }
 
+fn default_cloud_translate_debounce_ms() -> u64 {
+    DEFAULT_CLOUD_TRANSLATE_DEBOUNCE_MS
+}
+
 impl Default for TranslateConfig {
     fn default() -> Self {
         Self {
+            backend: TranslateBackendMode::default(),
             enabled: false,
             think: false,
             enter_mode: TranslateEnterMode::Original,
             target: TranslateTarget::AutoZhEn,
             debounce_ms: 200,
+            cloud_debounce_ms: default_cloud_translate_debounce_ms(),
             think_delay_ms: default_think_delay_ms(),
             pinned_position: None,
+            cloud: TranslateCloudConfig::default(),
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PublicTranslateConfig {
+    pub backend: TranslateBackendMode,
     #[serde(default)]
     pub think: bool,
     pub enabled: bool,
     pub enter_mode: TranslateEnterMode,
     pub target: TranslateTarget,
     pub debounce_ms: u64,
+    pub cloud_debounce_ms: u64,
     pub think_delay_ms: u64,
     #[serde(default)]
     pub pinned_position: Option<(i32, i32)>,
+    pub cloud: PublicTranslateCloudConfig,
 }
 
 #[derive(Clone, Default, Deserialize)]
 pub struct TranslateUpdate {
+    pub backend: Option<TranslateBackendMode>,
     #[serde(default)]
     pub think: Option<bool>,
     pub enabled: Option<bool>,
     pub enter_mode: Option<TranslateEnterMode>,
     pub target: Option<TranslateTarget>,
     pub debounce_ms: Option<u64>,
+    pub cloud_debounce_ms: Option<u64>,
     pub think_delay_ms: Option<u64>,
     pub pinned_position: Option<(i32, i32)>,
     pub clear_pinned_position: Option<bool>,
+    #[serde(default)]
+    pub cloud: Option<TranslateCloudUpdate>,
 }
 
 impl TranslateConfig {
-    fn updated(&self, update: TranslateUpdate) -> Self {
-        Self {
+    pub fn is_cloud(&self) -> bool {
+        self.backend == TranslateBackendMode::Cloud
+    }
+
+    pub fn effective_debounce_ms(&self) -> u64 {
+        if self.is_cloud() {
+            self.cloud_debounce_ms.max(CLOUD_TRANSLATE_MIN_IDLE_MS)
+        } else {
+            self.debounce_ms
+        }
+    }
+
+    fn updated(&self, update: TranslateUpdate, remote_api: &RemoteApiConfig) -> Result<Self> {
+        let mut cloud = self.cloud.clone();
+        if let Some(cloud_upd) = update.cloud {
+            let target_provider = cloud_upd.provider.unwrap_or(cloud.provider);
+            if let Some(provider) = cloud_upd.provider {
+                cloud.provider = provider;
+            }
+            let slot = cloud.slot_mut(target_provider);
+            if let Some(model) = cloud_upd.model {
+                slot.model = model.trim().to_owned();
+            }
+            if let Some(key) = cloud_upd.api_key {
+                let trimmed = key.trim();
+                ensure!(
+                    !trimmed.is_empty(),
+                    "请填写「{}」的 API 密钥",
+                    target_provider.display_name()
+                );
+                slot.api_key = Some(trimmed.to_owned());
+            } else if cloud_upd.reuse_review_api_key == Some(true) {
+                match (
+                    remote_api.api_key.as_ref(),
+                    remote_api.api_key_origin.as_deref(),
+                ) {
+                    (Some(key), origin) if target_provider.matches_origin(origin) => {
+                        slot.api_key = Some(key.clone());
+                    }
+                    _ => {
+                        bail!(
+                            "模型配置中未保存「{}」的有效 API 密钥",
+                            target_provider.display_name()
+                        );
+                    }
+                }
+            } else if cloud_upd.clear_api_key == Some(true) {
+                slot.api_key = None;
+            }
+        }
+        Ok(Self {
+            backend: update.backend.unwrap_or(self.backend),
             enabled: update.enabled.unwrap_or(self.enabled),
             think: update.think.unwrap_or(self.think),
             enter_mode: update.enter_mode.unwrap_or(self.enter_mode),
             target: update.target.unwrap_or(self.target),
             debounce_ms: update.debounce_ms.unwrap_or(self.debounce_ms),
+            cloud_debounce_ms: update.cloud_debounce_ms.unwrap_or(self.cloud_debounce_ms),
             think_delay_ms: update.think_delay_ms.unwrap_or(self.think_delay_ms),
             pinned_position: if update.clear_pinned_position == Some(true) {
                 None
             } else {
                 update.pinned_position.or(self.pinned_position)
             },
-        }
+            cloud,
+        })
     }
 
-    fn public(&self) -> PublicTranslateConfig {
+    fn public(&self, remote_api: &RemoteApiConfig) -> PublicTranslateConfig {
         PublicTranslateConfig {
+            backend: self.backend,
             enabled: self.enabled,
             think: self.think,
             enter_mode: self.enter_mode,
             target: self.target,
             debounce_ms: self.debounce_ms,
+            cloud_debounce_ms: self.cloud_debounce_ms,
             think_delay_ms: self.think_delay_ms,
             pinned_position: self.pinned_position,
+            cloud: self.cloud.public(remote_api),
         }
     }
 }
@@ -1495,6 +1794,12 @@ impl GuiConfig {
             update_prompt(&mut prompts.weekly, update.weekly);
             update_prompt(&mut prompts.handoff, update.handoff);
         }
+        let next_remote_api = self
+            .remote_api
+            .updated(update.remote_api.unwrap_or_default());
+        let next_translate = self
+            .translate
+            .updated(update.translate.unwrap_or_default(), &next_remote_api)?;
         let config = Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             config_revision: self.config_revision,
@@ -1546,9 +1851,7 @@ impl GuiConfig {
             external_local: self
                 .external_local
                 .updated(update.external_local.unwrap_or_default()),
-            remote_api: self
-                .remote_api
-                .updated(update.remote_api.unwrap_or_default()),
+            remote_api: next_remote_api,
             last_local_target: if update.clear_last_local_target == Some(true) {
                 None
             } else {
@@ -1569,7 +1872,7 @@ impl GuiConfig {
                 .update
                 .clone()
                 .updated(update.update.unwrap_or_default()),
-            translate: self.translate.updated(update.translate.unwrap_or_default()),
+            translate: next_translate,
             timeout_secs: update.timeout_secs.unwrap_or(self.timeout_secs),
             disable_wechat: update.disable_wechat.unwrap_or(self.disable_wechat),
             register_peers: update.register_peers.unwrap_or(self.register_peers),
@@ -1645,10 +1948,22 @@ impl GuiConfig {
             valid_api_key(self.remote_api.api_key.as_deref()),
             "invalid remote API key"
         );
+        for provider in TranslateCloudProvider::ALL {
+            ensure!(
+                valid_api_key(self.translate.cloud.slot(provider).api_key.as_deref()),
+                "invalid cloud translation API key for {}",
+                provider.display_name()
+            );
+        }
         validate_daily_review_time(&self.daily_review.local_time)?;
         ensure!(
             (100..=3000).contains(&self.translate.debounce_ms),
             "translation debounce_ms must be between 100 and 3000"
+        );
+        ensure!(
+            (CLOUD_TRANSLATE_MIN_IDLE_MS..=MAX_CLOUD_TRANSLATE_DEBOUNCE_MS)
+                .contains(&self.translate.cloud_debounce_ms),
+            "translation cloud_debounce_ms must be between {CLOUD_TRANSLATE_MIN_IDLE_MS} and {MAX_CLOUD_TRANSLATE_DEBOUNCE_MS}"
         );
         ensure!(
             (200..=5000).contains(&self.translate.think_delay_ms),
@@ -1688,7 +2003,7 @@ impl GuiConfig {
             rime_fuzzy: self.rime_fuzzy,
             voice_input: self.voice_input,
             update: self.update.clone(),
-            translate: self.translate.public(),
+            translate: self.translate.public(&self.remote_api),
             timeout_secs: self.timeout_secs,
             disable_wechat: self.disable_wechat,
             register_peers: self.register_peers,
@@ -1915,10 +2230,100 @@ fn diff_config_fields(before: &GuiConfig, after: &GuiConfig) -> (Vec<String>, bo
     );
     check!("update", &before.update, &after.update, routing = false);
     check!(
-        "translate",
-        &before.translate,
-        &after.translate,
+        "translate.backend",
+        before.translate.backend,
+        after.translate.backend,
+        routing = true
+    );
+    check!(
+        "translate.enabled",
+        before.translate.enabled,
+        after.translate.enabled,
         routing = false
+    );
+    check!(
+        "translate.think",
+        before.translate.think,
+        after.translate.think,
+        routing = false
+    );
+    check!(
+        "translate.enter_mode",
+        before.translate.enter_mode,
+        after.translate.enter_mode,
+        routing = false
+    );
+    check!(
+        "translate.target",
+        before.translate.target,
+        after.translate.target,
+        routing = false
+    );
+    check!(
+        "translate.debounce_ms",
+        before.translate.debounce_ms,
+        after.translate.debounce_ms,
+        routing = false
+    );
+    check!(
+        "translate.cloud_debounce_ms",
+        before.translate.cloud_debounce_ms,
+        after.translate.cloud_debounce_ms,
+        routing = false
+    );
+    check!(
+        "translate.think_delay_ms",
+        before.translate.think_delay_ms,
+        after.translate.think_delay_ms,
+        routing = false
+    );
+    check!(
+        "translate.pinned_position",
+        before.translate.pinned_position,
+        after.translate.pinned_position,
+        routing = false
+    );
+    check!(
+        "translate.cloud.provider",
+        before.translate.cloud.provider,
+        after.translate.cloud.provider,
+        routing = true
+    );
+    check!(
+        "translate.cloud.doubao.model",
+        &before.translate.cloud.doubao.model,
+        &after.translate.cloud.doubao.model,
+        routing = true
+    );
+    check!(
+        "translate.cloud.doubao.api_key",
+        &before.translate.cloud.doubao.api_key,
+        &after.translate.cloud.doubao.api_key,
+        routing = true
+    );
+    check!(
+        "translate.cloud.deepseek.model",
+        &before.translate.cloud.deepseek.model,
+        &after.translate.cloud.deepseek.model,
+        routing = true
+    );
+    check!(
+        "translate.cloud.deepseek.api_key",
+        &before.translate.cloud.deepseek.api_key,
+        &after.translate.cloud.deepseek.api_key,
+        routing = true
+    );
+    check!(
+        "translate.cloud.glm.model",
+        &before.translate.cloud.glm.model,
+        &after.translate.cloud.glm.model,
+        routing = true
+    );
+    check!(
+        "translate.cloud.glm.api_key",
+        &before.translate.cloud.glm.api_key,
+        &after.translate.cloud.glm.api_key,
+        routing = true
     );
     check!(
         "timeout_secs",
@@ -2607,6 +3012,122 @@ mod tests {
             },
         )?;
         assert!(matches!(conflict, ConfigSaveOutcome::Conflict { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_translate_slots_reuse_key_validation_and_routing_revision() -> Result<()> {
+        let dir = ScratchDir::new()?;
+
+        // Reject arbitrary endpoint / base_url inside translate.cloud (deny_unknown_fields).
+        assert!(
+            ConfigUpdate::from_json_value(serde_json::json!({
+                "translate": { "cloud": { "endpoint": "https://evil.example/v1" } }
+            }))
+            .is_err()
+        );
+        assert!(
+            ConfigUpdate::from_json_value(serde_json::json!({
+                "translate": { "cloud": { "base_url": "https://evil.example/v1" } }
+            }))
+            .is_err()
+        );
+
+        // Reject cloud_debounce_ms < 1000.
+        assert!(
+            GuiConfig::default()
+                .updated(ConfigUpdate {
+                    translate: Some(TranslateUpdate {
+                        cloud_debounce_ms: Some(999),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // Reuse review key fails when review origin does not match target provider.
+        let cfg = GuiConfig::default().updated(ConfigUpdate {
+            mode: Some(BackendMode::RemoteApi),
+            remote_api: Some(RemoteApiUpdate {
+                endpoint: Some("https://api.deepseek.com/v1".into()),
+                model: Some("deepseek-chat".into()),
+                api_key: Some("sk-review-deepseek-123456".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(
+            cfg.updated(ConfigUpdate {
+                translate: Some(TranslateUpdate {
+                    backend: Some(TranslateBackendMode::Cloud),
+                    cloud: Some(TranslateCloudUpdate {
+                        provider: Some(TranslateCloudProvider::Doubao),
+                        reuse_review_api_key: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Reuse succeeds when review origin matches DeepSeek official origin.
+        let public_before = cfg.public();
+        assert!(public_before.translate.cloud.deepseek.can_reuse_review_key);
+        assert!(!public_before.translate.cloud.doubao.can_reuse_review_key);
+        assert!(!public_before.translate.cloud.glm.can_reuse_review_key);
+
+        let reused = cfg.updated(ConfigUpdate {
+            translate: Some(TranslateUpdate {
+                backend: Some(TranslateBackendMode::Cloud),
+                cloud: Some(TranslateCloudUpdate {
+                    provider: Some(TranslateCloudProvider::Deepseek),
+                    reuse_review_api_key: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert_eq!(
+            reused.translate.cloud.deepseek.api_key.as_deref(),
+            Some("sk-review-deepseek-123456")
+        );
+        assert!(reused.translate.cloud.doubao.api_key.is_none());
+        assert_eq!(reused.translate.effective_debounce_ms(), 1000);
+        assert!(!format!("{:?}", reused.translate.cloud).contains("sk-review-deepseek-123456"));
+
+        // Save/load round-trip preserves encrypted key & per-provider slot isolation.
+        reused.save(dir.path())?;
+        let reloaded = GuiConfig::load(dir.path())?;
+        assert_eq!(reloaded.translate.backend, TranslateBackendMode::Cloud);
+        assert_eq!(
+            reloaded.translate.cloud.provider,
+            TranslateCloudProvider::Deepseek
+        );
+        assert_eq!(
+            reloaded.translate.cloud.deepseek.api_key.as_deref(),
+            Some("sk-review-deepseek-123456")
+        );
+        #[cfg(windows)]
+        {
+            let raw = fs::read_to_string(dir.path().join("config.json"))?;
+            assert!(!raw.contains("sk-review-deepseek-123456"));
+            assert!(raw.contains("dpapi:"));
+        }
+
+        // Switching cloud provider/model/key bumps routing_revision.
+        let (touched, routing_changed) = diff_config_fields(&cfg, &reused);
+        assert!(routing_changed);
+        assert!(touched.iter().any(|f| f == "translate.backend"));
+        assert!(touched.iter().any(|f| f == "translate.cloud.provider"));
+        assert!(
+            touched
+                .iter()
+                .any(|f| f == "translate.cloud.deepseek.api_key")
+        );
         Ok(())
     }
 }

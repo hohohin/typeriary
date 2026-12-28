@@ -30,7 +30,7 @@ use windows::Win32::{
 };
 
 use crate::{
-    config::{GuiConfig, TranslateEnterMode, TranslateTarget},
+    config::{CLOUD_TRANSLATE_MIN_IDLE_MS, GuiConfig, TranslateEnterMode, TranslateTarget},
     inference::coordination::CompileCoordinator,
     rime::{RecentRimeDeduper, RimeContext, next_session_id},
     rime_pipe::{
@@ -40,18 +40,19 @@ use crate::{
     },
     store::NewCommit,
     translate::{
-        LocalTargetResolution, StreamControl, StreamError, StreamResult, TranslationCache,
-        TranslationEvent, ensure_verified_local_target_for_translation,
-        has_local_translation_target, is_pure_digits, provider_tag,
-        resolve_cached_full_translation, resolve_local_target, resolve_target_language,
-        should_translate_for_target, translate_with_agent_and_target,
-        translate_with_agent_draft_and_target, translation_agent_for_target,
+        CLOUD_SECRET_BLOCKED_MSG, LocalTargetResolution, StreamControl, StreamError, StreamResult,
+        TranslationCache, TranslationEvent, TranslationTargetResolution, contains_outbound_secret,
+        ensure_translation_target, is_pure_digits, provider_tag, resolve_cached_full_translation,
+        resolve_local_target, resolve_target_language, should_translate_for_target,
+        translate_with_agent_draft_for_translation_target,
+        translate_with_agent_for_translation_target, translation_agent_for_translation_target,
+        translation_supports_think,
     },
     unix_time_ms,
 };
 
 #[cfg(test)]
-use crate::inference::routing::VerifiedLocalTarget;
+use crate::inference::routing::{VerifiedLocalTarget, VerifiedTranslationTarget};
 
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const BUSY_WAIT_HINT_THRESHOLD: Duration = Duration::from_secs(1);
@@ -182,6 +183,8 @@ pub(super) struct Shared {
     pub data_dir: Mutex<Option<PathBuf>>,
     #[cfg(test)]
     pub test_target: Mutex<Option<VerifiedLocalTarget>>,
+    #[cfg(test)]
+    pub test_translation_target: Mutex<Option<VerifiedTranslationTarget>>,
     pub config: Arc<Mutex<GuiConfig>>,
     pub commit_tx: Sender<NewCommit>,
     pub deduper: Arc<Mutex<RecentRimeDeduper>>,
@@ -355,6 +358,7 @@ fn translation_provider_tags(config: &GuiConfig) -> ([u64; 2], usize) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Settings {
+    pub is_cloud: bool,
     pub language: TranslateTarget,
     pub base_provider: u64,
     pub think: bool,
@@ -364,17 +368,25 @@ pub(super) struct Settings {
 
 impl Settings {
     fn read(config: &GuiConfig) -> Self {
+        let is_cloud = config.translate.is_cloud();
         Self {
+            is_cloud,
             language: config.translate.target,
             base_provider: provider_tag(config, false),
-            think: config.translate.think,
+            think: if is_cloud {
+                false
+            } else {
+                config.translate.think
+            },
             think_delay_ms: config.translate.think_delay_ms,
-            debounce_ms: config.translate.debounce_ms,
+            debounce_ms: config.translate.effective_debounce_ms(),
         }
     }
 
     fn same_base(self, other: Self) -> bool {
-        self.language == other.language && self.base_provider == other.base_provider
+        self.is_cloud == other.is_cloud
+            && self.language == other.language
+            && self.base_provider == other.base_provider
     }
 }
 
@@ -533,6 +545,8 @@ impl TranslateCoordinator {
             data_dir: Mutex::new(None),
             #[cfg(test)]
             test_target: Mutex::new(None),
+            #[cfg(test)]
+            test_translation_target: Mutex::new(None),
             config,
             commit_tx,
             deduper,
@@ -834,7 +848,7 @@ impl State {
             draft.generation = self.generation;
             draft.edited_at = None;
             draft.status = match (&mut draft.status, same_base, settings.think) {
-                (Translation::Ready(base), true, true) if has_local_translation_target(config) => {
+                (Translation::Ready(base), true, true) if translation_supports_think(config) => {
                     Translation::Refining {
                         base: std::mem::take(base),
                         phase: RefinePhase::Waiting,
@@ -963,7 +977,7 @@ impl Shared {
         let mut config = self.config.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         self.refresh_settings(&mut state, &config);
-        if has_local_translation_target(&config)
+        if translation_supports_think(&config)
             && state
                 .draft
                 .as_ref()
@@ -1083,20 +1097,29 @@ impl Shared {
         &self,
         config: &GuiConfig,
         generation: u64,
-    ) -> LocalTargetResolution {
+    ) -> TranslationTargetResolution {
         #[cfg(test)]
-        if let Some(target) = self.test_target.lock().unwrap().clone() {
-            return LocalTargetResolution::Ready {
+        if let Some(target) = self.test_translation_target.lock().unwrap().clone() {
+            return TranslationTargetResolution::Ready {
                 target,
                 sleeping: false,
             };
         }
+        #[cfg(test)]
+        if !config.translate.is_cloud()
+            && let Some(target) = self.test_target.lock().unwrap().clone()
+        {
+            return TranslationTargetResolution::Ready {
+                target: VerifiedTranslationTarget::Local(target),
+                sleeping: false,
+            };
+        }
         if self.stopped.load(Ordering::Acquire) || self.is_compile_paused_uncached() {
-            return LocalTargetResolution::NotConfigured;
+            return TranslationTargetResolution::NotConfigured;
         }
         let data_dir = self.data_dir.lock().unwrap().clone();
         match data_dir {
-            Some(dir) => ensure_verified_local_target_for_translation(config, &dir, || {
+            Some(dir) => ensure_translation_target(config, &dir, || {
                 let mut state = self.state.lock().unwrap();
                 if self.stopped.load(Ordering::Acquire) || self.is_compile_paused_uncached() {
                     return;
@@ -1112,7 +1135,10 @@ impl Shared {
                     self.notify_hud();
                 }
             }),
-            None => LocalTargetResolution::NotConfigured,
+            None if config.translate.is_cloud() => {
+                crate::translate::resolve_translation_target(config, std::path::Path::new("."))
+            }
+            None => TranslationTargetResolution::NotConfigured,
         }
     }
 
@@ -1570,6 +1596,9 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             })
             .and_then(|draft| {
                 let delay = match draft.status {
+                    Translation::Debouncing if draft.settings.is_cloud => {
+                        draft.settings.debounce_ms.max(CLOUD_TRANSLATE_MIN_IDLE_MS)
+                    }
                     Translation::Debouncing => draft.settings.debounce_ms,
                     Translation::Busy => BUSY_RETRY_INTERVAL.as_millis() as u64,
                     Translation::Refining {
@@ -1597,8 +1626,9 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                 drop(shared.wake.wait_timeout(state, wait).unwrap());
                 continue;
             }
-        } else if let Some(edited_at) = draft.edited_at
+        } else if draft.pending_auto_send.is_none()
             && !fast_cached
+            && let Some(edited_at) = draft.edited_at
             && let wait = Duration::from_millis(delay).saturating_sub(edited_at.elapsed())
             && !wait.is_zero()
         {
@@ -1636,6 +1666,14 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             }
             state.refresh(&config);
             if weasel_open {
+                if let Some(d) = state.draft.as_mut().filter(|d| {
+                    d.generation == draft_gen
+                        && d.settings.is_cloud
+                        && d.pending_auto_send.is_none()
+                }) {
+                    // Restart the >1000ms idle timer until Weasel candidate input fully stops.
+                    d.edited_at = Some(Instant::now());
+                }
                 drop(config);
                 drop(
                     shared
@@ -1673,7 +1711,8 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             _ => None,
         };
         let refining = refine_draft.is_some();
-        let can_refine = draft.settings.think && has_local_translation_target(&config);
+        let can_refine = draft.settings.think && translation_supports_think(&config);
+        let is_cloud_draft = draft.settings.is_cloud;
         let edited = draft.edited_at.is_some();
         let fast_tag = draft.settings.base_provider;
         let refined = if can_refine && (refining || edited) {
@@ -1697,6 +1736,8 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
         });
         let result = if let Some(translated) = cached {
             Ok(translated)
+        } else if is_cloud_draft && contains_outbound_secret(&original) {
+            Err(anyhow!(CLOUD_SECRET_BLOCKED_MSG))
         } else {
             let resolve_cfg = config.clone();
             drop(state);
@@ -1704,8 +1745,8 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             // Resolve, live-verify, and construct the pinned agent WITHOUT holding state/config locks (RFC §2.2).
             let resolution = shared.resolve_target_for_translation(&resolve_cfg, generation);
             let ready_with_agent = match resolution {
-                LocalTargetResolution::Ready { target, sleeping } => {
-                    let agent_res = translation_agent_for_target(&target, refining);
+                TranslationTargetResolution::Ready { target, sleeping } => {
+                    let agent_res = translation_agent_for_translation_target(&target, refining);
                     Ok((target, sleeping, agent_res))
                 }
                 other => Err(other),
@@ -1730,7 +1771,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             }
             let (target, sleeping, agent_res) = match ready_with_agent {
                 Ok(ready) => ready,
-                Err(LocalTargetResolution::Busy) => {
+                Err(TranslationTargetResolution::Busy) => {
                     let draft = state.draft.as_mut().unwrap();
                     draft.busy_since = Some(Instant::now());
                     draft.status = Translation::Busy;
@@ -1739,7 +1780,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                     shared.notify_hud();
                     continue;
                 }
-                Err(LocalTargetResolution::BuiltinOffline) => {
+                Err(TranslationTargetResolution::BuiltinOffline) => {
                     let draft = state.draft.as_mut().unwrap();
                     draft.pending_auto_send = None;
                     draft.busy_since = None;
@@ -1749,7 +1790,10 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                     shared.notify_hud();
                     continue;
                 }
-                Err(LocalTargetResolution::ExternalOffline(msg)) => {
+                Err(
+                    TranslationTargetResolution::ExternalOffline(msg)
+                    | TranslationTargetResolution::CloudOffline(msg),
+                ) => {
                     let draft = state.draft.as_mut().unwrap();
                     draft.pending_auto_send = None;
                     draft.busy_since = None;
@@ -1759,14 +1803,14 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                     shared.notify_hud();
                     continue;
                 }
-                Err(LocalTargetResolution::NotConfigured) => {
+                Err(TranslationTargetResolution::NotConfigured) => {
                     state.clear_draft();
                     drop(state);
                     drop(config);
                     shared.notify_hud();
                     continue;
                 }
-                Err(LocalTargetResolution::Blocked(msg)) => {
+                Err(TranslationTargetResolution::Blocked(msg)) => {
                     let draft = state.draft.as_mut().unwrap();
                     draft.pending_auto_send = None;
                     draft.busy_since = None;
@@ -1776,7 +1820,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                     shared.notify_hud();
                     continue;
                 }
-                Err(LocalTargetResolution::Ready { .. }) => unreachable!(),
+                Err(TranslationTargetResolution::Ready { .. }) => unreachable!(),
             };
 
             let tag = if refining {
@@ -1809,6 +1853,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             let (request, receive) = DraftRequest::new(agent);
             state.active_request = Some(Arc::clone(&request));
             let is_builtin = target.is_builtin();
+            let is_cloud_target = target.is_cloud();
             let req_lang = language;
             let req_think = refining;
             drop(state);
@@ -1831,7 +1876,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
             let worker = thread::Builder::new()
                 .name("RIME translation stream".into())
                 .spawn(move || {
-                    let result = translate_with_agent_draft_and_target(
+                    let result = translate_with_agent_draft_for_translation_target(
                         &request.agent,
                         &target,
                         req_lang,
@@ -1851,6 +1896,7 @@ pub(super) fn translation_loop(shared: &Arc<Shared>) {
                     cv.notify_all();
                 });
             let result = match worker {
+                Ok(_) if is_cloud_target => receive.recv().unwrap_or(Err(StreamError::Cancelled)),
                 Ok(_) => {
                     // Wait up to 1s first so we can show "本机模型忙碌" if queue wait > 1s (RFC §5.2).
                     match receive.recv_timeout(BUSY_WAIT_HINT_THRESHOLD) {
@@ -2178,18 +2224,32 @@ fn send_draft(
                 if let Some(cached) = cached {
                     cached
                 } else {
+                    if config_for_send.translate.is_cloud() && contains_outbound_secret(original) {
+                        bail!("{CLOUD_SECRET_BLOCKED_MSG}");
+                    }
                     let target =
                         match shared.resolve_target_for_translation(&config_for_send, generation) {
-                            LocalTargetResolution::Ready { target, .. } => target,
-                            LocalTargetResolution::Busy => bail!("本机模型忙碌"),
-                            LocalTargetResolution::BuiltinOffline => bail!("内置本机模型未启动"),
-                            LocalTargetResolution::ExternalOffline(msg) => bail!("{msg}"),
-                            LocalTargetResolution::NotConfigured => bail!("未配置本机翻译模型"),
-                            LocalTargetResolution::Blocked(msg) => bail!("{msg}"),
+                            TranslationTargetResolution::Ready { target, .. } => target,
+                            TranslationTargetResolution::Busy => {
+                                bail!(if config_for_send.translate.is_cloud() {
+                                    "云端服务繁忙"
+                                } else {
+                                    "本机模型忙碌"
+                                })
+                            }
+                            TranslationTargetResolution::BuiltinOffline => {
+                                bail!("内置本机模型未启动")
+                            }
+                            TranslationTargetResolution::ExternalOffline(msg)
+                            | TranslationTargetResolution::CloudOffline(msg) => bail!("{msg}"),
+                            TranslationTargetResolution::NotConfigured => {
+                                bail!("未配置可用的翻译目标")
+                            }
+                            TranslationTargetResolution::Blocked(msg) => bail!("{msg}"),
                         };
-                    let agent = translation_agent_for_target(&target, settings.think)?;
+                    let agent = translation_agent_for_translation_target(&target, settings.think)?;
                     *shared.action_agent.lock().unwrap() = Some(agent.clone());
-                    let res = translate_with_agent_and_target(
+                    let res = translate_with_agent_for_translation_target(
                         &agent,
                         &target,
                         settings.language,
@@ -2536,6 +2596,7 @@ pub(super) struct View {
     pub scope_label: &'static str,
     pub selection: bool,
     pub multiline: bool,
+    pub cloud_provider_label: Option<&'static str>,
     pub pinned_position: Option<(i32, i32)>,
     pub temporary_position: Option<(i32, i32)>,
 }
@@ -2575,10 +2636,15 @@ impl View {
         match self.status_kind {
             StatusKind::Thinking if self.body.is_empty() => "思考中…",
             StatusKind::Waking if self.body.is_empty() => "正在唤醒本机模型…",
-            StatusKind::Busy if self.body.is_empty() => "本机模型忙碌",
-            StatusKind::Offline if self.body.is_empty() => "本机服务离线",
-            StatusKind::Paused if self.body.is_empty() => &self.status_label,
-            StatusKind::Loading if self.body.is_empty() => "翻译中…",
+            StatusKind::Busy | StatusKind::Offline | StatusKind::Paused | StatusKind::Loading
+                if self.body.is_empty() =>
+            {
+                if self.status_label.is_empty() {
+                    "翻译中…"
+                } else {
+                    &self.status_label
+                }
+            }
             StatusKind::Sending => &self.status_label,
             _ => &self.body,
         }
@@ -2644,7 +2710,7 @@ impl View {
             original_other_chars: 0,
             original_has_newline: false,
             mode: config.translate.enter_mode,
-            think_supported: has_local_translation_target(config),
+            think_supported: translation_supports_think(config),
             think_enabled: false,
             send_enabled: false,
             main_button: Button::Copy,
@@ -2653,6 +2719,10 @@ impl View {
             scope_label: "",
             selection: false,
             multiline: false,
+            cloud_provider_label: config
+                .translate
+                .is_cloud()
+                .then(|| config.translate.cloud.provider.display_name()),
         }
     }
 
@@ -2663,11 +2733,26 @@ impl View {
     ) -> Self {
         let (_, direction) = resolve_target_language(&draft.original, draft.settings.language);
         let mode = config.translate.enter_mode;
-        let think_supported = has_local_translation_target(config);
+        let cloud_provider_label = config
+            .translate
+            .is_cloud()
+            .then(|| config.translate.cloud.provider.display_name());
+        let think_supported = translation_supports_think(config);
         let (mut status_kind, mut status_label, mut body) = match &draft.status {
+            Translation::Debouncing
+                if cloud_provider_label.is_some() && draft.pending_auto_send.is_none() =>
+            {
+                (StatusKind::Loading, "停顿后翻译…", "")
+            }
             Translation::Debouncing => (StatusKind::Loading, "翻译中…", ""),
             Translation::Waking => (StatusKind::Waking, "正在唤醒本机模型…", ""),
+            Translation::Busy if cloud_provider_label.is_some() => {
+                (StatusKind::Busy, "云端服务繁忙", "")
+            }
             Translation::Busy => (StatusKind::Busy, "本机模型忙碌", ""),
+            Translation::Offline(msg) if cloud_provider_label.is_some() => {
+                (StatusKind::Offline, "云端服务不可达", msg.as_str())
+            }
             Translation::Offline(msg) => (StatusKind::Offline, "本机服务离线", msg.as_str()),
             Translation::Thinking => (StatusKind::Thinking, "思考中…", ""),
             Translation::Translating(text) if text.is_empty() => {
@@ -2732,6 +2817,7 @@ impl View {
             scope_label: draft.scope_label(),
             selection: draft.scope == TranslateScopeKind::EditableSelection,
             multiline: draft.multiline,
+            cloud_provider_label,
         }
     }
 }
@@ -2741,6 +2827,17 @@ pub(super) fn tooltip_for(view: &View, target: HoverTarget) -> String {
     match target {
         HoverTarget::Scrollbar => return String::new(),
         HoverTarget::Status => {
+            let scope = if view.scope_label.is_empty() {
+                String::new()
+            } else {
+                format!("{} · ", view.scope_label)
+            };
+            if let Some(cloud_name) = view.cloud_provider_label {
+                return format!(
+                    "{scope}{} · {} · 云端：{cloud_name}（按住空白处拖动位置）",
+                    view.status_label, view.direction
+                );
+            }
             let think = if !view.think_supported {
                 "需本机模型"
             } else if view.think_enabled {
@@ -2748,15 +2845,13 @@ pub(super) fn tooltip_for(view: &View, target: HoverTarget) -> String {
             } else {
                 "关"
             };
-            let scope = if view.scope_label.is_empty() {
-                String::new()
-            } else {
-                format!("{} · ", view.scope_label)
-            };
             return format!(
                 "{scope}{} · {} · 思考：{think}（按住空白处拖动位置）",
                 view.status_label, view.direction
             );
+        }
+        HoverTarget::Button(Button::Think) if view.cloud_provider_label.is_some() => {
+            "思考精翻仅本机模型支持（云端为单段直译）"
         }
         HoverTarget::Button(Button::Think) if !view.think_supported => {
             "思考模式：需先选择已验证的本机模型"

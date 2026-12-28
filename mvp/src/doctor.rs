@@ -369,15 +369,17 @@ fn check_backend(
                     builtin_check,
                 );
             }
-            (
-                DoctorCheck::ok(
-                    "inference_backend",
-                    &format!(
-                        "mode=remote_api model={model} state=ready (review-only; translation requires local target)"
-                    ),
-                ),
-                builtin_check,
-            )
+            let msg = if config.translate.is_cloud() {
+                format!(
+                    "mode=remote_api model={model} state=ready (cloud live translation: {})",
+                    config.translate.cloud.provider.display_name()
+                )
+            } else {
+                format!(
+                    "mode=remote_api model={model} state=ready (review-only; translation uses local target)"
+                )
+            };
+            (DoctorCheck::ok("inference_backend", &msg), builtin_check)
         }
     }
 }
@@ -522,6 +524,9 @@ fn check_config_credentials(dir: &Path) -> DoctorCheck {
         };
         if is_plaintext(root.get("api_key"))
             || is_plaintext(root.get("translate").and_then(|t| t.get("api_key")))
+            || is_plaintext(root.pointer("/translate/cloud/doubao/api_key"))
+            || is_plaintext(root.pointer("/translate/cloud/deepseek/api_key"))
+            || is_plaintext(root.pointer("/translate/cloud/glm/api_key"))
             || is_plaintext(root.get("external_local").and_then(|e| e.get("api_key")))
             || is_plaintext(root.get("remote_api").and_then(|r| r.get("api_key")))
         {
@@ -956,6 +961,29 @@ mod tests {
         assert_eq!(rt.status, CheckStatus::Ok, "{rt:?}");
         assert!(rt.summary.contains("backend=vulkan"), "{rt:?}");
         assert!(!rt.summary.contains("uninstalled"), "{rt:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn plaintext_cloud_translate_api_keys_warn_without_exposing_secrets() -> anyhow::Result<()> {
+        let dir = ScratchDir::new()?;
+        let secret = "sk-cloud-plaintext-doctor-5566";
+        for provider in ["doubao", "deepseek", "glm"] {
+            let mut cloud = serde_json::Map::new();
+            cloud.insert(provider.into(), serde_json::json!({ "api_key": secret }));
+            fs::write(
+                dir.path().join("config.json"),
+                serde_json::json!({
+                    "schema_version": 2,
+                    "translate": { "backend": "cloud", "cloud": cloud }
+                })
+                .to_string(),
+            )?;
+            let report = run_doctor_with_hardware(dir.path(), &fake_hardware());
+            let cred = find_check(&report, "config_credentials");
+            assert_eq!(cred.status, CheckStatus::Warn, "provider={provider}");
+            assert!(!format!("{report:?}").contains(secret));
+        }
         Ok(())
     }
 }

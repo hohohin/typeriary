@@ -12,12 +12,12 @@ use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::{
-    config::{GuiConfig, LastLocalTarget, TranslateTarget},
+    config::{GuiConfig, LastLocalTarget, TranslateCloudProvider, TranslateTarget},
     inference::{
         capabilities::{CapabilityCache, CapabilityKey, ModelCapabilities},
         routing::{
-            LocalTargetSelection, LogRetentionPolicy, VerifiedLocalTarget,
-            resolve_active_local_selection,
+            LocalTargetSelection, LogRetentionPolicy, VerifiedCloudTranslateTarget,
+            VerifiedLocalTarget, VerifiedTranslationTarget, resolve_active_local_selection,
         },
     },
     local_llm::{
@@ -30,7 +30,7 @@ use crate::{
             read_runtime_state, unprotect_token_from_state,
         },
     },
-    net_util::{PinnedSocketResolver, verify_local_service_endpoint},
+    net_util::{PinnedSocketResolver, parse_base_url, verify_local_service_endpoint},
 };
 use ureq::unversioned::transport::DefaultConnector;
 
@@ -412,6 +412,19 @@ pub(crate) fn validate_translation_output(translated: &str, source: &str) -> Res
     Ok(())
 }
 
+pub const CLOUD_SECRET_BLOCKED_MSG: &str = "疑似包含敏感凭据，已阻止云端翻译";
+
+/// Runs local secret scanning before any outbound cloud translation request.
+/// Returns `true` if the draft contains likely credentials, private keys, tokens,
+/// phone numbers, ID cards, card numbers, or high-entropy secrets.
+pub fn contains_outbound_secret(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let scrubbed = typeriary_poc_privacy_gateway::scrubber::scrub(text);
+    scrubbed.diff.iter().any(|hit| hit.rule_source.is_secret())
+}
+
 /// Returns `true` if `config` currently resolves to a configured local translation selection.
 /// Never returns `true` for a remote API target (RFC §2).
 pub fn has_local_translation_target(config: &GuiConfig) -> bool {
@@ -419,6 +432,90 @@ pub fn has_local_translation_target(config: &GuiConfig) -> bool {
         .ok()
         .flatten()
         .is_some()
+}
+
+/// Returns `true` only when live translation is in local mode with a configured local target.
+/// Cloud translation is always single-stage direct translation (no stage-2 thinking refinement).
+pub fn translation_supports_think(config: &GuiConfig) -> bool {
+    !config.translate.is_cloud() && has_local_translation_target(config)
+}
+
+/// Outcome of resolving the active translation target (local or built-in cloud).
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum TranslationTargetResolution {
+    Ready {
+        target: VerifiedTranslationTarget,
+        sleeping: bool,
+    },
+    NotConfigured,
+    BuiltinOffline,
+    ExternalOffline(String),
+    CloudOffline(String),
+    Busy,
+    Blocked(String),
+}
+
+impl From<LocalTargetResolution> for TranslationTargetResolution {
+    fn from(res: LocalTargetResolution) -> Self {
+        match res {
+            LocalTargetResolution::Ready { target, sleeping } => Self::Ready {
+                target: VerifiedTranslationTarget::Local(target),
+                sleeping,
+            },
+            LocalTargetResolution::NotConfigured => Self::NotConfigured,
+            LocalTargetResolution::BuiltinOffline => Self::BuiltinOffline,
+            LocalTargetResolution::ExternalOffline(msg) => Self::ExternalOffline(msg),
+            LocalTargetResolution::Busy => Self::Busy,
+            LocalTargetResolution::Blocked(msg) => Self::Blocked(msg),
+        }
+    }
+}
+
+/// Resolves the active translation target (local or built-in cloud) without waking local runtimes.
+pub fn resolve_translation_target(
+    config: &GuiConfig,
+    data_dir: &Path,
+) -> TranslationTargetResolution {
+    if !config.translate.is_cloud() {
+        return resolve_local_target(config, data_dir).into();
+    }
+    resolve_cloud_translation_target(config)
+}
+
+fn resolve_cloud_translation_target(config: &GuiConfig) -> TranslationTargetResolution {
+    let provider = config.translate.cloud.provider;
+    let slot = config.translate.cloud.slot(provider);
+    if slot
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return TranslationTargetResolution::Blocked(format!(
+            "请先为「{}」填写或复用 API 密钥",
+            provider.display_name()
+        ));
+    }
+    match VerifiedCloudTranslateTarget::from_config(config) {
+        Ok(target) => TranslationTargetResolution::Ready {
+            target: VerifiedTranslationTarget::Cloud(target),
+            sleeping: false,
+        },
+        Err(err) => TranslationTargetResolution::Blocked(format!("{err:#}")),
+    }
+}
+
+/// Resolves the active translation target, waking an installed builtin runtime on demand in local mode.
+pub fn ensure_translation_target(
+    config: &GuiConfig,
+    data_dir: &Path,
+    on_waking: impl FnOnce(),
+) -> TranslationTargetResolution {
+    if !config.translate.is_cloud() {
+        return ensure_verified_local_target_for_translation(config, data_dir, on_waking).into();
+    }
+    resolve_cloud_translation_target(config)
 }
 
 /// Outcome of resolving the active verified local translation target (RFC §2, §5.2).
@@ -804,11 +901,21 @@ pub fn ensure_verified_local_target_for_translation(
     }
 }
 
-/// Stable cache key tag scoped to the active local translation selection and thinking flag.
+/// Stable cache key tag scoped to the active translation backend/target and thinking flag.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn provider_tag(config: &GuiConfig, think: bool) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut tag = DefaultHasher::new();
+    if config.translate.is_cloud() {
+        let provider = config.translate.cloud.provider;
+        let model = config
+            .translate
+            .cloud
+            .slot(provider)
+            .effective_model(provider);
+        (10u8, provider.id(), model, config.routing_revision).hash(&mut tag);
+        return tag.finish();
+    }
     think.hash(&mut tag);
     config.routing_revision.hash(&mut tag);
     match resolve_active_local_selection(config).ok().flatten() {
@@ -914,9 +1021,9 @@ pub fn global_capability_cache() -> &'static CapabilityCache {
     CACHE.get_or_init(CapabilityCache::new)
 }
 
-fn capability_key(target: &VerifiedLocalTarget, build_version: &str) -> CapabilityKey {
+fn capability_key(target: &VerifiedTranslationTarget, build_version: &str) -> CapabilityKey {
     CapabilityKey::new(
-        target.service_identity(),
+        target.service_identity().into_owned(),
         target.model(),
         build_version,
         target.routing_revision(),
@@ -925,6 +1032,15 @@ fn capability_key(target: &VerifiedLocalTarget, build_version: &str) -> Capabili
 
 pub(crate) fn chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_owned();
+    }
+    if let Ok(uri) = parse_base_url(trimmed) {
+        if matches!(uri.path(), "" | "/") {
+            return format!("{trimmed}/v1/chat/completions");
+        }
+        return format!("{trimmed}/chat/completions");
+    }
     if trimmed.ends_with("/v1") {
         format!("{trimmed}/chat/completions")
     } else {
@@ -940,6 +1056,19 @@ pub(crate) fn chat_completions_url(base_url: &str) -> String {
 pub fn translation_agent_for_target(target: &VerifiedLocalTarget, think: bool) -> Result<Agent> {
     let timeout = Duration::from_secs(if think { 40 } else { 25 });
     build_pinned_local_agent(target, timeout)
+}
+
+pub fn translation_agent_for_translation_target(
+    target: &VerifiedTranslationTarget,
+    think: bool,
+) -> Result<Agent> {
+    match target {
+        VerifiedTranslationTarget::Local(local) => translation_agent_for_target(local, think),
+        VerifiedTranslationTarget::Cloud(cloud) => {
+            let timeout = Duration::from_secs(25);
+            cloud.agent(timeout)
+        }
+    }
 }
 
 fn build_pinned_local_agent(target: &VerifiedLocalTarget, timeout: Duration) -> Result<Agent> {
@@ -972,7 +1101,8 @@ pub fn warmup_translation_target(target: &VerifiedLocalTarget) -> Result<()> {
         "temperature": 0.0,
     });
     let cache = global_capability_cache();
-    let key = capability_key(target, target.origin());
+    let wrapped = VerifiedTranslationTarget::Local(target.clone());
+    let key = capability_key(&wrapped, target.origin());
     if cache
         .get(&key)
         .is_none_or(|c| c.supports_enable_thinking != Some(false))
@@ -984,7 +1114,9 @@ pub fn warmup_translation_target(target: &VerifiedLocalTarget) -> Result<()> {
         let stripped = api_key.strip_prefix("Bearer ").unwrap_or(api_key);
         req = req.header("Authorization", &format!("Bearer {stripped}"));
     }
-    let mut resp = req.send_json(&body).map_err(classify_transport_error)?;
+    let mut resp = req
+        .send_json(&body)
+        .map_err(|err| classify_transport_error(err, false))?;
     if resp.status().as_u16() == 400
         && let Ok(text) = resp
             .body_mut()
@@ -1037,6 +1169,21 @@ fn is_unsupported_reasoning_effort_error(body: &str) -> bool {
     mentions_field && mentions_rejection
 }
 
+fn is_unsupported_thinking_param_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let mentions_field = lower.contains("thinking");
+    let mentions_rejection = lower.contains("unsupported")
+        || lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("unexpected")
+        || lower.contains("not allowed")
+        || lower.contains("not permitted")
+        || lower.contains("extra")
+        || lower.contains("invalid parameter")
+        || lower.contains("not support");
+    mentions_field && mentions_rejection
+}
+
 fn downgrade_enable_thinking(cache: &CapabilityCache, key: &CapabilityKey) {
     let mut caps: ModelCapabilities = cache.get(key).unwrap_or_default();
     caps.apply_unsupported_field_downgrade("chat_template_kwargs.enable_thinking");
@@ -1049,12 +1196,23 @@ fn downgrade_reasoning_effort(cache: &CapabilityCache, key: &CapabilityKey) {
     cache.insert(key.clone(), caps);
 }
 
-fn classify_transport_error(error: ureq::Error) -> StreamError {
+fn downgrade_thinking_param(cache: &CapabilityCache, key: &CapabilityKey) {
+    let mut caps: ModelCapabilities = cache.get(key).unwrap_or_default();
+    caps.apply_unsupported_field_downgrade("thinking");
+    cache.insert(key.clone(), caps);
+}
+
+fn classify_transport_error(error: ureq::Error, is_cloud: bool) -> StreamError {
+    let offline_msg = if is_cloud {
+        "云端服务不可达"
+    } else {
+        "本机服务离线"
+    };
     match error {
-        ureq::Error::StatusCode(code) => classify_http_status_error(code, ""),
+        ureq::Error::StatusCode(code) => classify_http_status_error(code, "", None),
         ureq::Error::Timeout(_) => StreamError::Failed(anyhow!("翻译请求超时")),
         ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
-            StreamError::Offline(anyhow!("本机服务离线"))
+            StreamError::Offline(anyhow!("{offline_msg}"))
         }
         ureq::Error::Io(io_err) => match io_err.kind() {
             std::io::ErrorKind::TimedOut => StreamError::Failed(anyhow!("翻译请求超时")),
@@ -1064,15 +1222,33 @@ fn classify_transport_error(error: ureq::Error) -> StreamError {
             | std::io::ErrorKind::NotConnected
             | std::io::ErrorKind::AddrNotAvailable
             | std::io::ErrorKind::NetworkUnreachable
-            | std::io::ErrorKind::HostUnreachable => StreamError::Offline(anyhow!("本机服务离线")),
-            _ => StreamError::Offline(anyhow!("本机服务离线")),
+            | std::io::ErrorKind::HostUnreachable => StreamError::Offline(anyhow!("{offline_msg}")),
+            _ => StreamError::Offline(anyhow!("{offline_msg}")),
         },
-        _ => StreamError::Offline(anyhow!("本机服务离线")),
+        _ => StreamError::Offline(anyhow!("{offline_msg}")),
     }
 }
 
-fn classify_http_status_error(status: u16, body: &str) -> StreamError {
+fn classify_http_status_error(
+    status: u16,
+    body: &str,
+    cloud_provider: Option<TranslateCloudProvider>,
+) -> StreamError {
     let lower = body.to_ascii_lowercase();
+    if let Some(provider) = cloud_provider {
+        return match status {
+            401 | 403 => StreamError::Failed(anyhow!("云端 API 密钥无效或无权限（HTTP {status}）")),
+            404 if provider == TranslateCloudProvider::Doubao
+                || lower.contains("invalidendpointormodel") =>
+            {
+                StreamError::Failed(anyhow!(
+                    "未找到模型或接入点，请检查火山方舟模型 ID / ep- 接入点"
+                ))
+            }
+            429 | 503 => StreamError::Busy(anyhow!("云端服务限流或繁忙（HTTP {status}）")),
+            code => StreamError::Failed(anyhow!("云端翻译服务返回 HTTP {code}")),
+        };
+    }
     match status {
         401 | 403 => StreamError::Failed(anyhow!("本机服务鉴权失败（HTTP {status}）")),
         429 => StreamError::Busy(anyhow!("本机模型忙碌")),
@@ -1090,7 +1266,7 @@ fn classify_http_status_error(status: u16, body: &str) -> StreamError {
 #[allow(clippy::too_many_arguments)]
 fn request_translation(
     agent: &Agent,
-    target: &VerifiedLocalTarget,
+    target: &VerifiedTranslationTarget,
     messages: Value,
     text: &str,
     target_lang: TranslateTarget,
@@ -1100,11 +1276,17 @@ fn request_translation(
     caps_cache: &CapabilityCache,
     build_version: &str,
 ) -> std::result::Result<ureq::http::Response<ureq::Body>, StreamError> {
-    target
-        .is_still_valid()
-        .map_err(|_| StreamError::Offline(anyhow!("本机服务离线")))?;
+    let is_cloud = target.is_cloud();
+    let cloud_provider = target.cloud_provider();
+    target.is_still_valid().map_err(|_| {
+        StreamError::Offline(anyhow!(if is_cloud {
+            "云端服务不可达"
+        } else {
+            "本机服务离线"
+        }))
+    })?;
 
-    let max_tokens = if refine {
+    let max_tokens = if refine && !is_cloud {
         REFINE_NUM_PREDICT
     } else {
         NORMAL_NUM_PREDICT
@@ -1114,11 +1296,10 @@ fn request_translation(
         .api_key()
         .map(|k| k.strip_prefix("Bearer ").unwrap_or(k));
     let cap_key = capability_key(target, build_version);
-    let send_enable_thinking = caps_cache
-        .get(&cap_key)
-        .is_none_or(|c| c.supports_enable_thinking != Some(false));
+    let cached_caps = caps_cache.get(&cap_key);
 
     let mut sent_enable_thinking = false;
+    let mut sent_thinking_param = false;
     let mut body = json!({
         "model": target.model(),
         "stream": true,
@@ -1126,13 +1307,29 @@ fn request_translation(
         "max_tokens": max_tokens,
         "messages": messages,
     });
-    // Per Qwen4's protocol, enable_thinking: false overrides reasoning_effort,
-    // so never send both on the same request.
-    if native_reasoning {
-        body["reasoning_effort"] = json!("low");
-    } else if send_enable_thinking {
-        body["chat_template_kwargs"] = json!({"enable_thinking": false});
-        sent_enable_thinking = true;
+    if let Some(provider) = cloud_provider {
+        // Cloud endpoints never receive local `chat_template_kwargs` or `reasoning_effort`.
+        // Explicitly disable vendor default CoT when applicable and supported.
+        let send_thinking_disabled = provider.sends_thinking_disabled_for_model(target.model())
+            && cached_caps
+                .as_ref()
+                .is_none_or(|c| c.supports_thinking_param != Some(false));
+        if send_thinking_disabled {
+            body["thinking"] = json!({"type": "disabled"});
+            sent_thinking_param = true;
+        }
+    } else {
+        let send_enable_thinking = cached_caps
+            .as_ref()
+            .is_none_or(|c| c.supports_enable_thinking != Some(false));
+        // Per Qwen4's protocol, enable_thinking: false overrides reasoning_effort,
+        // so never send both on the same request.
+        if native_reasoning {
+            body["reasoning_effort"] = json!("low");
+        } else if send_enable_thinking {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            sent_enable_thinking = true;
+        }
     }
 
     let post = |payload: &Value| {
@@ -1141,15 +1338,32 @@ fn request_translation(
             request = request.header("Authorization", format!("Bearer {k}"));
         }
         request.send_json(payload).map_err(|err| {
-            let classified = classify_transport_error(err);
+            let classified = classify_transport_error(err, is_cloud);
             if target.is_external() && !classified.is_busy() {
-                invalidate_external_policy(target.service_identity(), target.routing_revision());
+                invalidate_external_policy(&target.service_identity(), target.routing_revision());
             }
             classified
         })
     };
 
     let mut response = post(&body)?;
+    if response.status().as_u16() == 400 && sent_thinking_param {
+        let err_body = response
+            .body_mut()
+            .with_config()
+            .limit(RESPONSE_LIMIT)
+            .read_to_string()
+            .unwrap_or_default();
+        if is_unsupported_thinking_param_error(&err_body) {
+            downgrade_thinking_param(caps_cache, &cap_key);
+            body.as_object_mut()
+                .expect("chat payload")
+                .remove("thinking");
+            response = post(&body)?;
+        } else {
+            return Err(classify_http_status_error(400, &err_body, cloud_provider));
+        }
+    }
     if response.status().as_u16() == 400 && native_reasoning {
         let err_body = response
             .body_mut()
@@ -1165,6 +1379,9 @@ fn request_translation(
                 "messages".to_owned(),
                 build_messages(text, target_lang, refine, draft_translation, false),
             );
+            let send_enable_thinking = cached_caps
+                .as_ref()
+                .is_none_or(|c| c.supports_enable_thinking != Some(false));
             if send_enable_thinking {
                 obj.insert(
                     "chat_template_kwargs".to_owned(),
@@ -1174,7 +1391,7 @@ fn request_translation(
             }
             response = post(&body)?;
         } else {
-            return Err(classify_http_status_error(400, &err_body));
+            return Err(classify_http_status_error(400, &err_body, cloud_provider));
         }
     }
     if response.status().as_u16() == 400 && sent_enable_thinking {
@@ -1191,13 +1408,13 @@ fn request_translation(
                 .remove("chat_template_kwargs");
             response = post(&body)?;
         } else {
-            return Err(classify_http_status_error(400, &err_body));
+            return Err(classify_http_status_error(400, &err_body, cloud_provider));
         }
     }
     let final_status = response.status().as_u16();
     if !(200..300).contains(&final_status) {
         if target.is_external() && matches!(final_status, 401 | 403) {
-            invalidate_external_policy(target.service_identity(), target.routing_revision());
+            invalidate_external_policy(&target.service_identity(), target.routing_revision());
         }
         let err_body = response
             .body_mut()
@@ -1205,7 +1422,11 @@ fn request_translation(
             .limit(RESPONSE_LIMIT)
             .read_to_string()
             .unwrap_or_default();
-        return Err(classify_http_status_error(final_status, &err_body));
+        return Err(classify_http_status_error(
+            final_status,
+            &err_body,
+            cloud_provider,
+        ));
     }
     Ok(response)
 }
@@ -1399,23 +1620,34 @@ pub fn translate_text_stream_with_target<F>(
     target_lang: TranslateTarget,
     think: bool,
     text: &str,
+    on_partial: F,
+) -> std::result::Result<StreamResult, StreamError>
+where
+    F: FnMut(&str) -> StreamControl,
+{
+    let wrapped = VerifiedTranslationTarget::Local(target.clone());
+    translate_text_stream_for_translation_target(&wrapped, target_lang, think, text, on_partial)
+}
+
+/// Streams translation of `text` against either a verified local target or a
+/// built-in official HTTPS cloud translation provider.
+pub fn translate_text_stream_for_translation_target<F>(
+    target: &VerifiedTranslationTarget,
+    target_lang: TranslateTarget,
+    think: bool,
+    text: &str,
     mut on_partial: F,
 ) -> std::result::Result<StreamResult, StreamError>
 where
     F: FnMut(&str) -> StreamControl,
 {
-    let agent = translation_agent_for_target(target, think)?;
-    translate_with_agent_and_target(
-        &agent,
-        target,
-        target_lang,
-        think,
-        text,
-        |event| match event {
+    let agent = translation_agent_for_translation_target(target, think)?;
+    translate_with_agent_for_translation_target(&agent, target, target_lang, think, text, |event| {
+        match event {
             TranslationEvent::Thinking => StreamControl::Continue,
             TranslationEvent::Content(visible) => on_partial(visible),
-        },
-    )
+        }
+    })
 }
 
 /// Non-streaming convenience wrapper over `translate_text_stream_with_target`.
@@ -1433,6 +1665,7 @@ pub fn translate_text_with_target(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn translate_with_agent_and_target(
     agent: &Agent,
     target: &VerifiedLocalTarget,
@@ -1454,6 +1687,28 @@ pub(crate) fn translate_with_agent_and_target(
     )
 }
 
+pub(crate) fn translate_with_agent_for_translation_target(
+    agent: &Agent,
+    target: &VerifiedTranslationTarget,
+    target_lang: TranslateTarget,
+    think: bool,
+    text: &str,
+    on_event: impl FnMut(TranslationEvent<'_>) -> StreamControl,
+) -> std::result::Result<StreamResult, StreamError> {
+    translate_with_agent_draft_and_caps_unified(
+        agent,
+        target,
+        target_lang,
+        think,
+        text,
+        None,
+        global_capability_cache(),
+        target.origin(),
+        on_event,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn translate_with_agent_draft_and_target(
     agent: &Agent,
     target: &VerifiedLocalTarget,
@@ -1477,9 +1732,59 @@ pub(crate) fn translate_with_agent_draft_and_target(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn translate_with_agent_draft_for_translation_target(
+    agent: &Agent,
+    target: &VerifiedTranslationTarget,
+    target_lang: TranslateTarget,
+    think: bool,
+    text: &str,
+    draft_translation: Option<&str>,
+    on_event: impl FnMut(TranslationEvent<'_>) -> StreamControl,
+) -> std::result::Result<StreamResult, StreamError> {
+    translate_with_agent_draft_and_caps_unified(
+        agent,
+        target,
+        target_lang,
+        think,
+        text,
+        draft_translation,
+        global_capability_cache(),
+        target.origin(),
+        on_event,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn translate_with_agent_draft_and_caps(
     agent: &Agent,
     target: &VerifiedLocalTarget,
+    target_lang: TranslateTarget,
+    think: bool,
+    text: &str,
+    draft_translation: Option<&str>,
+    caps_cache: &CapabilityCache,
+    build_version: &str,
+    on_event: impl FnMut(TranslationEvent<'_>) -> StreamControl,
+) -> std::result::Result<StreamResult, StreamError> {
+    let wrapped = VerifiedTranslationTarget::Local(target.clone());
+    translate_with_agent_draft_and_caps_unified(
+        agent,
+        &wrapped,
+        target_lang,
+        think,
+        text,
+        draft_translation,
+        caps_cache,
+        build_version,
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn translate_with_agent_draft_and_caps_unified(
+    agent: &Agent,
+    target: &VerifiedTranslationTarget,
     target_lang: TranslateTarget,
     think: bool,
     text: &str,
@@ -1495,8 +1800,14 @@ pub(crate) fn translate_with_agent_draft_and_caps(
             ttft_ms: None,
         });
     }
+    if target.is_cloud() && contains_outbound_secret(text) {
+        return Err(StreamError::Failed(anyhow!(CLOUD_SECRET_BLOCKED_MSG)));
+    }
+    // Cloud translation is strictly single-stage direct translation (Requirement 4B).
+    let effective_think = !target.is_cloud() && think;
+    let effective_draft = (!target.is_cloud()).then_some(draft_translation).flatten();
     let cap_key = capability_key(target, build_version);
-    let use_native_reasoning = think
+    let use_native_reasoning = effective_think
         && target.is_strata()
         && caps_cache
             .get(&cap_key)
@@ -1504,8 +1815,8 @@ pub(crate) fn translate_with_agent_draft_and_caps(
     let messages = build_messages(
         text,
         target_lang,
-        think,
-        draft_translation,
+        effective_think,
+        effective_draft,
         use_native_reasoning,
     );
     let key = target
@@ -1517,13 +1828,13 @@ pub(crate) fn translate_with_agent_draft_and_caps(
         messages,
         text,
         target_lang,
-        think,
-        draft_translation,
+        effective_think,
+        effective_draft,
         use_native_reasoning,
         caps_cache,
         build_version,
     )?;
-    let mut filter = StreamTagFilter::new(think);
+    let mut filter = StreamTagFilter::new(effective_think);
     let mut ttft_ms = None;
     let mut shown = 0;
     let mut saw_thinking = false;
@@ -1571,13 +1882,13 @@ pub(crate) fn translate_with_agent_draft_and_caps(
     let unechoed = strip_source_echo(unfenced, text);
     let translated = unquote(unechoed);
     if translated.is_empty() {
-        if truncated && (think || saw_thinking) {
+        if truncated && (effective_think || saw_thinking) {
             return Err(anyhow!("思考输出超出长度上限，未生成译文").into());
         }
         return Err(anyhow!("翻译服务返回了空译文").into());
     }
     check_credential(translated, key)?;
-    if truncated && think {
+    if truncated && effective_think {
         return Err(anyhow!("思考输出超出长度上限，译文不完整").into());
     }
     if truncated {
@@ -2560,7 +2871,10 @@ mod tests {
         let target = local_external_target(&url, None);
         assert!(target.is_strata());
         let caps = CapabilityCache::new();
-        let cap_key = capability_key(&target, "strata-b1");
+        let cap_key = capability_key(
+            &VerifiedTranslationTarget::Local(target.clone()),
+            "strata-b1",
+        );
 
         thread::scope(|scope| -> Result<()> {
             let mock = scope.spawn(|| -> Result<()> {
@@ -2733,6 +3047,150 @@ mod tests {
                 Ok(())
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn chat_completions_url_preserves_vendor_api_prefixes() {
+        assert_eq!(
+            chat_completions_url("https://ark.cn-beijing.volces.com/api/v3"),
+            "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://open.bigmodel.cn/api/paas/v4/"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com/v1/chat/completions"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn outbound_secret_gate_blocks_credentials_and_allows_normal_text() {
+        assert!(contains_outbound_secret("my key is sk-proj-abc1234567890"));
+        assert!(contains_outbound_secret("tel: 13812345678"));
+        assert!(contains_outbound_secret(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        ));
+        assert!(contains_outbound_secret(
+            "-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----"
+        ));
+        assert!(!contains_outbound_secret("你好，明天下午三点开会。"));
+        assert!(!contains_outbound_secret(
+            "Please review the pull request when you have time."
+        ));
+    }
+
+    #[test]
+    fn cloud_target_disables_thinking_never_sends_local_kwargs_and_blocks_secrets() -> Result<()> {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://127.0.0.1:{}/api/v3", addr.port());
+        let cloud = VerifiedCloudTranslateTarget::from_test_loopback(
+            TranslateCloudProvider::Doubao,
+            &base_url,
+            "doubao-seed-1-6-flash-250828",
+            "sk-cloud-test-9999",
+            3,
+        )?;
+        let target = VerifiedTranslationTarget::Cloud(cloud);
+        let agent = translation_agent_for_translation_target(&target, true)?;
+        let caps = CapabilityCache::new();
+
+        // 1. Secret draft is blocked locally: mock server receives 0 requests.
+        let secret_res = translate_with_agent_draft_and_caps_unified(
+            &agent,
+            &target,
+            TranslateTarget::AutoZhEn,
+            true,
+            "帮我发一下 sk-secret-1234567890",
+            None,
+            &caps,
+            target.origin(),
+            |_| StreamControl::Continue,
+        );
+        assert_eq!(
+            secret_res.unwrap_err().to_string(),
+            CLOUD_SECRET_BLOCKED_MSG
+        );
+
+        // 2. HTTP 400 rejecting `thinking` downgrades via CapabilityCache and retries cleanly.
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = std::sync::Arc::clone(&hits);
+        let mock = std::thread::spawn(move || -> Result<()> {
+            for i in 0..2 {
+                let mut req = server.recv()?;
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(req.url(), "/api/v3/chat/completions");
+                let auth = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Authorization"))
+                    .map(|h| h.value.as_str().to_owned());
+                assert_eq!(auth.as_deref(), Some("Bearer sk-cloud-test-9999"));
+                let mut raw = String::new();
+                req.as_reader().read_to_string(&mut raw)?;
+                let body: Value = serde_json::from_str(&raw)?;
+                assert!(body.get("chat_template_kwargs").is_none());
+                assert!(body.get("reasoning_effort").is_none());
+                let sys = body["messages"][0]["content"].as_str().unwrap();
+                assert!(!sys.contains("<notes>"), "cloud must stay single-stage");
+                if i == 0 {
+                    assert_eq!(body["thinking"], json!({"type": "disabled"}));
+                    req.respond(
+                        Response::from_string(
+                            r#"{"error":{"message":"unsupported parameter: thinking"}}"#,
+                        )
+                        .with_status_code(400),
+                    )?;
+                } else {
+                    assert!(body.get("thinking").is_none());
+                    req.respond(
+                        Response::from_string(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: [DONE]\n",
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "text/event-stream")
+                                .unwrap(),
+                        ),
+                    )?;
+                }
+            }
+            Ok(())
+        });
+
+        let ok_res = translate_with_agent_draft_and_caps_unified(
+            &agent,
+            &target,
+            TranslateTarget::AutoZhEn,
+            true,
+            "你好",
+            Some("unused draft"),
+            &caps,
+            target.origin(),
+            |_| StreamControl::Continue,
+        )?;
+        assert_eq!(ok_res.translated, "Hello");
+        mock.join().unwrap()?;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let key = capability_key(&target, target.origin());
+        assert_eq!(
+            caps.get(&key).and_then(|c| c.supports_thinking_param),
+            Some(false)
+        );
         Ok(())
     }
 }

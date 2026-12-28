@@ -203,6 +203,14 @@ fn authenticates_page_enforces_strict_csp_and_exposes_v1_ui() -> Result<()> {
         "ext-switch",
         "translate-local-target-card",
         "translate-configure-local",
+        "translate-backend-segmented",
+        "translate-cloud-panel",
+        "translate-cloud-providers",
+        "translate-cloud-model-select",
+        "translate-cloud-api-key",
+        "translate-cloud-reuse-key",
+        "translate-cloud-debounce",
+        "translate-cloud-save",
         "compile-cancel",
         "compile-job-meta",
         "compile-budget-notice",
@@ -210,7 +218,7 @@ fn authenticates_page_enforces_strict_csp_and_exposes_v1_ui() -> Result<()> {
     ] {
         assert!(html.contains(&format!(r#"id="{id}""#)), "missing #{id}");
     }
-    assert!(html.contains("仅用于复盘（翻译不会使用此服务）"));
+    assert!(html.contains("用于隐私复盘（实时翻译可在「实时翻译」页独立切换本机或内置云端链路）"));
     assert!(html.contains("内置模型"));
     assert!(html.contains("本机引擎"));
     assert!(html.contains("远程 API"));
@@ -2517,5 +2525,89 @@ fn update_api_routes_work_while_locked_and_expose_update_tab() -> Result<()> {
     assert_eq!(status, 409);
     assert_eq!(body["busy_tasks"][0], "隐私复盘分析");
     server.state.compile.lock().unwrap().running = false;
+    Ok(())
+}
+
+#[test]
+fn cloud_translate_state_validation_key_reuse_and_redaction() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+    let review_key = "sk-server-deepseek-key-8899";
+
+    // 1. Configure DeepSeek review key; GET /api/state exposes metadata & reuse flag, never key.
+    client.post(
+        "/api/config",
+        json!({
+            "mode": "remote_api",
+            "remote_api": {
+                "endpoint": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat",
+                "api_key": review_key,
+            }
+        }),
+    )?;
+    let state = client.get("/api/state")?;
+    assert!(!state.to_string().contains(review_key));
+    assert_eq!(
+        state["translate_cloud_providers"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        state["config"]["translate"]["cloud"]["deepseek"]["can_reuse_review_key"],
+        true
+    );
+    assert_eq!(
+        state["config"]["translate"]["cloud"]["doubao"]["can_reuse_review_key"],
+        false
+    );
+
+    // 2. Reject arbitrary URL injection inside translate.cloud with HTTP 400.
+    let (status, _) = client.post_raw(
+        "/api/config",
+        json!({
+            "translate": {
+                "backend": "cloud",
+                "cloud": { "endpoint": "https://evil.example/v1" }
+            }
+        }),
+    )?;
+    assert_eq!(status, 400);
+
+    // 3. Reuse review key into DeepSeek cloud translation slot & verify active_translate_target.
+    let saved = client.post(
+        "/api/config",
+        json!({
+            "translate": {
+                "backend": "cloud",
+                "cloud": {
+                    "provider": "deepseek",
+                    "reuse_review_api_key": true,
+                }
+            }
+        }),
+    )?;
+    assert!(!saved.to_string().contains(review_key));
+    assert_eq!(saved["translate"]["backend"], "cloud");
+    assert_eq!(saved["translate"]["cloud"]["deepseek"]["has_api_key"], true);
+    let state_after = client.get("/api/state")?;
+    assert_eq!(state_after["active_translate_target"]["kind"], "cloud");
+    assert_eq!(
+        state_after["active_translate_target"]["provider"],
+        "deepseek"
+    );
+    assert_eq!(state_after["active_translate_target"]["available"], true);
+    assert!(!state_after.to_string().contains(review_key));
+
+    // 4. Secret draft is blocked locally even through /api/translate/test.
+    let test_res = client.post(
+        "/api/translate/test",
+        json!({ "text": "my key is sk-proj-abc1234567890" }),
+    )?;
+    assert_eq!(test_res["ok"], false);
+    assert_eq!(
+        test_res["message"],
+        crate::translate::CLOUD_SECRET_BLOCKED_MSG
+    );
     Ok(())
 }

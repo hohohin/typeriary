@@ -223,6 +223,7 @@
     .segmented button[aria-pressed=true] { background: var(--bg-surface); color: var(--accent-text); box-shadow: var(--shadow); }
     .segmented.sliding { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0; padding: 3px; }
     #memory-tabs, #rime-theme-segmented, #theme-color-mode, #mode-segmented, #report-mode-switch { --seg-count: 3; }
+    #translate-backend-segmented { --seg-count: 2; }
     .segmented.sliding[data-active="0"] { --seg-index: 0; }
     .segmented.sliding[data-active="1"] { --seg-index: 1; }
     .segmented.sliding[data-active="2"] { --seg-index: 2; }
@@ -405,6 +406,25 @@
       display: grid; gap: 6px; padding: 12px 14px; border-radius: var(--r-card);
       background: var(--bg-elevated); border: 1px solid var(--border-subtle);
     }
+    .translate-cloud-panel {
+      display: grid; gap: 12px; padding: 14px; border-radius: var(--r-card);
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+    }
+    .cloud-provider-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .cloud-provider-pill {
+      display: inline-flex; align-items: center; gap: 6px; min-height: 34px;
+      padding: 4px 12px; border-radius: var(--r-pill); font-size: .9rem;
+      border: 1px solid var(--border-subtle); background: var(--bg-surface);
+      color: var(--text-secondary); cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .cloud-provider-pill:is(:hover,:focus-visible):enabled { border-color: var(--border-strong); color: var(--text-primary); }
+    .cloud-provider-pill.active {
+      background: var(--accent-soft); border-color: var(--accent);
+      color: var(--accent-text); font-weight: 600;
+    }
+    .cloud-provider-pill .dot { width: 7px; height: 7px; flex: 0 0 auto; }
+    .cloud-privacy-note { margin: 0; line-height: 1.5; }
     .job-meta-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-variant-numeric: tabular-nums; }
     .tabular { font-variant-numeric: tabular-nums; }
     .checkbox, .capture-choice, .switch-row { display: flex; align-items: center; gap: 10px; min-height: 36px; cursor: pointer; }
@@ -817,6 +837,7 @@
       nav button[aria-selected=true] { outline: 2px solid Highlight; }
       .theme-card[aria-pressed="true"] { border-color: Highlight; }
       .voice-preset.active { outline: 2px solid Highlight; border-color: Highlight; }
+      .cloud-provider-pill.active { outline: 2px solid Highlight; border-color: Highlight; }
       .impact-warning-banner, .coverage-gap-notice, .daily-review-disclosure.warn { border-color: Highlight; }
       .daily-review-card, .daily-review-status-bar, .chunk-progress-wrap { border-color: CanvasText; }
       .nav-badge-dot { border: 1px solid Highlight; background: Highlight; }
@@ -1019,14 +1040,16 @@
             </section>
 
             <form id="api-panel" class="stack" autocomplete="off" hidden>
-              <p class="remote-only-notice">仅用于复盘（翻译不会使用此服务）</p>
+              <p class="remote-only-notice">用于隐私复盘（实时翻译可在「实时翻译」页独立切换本机或内置云端链路）</p>
               <div id="remote-daily-review-impact-warning" class="impact-warning-banner" role="alert" hidden>
                 <strong>影响提示：每日自动复盘当前设为「跟随主模型」</strong>
                 <span class="small">切换主引擎为远程 API 后，后续每日自动复盘将向该公网服务发送脱敏后的当日记录（可能产生 API 费用）。可在「记忆库 → 复盘 → 每日自动复盘」中单独指定本机模型。</span>
               </div>
               <div class="row" aria-label="API 快捷预设">
-                <button type="button" class="secondary" data-provider="dashscope">阿里云百炼</button>
+                <button type="button" class="secondary" data-provider="doubao">火山豆包</button>
                 <button type="button" class="secondary" data-provider="deepseek">DeepSeek</button>
+                <button type="button" class="secondary" data-provider="glm">智谱 GLM</button>
+                <button type="button" class="secondary" data-provider="dashscope">阿里云百炼</button>
                 <button type="button" class="secondary" data-provider="openai">OpenAI</button>
                 <button type="button" class="secondary" data-provider="custom">自定义</button>
               </div>
@@ -1333,7 +1356,7 @@
               <section class="panel stack" aria-labelledby="translate-heading">
                 <h2 id="translate-heading">悬浮条与发送</h2>
                 <label class="switch-row"><span>启用实时翻译与悬浮发送条</span><input class="toggle-switch" type="checkbox" id="translate-enabled"></label>
-                <label class="switch-row"><span>实时翻译思考精翻<span class="small muted">先快翻，停顿后二次润色</span></span><input class="toggle-switch" type="checkbox" id="translate-think"></label>
+                <label id="translate-think-row" class="switch-row"><span>实时翻译思考精翻<span class="small muted">先快翻，停顿后二次润色</span></span><input class="toggle-switch" type="checkbox" id="translate-think"></label>
                 <div id="translate-pin-row" class="row" hidden>
                   <span class="small">悬浮条位置已钉住</span>
                   <button type="button" id="translate-reset-position" class="secondary">恢复自动跟随输入框</button>
@@ -1350,6 +1373,11 @@
               </section>
               <section class="panel stack" aria-labelledby="translate-engine-heading">
                 <h2 id="translate-engine-heading">翻译配置</h2>
+                <div class="segmented sliding compact" id="translate-backend-segmented" data-active="0" role="group" aria-label="翻译通道">
+                  <span class="seg-thumb" aria-hidden="true"></span>
+                  <button type="button" id="translate-backend-local" aria-pressed="true">本机模型</button>
+                  <button type="button" id="translate-backend-cloud" aria-pressed="false">云端 API</button>
+                </div>
                 <div class="local-target-card" id="translate-local-target-card">
                   <div class="row spread">
                     <strong class="small">当前本机翻译目标</strong>
@@ -1357,6 +1385,31 @@
                   </div>
                   <p id="translate-local-target-summary" class="small mono">正在读取…</p>
                   <p id="translate-local-target-note" class="small muted"></p>
+                </div>
+                <div class="translate-cloud-panel" id="translate-cloud-panel" hidden>
+                  <div class="cloud-provider-pills" id="translate-cloud-providers" role="group" aria-label="内置云端翻译链路"></div>
+                  <div class="field">
+                    <label for="translate-cloud-model-select">模型</label>
+                    <select id="translate-cloud-model-select" class="mono"></select>
+                    <input id="translate-cloud-model-custom" class="mono" spellcheck="false" placeholder="输入模型 ID" hidden>
+                  </div>
+                  <div class="field">
+                    <div class="row spread">
+                      <label for="translate-cloud-api-key">API 密钥</label>
+                      <button type="button" class="secondary small" id="translate-cloud-reuse-key" hidden>复用「模型配置」密钥</button>
+                    </div>
+                    <div class="row">
+                      <input id="translate-cloud-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴该平台的 API Key" aria-describedby="translate-cloud-key-status">
+                      <button type="button" class="secondary" id="translate-cloud-key-visibility" aria-pressed="false">显示</button>
+                      <button type="button" class="secondary" id="translate-cloud-clear-key" aria-pressed="false">清空</button>
+                    </div>
+                    <p id="translate-cloud-key-status" class="small muted"></p>
+                  </div>
+                  <p id="translate-cloud-unsaved" class="unsaved-banner" role="status" hidden>有未保存的云端翻译配置更改，点击「保存云端配置」生效。</p>
+                  <div class="row">
+                    <button type="button" id="translate-cloud-save" class="primary">保存云端配置</button>
+                  </div>
+                  <p class="small muted cloud-privacy-note">停止输入满 1 秒后直连官方 HTTPS 单段翻译；本机自动拦截密码框、黑名单应用及疑似密钥/手机号/卡号。</p>
                 </div>
                 <div class="filters">
                   <div class="field">
@@ -1369,9 +1422,13 @@
                       <option value="korean">韩文</option>
                     </select>
                   </div>
-                  <div class="field">
+                  <div class="field" id="translate-debounce-wrap">
                     <label for="translate-debounce">停顿触发快翻（毫秒）</label>
                     <input id="translate-debounce" type="number" required min="100" max="3000" step="1" value="200">
+                  </div>
+                  <div class="field" id="translate-cloud-debounce-wrap" hidden>
+                    <label for="translate-cloud-debounce">停止输入后触发（毫秒）</label>
+                    <input id="translate-cloud-debounce" type="number" required min="1000" max="5000" step="100" value="1000">
                   </div>
                   <div class="field" id="translate-think-delay-wrap" hidden>
                     <label for="translate-think-delay">停顿触发精翻（毫秒）</label>
@@ -1744,8 +1801,10 @@
     const el = id => document.getElementById(id);
     const listen = (id, event, fn) => el(id).addEventListener(event, fn);
     const providers = {
-      dashscope: ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'],
+      doubao: ['https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-1-6-flash-250828'],
       deepseek: ['https://api.deepseek.com/v1', 'deepseek-chat'],
+      glm: ['https://open.bigmodel.cn/api/paas/v4', 'glm-4.5-flash'],
+      dashscope: ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'],
       openai: ['https://api.openai.com/v1', 'gpt-4.1-mini'],
       custom: ['', ''],
     };
@@ -1796,7 +1855,11 @@
     let userSelectedTab = false;
     let initialTabApplied = tabs.includes(serverInitialTab);
     let initialStateLoaded = false;
-    let latestLocalLlm, latestExternalLocal, latestActiveLocalTarget, latestStats;
+    let latestLocalLlm, latestExternalLocal, latestActiveLocalTarget, latestActiveTranslateTarget, latestStats;
+    let latestTranslateCloudProviders = [];
+    let translateCloudSelectedProvider = 'doubao';
+    let translateCloudClearKey = false;
+    let translateCloudDirty = false;
     let privacyLock = { enabled: false, unlocked: false, locked: false };
     let privacyVersion = 0;
     let daemonRunning = false;
@@ -4316,20 +4379,132 @@
           'api-message',
           saved.daily_review_impact_warning
             ? '远程 API 配置已保存（注意：每日自动复盘当前跟随主模型，将同步使用远程 API）'
-            : '远程 API 配置已保存（仅用于复盘，翻译不受影响）'
+            : '远程 API 配置已保存（用于复盘；同厂商密钥可在「实时翻译」页一键复用）'
         );
         await refreshState();
       });
     });
 
-    function renderTranslateFields() {
-      const thinkSupported = Boolean(latestActiveLocalTarget?.available);
-      el('translate-think').disabled = !!el('translate-think').dataset.busy;
-      el('translate-think-delay').disabled = false;
-      el('translate-think-delay-wrap').hidden = !el('translate-think').checked;
-      if (latestActiveLocalTarget && !thinkSupported) {
-        el('translate-test').title = '需先配置可用的本机推理目标';
+    function isCloudTranslateMode() {
+      return savedTranslate?.backend === 'cloud';
+    }
+    function cloudProviderMeta(id) {
+      return (latestTranslateCloudProviders || []).find(p => p.id === id) || null;
+    }
+    function cloudSlot(id) {
+      return savedTranslate?.cloud?.[id] || { model: '', effective_model: '', has_api_key: false, api_key_hint: null, can_reuse_review_key: false };
+    }
+    function markTranslateCloudDirty(dirty) {
+      translateCloudDirty = dirty;
+      el('translate-cloud-unsaved').hidden = !dirty;
+    }
+    function showTranslateCloudKey(show) {
+      const input = el('translate-cloud-api-key');
+      input.readOnly = show;
+      input.type = show ? 'text' : 'password';
+      el('translate-cloud-key-visibility').setAttribute('aria-pressed', String(show));
+      el('translate-cloud-key-visibility').textContent = show ? '隐藏' : '显示';
+    }
+    function renderTranslateCloudModelOptions(providerId, desiredModel) {
+      const meta = cloudProviderMeta(providerId);
+      const select = el('translate-cloud-model-select');
+      const customInput = el('translate-cloud-model-custom');
+      const presets = Array.isArray(meta?.preset_models) ? meta.preset_models : [];
+      const options = presets.map(m => new Option(m.label, m.id));
+      options.push(new Option('手动输入模型 ID / 接入点…', '__custom__'));
+      select.replaceChildren(...options);
+      const modelValue = (desiredModel ?? cloudSlot(providerId).model ?? '').trim();
+      const matchedPreset = modelValue && presets.some(m => m.id === modelValue);
+      if (!modelValue && presets.length > 0) {
+        select.value = presets[0].id;
+        customInput.hidden = true;
+        customInput.value = '';
+      } else if (matchedPreset) {
+        select.value = modelValue;
+        customInput.hidden = true;
+        customInput.value = modelValue;
+      } else {
+        select.value = '__custom__';
+        customInput.hidden = false;
+        customInput.value = modelValue;
       }
+      customInput.placeholder = providerId === 'doubao'
+        ? '例如：doubao-seed-1-6-flash-250828 或 ep- 接入点 ID'
+        : '输入模型 ID';
+    }
+    function selectedTranslateCloudModel() {
+      const sel = el('translate-cloud-model-select').value;
+      if (sel === '__custom__') return el('translate-cloud-model-custom').value.trim();
+      return sel.trim();
+    }
+    function renderTranslateCloudPanel() {
+      if (!savedTranslate) return;
+      const providersBox = el('translate-cloud-providers');
+      const list = latestTranslateCloudProviders.length ? latestTranslateCloudProviders : [
+        { id: 'doubao', name: '火山豆包', default_model: 'doubao-seed-1-6-flash-250828', preset_models: [] },
+        { id: 'deepseek', name: 'DeepSeek', default_model: 'deepseek-chat', preset_models: [] },
+        { id: 'glm', name: '智谱 GLM', default_model: 'glm-4.5-flash', preset_models: [] },
+      ];
+      providersBox.replaceChildren(...list.map(p => {
+        const slot = cloudSlot(p.id);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cloud-provider-pill' + (p.id === translateCloudSelectedProvider ? ' active' : '');
+        btn.setAttribute('aria-pressed', String(p.id === translateCloudSelectedProvider));
+        const dot = document.createElement('span');
+        dot.className = 'dot' + (slot.has_api_key ? ' on' : '');
+        dot.setAttribute('aria-hidden', 'true');
+        const label = document.createElement('span');
+        label.textContent = p.name;
+        btn.append(dot, label);
+        btn.addEventListener('click', async () => {
+          if (p.id === translateCloudSelectedProvider) return;
+          translateCloudSelectedProvider = p.id;
+          translateCloudClearKey = false;
+          el('translate-cloud-api-key').value = '';
+          showTranslateCloudKey(false);
+          markTranslateCloudDirty(false);
+          renderTranslateCloudPanel();
+          await saveTranslatePatch({ cloud: { provider: p.id } }, `已切换至「${p.name}」`);
+        });
+        return btn;
+      }));
+      const activeSlot = cloudSlot(translateCloudSelectedProvider);
+      if (!translateCloudDirty && document.activeElement !== el('translate-cloud-model-select') && document.activeElement !== el('translate-cloud-model-custom')) {
+        renderTranslateCloudModelOptions(translateCloudSelectedProvider, activeSlot.model || '');
+      }
+      el('translate-cloud-reuse-key').hidden = !activeSlot.can_reuse_review_key;
+      el('translate-cloud-clear-key').setAttribute('aria-pressed', String(translateCloudClearKey));
+      el('translate-cloud-clear-key').textContent = translateCloudClearKey ? '撤销清空' : '清空';
+      el('translate-cloud-clear-key').hidden = !activeSlot.has_api_key && !translateCloudClearKey;
+      el('translate-cloud-key-status').textContent = translateCloudClearKey
+        ? '保存后将清空当前链路的已存密钥。'
+        : activeSlot.has_api_key
+          ? `已加密保存 · ${activeSlot.api_key_hint || 'DPAPI'}`
+          : '未保存 API 密钥。';
+    }
+    function renderTranslateFields() {
+      const cloudMode = isCloudTranslateMode();
+      el('translate-backend-segmented').dataset.active = cloudMode ? '1' : '0';
+      el('translate-backend-local').setAttribute('aria-pressed', String(!cloudMode));
+      el('translate-backend-cloud').setAttribute('aria-pressed', String(cloudMode));
+      el('translate-local-target-card').hidden = cloudMode;
+      el('translate-cloud-panel').hidden = !cloudMode;
+      el('translate-think-row').hidden = cloudMode;
+      el('translate-debounce-wrap').hidden = cloudMode;
+      el('translate-debounce').disabled = cloudMode;
+      el('translate-cloud-debounce-wrap').hidden = !cloudMode;
+      el('translate-cloud-debounce').disabled = !cloudMode;
+      el('translate-think-delay-wrap').hidden = cloudMode || !el('translate-think').checked;
+      el('translate-think').disabled = cloudMode || !!el('translate-think').dataset.busy;
+      el('translate-think-delay').disabled = cloudMode;
+      const targetReady = cloudMode
+        ? Boolean(cloudSlot(translateCloudSelectedProvider).has_api_key || el('translate-cloud-api-key').value.trim())
+        : Boolean(latestActiveLocalTarget?.available);
+      el('translate-test').title = targetReady
+        ? ''
+        : (cloudMode ? '请先填写或复用 API 密钥' : '需先配置可用的本机推理目标');
+      if (cloudMode) renderTranslateCloudPanel();
     }
     function renderTranslatePause(pause) {
       const messages = [];
@@ -4344,24 +4519,33 @@
     }
     function renderTranslate(saved) {
       if (!saved) return;
+      const prevProvider = savedTranslate?.cloud?.provider;
       savedTranslate = saved;
+      if (!translateCloudDirty && saved.cloud?.provider && saved.cloud.provider !== prevProvider) {
+        translateCloudSelectedProvider = saved.cloud.provider;
+      } else if (!translateCloudSelectedProvider && saved.cloud?.provider) {
+        translateCloudSelectedProvider = saved.cloud.provider;
+      }
       if (!el('translate-enabled').dataset.busy) el('translate-enabled').checked = saved.enabled;
       el('translate-pin-row').hidden = savedTranslate.pinned_position == null;
       if (!el('translate-enter-original').dataset.busy) el('translate-enter-' + saved.enter_mode).checked = true;
       if (!el('translate-think').dataset.busy) el('translate-think').checked = saved.think;
       if (document.activeElement !== el('translate-target')) el('translate-target').value = saved.target;
       if (document.activeElement !== el('translate-debounce')) el('translate-debounce').value = saved.debounce_ms;
+      if (document.activeElement !== el('translate-cloud-debounce')) el('translate-cloud-debounce').value = saved.cloud_debounce_ms ?? 1000;
       if (document.activeElement !== el('translate-think-delay')) el('translate-think-delay').value = saved.think_delay_ms;
       renderTranslateFields();
       el('translate-fields').disabled = false;
     }
     function collectTranslate(includeThink = false) {
+      const cloudMode = isCloudTranslateMode();
       const translate = {
         target: el('translate-target').value,
         debounce_ms: Number(el('translate-debounce').value),
+        cloud_debounce_ms: Number(el('translate-cloud-debounce').value),
         think_delay_ms: Number(el('translate-think-delay').value),
       };
-      if (includeThink) translate.think = el('translate-think').checked;
+      if (includeThink) translate.think = !cloudMode && el('translate-think').checked;
       return translate;
     }
     async function saveTranslatePatch(patch, feedbackText, rollbackFn) {
@@ -4371,12 +4555,90 @@
         stateRequest++;
         configRevision = saved.config_revision ?? configRevision;
         renderTranslate(saved.translate);
-        message('translate-message', feedbackText);
+        if (feedbackText) message('translate-message', feedbackText);
+        return saved;
       } catch (error) {
         if (rollbackFn) rollbackFn();
         message('translate-message', error.message, true);
+        return null;
       }
     }
+    function collectTranslateCloudUpdate() {
+      const cloud = {
+        provider: translateCloudSelectedProvider,
+        model: selectedTranslateCloudModel(),
+      };
+      const key = el('translate-cloud-api-key').value.trim();
+      if (key) cloud.api_key = key;
+      else if (translateCloudClearKey) cloud.clear_api_key = true;
+      return cloud;
+    }
+    async function saveTranslateCloudConfig(feedbackText = '云端翻译配置已保存') {
+      const saved = await saveTranslatePatch({ backend: 'cloud', cloud: collectTranslateCloudUpdate() }, feedbackText);
+      if (saved) {
+        el('translate-cloud-api-key').value = '';
+        translateCloudClearKey = false;
+        showTranslateCloudKey(false);
+        markTranslateCloudDirty(false);
+        renderTranslateCloudPanel();
+      }
+      return saved;
+    }
+    listen('translate-backend-local', 'click', () => {
+      if (!savedTranslate || savedTranslate.backend === 'local') return;
+      saveTranslatePatch({ backend: 'local' }, '已切换为本机模型翻译');
+    });
+    listen('translate-backend-cloud', 'click', () => {
+      if (!savedTranslate || savedTranslate.backend === 'cloud') return;
+      translateCloudSelectedProvider = savedTranslate.cloud?.provider || translateCloudSelectedProvider || 'doubao';
+      saveTranslatePatch({ backend: 'cloud' }, '已切换为云端 API 翻译（停止输入满 1 秒后触发）');
+    });
+    listen('translate-cloud-model-select', 'change', () => {
+      const isCustom = el('translate-cloud-model-select').value === '__custom__';
+      el('translate-cloud-model-custom').hidden = !isCustom;
+      if (isCustom) el('translate-cloud-model-custom').focus();
+      markTranslateCloudDirty(true);
+    });
+    listen('translate-cloud-model-custom', 'input', () => markTranslateCloudDirty(true));
+    listen('translate-cloud-api-key', 'input', () => {
+      translateCloudClearKey = false;
+      markTranslateCloudDirty(true);
+      renderTranslateCloudPanel();
+    });
+    listen('translate-cloud-key-visibility', 'click', () => {
+      showTranslateCloudKey(el('translate-cloud-key-visibility').getAttribute('aria-pressed') !== 'true');
+    });
+    listen('translate-cloud-clear-key', 'click', () => {
+      el('translate-cloud-api-key').value = '';
+      showTranslateCloudKey(false);
+      translateCloudClearKey = !translateCloudClearKey;
+      markTranslateCloudDirty(true);
+      renderTranslateCloudPanel();
+    });
+    listen('translate-cloud-reuse-key', 'click', () => {
+      withButton(el('translate-cloud-reuse-key'), 'translate-message', async () => {
+        const saved = await api('/api/config', {
+          expected_revision: configRevision,
+          translate: {
+            backend: 'cloud',
+            cloud: { provider: translateCloudSelectedProvider, reuse_review_api_key: true },
+          },
+        });
+        stateRequest++;
+        configRevision = saved.config_revision ?? configRevision;
+        el('translate-cloud-api-key').value = '';
+        translateCloudClearKey = false;
+        showTranslateCloudKey(false);
+        markTranslateCloudDirty(false);
+        renderTranslate(saved.translate);
+        message('translate-message', '已复用「模型配置」中保存的 API 密钥');
+      });
+    });
+    listen('translate-cloud-save', 'click', () => {
+      withButton(el('translate-cloud-save'), 'translate-message', async () => {
+        await saveTranslateCloudConfig();
+      });
+    });
     listen('translate-configure-local', 'click', () => {
       userSelectedTab = true;
       selectTab('model');
@@ -4392,6 +4654,13 @@
       if (!el('translate-debounce').reportValidity()) return;
       const prev = savedTranslate.debounce_ms;
       saveTranslatePatch({ debounce_ms: Number(el('translate-debounce').value) }, '快翻防抖时间已保存', () => { el('translate-debounce').value = prev; });
+    });
+    listen('translate-cloud-debounce', 'keydown', e => { if (e.key === 'Enter') { e.preventDefault(); el('translate-cloud-debounce').blur(); } });
+    listen('translate-cloud-debounce', 'change', () => {
+      if (!savedTranslate) return;
+      if (!el('translate-cloud-debounce').reportValidity()) return;
+      const prev = savedTranslate.cloud_debounce_ms;
+      saveTranslatePatch({ cloud_debounce_ms: Number(el('translate-cloud-debounce').value) }, '云端触发等待时间已保存', () => { el('translate-cloud-debounce').value = prev; });
     });
     listen('translate-think-delay', 'keydown', e => { if (e.key === 'Enter') { e.preventDefault(); el('translate-think-delay').blur(); } });
     listen('translate-think-delay', 'change', () => {
@@ -4476,7 +4745,16 @@
     listen('translate-test', 'click', () => {
       if (!savedTranslate || !el('translate-form').reportValidity()) return;
       withButton(el('translate-test'), 'translate-message', async () => {
-        message('translate-message', '正在使用已验证的本机模型测试翻译…');
+        if (isCloudTranslateMode() && translateCloudDirty) {
+          const ok = await saveTranslateCloudConfig('已保存云端配置，正在测试…');
+          if (!ok) return;
+        }
+        message(
+          'translate-message',
+          isCloudTranslateMode()
+            ? `正在使用「${cloudProviderMeta(translateCloudSelectedProvider)?.name || '云端 API'}」测试翻译…`
+            : '正在使用已验证的本机模型测试翻译…'
+        );
         const response = await fetch('/api/translate/test/stream', {
           method: 'POST', cache: 'no-store',
           headers: { 'X-Typeriary-Token': sessionToken, 'Content-Type': 'application/json' },
@@ -5650,6 +5928,10 @@
         if (data.update && (!checkingUpdate && !updateStarting)) {
           renderUpdate(data.update);
         }
+        if (Array.isArray(data.translate_cloud_providers)) {
+          latestTranslateCloudProviders = data.translate_cloud_providers;
+        }
+        latestActiveTranslateTarget = data.active_translate_target;
         renderTranslate(data.config.translate);
         renderTranslatePause(data.translate_pause);
         if (refreshSetup) {
