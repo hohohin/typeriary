@@ -22,17 +22,42 @@ jobs:
           if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw 'Could not parse workspace version from Cargo.toml'
           }
-          $expected = "v$($Matches[1])"
+          $version = $Matches[1]
+          $expected = "v$version"
           if ($tag -ne $expected) {
             throw "Release tag '$tag' does not match Cargo.toml workspace version '$expected'"
           }
+          "APP_VERSION=$version" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --release --bin typeriary --bin typeriary-gui --locked
+      - name: Build Windows Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            $candidates = @(
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            )
+            $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup via Chocolatey.' }
+          }
+          .\packaging\build-installer.ps1 -SkipCargoBuild
       - name: Package binaries and documentation
         shell: pwsh
         run: |
+          $version = $env:APP_VERSION
           $name = 'typeriary-windows-x86_64.zip'
+          $setupName = "Typeriary-Setup-$version-x64.exe"
+          $setupPath = "dist/$setupName"
+          if (-not (Test-Path -LiteralPath $setupPath)) {
+            throw "Missing installer artifact: $setupPath"
+          }
           $files = [ordered]@{
             'typeriary.exe' = 'target/release/typeriary.exe'
             'typeriary-gui.exe' = 'target/release/typeriary-gui.exe'
@@ -54,13 +79,18 @@ jobs:
           } finally {
             $zip.Dispose()
           }
+          $setupDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $setupPath).Hash.ToLowerInvariant()
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $name).Hash.ToLowerInvariant()
           $installerDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath 'packaging/install.ps1').Hash.ToLowerInvariant()
           @(
+            "$setupDigest  $setupName"
             "$digest  $name"
             "$installerDigest  install.ps1"
           ) | Set-Content -Encoding ascii -LiteralPath SHA256SUMS.txt
       - name: Publish tag and assets
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$env:GITHUB_REF_NAME" typeriary-windows-x86_64.zip packaging/install.ps1 SHA256SUMS.txt --verify-tag --generate-notes
+        run: |
+          $setupPath = "dist/Typeriary-Setup-$env:APP_VERSION-x64.exe"
+          gh release create "$env:GITHUB_REF_NAME" $setupPath typeriary-windows-x86_64.zip packaging/install.ps1 SHA256SUMS.txt --verify-tag --generate-notes

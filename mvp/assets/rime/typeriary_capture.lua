@@ -3,6 +3,15 @@ local pipe_name = "\\\\.\\pipe\\typeriary-rime-v1"
 local source = tostring(os.time()) .. tostring(M)
 local sequence = 0
 local select_all = false
+local suppress_next_commit = nil
+local ignore_next_left_until = 0
+local zh_pairs = {
+  [0x5b] = "【】", -- [
+  [0x28] = "（）", -- (
+  [0x3c] = "《》", -- <
+  [0x22] = "“”",   -- "
+  [0x27] = "‘’",   -- '
+}
 local escapes = {
   ['\\'] = '\\\\', ['"'] = '\\"',
   ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t',
@@ -46,14 +55,48 @@ local function send_enter_query()
   return ok and closed and reply == "1"
 end
 
+local function read_bool_opt(env, key, default_val)
+  local ok, val = pcall(function()
+    local cfg = env.engine and env.engine.schema and env.engine.schema.config
+    if not cfg then return nil end
+    return cfg:get_bool(key)
+  end)
+  if ok and val ~= nil then return val end
+  return default_val
+end
+
+function M.init_pre(env)
+  env.lock_half_shape = read_bool_opt(env, "typeriary/lock_half_shape", false)
+  env.auto_pair_punct = read_bool_opt(env, "typeriary/auto_pair_punct", false)
+  if env.lock_half_shape then
+    pcall(function()
+      local ctx = env.engine and env.engine.context
+      if ctx and ctx:get_option("full_shape") then
+        ctx:set_option("full_shape", false)
+      end
+    end)
+  end
+end
+
 function M.init(env)
   select_all = false
+  suppress_next_commit = nil
+  ignore_next_left_until = 0
   env.composing = false
+  env.lock_half_shape = read_bool_opt(env, "typeriary/lock_half_shape", false)
   pcall(function()
+    local ctx = env.engine and env.engine.context
+    if ctx and env.lock_half_shape and ctx:get_option("full_shape") then
+      ctx:set_option("full_shape", false)
+    end
     env.commit_connection = env.engine.context.commit_notifier:connect(function(ctx)
       pcall(function()
         local text = ctx:get_commit_text()
         if text and #text > 0 then
+          if suppress_next_commit ~= nil and text == suppress_next_commit then
+            suppress_next_commit = nil
+            return
+          end
           if select_all then
             select_all = false
             send("clear")
@@ -68,6 +111,13 @@ function M.init(env)
         if active ~= env.composing then
           env.composing = active
           send("composing", active and "1" or "0")
+        end
+      end)
+    end)
+    env.option_connection = env.engine.context.option_update_notifier:connect(function(c, name)
+      pcall(function()
+        if env.lock_half_shape and name == "full_shape" and c:get_option("full_shape") then
+          c:set_option("full_shape", false)
         end
       end)
     end)
@@ -134,11 +184,74 @@ local function handle_key_inner(key, env)
     send("cancel")
   elseif code == 0xff08 then
     send("backspace")
+  elseif code == 0xff51 and ignore_next_left_until > 0 then
+    local now = os.clock()
+    if now <= ignore_next_left_until then
+      ignore_next_left_until = 0
+      return 2
+    end
+    ignore_next_left_until = 0
+    select_all = false
+    send("resync")
   elseif code == 0xffff or (code >= 0xff50 and code <= 0xff57) then
     select_all = false
     send("resync")
   elseif code >= 0x20 and code <= 0x7e then
     send("ascii", string.char(code))
+  end
+  return 2
+end
+
+function M.handle_pre_key(key, env, is_ascii)
+  if key:release() then return 2 end
+  local ctx = env.engine and env.engine.context
+  if not ctx then return 2 end
+  local code = key.keycode
+  if env.lock_half_shape then
+    pcall(function()
+      if ctx:get_option("full_shape") then
+        ctx:set_option("full_shape", false)
+      end
+    end)
+    if key:shift() and not key:ctrl() and not key:alt() and not key:super()
+        and code == 0x20 and not ctx:is_composing() then
+      pcall(function() env.engine:commit_text(" ") end)
+      return 1
+    end
+  end
+  if not is_ascii and env.auto_pair_punct
+      and not ctx:is_composing()
+      and not ctx:get_option("ascii_punct")
+      and not key:ctrl() and not key:alt() and not key:super() then
+    local pair = zh_pairs[code]
+    if code == 0x5b and key:shift() then pair = nil end
+    if pair then
+      local pipe = io.open(pipe_name, "wb")
+      if not pipe then return 2 end
+      if select_all then
+        select_all = false
+        send("clear")
+      end
+      suppress_next_commit = pair
+      ignore_next_left_until = os.clock() + 0.15
+      local ok_commit = pcall(function() env.engine:commit_text(pair) end)
+      suppress_next_commit = nil
+      if ok_commit then
+        sequence = sequence + 1
+        local line = '{"v":1,"op":"pair","text":' .. quote(pair)
+            .. ',"source":' .. quote(source)
+            .. ',"sequence":' .. sequence .. '}\n'
+        pcall(function()
+          pipe:write(line)
+          pipe:flush()
+        end)
+        pipe:close()
+        return 1
+      end
+      ignore_next_left_until = 0
+      pipe:close()
+      return 2
+    end
   end
   return 2
 end
@@ -169,6 +282,10 @@ function M.fini(env)
   if env.update_connection then
     pcall(function() env.update_connection:disconnect() end)
     env.update_connection = nil
+  end
+  if env.option_connection then
+    pcall(function() env.option_connection:disconnect() end)
+    env.option_connection = nil
   end
   if env.composing then
     env.composing = false

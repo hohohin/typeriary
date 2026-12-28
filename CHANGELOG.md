@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.0 — 2026-12-28
+
+- **Windows 一键安装包与可复现发版流水线**：新增 Inno Setup 6 安装脚本（[packaging/typeriary.iss](packaging/typeriary.iss)）与一键打包脚本（[packaging/build-installer.ps1](packaging/build-installer.ps1)），生成免管理员权限、自动结束旧进程与受管 `llama-server.exe`、支持 WebView2 引导/桌面快捷方式/用户 `PATH`/卸载保留数据的 `Typeriary-Setup-1.0.0-x64.exe`；`mvp/build.rs` 同步导出多分辨率 `typeriary.ico`；GitHub Release 工作流同步发布 `.exe` 安装器、`.zip` 便携包、`install.ps1` 与 `SHA256SUMS.txt`。
+- **老版本 `config.json` v1 → v2 启动静默安全迁移**：修复从 v0.10.x 升级时启动报错 `translate.provider_mode has been removed`。`GuiConfig::load_and_migrate` 在跨进程互斥锁下静默将旧配置原子升级至 v2——无条件丢弃所有已移除 `translate.*` 远程字段（保证翻译绝不走旧远程 API），保留隐私锁、主题、黑名单、输入法/语音偏好与翻译开关；旧 `local_model` 映射至 `builtin.preset`，有效 HTTPS `custom_api` 复盘配置迁入 `remote_api`（绑定 `api_key_origin` 并经 DPAPI 保护），其余无效/非 HTTPS 端点回落至 `builtin_local`。API 写入与显式 v2 文件仍严格拒绝已移除字段（HTTP `400`），`GuiConfig::load` 保持只读。
+- **「智能体透视」流式实时轨迹与 `analysis_think` 修复**：`记忆库 → 复盘` 新增三态滑块（`预览 | 编辑 | 智能体透视`）与宽屏 `<dialog id="trace-dialog">`，基于 SSE `text/event-stream` 实时回显输入指令、思考过程与原始输出，高亮 `[P1]` / `[PROJ_1]` / `[SECRET]` 占位符胶囊并支持本机解锁态对照真实名称（`[SECRET]` 永不还原）；修复 `config.analysis_think` 未下发至本机后端的缺陷，轨迹仅存当次运行内存（FIFO 16 条，受隐私锁 `423` 门控与删改擦除）。
+- **修复 `Windows UIA capture stopped: 0x80004005`**：新增 `UiaInitError`（标注具体失败阶段）、`UIA_INIT_LOCK` 串行重试退避（100/200/400/800 ms）与辅助 UIA 线程按需懒初始化（确保 COM 接口先于 `Apartment` 释放），并在 `daemon::capture_uia` 增加 5 档退避自愈重连循环（1/2/4/8/15 s），不再因瞬时 `E_FAIL` 致命退出。
+- **新手开箱与中文打字体验升级**：新增一键配齐输入法流程（`POST /api/rime/setup-all`、`typeriary rime setup-all [--no-grammar]`），自动跳过已装项，默认勾选可选万象语法模型（~366 MB，弱网下载失败写 `warning` 并保底先完成雾凇与插件部署）；新增默认开启的「锁定半角模式」（防误触 `Shift+空格` 变成全角宽字符 `１２３ａｂｃ`）与「中文闭合标点自动成对居中」（`【】`、`“”`、`‘’`、`（）`、`《》` 自动成对并发送 `VK_LEFT` 光标居中，`RimeComposerEngine` 升级光标感知合成避免 UIA 尾拼错位）；全面重构 `输入法与采集` 页面为顶部 Hero 单主路径 + 折叠进阶调优/诊断日志的渐进式新手布局。
+
 ## v0.11.0 — 2026-12-25
 
 - **统一 `/v1` 推理架构与零 Ollama 内置引擎（RFC-001）**：彻底移除旧版 Ollama 集成（`ollama.rs`）与独立远程翻译 API；全面升级至 OpenAI 兼容 `/v1` 协议与 `config.json` v2（支持并发修订合并与 `409` 冲突保护、`routing_revision`）。内置按需托管 `llama-server b13368`（支持 CUDA 13.5 / CUDA 12.4 / Vulkan / CPU 自动推荐与兼容回退、Named Job Object 生命周期、DPAPI 保护临时 `LLAMA_API_KEY`、按空闲时长自动休眠），内置 `qwen3.5-9b` / `qwen3.5-4b` 预设与 `typeriary llm`（`status|install|import|discover|unload`）本地 GGUF 离线导入；新增目标隔离队列 `queue-v2.sqlite3` 与旧队列隔离。

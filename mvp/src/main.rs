@@ -573,13 +573,7 @@ fn run_llm(
 }
 
 #[cfg(windows)]
-fn run_rime_setup_job(
-    dir: &Path,
-    action: typeriary::rime_setup::RimeSetupAction,
-) -> Result<serde_json::Value> {
-    use typeriary::rime_setup::RimeInstallManager;
-    let manager = RimeInstallManager::default();
-    manager.start(action, vec![], GuiConfig::load(dir)?.rime_fuzzy)?;
+fn wait_rime_job(manager: &typeriary::rime_setup::RimeInstallManager) -> Result<serde_json::Value> {
     loop {
         let state = manager.state();
         if !state.running {
@@ -590,6 +584,25 @@ fn run_rime_setup_job(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[cfg(windows)]
+fn run_rime_setup_job(
+    dir: &Path,
+    action: typeriary::rime_setup::RimeSetupAction,
+) -> Result<serde_json::Value> {
+    use typeriary::rime_setup::RimeInstallManager;
+    let manager = RimeInstallManager::default();
+    manager.start(action, vec![], GuiConfig::load(dir)?.rime_fuzzy)?;
+    wait_rime_job(&manager)
+}
+
+#[cfg(windows)]
+fn run_rime_setup_all(dir: &Path, include_grammar: bool) -> Result<serde_json::Value> {
+    use typeriary::rime_setup::RimeInstallManager;
+    let manager = RimeInstallManager::default();
+    manager.start_setup_all(include_grammar, GuiConfig::load(dir)?.rime_fuzzy)?;
+    wait_rime_job(&manager)
 }
 
 #[cfg(windows)]
@@ -606,6 +619,7 @@ fn run_rime(dir: &Path, action: RimeAction) -> Result<serde_json::Value> {
         RimeAction::Uninstall => serde_json::to_value(rime_setup::uninstall_plugin()?)?,
         RimeAction::InstallIce => run_rime_setup_job(dir, RimeSetupAction::InstallRimeIce)?,
         RimeAction::InstallGrammar => run_rime_setup_job(dir, RimeSetupAction::InstallGrammar)?,
+        RimeAction::SetupAll { include_grammar } => run_rime_setup_all(dir, include_grammar)?,
     })
 }
 

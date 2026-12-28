@@ -64,11 +64,12 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/rime/setup` | 返回部署任务状态和 `rime` 检测结果（含 `grammar_installed`、`grammar_size_bytes`）。 |
+| `GET /api/rime/setup` | 返回部署任务状态（含 `step_index`、`step_total`、`step_label`、`warning`）和 `rime` 检测结果（含 `grammar_installed`、`grammar_size_bytes`）。 |
+| `POST /api/rime/setup-all` | 一键配齐「小狼毫 → 雾凇拼音 → 可选万象语法模型（默认 `include_grammar: true`）→ 单次部署插件与最佳配置」；已装项自动跳过，语法下载失败时写 `warning` 并保底部署雾凇与插件。 |
 | `POST /api/rime/install` | 启动 Weasel 安装流程。 |
 | `POST /api/rime/install-ice` | 安装/更新雾凇拼音；支持 Git 失败回退 ZIP 与 `TYPERIARY_RIME_ICE_URL` 离线源。 |
 | `POST /api/rime/install-grammar` | 下载并挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram`）后重新部署；支持 `TYPERIARY_RIME_GRAMMAR_URL`。 |
-| `POST /api/rime/deploy` | 部署 Typeriary 插件、横排样式、`default.custom.yaml`、`typeriary_context` 滤镜、粤语混输词表及条件语法补丁。 |
+| `POST /api/rime/deploy` | 部署 Typeriary 插件、横排样式、`default.custom.yaml`（含 `ascii_commit_code` 与 `lock_half_shape`）、`typeriary_context` 滤镜、粤语混输词表、`auto_pair_punct` 及条件语法补丁。 |
 | `POST /api/rime/uninstall` | 移除 Typeriary 托管插件与补丁（保留用户自有词库与 `.gram` 文件）。 |
 | `GET /api/voice/setup` | 返回离线语音安装任务状态和 `voice` 检测结果。 |
 | `POST /api/voice/install` | 安装 `sherpa-onnx` 运行时与 SenseVoiceSmall int8 模型到 `<data_dir>/voice/`。 |

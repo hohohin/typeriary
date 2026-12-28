@@ -10,11 +10,11 @@ use crate::{
 use regex::Regex;
 use std::{
     collections::{HashMap, VecDeque},
-    io,
+    fmt, io,
     mem::{size_of, size_of_val},
     ops::RangeInclusive,
     sync::{
-        LazyLock,
+        LazyLock, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -22,7 +22,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HWND, RECT},
+        Foundation::{
+            CO_E_SERVER_EXEC_FAILURE, CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HWND, RECT,
+            RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER,
+        },
         Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
@@ -86,14 +89,21 @@ impl WindowsSensor {
         thread::Builder::new()
             .name("capture-win-title-uia".into())
             .spawn(move || {
-                let Ok(_apartment) = Apartment::enter() else {
-                    return;
-                };
-                let Ok(client) = automation(CONTEXT_QUERY_BUDGET.as_millis() as u32) else {
-                    return;
-                };
+                let mut state: Option<LazyTitleUia> = None;
                 for request in title_requests {
-                    let title = find_window_title(&client, &request);
+                    if state.is_none() {
+                        state = Apartment::enter().ok().and_then(|apartment| {
+                            create_automation(CONTEXT_QUERY_BUDGET.as_millis() as u32)
+                                .ok()
+                                .map(|client| LazyTitleUia {
+                                    client,
+                                    _apartment: apartment,
+                                })
+                        });
+                    }
+                    let title = state
+                        .as_ref()
+                        .and_then(|lazy| find_window_title(&lazy.client, &request));
                     let _ = request.reply.send(title);
                 }
             })?;
@@ -102,17 +112,22 @@ impl WindowsSensor {
         thread::Builder::new()
             .name("capture-win-dingtalk-uia".into())
             .spawn(move || {
-                let Ok(_apartment) = Apartment::enter() else {
-                    return;
-                };
-                let Ok(client) = automation(CONTEXT_QUERY_BUDGET.as_millis() as u32) else {
-                    return;
-                };
-                let Ok(walker) = (unsafe { client.RawViewWalker() }) else {
-                    return;
-                };
+                let mut state: Option<LazyDingTalkUia> = None;
                 for request in dingtalk_rx {
-                    let peer = read_dingtalk_header_isolated(&client, &walker, &request);
+                    if state.is_none() {
+                        state = Apartment::enter().ok().and_then(|apartment| {
+                            create_automation_with_walker(CONTEXT_QUERY_BUDGET.as_millis() as u32)
+                                .ok()
+                                .map(|(client, walker)| LazyDingTalkUia {
+                                    walker,
+                                    client,
+                                    _apartment: apartment,
+                                })
+                        });
+                    }
+                    let peer = state.as_ref().and_then(|lazy| {
+                        read_dingtalk_header_isolated(&lazy.client, &lazy.walker, &request)
+                    });
                     let _ = request.reply.send(peer);
                 }
             })?;
@@ -122,9 +137,14 @@ impl WindowsSensor {
         thread::Builder::new()
             .name("capture-win-focus-uia".into())
             .spawn(move || {
-                let start = Apartment::enter().and_then(|apartment| {
-                    Worker::new(guard, resolver, dingtalk_tx).map(|worker| (apartment, worker))
-                });
+                let start = Apartment::enter()
+                    .map_err(|source| UiaInitError {
+                        stage: "CoInitializeEx(COINIT_MULTITHREADED)",
+                        source,
+                    })
+                    .and_then(|apartment| {
+                        Worker::new(guard, resolver, dingtalk_tx).map(|worker| (apartment, worker))
+                    });
                 let (_apartment, mut worker) = match start {
                     Ok(worker) if ready.send(Ok(())).is_ok() => worker,
                     Ok(_) => return,
@@ -161,9 +181,20 @@ impl WindowsSensor {
                     thread::sleep(sleep);
                 }
             })?;
-        startup.recv_timeout(Duration::from_secs(3))??;
+        startup.recv_timeout(Duration::from_secs(5))??;
         Ok(Self { events })
     }
+}
+
+struct LazyTitleUia {
+    client: IUIAutomation,
+    _apartment: Apartment,
+}
+
+struct LazyDingTalkUia {
+    walker: IUIAutomationTreeWalker,
+    client: IUIAutomation,
+    _apartment: Apartment,
 }
 
 impl InputSensor for WindowsSensor {
@@ -196,14 +227,111 @@ impl Drop for Apartment {
     }
 }
 
-fn automation(timeout_ms: u32) -> WinResult<IUIAutomation> {
+#[derive(Debug)]
+pub struct UiaInitError {
+    stage: &'static str,
+    source: Error,
+}
+
+impl UiaInitError {
+    pub fn source_error(&self) -> &Error {
+        &self.source
+    }
+
+    pub fn code(&self) -> windows::core::HRESULT {
+        self.source.code()
+    }
+}
+
+impl fmt::Display for UiaInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.stage, self.source)
+    }
+}
+
+impl std::error::Error for UiaInitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+static UIA_INIT_LOCK: Mutex<()> = Mutex::new(());
+const UIA_INIT_RETRY_DELAYS_MS: &[u64] = &[100, 200, 400, 800];
+
+pub fn is_retryable_uia_init_error(error: &Error) -> bool {
+    let code = error.code();
+    code == E_FAIL
+        || code == RPC_E_CALL_REJECTED
+        || code == RPC_E_SERVERCALL_RETRYLATER
+        || code == CO_E_SERVER_EXEC_FAILURE
+}
+
+fn retry_uia_init<T>(mut init: impl FnMut() -> Result<T, UiaInitError>) -> Result<T, UiaInitError> {
+    let mut attempt = 0;
+    loop {
+        let result = {
+            let _guard = UIA_INIT_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            init()
+        };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if is_retryable_uia_init_error(&error.source)
+                    && attempt < UIA_INIT_RETRY_DELAYS_MS.len() =>
+            {
+                let delay = Duration::from_millis(UIA_INIT_RETRY_DELAYS_MS[attempt]);
+                attempt += 1;
+                thread::sleep(delay);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn create_automation_inner(timeout_ms: u32) -> Result<IUIAutomation, UiaInitError> {
     unsafe {
-        let client: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        let tuning: IUIAutomation2 = client.cast()?;
-        tuning.SetConnectionTimeout(timeout_ms)?;
-        tuning.SetTransactionTimeout(timeout_ms)?;
+        let client: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+            .map_err(|source| UiaInitError {
+            stage: "CoCreateInstance(CUIAutomation8)",
+            source,
+        })?;
+        let tuning: IUIAutomation2 = client.cast().map_err(|source| UiaInitError {
+            stage: "cast::<IUIAutomation2>()",
+            source,
+        })?;
+        tuning
+            .SetConnectionTimeout(timeout_ms)
+            .map_err(|source| UiaInitError {
+                stage: "SetConnectionTimeout",
+                source,
+            })?;
+        tuning
+            .SetTransactionTimeout(timeout_ms)
+            .map_err(|source| UiaInitError {
+                stage: "SetTransactionTimeout",
+                source,
+            })?;
         Ok(client)
     }
+}
+
+pub fn create_automation(timeout_ms: u32) -> Result<IUIAutomation, UiaInitError> {
+    retry_uia_init(|| create_automation_inner(timeout_ms))
+}
+
+fn create_automation_with_walker(
+    timeout_ms: u32,
+) -> Result<(IUIAutomation, IUIAutomationTreeWalker), UiaInitError> {
+    retry_uia_init(|| {
+        let client = create_automation_inner(timeout_ms)?;
+        let walker = unsafe { client.RawViewWalker() }.map_err(|source| UiaInitError {
+            stage: "RawViewWalker()",
+            source,
+        })?;
+        Ok((client, walker))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -418,10 +546,13 @@ impl Worker {
         guard: LocalPrivacyGuard,
         resolver: ContextResolver,
         dingtalk_requests: mpsc::SyncSender<DingTalkRequest>,
-    ) -> WinResult<Self> {
-        let client = automation(150)?;
-        let walker = unsafe { client.RawViewWalker()? };
-        let integrity = integrity_level(unsafe { GetCurrentProcess() })?;
+    ) -> Result<Self, UiaInitError> {
+        let (client, walker) = create_automation_with_walker(150)?;
+        let integrity =
+            integrity_level(unsafe { GetCurrentProcess() }).map_err(|source| UiaInitError {
+                stage: "integrity_level(GetCurrentProcess())",
+                source,
+            })?;
         Ok(Self {
             client,
             walker,
@@ -2213,5 +2344,57 @@ mod tests {
                 ..FocusTextScope::default()
             }
         );
+    }
+
+    #[test]
+    fn uia_init_error_formats_stage_and_retry_classification() {
+        let err = UiaInitError {
+            stage: "CoCreateInstance(CUIAutomation8)",
+            source: Error::from(E_FAIL),
+        };
+        let rendered = err.to_string();
+        assert!(rendered.contains("CoCreateInstance(CUIAutomation8)"));
+        assert!(rendered.contains("0x80004005"));
+        assert!(is_retryable_uia_init_error(err.source_error()));
+        assert!(is_retryable_uia_init_error(&Error::from(
+            RPC_E_CALL_REJECTED
+        )));
+        assert!(is_retryable_uia_init_error(&Error::from(
+            RPC_E_SERVERCALL_RETRYLATER
+        )));
+        assert!(is_retryable_uia_init_error(&Error::from(
+            CO_E_SERVER_EXEC_FAILURE
+        )));
+        assert!(!is_retryable_uia_init_error(&Error::from(E_ACCESSDENIED)));
+    }
+
+    #[test]
+    fn concurrent_uia_automation_init_succeeds() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let apartment = Apartment::enter().expect("enter MTA");
+                    barrier.wait();
+                    let (client, walker) =
+                        create_automation_with_walker(150).expect("init UIA and walker");
+                    drop(walker);
+                    drop(client);
+                    drop(apartment);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("UIA init thread panicked");
+        }
+    }
+
+    #[test]
+    fn windows_sensor_starts_and_drops_cleanly() {
+        let adapters = Adapters::built_in().expect("load built-in adapters");
+        let sensor =
+            WindowsSensor::start(SensorMode::Live, adapters).expect("start WindowsSensor cleanly");
+        drop(sensor);
     }
 }

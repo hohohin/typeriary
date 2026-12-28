@@ -42,7 +42,7 @@ Usage: typeriary [--data-dir DIR] <command> [options]
   hud                    Open the Windows /recall HUD (Ctrl+C to stop)
     [--hotkey CHORD] [--limit N]
   doctor [--json]
-  rime status|deploy|uninstall|install-ice|install-grammar [--json]
+  rime status|deploy|uninstall|install-ice|install-grammar|setup-all [--no-grammar] [--json]
   voice status|install|check [--json]
   vault list [--json]
   vault register --kind person|project CANONICAL [--alias A]... [--json]
@@ -141,6 +141,7 @@ pub(crate) enum RimeAction {
     Uninstall,
     InstallIce,
     InstallGrammar,
+    SetupAll { include_grammar: bool },
 }
 
 pub(crate) enum VoiceAction {
@@ -283,6 +284,9 @@ impl Cli {
                     ("rime", Some("uninstall")) => Command::Rime(RimeAction::Uninstall),
                     ("rime", Some("install-ice")) => Command::Rime(RimeAction::InstallIce),
                     ("rime", Some("install-grammar")) => Command::Rime(RimeAction::InstallGrammar),
+                    ("rime", Some("setup-all")) => Command::Rime(RimeAction::SetupAll {
+                        include_grammar: true,
+                    }),
                     ("voice", Some("status")) => Command::Voice(VoiceAction::Status),
                     ("voice", Some("install")) => Command::Voice(VoiceAction::Install),
                     ("voice", Some("check")) => Command::Voice(VoiceAction::Check),
@@ -473,6 +477,9 @@ impl Cli {
                     )
                 }
                 (Command::Compile(config), "--use-config") => config.use_config = true,
+                (Command::Rime(RimeAction::SetupAll { include_grammar }), "--no-grammar") => {
+                    *include_grammar = false
+                }
                 (Command::Compile(config), "--register-peers") => config.register_peers = true,
                 (Command::Compile(config), "--endpoint") => {
                     config.remote.endpoint = Some(text(&mut args, flag)?)
@@ -1138,6 +1145,18 @@ mod tests {
         assert!(matches!(
             parse(&["rime", "install-grammar", "--json"]).command,
             Command::Rime(RimeAction::InstallGrammar)
+        ));
+        assert!(matches!(
+            parse(&["rime", "setup-all", "--json"]).command,
+            Command::Rime(RimeAction::SetupAll {
+                include_grammar: true
+            })
+        ));
+        assert!(matches!(
+            parse(&["rime", "setup-all", "--no-grammar", "--json"]).command,
+            Command::Rime(RimeAction::SetupAll {
+                include_grammar: false
+            })
         ));
         assert!(Cli::parse(["rime", "install-predict"].into_iter().map(OsString::from)).is_err());
     }

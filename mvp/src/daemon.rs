@@ -437,7 +437,7 @@ mod windows {
         let mut log = options.ndjson_log.as_deref().map(open_log).transpose()?;
         let _console = ConsoleStop::install()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let config = GuiConfig::load(data_dir)?;
+        let config = GuiConfig::load_and_migrate(data_dir)?;
         merge_config_into_options(&config, &mut options);
         let privacy_locked = Arc::new(AtomicBool::new(config.privacy_lock.enabled));
         let translate_config = Arc::new(Mutex::new(config));
@@ -1039,6 +1039,31 @@ mod windows {
         Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(input.dwTime).into())
     }
 
+    const UIA_RECONNECT_DELAYS_MS: &[u64] = &[1_000, 2_000, 4_000, 8_000, 15_000];
+
+    fn is_retryable_uia_start_error(err: &anyhow::Error) -> bool {
+        use typeriary_poc_capture_win::win_sensor::{UiaInitError, is_retryable_uia_init_error};
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<UiaInitError>()
+                .is_some_and(|e| is_retryable_uia_init_error(e.source_error()))
+                || cause
+                    .downcast_ref::<std::sync::mpsc::RecvTimeoutError>()
+                    .is_some_and(|e| matches!(e, std::sync::mpsc::RecvTimeoutError::Timeout))
+        })
+    }
+
+    fn interruptible_sleep(stop: &AtomicBool, total: Duration) {
+        let deadline = Instant::now() + total;
+        while !stop.load(Ordering::Relaxed) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+
     fn capture_uia(
         stop: Arc<AtomicBool>,
         send: Sender<NewCommit>,
@@ -1050,8 +1075,6 @@ mod windows {
         // Apply self-exclusions before the sensor reads editable values.
         append_self_exclusions(&mut adapters.blocked_processes, gui);
         crate::rime_pipe::check_sensor_integrity()?;
-        let sensor =
-            WindowsSensor::start(SensorMode::Live, adapters).map_err(anyhow::Error::from_boxed)?;
         let mut engine = CommitEngine::new(Duration::from_secs(2), Duration::from_secs(300));
         let session_prefix = u64::from(std::process::id()) << 32;
         static NEXT_GUI_SESSION: std::sync::atomic::AtomicU64 =
@@ -1063,119 +1086,182 @@ mod windows {
         };
         let mut pending = VecDeque::new();
         let mut sensor_error = None;
-        while !stop.load(Ordering::Relaxed) {
-            flush_pending(&mut pending, &send, &dwell_tx, Instant::now())?;
-            let sample = match sensor.recv_timeout(POLL_INTERVAL) {
-                Ok(sample) => sample,
+        let mut consecutive_failures = 0usize;
+        'reconnect: while !stop.load(Ordering::Relaxed) {
+            let sensor = match WindowsSensor::start(SensorMode::Live, adapters.clone())
+                .map_err(anyhow::Error::from_boxed)
+            {
+                Ok(sensor) => sensor,
                 Err(error) => {
-                    sensor_error = Some(anyhow::Error::from_boxed(error));
-                    break;
+                    if !stop.load(Ordering::Relaxed)
+                        && is_retryable_uia_start_error(&error)
+                        && consecutive_failures < UIA_RECONNECT_DELAYS_MS.len()
+                    {
+                        let delay =
+                            Duration::from_millis(UIA_RECONNECT_DELAYS_MS[consecutive_failures]);
+                        consecutive_failures += 1;
+                        eprintln!(
+                            "Windows UIA init failed (attempt {consecutive_failures}/{}): {error:#}; retrying in {}s",
+                            UIA_RECONNECT_DELAYS_MS.len(),
+                            delay.as_secs()
+                        );
+                        interruptible_sleep(&stop, delay);
+                        continue 'reconnect;
+                    }
+                    sensor_error = Some(error);
+                    break 'reconnect;
                 }
             };
-            let Some(mut event) = sample else {
-                let idle = system_idle_duration();
-                if idle >= MAX_IDLE_CUTOFF
-                    && let Some(session) = tracker.end_idle(Instant::now(), unix_time_ms(), idle)
+            let mut received_event = false;
+            while !stop.load(Ordering::Relaxed) {
+                flush_pending(&mut pending, &send, &dwell_tx, Instant::now())?;
+                let sample = match sensor.recv_timeout(POLL_INTERVAL) {
+                    Ok(sample) => sample,
+                    Err(error) => {
+                        let error = anyhow::Error::from_boxed(error);
+                        if !stop.load(Ordering::Relaxed)
+                            && consecutive_failures < UIA_RECONNECT_DELAYS_MS.len()
+                        {
+                            let now = Instant::now();
+                            let now_ms = unix_time_ms();
+                            let end = tracker.active.as_ref().map_or(now, |s| s.last_seen);
+                            let end_ms = now_ms.saturating_sub(
+                                now.saturating_duration_since(end).as_millis() as u64,
+                            );
+                            if let Some(dwell) = tracker.finish(end, end_ms) {
+                                dwell_tx
+                                    .send(dwell)
+                                    .map_err(|_| anyhow!("memory writer stopped"))?;
+                            }
+                            flush_pending(&mut pending, &send, &dwell_tx, now)?;
+                            let delay = Duration::from_millis(
+                                UIA_RECONNECT_DELAYS_MS[consecutive_failures],
+                            );
+                            consecutive_failures += 1;
+                            eprintln!(
+                                "Windows UIA worker disconnected (attempt {consecutive_failures}/{}): {error:#}; restarting in {}s",
+                                UIA_RECONNECT_DELAYS_MS.len(),
+                                delay.as_secs()
+                            );
+                            interruptible_sleep(&stop, delay);
+                            continue 'reconnect;
+                        }
+                        sensor_error = Some(error);
+                        break 'reconnect;
+                    }
+                };
+                let Some(mut event) = sample else {
+                    let idle = system_idle_duration();
+                    if idle >= MAX_IDLE_CUTOFF
+                        && let Some(session) =
+                            tracker.end_idle(Instant::now(), unix_time_ms(), idle)
+                    {
+                        pending.push_back(PendingCapture::Dwell(session));
+                    }
+                    continue;
+                };
+                if !received_event {
+                    received_event = true;
+                    consecutive_failures = 0;
+                }
+                let now = Instant::now();
+                let now_ms = unix_time_ms();
+                // Injection suppresses text ingestion only. The guarded sensor still
+                // observes the real focus, including a switch to a restricted control.
+                voice.sources.publish_uia(&event.context, event.observed_at);
+                if let Some(session) = tracker.observe(now, now_ms, system_idle_duration(), &event)
                 {
                     pending.push_back(PendingCapture::Dwell(session));
                 }
-                continue;
-            };
-            let now = Instant::now();
-            let now_ms = unix_time_ms();
-            // Injection suppresses text ingestion only. The guarded sensor still
-            // observes the real focus, including a switch to a restricted control.
-            voice.sources.publish_uia(&event.context, event.observed_at);
-            if let Some(session) = tracker.observe(now, now_ms, system_idle_duration(), &event) {
-                pending.push_back(PendingCapture::Dwell(session));
-            }
-            if event.context.access == Access::Normal
-                && !voice.sources.ignores_event(event.observed_at)
-            {
-                let editable = match &event.input {
-                    InputSample::Editable { control_id, text } => {
-                        Some((*control_id, text.as_str()))
-                    }
-                    _ => None,
-                };
-                voice.sources.publish_uia_scope(
-                    &event.context,
-                    editable,
-                    event.scope_control_id,
-                    event.text_scope.take(),
-                    event.observed_at,
-                );
-            } else {
-                if voice.sources.ignores_event(event.observed_at)
-                    || event.context.access != Access::Unavailable
+                if event.context.access == Access::Normal
+                    && !voice.sources.ignores_event(event.observed_at)
                 {
-                    voice.sources.publish_uia_non_editable((
-                        event.context.window_id,
-                        event.context.process_id,
-                    ));
-                }
-                // Reset the bulk-input baseline while keys are being injected or on transient glitches.
-                event.input = InputSample::Unavailable;
-                event.text_scope = None;
-            }
-            let Some(commit) = engine.ingest(event) else {
-                continue;
-            };
-            if commit.origin != InputOrigin::VoiceOrBulkInsert
-                || commit.reason != FlushReason::SendClear
-                || commit
-                    .text
-                    .chars()
-                    .filter(|&ch| effective_char(ch))
-                    .take(2)
-                    .count()
-                    < 2
-            {
-                continue;
-            }
-            // The engine emits sessions in order and starts counting again on every GUI restart.
-            let session = if gui {
-                if current_session.0 != commit.session_id {
-                    current_session = (
-                        commit.session_id,
-                        NEXT_GUI_SESSION.fetch_add(1, Ordering::Relaxed),
+                    let editable = match &event.input {
+                        InputSample::Editable { control_id, text } => {
+                            Some((*control_id, text.as_str()))
+                        }
+                        _ => None,
+                    };
+                    voice.sources.publish_uia_scope(
+                        &event.context,
+                        editable,
+                        event.scope_control_id,
+                        event.text_scope.take(),
+                        event.observed_at,
                     );
+                } else {
+                    if voice.sources.ignores_event(event.observed_at)
+                        || event.context.access != Access::Unavailable
+                    {
+                        voice.sources.publish_uia_non_editable((
+                            event.context.window_id,
+                            event.context.process_id,
+                        ));
+                    }
+                    // Reset the bulk-input baseline while keys are being injected or on transient glitches.
+                    event.input = InputSample::Unavailable;
+                    event.text_scope = None;
                 }
-                current_session.1
-            } else {
-                commit.session_id
-            };
-            let peer_name = voice
-                .sources
-                .peer_name(
-                    (commit.context.window_id, commit.context.process_id),
-                    Instant::now(),
-                )
-                .or(commit.context.peer_name);
-            let window = (commit.context.window_id, commit.context.process_id);
-            let clock = tracker.active.as_ref().map(|s| &s.clock).filter(|c| {
-                commit.reason == FlushReason::SendClear && c.matches(window, peer_name.as_deref())
-            });
-            let commit = NewCommit {
-                timestamp_ms: now_ms,
-                dwell_ms: clock
-                    .map(|c| c.elapsed_ms(now))
-                    .filter(|&ms| ms >= MIN_FOCUS_DWELL_MS),
-                app: commit.context.process_name,
-                window_title: commit.context.window_title,
-                peer_name,
-                session_id: session_prefix + session,
-                origin: format!("{:?}", commit.origin),
-                reason: format!("{:?}", commit.reason),
-                text: commit.text,
-            };
-            // Give RIME time to register a matching commit or clear.
-            pending.push_back(PendingCapture::Voice {
-                deadline: now + Duration::from_secs(1),
-                commit,
-                count: clock.map(|c| Arc::clone(&c.commit_count)),
-                deduper: voice.deduper.clone(),
-            });
+                let Some(commit) = engine.ingest(event) else {
+                    continue;
+                };
+                if commit.origin != InputOrigin::VoiceOrBulkInsert
+                    || commit.reason != FlushReason::SendClear
+                    || commit
+                        .text
+                        .chars()
+                        .filter(|&ch| effective_char(ch))
+                        .take(2)
+                        .count()
+                        < 2
+                {
+                    continue;
+                }
+                // The engine emits sessions in order and starts counting again on every GUI restart.
+                let session = if gui {
+                    if current_session.0 != commit.session_id {
+                        current_session = (
+                            commit.session_id,
+                            NEXT_GUI_SESSION.fetch_add(1, Ordering::Relaxed),
+                        );
+                    }
+                    current_session.1
+                } else {
+                    commit.session_id
+                };
+                let peer_name = voice
+                    .sources
+                    .peer_name(
+                        (commit.context.window_id, commit.context.process_id),
+                        Instant::now(),
+                    )
+                    .or(commit.context.peer_name);
+                let window = (commit.context.window_id, commit.context.process_id);
+                let clock = tracker.active.as_ref().map(|s| &s.clock).filter(|c| {
+                    commit.reason == FlushReason::SendClear
+                        && c.matches(window, peer_name.as_deref())
+                });
+                let commit = NewCommit {
+                    timestamp_ms: now_ms,
+                    dwell_ms: clock
+                        .map(|c| c.elapsed_ms(now))
+                        .filter(|&ms| ms >= MIN_FOCUS_DWELL_MS),
+                    app: commit.context.process_name,
+                    window_title: commit.context.window_title,
+                    peer_name,
+                    session_id: session_prefix + session,
+                    origin: format!("{:?}", commit.origin),
+                    reason: format!("{:?}", commit.reason),
+                    text: commit.text,
+                };
+                // Give RIME time to register a matching commit or clear.
+                pending.push_back(PendingCapture::Voice {
+                    deadline: now + Duration::from_secs(1),
+                    commit,
+                    count: clock.map(|c| Arc::clone(&c.commit_count)),
+                    deduper: voice.deduper.clone(),
+                });
+            }
         }
         let now = Instant::now();
         let now_ms = unix_time_ms();

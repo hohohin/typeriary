@@ -136,7 +136,7 @@ pub struct GuiServer {
 impl GuiServer {
     pub fn start(data_dir: &Path, start_daemon: bool) -> Result<Self> {
         let data_dir = std::path::absolute(data_dir)?;
-        let config = GuiConfig::load(&data_dir)?;
+        let config = GuiConfig::load_and_migrate(&data_dir)?;
         MemoryStore::open(&data_dir)?;
         // Quarantine any legacy queue.sqlite3 on upgrade (RFC-001 §8.3).
         let _ = quarantine_legacy_queue(data_dir.join("queue.sqlite3"));
@@ -4105,16 +4105,41 @@ fn route(
             "/api/rime/install"
             | "/api/rime/install-ice"
             | "/api/rime/install-grammar"
+            | "/api/rime/setup-all"
             | "/api/rime/deploy"
             | "/api/rime/uninstall",
         ) => {
+            fn default_true() -> bool {
+                true
+            }
             #[derive(Default, Deserialize)]
             struct RimeDeployRequest {
                 #[serde(default)]
                 extra_schemas: Vec<String>,
             }
+            #[derive(Deserialize)]
+            struct RimeSetupAllRequest {
+                #[serde(default = "default_true")]
+                include_grammar: bool,
+            }
+            impl Default for RimeSetupAllRequest {
+                fn default() -> Self {
+                    Self {
+                        include_grammar: true,
+                    }
+                }
+            }
             state.check_open()?;
             *state.rime_status_cache.lock().unwrap() = None;
+            let fuzzy = state.config().rime_fuzzy;
+            if path == "/api/rime/setup-all" {
+                let req = read_optional_json::<RimeSetupAllRequest>(request)?;
+                state
+                    .rime_setup
+                    .start_setup_all(req.include_grammar, fuzzy)
+                    .map_err(ApiError::bad_request)?;
+                return Ok(json!(state.rime_setup.state()));
+            }
             let (action, schemas) = match path {
                 "/api/rime/install" => (RimeSetupAction::Install, Vec::new()),
                 "/api/rime/install-ice" => (RimeSetupAction::InstallRimeIce, Vec::new()),
@@ -4127,7 +4152,7 @@ fn route(
             };
             state
                 .rime_setup
-                .start(action, schemas, state.config().rime_fuzzy)
+                .start(action, schemas, fuzzy)
                 .map_err(ApiError::bad_request)?;
             Ok(json!(state.rime_setup.state()))
         }

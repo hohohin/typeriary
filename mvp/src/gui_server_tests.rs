@@ -2322,3 +2322,65 @@ fn compile_streams_agent_trace_honors_analysis_think_and_enforces_privacy_lock_a
     assert!(after_wipe.get("trace").is_none());
     Ok(())
 }
+
+#[test]
+fn newcomer_capture_page_and_rime_setup_all_contract() -> Result<()> {
+    let dir = ScratchDir::new()?;
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+
+    let html = client
+        .agent
+        .get(server.url())
+        .call()?
+        .body_mut()
+        .read_to_string()?;
+    for id in [
+        "rime-hero-badge",
+        "rime-setup-all",
+        "rime-setup-grammar-wrap",
+        "rime-setup-include-grammar",
+        "rime-progress-wrap",
+        "rime-progress-bar",
+        "rime-maintenance-details",
+        "fuzzy-horizontal-row",
+        "fuzzy-advanced-details",
+        "fuzzy-auto-pair-punct",
+        "fuzzy-lock-half-shape",
+    ] {
+        assert!(html.contains(&format!(r#"id="{id}""#)), "missing #{id}");
+    }
+
+    // Default rime_fuzzy enables auto_pair_punct and lock_half_shape.
+    let cfg = client.get("/api/config")?;
+    assert_eq!(cfg["rime_fuzzy"]["auto_pair_punct"], true);
+    assert_eq!(cfg["rime_fuzzy"]["lock_half_shape"], true);
+
+    // Round-trip toggle update through POST /api/config.
+    let updated = client.post(
+        "/api/config",
+        json!({
+            "rime_fuzzy": {
+                "auto_pair_punct": false,
+                "lock_half_shape": false
+            }
+        }),
+    )?;
+    assert_eq!(updated["rime_fuzzy"]["auto_pair_punct"], false);
+    assert_eq!(updated["rime_fuzzy"]["lock_half_shape"], false);
+
+    // GET /api/rime/setup exposes progress and warning fields cleanly.
+    let setup = client.get("/api/rime/setup")?;
+    assert_eq!(setup["step_index"], 0);
+    assert_eq!(setup["step_total"], 0);
+    assert!(setup["step_label"].is_null());
+    assert!(setup["warning"].is_null());
+
+    // Validate POST /api/rime/setup-all request schema without triggering real installs/downloads.
+    client.expect_error(
+        "/api/rime/setup-all",
+        Some(json!({ "include_grammar": "invalid" })),
+        400,
+    )?;
+    Ok(())
+}

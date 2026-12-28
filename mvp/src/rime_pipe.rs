@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 pub(crate) use typeriary_poc_capture_win::win_sensor::{
-    Apartment, integrity_level, process_identity as process_identity_for_pid,
+    Apartment, create_automation, integrity_level, process_identity as process_identity_for_pid,
 };
 use typeriary_poc_capture_win::{
     core::{Access, ContextSnapshot, FocusTextScope, PrivacyGuard},
@@ -40,7 +40,7 @@ use windows::{
             FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY},
+            Com::SAFEARRAY,
             DataExchange::GetClipboardData,
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
@@ -60,20 +60,24 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-                IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_CONTROLTYPE_ID,
-                UIA_DocumentControlTypeId, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
-                UIA_TextPatternId, UIA_ValuePatternId,
+                IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+                IUIAutomationValuePattern, UIA_CONTROLTYPE_ID, UIA_DocumentControlTypeId,
+                UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId, UIA_TextPatternId,
+                UIA_ValuePatternId,
             },
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VK_LBUTTON, VK_LEFT, VK_LSHIFT,
+                VK_RSHIFT,
+            },
             WindowsAndMessaging::{
                 GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
                 GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
             },
         },
     },
-    core::{Error, Interface, PCWSTR, Result as WinResult},
+    core::{Error, PCWSTR, Result as WinResult},
 };
 
 use crate::{
@@ -1352,6 +1356,7 @@ impl PipeDraft {
             .uia_scope(target, now)
             .filter(|s| s.scope.editable && s.full_text.is_some())
         {
+            self.composer.reset_caret();
             self.translation.pending_edit = Some((now, target, scope.control));
         } else {
             self.composer.clear_window(target.window);
@@ -1763,8 +1768,10 @@ impl PipeDraft {
                 }
                 let live_text = live.as_ref().map(|s| s.text.as_str());
                 let pending = live.as_ref().is_some_and(|s| s.pending);
-                if matches!(event.op, RimeOp::Commit | RimeOp::Ascii | RimeOp::Paste)
-                    && self.blind_click_reset
+                if matches!(
+                    event.op,
+                    RimeOp::Commit | RimeOp::Ascii | RimeOp::Pair | RimeOp::Paste
+                ) && self.blind_click_reset
                     && live_text.is_none()
                 {
                     self.composer.clear_window(target.window);
@@ -1795,33 +1802,37 @@ impl PipeDraft {
                     .is_some_and(|at| now.saturating_duration_since(at) < POLL);
                 let merged = match (event.op, live_text) {
                     (RimeOp::Commit | RimeOp::Ascii, Some(text))
-                        if seed_needed
-                            || pending && active != Some(text)
-                            || just_synced
-                                && active == Some(text)
-                                && text.ends_with(&event.text) =>
+                        if self.composer.caret_from_end() == 0
+                            && (seed_needed
+                                || pending && active != Some(text)
+                                || just_synced
+                                    && active == Some(text)
+                                    && text.ends_with(&event.text)) =>
                     {
                         Some(reconcile_uia_with_commit(text, &event.text))
                     }
                     (RimeOp::Backspace, Some(text))
-                        if previous.is_some_and(|before| {
-                            before
-                                .char_indices()
-                                .next_back()
-                                .is_some_and(|(i, _)| &before[..i] == text)
-                        }) && (active.is_none() || pending) =>
+                        if self.composer.caret_from_end() == 0
+                            && previous.is_some_and(|before| {
+                                before
+                                    .char_indices()
+                                    .next_back()
+                                    .is_some_and(|(i, _)| &before[..i] == text)
+                            })
+                            && (active.is_none() || pending) =>
                     {
                         Some(text.to_owned())
                     }
                     _ => None,
                 };
-                if event.op == RimeOp::Commit {
+                if matches!(event.op, RimeOp::Commit | RimeOp::Pair) {
                     deduper
                         .lock()
                         .unwrap()
                         .record(&context.app, &event.text, now);
                 }
-                let is_direct_insert = matches!(event.op, RimeOp::Commit | RimeOp::Ascii);
+                let is_direct_insert =
+                    matches!(event.op, RimeOp::Commit | RimeOp::Ascii | RimeOp::Pair);
                 let was_merged = merged.is_some();
                 if let Some(text) = merged {
                     self.composer
@@ -2287,8 +2298,10 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 }
                                 RimeOp::Commit
                                 | RimeOp::Ascii
+                                | RimeOp::Pair
                                 | RimeOp::Backspace
                                 | RimeOp::Paste => {
+                                    let is_pair = wire.event.op == RimeOp::Pair;
                                     state.edit(
                                         Edit::Rime(wire.event),
                                         target,
@@ -2305,6 +2318,13 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                             })
                                         },
                                     );
+                                    if is_pair
+                                        && state.composer.caret_from_end() > 0
+                                        && !bridge.is_some_and(RimeTranslateBridge::is_injecting)
+                                        && target.still_current()
+                                    {
+                                        inject_cursor_left_for_pair(window);
+                                    }
                                 }
                                 RimeOp::Clear | RimeOp::Cancel | RimeOp::Enter => {
                                     state.handle_terminal(
@@ -2890,11 +2910,46 @@ pub(crate) fn current_process_integrity() -> Result<u32> {
     Ok(integrity_level(unsafe { GetCurrentProcess() })?)
 }
 
+fn inject_cursor_left_for_pair(expected_window: WindowKey) {
+    thread::sleep(Duration::from_millis(15));
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if (hwnd.0 as usize as u64, pid) != expected_window {
+        return;
+    }
+    let vk_input = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let mut events = Vec::with_capacity(4);
+    if unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0 {
+        events.push(vk_input(VK_LSHIFT, KEYEVENTF_KEYUP));
+    }
+    if unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0 {
+        events.push(vk_input(VK_RSHIFT, KEYEVENTF_KEYUP));
+    }
+    events.push(vk_input(VK_LEFT, KEYEVENTF_EXTENDEDKEY));
+    events.push(vk_input(VK_LEFT, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    let _ = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+}
+
 pub(crate) fn check_sensor_integrity() -> Result<()> {
     // WindowsSensor rejects targets above its own integrity. Running it as admin
     // would make elevated editable values readable before they reached the daemon.
     anyhow::ensure!(
-        integrity_level(unsafe { GetCurrentProcess() })? < HIGH_INTEGRITY,
+        integrity_level(unsafe { GetCurrentProcess() })
+            .context("check_sensor_integrity: integrity_level")?
+            < HIGH_INTEGRITY,
         "UIA capture requires a non-elevated Typeriary process"
     );
     Ok(())
@@ -2934,19 +2989,8 @@ impl ForegroundInspector {
     pub(crate) fn with_adapters(path: Option<&Path>, extra_blocked: &[String]) -> Result<Self> {
         let mut blocked = crate::daemon::load_adapters(path, extra_blocked)?.blocked_processes;
         blocked.extend(EXCLUDED_PROCESSES.map(str::to_owned));
+        let automation = create_automation(250).context("create UIA automation (250ms)")?;
         unsafe {
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                    .context("CoCreateInstance(CUIAutomation8)")?;
-            let tuning = automation
-                .cast::<IUIAutomation2>()
-                .context("cast::<IUIAutomation2>()")?;
-            tuning
-                .SetConnectionTimeout(250)
-                .context("SetConnectionTimeout(250)")?;
-            tuning
-                .SetTransactionTimeout(250)
-                .context("SetTransactionTimeout(250)")?;
             Ok(Self {
                 automation,
                 integrity: integrity_level(GetCurrentProcess()).context("integrity_level")?,
@@ -5824,5 +5868,47 @@ mod tests {
         );
         assert_eq!(draft.composer.draft_text(), Some("粘贴新文"));
         assert!(!draft.blind_click_reset);
+    }
+
+    #[test]
+    fn pair_event_inserts_text_inside_brackets_even_with_live_uia_snapshot() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let deduper = Mutex::default();
+        let mut draft = PipeDraft::default();
+        let target = target();
+
+        draft.edit(
+            hint(RimeOp::Pair, "【】"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now,
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("【】"));
+        assert_eq!(draft.composer.caret_from_end(), "】".len());
+
+        // Host UIA reports the newly committed "【】" snapshot.
+        let mut ctx = ContextSnapshot::restricted(target.window.0, target.window.1, Access::Normal);
+        ctx.process_name = "notepad.exe".into();
+        sources.publish_uia_scope(&ctx, Some((1, "【】")), Some(1), None, now);
+
+        // Next commit must be inserted at caret (inside 【】), NOT tail-appended after 】.
+        draft.edit(
+            hint(RimeOp::Commit, "重要"),
+            target,
+            &sources,
+            &deduper,
+            Some(&bridge),
+            now + Duration::from_millis(10),
+            inspected,
+            || None,
+        );
+        assert_eq!(draft.composer.draft_text(), Some("【重要】"));
+        assert_eq!(draft.composer.caret_from_end(), "】".len());
     }
 }

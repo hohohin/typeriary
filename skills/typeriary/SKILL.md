@@ -7,14 +7,14 @@ description: 在 Windows 安装或诊断 Typeriary，部署 Weasel/Rime，管理
 
 ## 安装与能力检查
 
-- **预编译**。在目标 tag 的 GitHub Release 下载 `typeriary-windows-x86_64.zip` 和同一版本的 `SHA256SUMS.txt`。用 `Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip` 核对清单中同名文件的哈希，相等后解压。两个 exe 可用绝对路径运行；桌面端需要 Windows 10/11 交互式桌面及 WebView2 Runtime。[Typeriary Releases](https://github.com/hohohin/typeriary/releases)
-- **从源码目录安装**。在仓库根目录运行 `.\packaging\install.ps1` 默认下载校验并安装最新正式发布（如需指定已发布版本可传 `-Version <tag>`，如 `-Version v0.11.0`）；`.\packaging\install.ps1 -FromLocal` 用项目锁文件和工具链本地构建并安装。脚本会将两个 exe 安装到 `%LOCALAPPDATA%\Typeriary\bin`、幂等更新当前用户 PATH，并默认创建开始菜单快捷方式（无需快捷方式可加 `-NoShortcut`）。`-InstallDir` 可指定目录；卸载用 `-Uninstall` 和相同目录。仅需构建时，在配置了 MSVC C++ 工具与 Windows SDK 的机器运行 `cargo build --release --locked --bin typeriary-gui --bin typeriary`。
+- **预编译**。在目标 tag 的 GitHub Release 可直接下载 `Typeriary-Setup-1.0.0-x64.exe` 一键安装（免管理员权限），或下载便携包 `typeriary-windows-x86_64.zip` 和同一版本的 `SHA256SUMS.txt`。用 `Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip` 核对清单中同名文件的哈希，相等后解压。两个 exe 可用绝对路径运行；桌面端需要 Windows 10/11 交互式桌面及 WebView2 Runtime。[Typeriary Releases](https://github.com/hohohin/typeriary/releases)
+- **从源码目录安装**。在仓库根目录运行 `.\packaging\install.ps1` 默认下载校验并安装最新正式发布（如需指定已发布版本可传 `-Version <tag>`，如 `-Version v1.0.0`）；`.\packaging\install.ps1 -FromLocal` 用项目锁文件和工具链本地构建并安装。脚本会将两个 exe 安装到 `%LOCALAPPDATA%\Typeriary\bin`、幂等更新当前用户 PATH，并默认创建开始菜单快捷方式（无需快捷方式可加 `-NoShortcut`）。`-InstallDir` 可指定目录；卸载用 `-Uninstall` 和相同目录。仅需构建时，在配置了 MSVC C++ 工具与 Windows SDK 的机器运行 `cargo build --release --locked --bin typeriary-gui --bin typeriary`。
 - 运行 `typeriary --help` 确认当前构建支持的诊断、`llm`、治理、JSON 与 MCP 命令。测试时使用独立的 `--data-dir DIR`；连接用户已有假名库时必须沿用其原有密钥。
 
 ## 诊断、采集与模型
 
 1. 运行 `typeriary doctor --json`。查看数据目录/SQLite、密钥可用性、配置 v2、Weasel/Rime、WebView2、硬件推荐（DXGI/NVML/Vulkan/AVX2）与模型后端检查。按具体检查的修复提示处理。已有假名库无法解锁时恢复对应密钥。
-2. 需要采集时，打开本地记忆控制台安装 Weasel；失败可按引导从小狼毫发布页手动安装，按安装程序要求重新登录。`typeriary rime status --json` 检查状态，`typeriary rime deploy` 安装 Typeriary 插件并重新部署。安装雾凇拼音用 `typeriary rime install-ice`；缺少 `git.exe` 或克隆失败时会自动回退到 HTTPS ZIP 归档下载。离线场景在**启动安装进程前**设置 `$env:TYPERIARY_RIME_ICE_URL` 为已有本地 ZIP 的绝对路径或已解包方案目录，然后执行同一安装操作。用 `Win+Space` 切到小狼毫，输入合成短句并回车，用 `recall` 验证。
+2. 需要采集时，打开本地记忆控制台安装 Weasel；或直接运行 `typeriary rime setup-all`（弱网可加 `--no-grammar`）一键配齐小狼毫、雾凇拼音、可选万象语法模型并单次部署插件。失败可按引导从小狼毫发布页手动安装，按安装程序要求重新登录。`typeriary rime status --json` 检查状态，`typeriary rime deploy` 安装 Typeriary 插件并重新部署。安装雾凇拼音用 `typeriary rime install-ice`；缺少 `git.exe` 或克隆失败时会自动回退到 HTTPS ZIP 归档下载。离线场景在**启动安装进程前**设置 `$env:TYPERIARY_RIME_ICE_URL` 为已有本地 ZIP 的绝对路径或已解包方案目录，然后执行同一安装操作。用 `Win+Space` 切到小狼毫，输入合成短句并回车，用 `recall` 验证。
 3. **离线 Mock**。使用独立目录，用 `typeriary import-ndjson FILE` 导入合成提交，再以同一目录运行 `typeriary stats`、`typeriary recall "检索词"`、`typeriary compile --perspective daily --register-peers`。CLI 默认用 Mock；导入数、检索命中与本机报告即可验证全链路。[README 中的可运行样例](../../README.md#免模型验证)
 4. **本机模型管理（`typeriary llm`）**：使用以下命令管理内置 `llama-server`（锁定 `b13368`，默认 `qwen3.5-9b`，低配可选 `qwen3.5-4b`）或发现本机 `/v1` 服务（如本机 Strata）：
    - `typeriary llm status --json`：查看内置运行时、已安装模型、硬件推荐与当前活动目标（不暴露令牌）。

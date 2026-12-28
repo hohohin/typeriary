@@ -553,6 +553,8 @@ pub struct RimeFuzzyConfig {
     pub cantonese_mix: bool,
     pub context_rerank: bool,
     pub ascii_commit_code: bool,
+    pub auto_pair_punct: bool,
+    pub lock_half_shape: bool,
 }
 
 impl Default for RimeFuzzyConfig {
@@ -575,6 +577,8 @@ impl Default for RimeFuzzyConfig {
             cantonese_mix: true,
             context_rerank: true,
             ascii_commit_code: true,
+            auto_pair_punct: true,
+            lock_half_shape: true,
         }
     }
 }
@@ -598,6 +602,8 @@ pub struct RimeFuzzyUpdate {
     pub cantonese_mix: Option<bool>,
     pub context_rerank: Option<bool>,
     pub ascii_commit_code: Option<bool>,
+    pub auto_pair_punct: Option<bool>,
+    pub lock_half_shape: Option<bool>,
 }
 
 impl RimeFuzzyConfig {
@@ -622,6 +628,8 @@ impl RimeFuzzyConfig {
             cantonese_mix: update.cantonese_mix.unwrap_or(self.cantonese_mix),
             context_rerank: update.context_rerank.unwrap_or(self.context_rerank),
             ascii_commit_code: update.ascii_commit_code.unwrap_or(self.ascii_commit_code),
+            auto_pair_punct: update.auto_pair_punct.unwrap_or(self.auto_pair_punct),
+            lock_half_shape: update.lock_half_shape.unwrap_or(self.lock_half_shape),
         }
     }
 }
@@ -1089,6 +1097,167 @@ pub enum ConfigSaveOutcome {
     },
 }
 
+/// Detects genuine v0.10.x (schema v1) configuration files that need safe startup migration.
+fn is_legacy_v1_config(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v >= u64::from(CONFIG_SCHEMA_VERSION))
+    {
+        return false;
+    }
+    let has_legacy_mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| matches!(m, "local_ollama" | "custom_api"));
+    let has_legacy_translate = obj
+        .get("translate")
+        .and_then(Value::as_object)
+        .is_some_and(|t| {
+            REMOVED_TRANSLATE_API_FIELDS
+                .iter()
+                .any(|k| t.contains_key(*k))
+        });
+    let has_legacy_top_level = [
+        "local_model",
+        "ollama_base_url",
+        "api_endpoint",
+        "api_model",
+        "api_key",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k));
+    has_legacy_mode || has_legacy_translate || has_legacy_top_level
+}
+
+/// Safely upgrades a v0.10.x `config.json` value to schema v2:
+/// - Unconditionally strips all removed `translate.*` remote API fields (zero draft leakage).
+/// - Maps legacy `local_model` tags to `builtin.preset`.
+/// - Migrates legacy review-only HTTPS `api_endpoint`/`api_model`/`api_key` into `remote_api`
+///   with a properly bound `api_key_origin`.
+/// - Maps `local_ollama` -> `builtin_local` and `custom_api` -> `remote_api` (or `builtin_local`
+///   when no valid HTTPS endpoint exists). Unknown mode strings are left intact so validation rejects them.
+fn migrate_v1_config_value(mut value: Value) -> Value {
+    let Some(obj) = value.as_object_mut() else {
+        return value;
+    };
+
+    // Step A: strip removed translation API fields, preserving local UX settings.
+    if let Some(translate) = obj.get_mut("translate").and_then(Value::as_object_mut) {
+        for field in REMOVED_TRANSLATE_API_FIELDS {
+            translate.remove(*field);
+        }
+    }
+
+    // Step B: extract and remove legacy top-level keys.
+    let legacy_local_model = obj.remove("local_model");
+    obj.remove("ollama_base_url");
+    let legacy_api_endpoint = obj.remove("api_endpoint");
+    let legacy_api_model = obj.remove("api_model");
+    let legacy_api_key = obj.remove("api_key");
+
+    // Step C: migrate legacy local_model tag to builtin.preset if valid and unset.
+    if let Some(tag) = legacy_local_model.as_ref().and_then(Value::as_str)
+        && let Some(preset) = BuiltinPreset::from_legacy_tag(tag)
+    {
+        let builtin = obj
+            .entry("builtin")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(builtin_obj) = builtin.as_object_mut()
+            && !builtin_obj.contains_key("preset")
+        {
+            builtin_obj.insert("preset".into(), Value::String(preset.as_str().into()));
+        }
+    }
+
+    // Step D: migrate legacy review-only HTTPS endpoint into remote_api with origin binding.
+    if let Some(endpoint_raw) = legacy_api_endpoint.as_ref().and_then(Value::as_str) {
+        let trimmed = endpoint_raw.trim();
+        if !trimmed.is_empty()
+            && let Ok(uri) = parse_base_url(trimmed)
+            && uri
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+        {
+            let remote = obj
+                .entry("remote_api")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(remote_obj) = remote.as_object_mut() {
+                let endpoint_unset = remote_obj
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty());
+                if endpoint_unset {
+                    remote_obj.insert("endpoint".into(), Value::String(trimmed.to_owned()));
+                    if let Some(model) = legacy_api_model
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && remote_obj
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.trim().is_empty())
+                    {
+                        remote_obj.insert("model".into(), Value::String(model.to_owned()));
+                    }
+                    if let Some(key) = legacy_api_key
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        && remote_obj
+                            .get("api_key")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                        && let Ok(origin) = normalize_origin(trimmed)
+                    {
+                        remote_obj.insert("api_key".into(), Value::String(key.to_owned()));
+                        remote_obj.insert("api_key_origin".into(), Value::String(origin));
+                    }
+                }
+            }
+        }
+    }
+
+    // Step E: map legacy backend mode values.
+    let has_valid_remote_endpoint = obj
+        .get("remote_api")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("endpoint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| parse_base_url(s).ok())
+        .is_some_and(|uri| {
+            uri.scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+        });
+
+    if let Some(mode) = obj.get("mode").and_then(Value::as_str) {
+        match mode {
+            "local_ollama" => {
+                obj.insert("mode".into(), Value::String("builtin_local".into()));
+            }
+            "custom_api" => {
+                let next_mode = if has_valid_remote_endpoint {
+                    "remote_api"
+                } else {
+                    "builtin_local"
+                };
+                obj.insert("mode".into(), Value::String(next_mode.into()));
+            }
+            _ => {}
+        }
+    }
+
+    // Step F: stamp schema_version = 2.
+    obj.insert("schema_version".into(), Value::from(CONFIG_SCHEMA_VERSION));
+    value
+}
+
 impl GuiConfig {
     /// Parses configuration bytes using strict v2 schema validation (RFC §8.1).
     pub fn load_from_bytes(content: &[u8]) -> Result<Self> {
@@ -1096,6 +1265,16 @@ impl GuiConfig {
         let value: Value = serde_json::from_slice(content)
             .map_err(|_| anyhow!("invalid GUI configuration JSON"))?;
         Self::load_from_value(value)
+    }
+
+    fn load_from_disk_bytes(content: &[u8]) -> Result<(Self, bool)> {
+        let value: Value = serde_json::from_slice(content)
+            .map_err(|_| anyhow!("invalid GUI configuration JSON"))?;
+        if is_legacy_v1_config(&value) {
+            let migrated = migrate_v1_config_value(value);
+            return Ok((Self::load_from_value(migrated)?, true));
+        }
+        Ok((Self::load_from_value(value)?, false))
     }
 
     pub fn load_from_value(value: Value) -> Result<Self> {
@@ -1122,7 +1301,33 @@ impl GuiConfig {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error).context("read GUI configuration"),
         };
-        Self::load_from_bytes(&content)
+        Ok(Self::load_from_disk_bytes(&content)?.0)
+    }
+
+    /// Loads `config.json`, and if it is a legacy v0.10.x (schema v1) file, silently upgrades
+    /// and atomically persists the clean v2 file under the cross-process config mutex.
+    pub fn load_and_migrate(data_dir: &Path) -> Result<Self> {
+        let content = match fs::read(data_dir.join("config.json")) {
+            Ok(content) => Zeroizing::new(content),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).context("read GUI configuration"),
+        };
+        let (cfg, migrated) = Self::load_from_disk_bytes(&content)?;
+        if !migrated {
+            return Ok(cfg);
+        }
+        let mutex_name = scoped_object_name("config-mutex", data_dir)?;
+        let _guard = acquire_named_mutex(&mutex_name, 10_000)?;
+        let latest = match fs::read(data_dir.join("config.json")) {
+            Ok(content) => Zeroizing::new(content),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).context("read GUI configuration"),
+        };
+        let (latest_cfg, still_migrated) = Self::load_from_disk_bytes(&latest)?;
+        if still_migrated {
+            latest_cfg.save(data_dir)?;
+        }
+        Ok(latest_cfg)
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
@@ -2145,6 +2350,157 @@ mod tests {
         assert!(file.starts_with(b"dpapi:"));
         #[cfg(not(windows))]
         assert_eq!(file.len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_v0_10_local_ollama_config_silently_and_strips_translate_api_fields() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let legacy = serde_json::json!({
+            "mode": "local_ollama",
+            "local_model": "qwen3.5:4b",
+            "ollama_base_url": "http://127.0.0.1:11434",
+            "blocked_processes": ["keepass.exe"],
+            "ui_theme": "firefly_aster",
+            "rime_fuzzy": {
+                "enabled": true,
+                "n_l": true
+            },
+            "voice_input": {
+                "enabled": true,
+                "hold_ms": 200
+            },
+            "privacy_lock": {
+                "enabled": true,
+                "salt_hex": "00".repeat(16),
+                "hash_hex": "11".repeat(32),
+                "iterations": 100000
+            },
+            "translate": {
+                "enabled": true,
+                "think": true,
+                "provider_mode": "custom_api",
+                "local_model": "qwen3.5:9b",
+                "api_endpoint": "https://legacy-translate.example/v1",
+                "api_model": "gpt-4o-mini",
+                "api_key": "sk-translate-must-be-dropped",
+                "clear_api_key": false,
+                "debounce_ms": 400
+            }
+        });
+        let raw_legacy = serde_json::to_string_pretty(&legacy)?;
+        fs::write(dir.path().join("config.json"), &raw_legacy)?;
+
+        // Read-only load must succeed WITHOUT modifying disk file.
+        let loaded = GuiConfig::load(dir.path())?;
+        assert_eq!(loaded.mode, BackendMode::BuiltinLocal);
+        assert_eq!(loaded.builtin.preset, BuiltinPreset::Qwen35_4B);
+        assert_eq!(loaded.blocked_processes, ["keepass.exe"]);
+        assert_eq!(loaded.ui_theme, "firefly_aster");
+        assert!(loaded.rime_fuzzy.enabled && loaded.rime_fuzzy.n_l);
+        assert_eq!(loaded.voice_input.hold_ms, 200);
+        assert!(loaded.privacy_lock.enabled);
+        assert!(loaded.translate.enabled && loaded.translate.think);
+        assert_eq!(loaded.translate.debounce_ms, 400);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.json"))?,
+            raw_legacy
+        );
+
+        // Startup migration persists clean v2 JSON with zero removed translate fields.
+        let migrated = GuiConfig::load_and_migrate(dir.path())?;
+        assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
+        let disk = fs::read_to_string(dir.path().join("config.json"))?;
+        assert!(!disk.contains("provider_mode"));
+        assert!(!disk.contains("ollama_base_url"));
+        assert!(!disk.contains("sk-translate-must-be-dropped"));
+        let disk_val: Value = serde_json::from_str(&disk)?;
+        assert_eq!(disk_val["schema_version"], CONFIG_SCHEMA_VERSION);
+        assert_eq!(disk_val["mode"], "builtin_local");
+        assert_eq!(disk_val["builtin"]["preset"], "qwen3.5-4b");
+        assert!(disk_val.get("local_model").is_none());
+        for removed in REMOVED_TRANSLATE_API_FIELDS {
+            assert!(disk_val["translate"].get(*removed).is_none(), "{removed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_v0_10_custom_api_config_to_remote_api_preserving_origin_bound_key() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let review_key = "sk-review-only-123456";
+        let translate_key = "sk-translate-removed-9999";
+        let legacy = serde_json::json!({
+            "mode": "custom_api",
+            "api_endpoint": "https://api.example.com/v1",
+            "api_model": "gpt-4o",
+            "api_key": review_key,
+            "translate": {
+                "enabled": false,
+                "provider_mode": "custom_api",
+                "api_key": translate_key
+            }
+        });
+        fs::write(dir.path().join("config.json"), legacy.to_string())?;
+
+        let migrated = GuiConfig::load_and_migrate(dir.path())?;
+        assert_eq!(migrated.mode, BackendMode::RemoteApi);
+        assert_eq!(migrated.remote_api.endpoint, "https://api.example.com/v1");
+        assert_eq!(migrated.remote_api.model, "gpt-4o");
+        assert_eq!(migrated.remote_api.api_key.as_deref(), Some(review_key));
+        assert_eq!(
+            migrated.remote_api.api_key_origin.as_deref(),
+            Some("https://api.example.com:443")
+        );
+
+        let disk = fs::read_to_string(dir.path().join("config.json"))?;
+        assert!(!disk.contains(translate_key));
+        assert!(!disk.contains("provider_mode"));
+        #[cfg(windows)]
+        {
+            assert!(!disk.contains(review_key));
+            assert!(disk.contains("dpapi:"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_custom_api_with_http_endpoint_falls_back_to_builtin_local_safely() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let legacy = serde_json::json!({
+            "mode": "custom_api",
+            "api_endpoint": "http://10.0.0.5/v1",
+            "api_model": "internal",
+            "api_key": "sk-insecure-http-key",
+            "translate": {
+                "provider_mode": "custom_api"
+            }
+        });
+        fs::write(dir.path().join("config.json"), legacy.to_string())?;
+
+        let migrated = GuiConfig::load_and_migrate(dir.path())?;
+        assert_eq!(migrated.mode, BackendMode::BuiltinLocal);
+        assert!(migrated.remote_api.endpoint.is_empty());
+        assert!(migrated.remote_api.api_key.is_none());
+        let disk = fs::read_to_string(dir.path().join("config.json"))?;
+        assert!(!disk.contains("sk-insecure-http-key"));
+        assert!(!disk.contains("10.0.0.5"));
+        Ok(())
+    }
+
+    #[test]
+    fn v2_config_with_removed_translate_fields_is_still_rejected() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let invalid_v2 = serde_json::json!({
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "mode": "builtin_local",
+            "translate": {
+                "provider_mode": "custom_api"
+            }
+        });
+        fs::write(dir.path().join("config.json"), invalid_v2.to_string())?;
+        assert!(GuiConfig::load(dir.path()).is_err());
+        assert!(GuiConfig::load_and_migrate(dir.path()).is_err());
         Ok(())
     }
 }

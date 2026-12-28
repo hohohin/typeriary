@@ -38,6 +38,8 @@ pub(crate) const CANTONESE_PATCH_MARKER: &str = "# typeriary-cantonese";
 pub(crate) const CONTEXT_FILTER: &str = "lua_filter@*typeriary_context";
 pub(crate) const CONTEXT_PATCH_MARKER: &str = "# typeriary-context";
 pub(crate) const ASCII_SWITCH_PATCH_MARKER: &str = "# typeriary-ascii";
+pub(crate) const AUTO_PAIR_PATCH_MARKER: &str = "# typeriary-auto-pair";
+pub(crate) const HALF_SHAPE_PATCH_MARKER: &str = "# typeriary-half-shape";
 pub(crate) const PREDICT_PATCH_MARKER: &str = "# typeriary-predict";
 pub const WANXIANG_GRAMMAR_FILE: &str = "wanxiang-lts-zh-hans.gram";
 pub const WANXIANG_GRAMMAR_NAME: &str = "wanxiang-lts-zh-hans";
@@ -51,6 +53,7 @@ const BEFORE_FIRST: &str = "engine/processors/@before 0";
 pub enum RimeOp {
     Commit,
     Ascii,
+    Pair,
     Paste,
     Backspace,
     Composing,
@@ -111,6 +114,9 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
                     .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
         }
         RimeOp::Ascii => matches!(event.text.as_bytes(), [b' '..=b'~']),
+        RimeOp::Pair => {
+            event.text.chars().count() == 2 && event.text.chars().all(|ch| !ch.is_control())
+        }
         RimeOp::Composing => matches!(event.text.as_str(), "0" | "1"),
         RimeOp::Paste
         | RimeOp::Backspace
@@ -178,6 +184,7 @@ struct Draft {
     context: RimeContext,
     session_id: u64,
     buffer: String,
+    caret_from_end: usize,
 }
 
 impl Draft {
@@ -186,6 +193,36 @@ impl Draft {
             context,
             session_id: next_session_id(),
             buffer: String::new(),
+            caret_from_end: 0,
+        }
+    }
+
+    fn caret_byte_pos(&self) -> usize {
+        let mut pos = self.buffer.len().saturating_sub(self.caret_from_end);
+        while pos > 0 && !self.buffer.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    }
+
+    fn insert_at_caret(&mut self, text: &str) -> usize {
+        let remaining = MAX_DRAFT_BYTES.saturating_sub(self.buffer.len());
+        let slice = bounded_prefix(text, remaining);
+        if slice.is_empty() {
+            return 0;
+        }
+        let pos = self.caret_byte_pos();
+        self.buffer.insert_str(pos, slice);
+        slice.len()
+    }
+
+    fn backspace_at_caret(&mut self) {
+        let pos = self.caret_byte_pos();
+        if pos == 0 {
+            return;
+        }
+        if let Some((start, _)) = self.buffer[..pos].char_indices().next_back() {
+            self.buffer.drain(start..pos);
         }
     }
 
@@ -291,6 +328,7 @@ impl RimeComposerEngine {
         }
         draft.buffer.clear();
         draft.buffer.push_str(text);
+        draft.caret_from_end = 0;
         true
     }
 
@@ -380,13 +418,18 @@ impl RimeComposerEngine {
         let draft = self.draft.get_or_insert_with(|| Draft::new(context));
         match event.op {
             RimeOp::Commit | RimeOp::Ascii => {
-                let remaining = MAX_DRAFT_BYTES - draft.buffer.len();
-                draft
-                    .buffer
-                    .push_str(bounded_prefix(&event.text, remaining));
+                draft.insert_at_caret(&event.text);
+            }
+            RimeOp::Pair => {
+                let inserted = draft.insert_at_caret(&event.text);
+                if inserted == event.text.len() {
+                    let close_len = event.text.chars().last().map_or(0, char::len_utf8);
+                    draft.caret_from_end =
+                        (draft.caret_from_end + close_len).min(draft.buffer.len());
+                }
             }
             RimeOp::Backspace => {
-                draft.buffer.pop();
+                draft.backspace_at_caret();
             }
             RimeOp::Composing
             | RimeOp::Context
@@ -413,6 +456,16 @@ impl RimeComposerEngine {
 
     pub(crate) fn draft_text(&self) -> Option<&str> {
         self.draft.as_ref().map(|draft| draft.buffer.as_str())
+    }
+
+    pub(crate) fn caret_from_end(&self) -> usize {
+        self.draft.as_ref().map_or(0, |draft| draft.caret_from_end)
+    }
+
+    pub(crate) fn reset_caret(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.caret_from_end = 0;
+        }
     }
 
     pub(crate) fn context(&self) -> Option<&RimeContext> {
@@ -1226,6 +1279,48 @@ pub fn unpatch_default_ascii_yaml(existing: &str) -> (Option<String>, bool) {
     patch_default_ascii_yaml(Some(existing), false)
 }
 
+pub fn patch_schema_auto_pair_yaml(existing: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[AUTO_PAIR_PATCH_MARKER]);
+    if enabled && patch_value_offset(&yaml, "typeriary/auto_pair_punct").is_none() {
+        let entry = format!("\"typeriary/auto_pair_punct\": true {AUTO_PAIR_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &entry, Some("typeriary/auto_pair_punct")).0;
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
+pub fn patch_schema_half_shape_yaml(existing: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[HALF_SHAPE_PATCH_MARKER]);
+    if enabled && patch_value_offset(&yaml, "typeriary/lock_half_shape").is_none() {
+        let entry = format!("\"typeriary/lock_half_shape\": true {HALF_SHAPE_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &entry, Some("typeriary/lock_half_shape")).0;
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
+pub fn patch_default_half_shape_yaml(
+    existing: Option<&str>,
+    enabled: bool,
+) -> (Option<String>, bool) {
+    let base = existing.unwrap_or("");
+    let mut yaml = remove_patch_lines(base, &[HALF_SHAPE_PATCH_MARKER]);
+    if enabled {
+        let key = free_indexed_key(&yaml, "key_binder/bindings/@before 0");
+        let entry = format!(
+            "\"{key}\": {{when: always, accept: \"Shift+space\", send: space}} {HALF_SHAPE_PATCH_MARKER}"
+        );
+        yaml = insert_schema_patch(&yaml, &entry, None).0;
+    }
+    let result = (!is_empty_patch_doc(&yaml)).then_some(yaml);
+    let changed = result.as_deref() != existing;
+    (result, changed)
+}
+
+pub fn unpatch_default_half_shape_yaml(existing: &str) -> (Option<String>, bool) {
+    patch_default_half_shape_yaml(Some(existing), false)
+}
+
 fn empty_flow_mapping_len(value: &str) -> Option<usize> {
     let inner = value.strip_prefix('{')?;
     let close_rel = inner.find('}')?;
@@ -1469,6 +1564,8 @@ pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
             CANTONESE_PATCH_MARKER,
             CONTEXT_PATCH_MARKER,
             PREDICT_PATCH_MARKER,
+            AUTO_PAIR_PATCH_MARKER,
+            HALF_SHAPE_PATCH_MARKER,
         ],
     );
     let changed = yaml.len() != existing.len();
@@ -2677,5 +2774,81 @@ mod tests {
         let cleaned = remove_patch_lines(&pre_padded_flow, &[PATCH_MARKER]);
         assert!(!cleaned.contains("{ ,") && !cleaned.contains(", \"speller"));
         assert!(cleaned.contains("  \"speller/algebra/+\":"));
+    }
+
+    #[test]
+    fn parses_pair_event_and_composes_nested_pairs_at_caret() -> Result<()> {
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"pair","text":"【】"}"#)?,
+            event(RimeOp::Pair, "【】")
+        );
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"pair","text":"“”"}"#)?,
+            event(RimeOp::Pair, "“”")
+        );
+        for bad in [
+            r#"{"v":1,"op":"pair"}"#,
+            r#"{"v":1,"op":"pair","text":""}"#,
+            r#"{"v":1,"op":"pair","text":"【"}"#,
+            r#"{"v":1,"op":"pair","text":"【】!"}"#,
+            r#"{"v":1,"op":"pair","text":"a\n"}"#,
+        ] {
+            assert!(parse_rime_event(bad).is_err(), "{bad}");
+        }
+
+        let now = Instant::now();
+        let scope = context(1, None);
+        let mut engine = RimeComposerEngine::new();
+        engine.ingest(scope.clone(), event(RimeOp::Pair, "【】"), now);
+        assert_eq!(engine.draft_text(), Some("【】"));
+        assert_eq!(engine.caret_from_end(), "】".len());
+
+        engine.ingest(scope.clone(), event(RimeOp::Pair, "“”"), now);
+        assert_eq!(engine.draft_text(), Some("【“”】"));
+        assert_eq!(engine.caret_from_end(), "”】".len());
+
+        engine.ingest(scope.clone(), event(RimeOp::Commit, "你界"), now);
+        engine.ingest(scope.clone(), event(RimeOp::Backspace, ""), now);
+        engine.ingest(scope.clone(), event(RimeOp::Commit, "好"), now);
+        engine.ingest(scope.clone(), event(RimeOp::Ascii, "!"), now);
+        assert_eq!(engine.draft_text(), Some("【“你好!”】"));
+
+        // sync_from_uia_edit with identical text preserves caret_from_end.
+        assert!(!engine.sync_from_uia_edit(scope.clone(), "【“你好!”】", None));
+        assert_eq!(engine.caret_from_end(), "”】".len());
+
+        let committed = engine.ingest(scope, event(RimeOp::Enter, ""), now).unwrap();
+        assert_eq!(committed.text, "【“你好!”】");
+        Ok(())
+    }
+
+    #[test]
+    fn auto_pair_and_half_shape_patches_round_trip_cleanly() {
+        let base = "patch:\n  schema_list:\n    - schema: rime_ice\n";
+        let (schema_yaml, changed) = patch_schema_auto_pair_yaml(base, true);
+        assert!(changed);
+        assert!(schema_yaml.contains("\"typeriary/auto_pair_punct\": true # typeriary-auto-pair"));
+        let (schema_yaml, changed) = patch_schema_half_shape_yaml(&schema_yaml, true);
+        assert!(changed);
+        assert!(schema_yaml.contains("\"typeriary/lock_half_shape\": true # typeriary-half-shape"));
+        let (unpatched, changed) = unpatch_schema_custom_yaml(&schema_yaml);
+        assert!(changed);
+        assert_eq!(unpatched.as_deref(), Some(base));
+
+        let (default_yaml, changed) = patch_default_half_shape_yaml(Some(base), true);
+        assert!(changed);
+        let default_yaml = default_yaml.unwrap();
+        assert!(default_yaml.contains("Shift+space"));
+        assert!(default_yaml.contains(HALF_SHAPE_PATCH_MARKER));
+        let (default_yaml, changed) = unpatch_default_half_shape_yaml(&default_yaml);
+        assert!(changed);
+        assert_eq!(default_yaml.as_deref(), Some(base));
+
+        let (only_hs, changed) = patch_default_half_shape_yaml(None, true);
+        assert!(changed);
+        assert_eq!(
+            unpatch_default_half_shape_yaml(&only_hs.unwrap()),
+            (None, true)
+        );
     }
 }

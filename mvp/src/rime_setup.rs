@@ -17,11 +17,13 @@ use crate::{
     rime::{
         CANTONESE_DICT_FILE, PROCESSOR, RIME_ASCII_LUA_SCRIPT, RIME_CANTONESE_DICT,
         RIME_CONTEXT_LUA_SCRIPT, RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, WANXIANG_GRAMMAR_FILE,
-        insert_schema_patch, patch_default_ascii_yaml, patch_schema_cantonese_yaml,
-        patch_schema_context_yaml, patch_schema_corrector_yaml, patch_schema_custom_yaml,
-        patch_schema_fuzzy_yaml, patch_schema_grammar_yaml, patch_schema_punct_yaml,
+        insert_schema_patch, patch_default_ascii_yaml, patch_default_half_shape_yaml,
+        patch_schema_auto_pair_yaml, patch_schema_cantonese_yaml, patch_schema_context_yaml,
+        patch_schema_corrector_yaml, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
+        patch_schema_grammar_yaml, patch_schema_half_shape_yaml, patch_schema_punct_yaml,
         patch_value_offset, patch_weasel_custom_yaml_with_theme, unpatch_default_ascii_yaml,
-        unpatch_schema_custom_yaml, unpatch_weasel_custom_yaml, yaml_entry,
+        unpatch_default_half_shape_yaml, unpatch_schema_custom_yaml, unpatch_weasel_custom_yaml,
+        yaml_entry,
     },
 };
 
@@ -649,6 +651,8 @@ pub fn deploy_plugin_with_fuzzy_to(
             patch_schema_grammar_yaml(&yaml, &schema, fuzzy.grammar_model && grammar_ready);
         let (yaml, _) = patch_schema_cantonese_yaml(&yaml, &schema, fuzzy.cantonese_mix);
         let (yaml, _) = patch_schema_context_yaml(&yaml, &schema, fuzzy.context_rerank);
+        let (yaml, _) = patch_schema_auto_pair_yaml(&yaml, fuzzy.auto_pair_punct);
+        let (yaml, _) = patch_schema_half_shape_yaml(&yaml, fuzzy.lock_half_shape);
         if previous.as_deref() != Some(yaml.as_str()) {
             patches.push((schema, path, yaml));
         }
@@ -662,8 +666,11 @@ pub fn deploy_plugin_with_fuzzy_to(
     );
     let default_path = user_dir.join("default.custom.yaml");
     let previous_default = read_optional(&default_path)?;
-    let (next_default, default_changed) =
+    let (next_default, ascii_changed) =
         patch_default_ascii_yaml(previous_default.as_deref(), fuzzy.ascii_commit_code);
+    let (next_default, half_shape_changed) =
+        patch_default_half_shape_yaml(next_default.as_deref(), fuzzy.lock_half_shape);
+    let default_changed = ascii_changed || half_shape_changed;
     let mut lua_changed = false;
     for (name, script) in [
         (PLUGIN, RIME_LUA_SCRIPT),
@@ -768,8 +775,12 @@ pub fn uninstall_plugin_from(user_dir: &Path, deployer: Option<&Path>) -> Result
     }
     let default_path = user_dir.join("default.custom.yaml");
     if let Some(old) = read_optional(&default_path)? {
-        let (yaml, changed) = unpatch_default_ascii_yaml(&old);
-        if changed {
+        let (yaml, ascii_changed) = unpatch_default_ascii_yaml(&old);
+        let (yaml, hs_changed) = match yaml {
+            Some(ref text) => unpatch_default_half_shape_yaml(text),
+            None => (None, false),
+        };
+        if ascii_changed || hs_changed {
             match yaml {
                 Some(yaml) => atomic_write(&default_path, yaml.as_bytes(), true)?,
                 None => fs::remove_file(&default_path)?,
@@ -983,7 +994,7 @@ mod windows_setup {
         uninstall_plugin_from(&user_dir, deployer.as_deref())
     }
 
-    #[derive(Clone, Copy, Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub enum RimeSetupAction {
         Install,
@@ -991,6 +1002,8 @@ mod windows_setup {
         InstallRimeIce,
         #[serde(rename = "install_grammar")]
         InstallGrammar,
+        #[serde(rename = "setup_all")]
+        SetupAll,
         Deploy,
         Uninstall,
     }
@@ -1001,6 +1014,10 @@ mod windows_setup {
         pub action: Option<RimeSetupAction>,
         pub logs: Vec<String>,
         pub error: Option<String>,
+        pub step_index: u8,
+        pub step_total: u8,
+        pub step_label: Option<String>,
+        pub warning: Option<String>,
     }
 
     #[derive(Default)]
@@ -1019,11 +1036,36 @@ mod windows_setup {
             extra_schemas: Vec<String>,
             fuzzy: RimeFuzzyConfig,
         ) -> Result<()> {
+            self.start_with_options(action, extra_schemas, fuzzy, true)
+        }
+
+        pub fn start_setup_all(&self, include_grammar: bool, fuzzy: RimeFuzzyConfig) -> Result<()> {
+            self.start_with_options(
+                RimeSetupAction::SetupAll,
+                Vec::new(),
+                fuzzy,
+                include_grammar,
+            )
+        }
+
+        fn start_with_options(
+            &self,
+            action: RimeSetupAction,
+            extra_schemas: Vec<String>,
+            fuzzy: RimeFuzzyConfig,
+            include_grammar: bool,
+        ) -> Result<()> {
             let mut job = self.job.lock().unwrap();
             ensure!(!job.running, "a RIME setup operation is already running");
+            let step_total = if action == RimeSetupAction::SetupAll {
+                if include_grammar { 4 } else { 3 }
+            } else {
+                0
+            };
             *job = RimeSetupJob {
                 running: true,
                 action: Some(action),
+                step_total,
                 ..Default::default()
             };
             let shared = Arc::clone(&self.job);
@@ -1031,10 +1073,23 @@ mod windows_setup {
                 .name("RIME setup".into())
                 .spawn(move || {
                     let log = |line: String| shared.lock().unwrap().logs.push(line);
+                    let on_step = |idx: u8, total: u8, label: &str| {
+                        let mut job = shared.lock().unwrap();
+                        job.step_index = idx;
+                        job.step_total = total;
+                        job.step_label = Some(label.to_owned());
+                    };
+                    let mut warning = None;
                     let result = match action {
                         RimeSetupAction::Install => install(&log, &fuzzy),
                         RimeSetupAction::InstallRimeIce => install_rime_ice(&log, &fuzzy),
                         RimeSetupAction::InstallGrammar => install_grammar(&log, &fuzzy),
+                        RimeSetupAction::SetupAll => {
+                            setup_all(include_grammar, &on_step, &log, &fuzzy).map(|(res, warn)| {
+                                warning = warn;
+                                res
+                            })
+                        }
                         RimeSetupAction::Deploy => {
                             log("正在部署小狼毫采集插件…".into());
                             deploy_plugin(&extra_schemas, &fuzzy)
@@ -1046,8 +1101,10 @@ mod windows_setup {
                     };
                     let mut job = shared.lock().unwrap();
                     job.running = false;
+                    job.step_label = None;
                     match result {
                         Ok(result) => {
+                            job.warning = warning;
                             job.logs
                                 .push(format!("RIME 用户目录  {}", result.user_dir.display()));
                             if !result.updated_schemas.is_empty() {
@@ -1074,72 +1131,87 @@ mod windows_setup {
         }
     }
 
-    fn install(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
-        if locations().1.is_none() {
-            let manual_install = |reason: String| {
-                let hint = weasel_manual_install_hint(&reason);
-                log(hint.clone());
-                anyhow::Error::msg(hint)
-            };
-            let args = [
-                "install",
-                "--id",
-                "Rime.Weasel",
-                "-e",
-                "--accept-source-agreements",
-                "--accept-package-agreements",
-                "--silent",
-            ];
-            log(format!("winget {}", args.join(" ")));
-            let files = InstallLogs::new()?;
-            let mut stdout = files.open("stdout")?;
-            let mut stderr = files.open("stderr")?;
-            // Keep the installer independent of GUI and daemon lifetime.
-            let mut command = quiet_command(Path::new("winget.exe"));
-            apply_windows_proxy(&mut command);
-            let mut child = command
-                .args(args)
-                .stdout(files.writer("stdout")?)
-                .stderr(files.writer("stderr")?)
-                .spawn()
-                .map_err(|err| {
-                    if err.kind() == io::ErrorKind::NotFound {
-                        manual_install("未找到 winget.exe".into())
-                    } else {
-                        manual_install(format!("无法启动 winget.exe（{err}）"))
-                    }
-                })?;
-            let deadline = Instant::now() + Duration::from_secs(300);
-            let status = loop {
-                let status = child.try_wait().context("wait for winget.exe")?;
-                stdout.drain(status.is_some(), log)?;
-                stderr.drain(status.is_some(), log)?;
-                if let Some(status) = status {
-                    break status;
+    fn install_weasel_only(log: &impl Fn(String)) -> Result<()> {
+        if locations().1.is_some() {
+            log("已检测到小狼毫。".into());
+            return Ok(());
+        }
+        let manual_install = |reason: String| {
+            let hint = weasel_manual_install_hint(&reason);
+            log(hint.clone());
+            anyhow::Error::msg(hint)
+        };
+        let args = [
+            "install",
+            "--id",
+            "Rime.Weasel",
+            "-e",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+            "--silent",
+        ];
+        log(format!("winget {}", args.join(" ")));
+        let files = InstallLogs::new()?;
+        let mut stdout = files.open("stdout")?;
+        let mut stderr = files.open("stderr")?;
+        // Keep the installer independent of GUI and daemon lifetime.
+        let mut command = quiet_command(Path::new("winget.exe"));
+        apply_windows_proxy(&mut command);
+        let mut child = command
+            .args(args)
+            .stdout(files.writer("stdout")?)
+            .stderr(files.writer("stderr")?)
+            .spawn()
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    manual_install("未找到 winget.exe".into())
+                } else {
+                    manual_install(format!("无法启动 winget.exe（{err}）"))
                 }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(manual_install(
-                        "winget 安装小狼毫超时（超过 5 分钟）".into(),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(150));
-            };
-            log(format!("winget 退出状态  {status}"));
-            if !status.success() {
-                return Err(manual_install(format!("winget 安装小狼毫失败（{status}）")));
+            })?;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let status = loop {
+            let status = child.try_wait().context("wait for winget.exe")?;
+            stdout.drain(status.is_some(), log)?;
+            stderr.drain(status.is_some(), log)?;
+            if let Some(status) = status {
+                break status;
             }
-            if locations().1.is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(manual_install(
-                    "winget 安装完成后仍未找到 WeaselDeployer.exe".into(),
+                    "winget 安装小狼毫超时（超过 5 分钟）".into(),
                 ));
             }
-        } else {
-            log("已检测到小狼毫。".into());
+            thread::sleep(Duration::from_millis(150));
+        };
+        log(format!("winget 退出状态  {status}"));
+        if !status.success() {
+            return Err(manual_install(format!("winget 安装小狼毫失败（{status}）")));
         }
+        if locations().1.is_none() {
+            return Err(manual_install(
+                "winget 安装完成后仍未找到 WeaselDeployer.exe".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn install(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
+        install_weasel_only(log)?;
         log("正在部署小狼毫采集插件…".into());
         deploy_plugin(&[], fuzzy)
+    }
+
+    fn install_rime_ice_files_only(user_dir: &Path, log: &impl Fn(String)) -> Result<()> {
+        let override_url = match env::var("TYPERIARY_RIME_ICE_URL") {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(err) => return Err(err).context("无法读取 TYPERIARY_RIME_ICE_URL"),
+        };
+        let source = resolve_rime_ice_source(override_url.as_deref())?;
+        install_ice_source(source, user_dir, log)
     }
 
     fn install_rime_ice(
@@ -1148,13 +1220,7 @@ mod windows_setup {
     ) -> Result<RimeActionResult> {
         let (user_dir, deployer) = locations();
         ensure!(deployer.is_some(), "请先安装小狼毫，再安装雾凇拼音。");
-        let override_url = match env::var("TYPERIARY_RIME_ICE_URL") {
-            Ok(value) => Some(value),
-            Err(env::VarError::NotPresent) => None,
-            Err(err) => return Err(err).context("无法读取 TYPERIARY_RIME_ICE_URL"),
-        };
-        let source = resolve_rime_ice_source(override_url.as_deref())?;
-        install_ice_source(source, &user_dir, log)?;
+        install_rime_ice_files_only(&user_dir, log)?;
         log("正在应用拼音设置并重新部署小狼毫…".into());
         deploy_plugin(&["rime_ice".into()], fuzzy)
     }
@@ -1387,6 +1453,21 @@ mod windows_setup {
         }
     }
 
+    fn install_asset_file_only(
+        spec: &RimeAssetSpec,
+        env_var: &str,
+        user_dir: &Path,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        let override_url = match env::var(env_var) {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(err) => return Err(err).with_context(|| format!("无法读取 {env_var}")),
+        };
+        let source = resolve_asset_source(spec, override_url.as_deref())?;
+        install_asset_source(spec, source, user_dir, log)
+    }
+
     fn install_asset(
         spec: &RimeAssetSpec,
         env_var: &str,
@@ -1395,15 +1476,18 @@ mod windows_setup {
     ) -> Result<RimeActionResult> {
         let (user_dir, deployer) = locations();
         ensure!(deployer.is_some(), "请先安装小狼毫，再安装{}。", spec.label);
-        let override_url = match env::var(env_var) {
-            Ok(value) => Some(value),
-            Err(env::VarError::NotPresent) => None,
-            Err(err) => return Err(err).with_context(|| format!("无法读取 {env_var}")),
-        };
-        let source = resolve_asset_source(spec, override_url.as_deref())?;
-        install_asset_source(spec, source, &user_dir, log)?;
+        install_asset_file_only(spec, env_var, &user_dir, log)?;
         log(format!("正在挂载{}并重新部署小狼毫…", spec.label));
         deploy_plugin(&[], fuzzy)
+    }
+
+    fn install_grammar_file_only(user_dir: &Path, log: &impl Fn(String)) -> Result<()> {
+        install_asset_file_only(
+            &WANXIANG_GRAMMAR_SPEC,
+            "TYPERIARY_RIME_GRAMMAR_URL",
+            user_dir,
+            log,
+        )
     }
 
     fn install_grammar(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
@@ -1412,6 +1496,77 @@ mod windows_setup {
             "TYPERIARY_RIME_GRAMMAR_URL",
             log,
             fuzzy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setup_all_with(
+        include_grammar: bool,
+        on_step: &impl Fn(u8, u8, &str),
+        log: &impl Fn(String),
+        get_locations: impl Fn() -> (PathBuf, bool),
+        install_weasel: impl FnOnce() -> Result<()>,
+        install_ice: impl FnOnce(&Path) -> Result<()>,
+        install_gram: impl FnOnce(&Path) -> Result<()>,
+        deploy: impl FnOnce() -> Result<RimeActionResult>,
+    ) -> Result<(RimeActionResult, Option<String>)> {
+        let total = if include_grammar { 4 } else { 3 };
+
+        on_step(1, total, "检查并安装小狼毫");
+        if !get_locations().1 {
+            install_weasel()?;
+        } else {
+            log("已检测到小狼毫，跳过安装。".into());
+        }
+
+        let (user_dir, _) = get_locations();
+        on_step(2, total, "安装雾凇拼音词库");
+        if !user_dir.join("rime_ice.schema.yaml").is_file() {
+            install_ice(&user_dir)?;
+        } else {
+            log("已检测到雾凇拼音，跳过下载。".into());
+        }
+
+        let mut warning = None;
+        if include_grammar {
+            on_step(3, total, "下载万象语法模型");
+            if asset_file_size(&user_dir, WANXIANG_GRAMMAR_FILE) == 0 {
+                if let Err(err) = install_gram(&user_dir) {
+                    let msg = format!(
+                        "万象语法模型下载未完成（{err:#}），已先部署雾凇拼音与采集插件，可稍后一键补装。"
+                    );
+                    log(msg.clone());
+                    warning = Some(msg);
+                }
+            } else {
+                log("已检测到万象语法模型，跳过下载。".into());
+            }
+        }
+
+        on_step(total, total, "部署插件与最佳配置");
+        log("正在应用最佳配置并部署小狼毫…".into());
+        let result = deploy()?;
+        Ok((result, warning))
+    }
+
+    fn setup_all(
+        include_grammar: bool,
+        on_step: &impl Fn(u8, u8, &str),
+        log: &impl Fn(String),
+        fuzzy: &RimeFuzzyConfig,
+    ) -> Result<(RimeActionResult, Option<String>)> {
+        setup_all_with(
+            include_grammar,
+            on_step,
+            log,
+            || {
+                let (dir, deployer) = locations();
+                (dir, deployer.is_some())
+            },
+            || install_weasel_only(log),
+            |user_dir| install_rime_ice_files_only(user_dir, log),
+            |user_dir| install_grammar_file_only(user_dir, log),
+            || deploy_plugin(&["rime_ice".into()], fuzzy),
         )
     }
 
@@ -1872,6 +2027,64 @@ mod windows_setup {
                 .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
                 .collect();
             assert!(leftovers.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn setup_all_skips_installed_and_degrades_gracefully_on_grammar_failure() -> Result<()> {
+            let dir = crate::test_support::ScratchDir::new()?;
+            let user_dir = dir.path().join("rime");
+            fs::create_dir(&user_dir)?;
+            fs::write(user_dir.join("rime_ice.schema.yaml"), "ice")?;
+
+            // Case 1: include_grammar = true, grammar fails -> warning returned, deploy still runs once.
+            let steps = RefCell::new(Vec::new());
+            let deployed = RefCell::new(0usize);
+            let (_, warning) = setup_all_with(
+                true,
+                &|idx, total, label| steps.borrow_mut().push((idx, total, label.to_owned())),
+                &|_| {},
+                || (user_dir.clone(), true),
+                || anyhow::bail!("should skip weasel"),
+                |_| anyhow::bail!("should skip ice"),
+                |_| anyhow::bail!("simulated network timeout"),
+                || {
+                    *deployed.borrow_mut() += 1;
+                    Ok(RimeActionResult {
+                        user_dir: user_dir.clone(),
+                        updated_schemas: vec!["rime_ice".into()],
+                        lua_changed: true,
+                        redeployed: true,
+                    })
+                },
+            )?;
+            assert_eq!(*deployed.borrow(), 1);
+            assert!(warning.is_some_and(|w| w.contains("万象语法模型下载未完成")));
+            assert_eq!(steps.borrow().len(), 4);
+            assert_eq!(steps.borrow()[0].1, 4);
+
+            // Case 2: include_grammar = false -> only 3 steps, no warning.
+            let steps2 = RefCell::new(Vec::new());
+            let (_, warning2) = setup_all_with(
+                false,
+                &|idx, total, label| steps2.borrow_mut().push((idx, total, label.to_owned())),
+                &|_| {},
+                || (user_dir.clone(), true),
+                || anyhow::bail!("should skip weasel"),
+                |_| anyhow::bail!("should skip ice"),
+                |_| anyhow::bail!("should skip grammar"),
+                || {
+                    Ok(RimeActionResult {
+                        user_dir: user_dir.clone(),
+                        updated_schemas: vec!["rime_ice".into()],
+                        lua_changed: false,
+                        redeployed: true,
+                    })
+                },
+            )?;
+            assert!(warning2.is_none());
+            assert_eq!(steps2.borrow().len(), 3);
+            assert_eq!(steps2.borrow()[2].0, 3);
             Ok(())
         }
     }
@@ -2465,6 +2678,8 @@ mod tests {
             cantonese_mix: false,
             context_rerank: false,
             ascii_commit_code: false,
+            auto_pair_punct: false,
+            lock_half_shape: false,
             ..Default::default()
         };
         deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &disabled)?;
@@ -2478,6 +2693,8 @@ mod tests {
         assert!(!ice_disabled.contains("grammar/language"));
         assert!(!ice_disabled.contains("typeriary_cantonese"));
         assert!(!ice_disabled.contains("lua_filter@*typeriary_context"));
+        assert!(!ice_disabled.contains("typeriary/auto_pair_punct"));
+        assert!(!ice_disabled.contains("typeriary/lock_half_shape"));
 
         deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &enabled)?;
         assert!(dir.path().join("weasel.custom.yaml").exists());
@@ -2486,6 +2703,13 @@ mod tests {
             fs::read_to_string(dir.path().join("default.custom.yaml"))?
                 .contains(ASCII_SWITCH_PATCH_MARKER)
         );
+        assert!(
+            fs::read_to_string(dir.path().join("default.custom.yaml"))?
+                .contains(crate::rime::HALF_SHAPE_PATCH_MARKER)
+        );
+        let ice_enabled = fs::read_to_string(dir.path().join("rime_ice.custom.yaml"))?;
+        assert!(ice_enabled.contains("typeriary/auto_pair_punct"));
+        assert!(ice_enabled.contains("typeriary/lock_half_shape"));
         uninstall_plugin_from(dir.path(), None)?;
         assert!(!dir.path().join("weasel.custom.yaml").exists());
         assert!(!dir.path().join(CANTONESE_DICT_FILE).exists());

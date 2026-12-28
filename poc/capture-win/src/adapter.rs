@@ -64,12 +64,14 @@ struct Config {
     rules: Vec<RuleConfig>,
 }
 
+#[derive(Clone)]
 struct Rule {
     target: Target,
     title_regex: Option<Regex>,
     paths: Arc<[TitlePath]>,
 }
 
+#[derive(Clone)]
 pub struct Adapters {
     rules: HashMap<String, Rule>,
     pub blocked_processes: Vec<String>,

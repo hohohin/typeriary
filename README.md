@@ -140,6 +140,7 @@ flowchart LR
 | `typeriary llm unload` | 停止受管内置实例（外部共享服务须满足身份授权与全空闲校验） |
 | `typeriary stats --json` · `typeriary recall "发布清单" --limit 5` | 统计记忆量或按关键词、`--peer`、`--app` 检索有效提交 |
 | `typeriary compile --perspective daily --register-peers --audit` | 使用离线 Mock 或 `--use-config` 生成复盘报告并打印脱敏审计（临时密钥仅支持 `--api-key-stdin`，严禁明文 `--api-key`） |
+| `typeriary rime setup-all [--no-grammar]` | 一键配齐小狼毫、雾凇拼音、可选万象语法模型并单次部署插件 |
 | `typeriary rime install-grammar` | 从 CLI 流式安装并挂载万象中文语法模型 |
 | `typeriary voice status\|install\|check` | 查看、安装或自检离线 `sherpa-onnx` 语音输入组件 |
 | `typeriary hud` | 独立运行全局记忆检索浮窗监听 |
@@ -149,13 +150,15 @@ flowchart LR
 
 ### 安装脚本与哈希核验
 
+普通用户可直接下载 Release 中的 `Typeriary-Setup-1.0.0-x64.exe` 双击一键安装；命令行或便携场景可用下方脚本与压缩包：
+
 ```powershell
 # 手动校验 Release 压缩包
 Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip
 
 # install.ps1 常用参数
 .\packaging\install.ps1                  # 拉取最新 Release、校验 SHA-256 并创建开始菜单快捷方式
-.\packaging\install.ps1 -Version v0.11.0  # 安装指定 tag 版本
+.\packaging\install.ps1 -Version v1.0.0  # 安装指定 tag 版本
 .\packaging\install.ps1 -NoShortcut      # 安装但跳过开始菜单快捷方式
 .\packaging\install.ps1 -FromLocal       # 从当前本地工作区编译安装
 .\packaging\install.ps1 -Uninstall       # 卸载程序、清理 PATH、快捷方式与自启项（保留个人数据）
