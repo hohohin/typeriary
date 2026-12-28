@@ -868,6 +868,39 @@ fn default_ui_theme() -> String {
     crate::theme::DEFAULT_UI_THEME.into()
 }
 
+/// Auto-update preferences persisted in `config.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfig {
+    pub auto_check: bool,
+    pub auto_download: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_download: true,
+        }
+    }
+}
+
+impl UpdateConfig {
+    fn updated(self, patch: UpdateConfigUpdate) -> Self {
+        Self {
+            auto_check: patch.auto_check.unwrap_or(self.auto_check),
+            auto_download: patch.auto_download.unwrap_or(self.auto_download),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConfigUpdate {
+    pub auto_check: Option<bool>,
+    pub auto_download: Option<bool>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GuiConfig {
@@ -921,6 +954,8 @@ pub struct GuiConfig {
     pub rime_fuzzy: RimeFuzzyConfig,
     #[serde(default)]
     pub voice_input: VoiceInputConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
     pub translate: TranslateConfig,
     pub timeout_secs: u64,
     pub disable_wechat: bool,
@@ -957,6 +992,7 @@ impl Default for GuiConfig {
             daily_review: DailyReviewConfig::default(),
             rime_fuzzy: RimeFuzzyConfig::default(),
             voice_input: VoiceInputConfig::default(),
+            update: UpdateConfig::default(),
             translate: TranslateConfig::default(),
             timeout_secs: 180,
             disable_wechat: false,
@@ -1004,6 +1040,8 @@ pub struct PublicConfig {
     pub rime_fuzzy: RimeFuzzyConfig,
     #[serde(default)]
     pub voice_input: VoiceInputConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
     pub translate: PublicTranslateConfig,
     pub timeout_secs: u64,
     pub disable_wechat: bool,
@@ -1059,6 +1097,8 @@ pub struct ConfigUpdate {
     pub rime_fuzzy: Option<RimeFuzzyUpdate>,
     #[serde(default)]
     pub voice_input: Option<VoiceInputUpdate>,
+    #[serde(default)]
+    pub update: Option<UpdateConfigUpdate>,
     pub translate: Option<TranslateUpdate>,
     pub timeout_secs: Option<u64>,
     pub disable_wechat: Option<bool>,
@@ -1525,6 +1565,10 @@ impl GuiConfig {
             voice_input: self
                 .voice_input
                 .updated(update.voice_input.unwrap_or_default()),
+            update: self
+                .update
+                .clone()
+                .updated(update.update.unwrap_or_default()),
             translate: self.translate.updated(update.translate.unwrap_or_default()),
             timeout_secs: update.timeout_secs.unwrap_or(self.timeout_secs),
             disable_wechat: update.disable_wechat.unwrap_or(self.disable_wechat),
@@ -1643,6 +1687,7 @@ impl GuiConfig {
             daily_review: self.daily_review.clone(),
             rime_fuzzy: self.rime_fuzzy,
             voice_input: self.voice_input,
+            update: self.update.clone(),
             translate: self.translate.public(),
             timeout_secs: self.timeout_secs,
             disable_wechat: self.disable_wechat,
@@ -1868,6 +1913,7 @@ fn diff_config_fields(before: &GuiConfig, after: &GuiConfig) -> (Vec<String>, bo
         &after.voice_input,
         routing = false
     );
+    check!("update", &before.update, &after.update, routing = false);
     check!(
         "translate",
         &before.translate,
@@ -2501,6 +2547,66 @@ mod tests {
         fs::write(dir.path().join("config.json"), invalid_v2.to_string())?;
         assert!(GuiConfig::load(dir.path()).is_err());
         assert!(GuiConfig::load_and_migrate(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn update_config_defaults_and_revision_conflict_detection() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let raw_without_update = serde_json::json!({
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "mode": "builtin_local"
+        });
+        fs::write(
+            dir.path().join("config.json"),
+            raw_without_update.to_string(),
+        )?;
+
+        let cfg = GuiConfig::load(dir.path())?;
+        assert!(cfg.update.auto_check);
+        assert!(cfg.update.auto_download);
+        assert!(is_locked_config_key_allowed("update"));
+
+        let rev0 = cfg.config_revision;
+        let saved = GuiConfig::update_serialized(
+            dir.path(),
+            Some(rev0),
+            |_| Ok(()),
+            |c| {
+                c.updated(ConfigUpdate {
+                    update: Some(UpdateConfigUpdate {
+                        auto_check: Some(false),
+                        auto_download: None,
+                    }),
+                    ..Default::default()
+                })
+            },
+        )?;
+        let rev1 = match saved {
+            ConfigSaveOutcome::Saved { config, .. } => {
+                assert!(!config.update.auto_check);
+                assert!(config.update.auto_download);
+                config.config_revision
+            }
+            ConfigSaveOutcome::Conflict { .. } => bail!("unexpected conflict"),
+        };
+        assert!(rev1 > rev0);
+
+        let conflict = GuiConfig::update_serialized(
+            dir.path(),
+            Some(rev0),
+            |_| Ok(()),
+            |c| {
+                c.updated(ConfigUpdate {
+                    update: Some(UpdateConfigUpdate {
+                        auto_check: Some(true),
+                        auto_download: None,
+                    }),
+                    ..Default::default()
+                })
+            },
+        )?;
+        assert!(matches!(conflict, ConfigSaveOutcome::Conflict { .. }));
         Ok(())
     }
 }

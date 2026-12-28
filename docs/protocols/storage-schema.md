@@ -17,6 +17,7 @@
   llm/
     runtime-state.json           受 DPAPI 令牌保护的内置 llama-server 实例状态
   voice/                         离线 sherpa-onnx 运行时与 SenseVoiceSmall int8 模型
+  updates/                       GitHub Release 自动更新缓存（state.json 与经 SHA-256 校验的安装包）
 
 <llm_root>/                      默认 <data_dir>/llm/，可独立配置到其他本地磁盘
   runtime/<build>/<backend>/     llama-server（b13368）及配套 DLL
@@ -203,6 +204,6 @@ CREATE TABLE scheduled_runs (
 - **每日自动复盘（Phase 2）**：`daily_review`（`enabled`: 默认 `false`, `local_time`: 默认 `"21:00"`, `target`: `follow_main` | `{ kind: "builtin", preset }` | `external_local` | `remote_api`）。
 - **已移除的翻译独立 API 字段**：`translate` 中不再包含 `provider_mode`、`local_model`、`api_endpoint`、`api_model`、`api_key`、`clear_api_key`，提交更新及显式 v2 配置一律返回校验错误（HTTP `400`）。
 - **v1 → v2 启动静默迁移**：老版本（缺 `schema_version` 或 `< 2` 且含旧字段/旧模式）在 `GuiConfig::load_and_migrate`（`GuiServer::start` 与 `daemon::run` 启动时）自动无损升级为 v2 并原子回写：丢弃所有已移除的 `translate.*` 远程字段（保证翻译绝不走旧远程 API），将旧 `local_model` 映射至 `builtin.preset`，将旧 `custom_api` 的有效 HTTPS 复盘配置迁入 `remote_api`（同时绑定 `api_key_origin` 并经 DPAPI 保护），其余无效/非 HTTPS 端点回落至 `builtin_local`。`GuiConfig::load` 保持只读不修改磁盘。
-- **桌面与隐私锁字段**：`privacy_lock`、`analysis_think`、`blocked_processes`、`retention_days`、`adapters_path`、`autostart`、`minimize_to_tray`、`recall_hud_enabled`、`recall_hud_hotkey`、`ui_theme`、`ui_color_mode`、`onboarding_dismissed`、`window_bounds`、`rime_fuzzy`、`voice_input`、`prompts`。
+- **桌面与隐私锁字段**：`privacy_lock`、`analysis_think`、`blocked_processes`、`retention_days`、`adapters_path`、`autostart`、`minimize_to_tray`、`recall_hud_enabled`、`recall_hud_hotkey`、`ui_theme`、`ui_color_mode`、`onboarding_dismissed`、`window_bounds`、`rime_fuzzy`、`voice_input`、`update`（`auto_check`、`auto_download`，均默认 `true`）、`prompts`。
 
 Windows 保存配置时，外部本机与公网 API Key 分别使用当前用户 DPAPI 保护（`dpapi:` 十六进制前缀），并严格绑定 `api_key_origin`（更改来源自动清空）。`PublicConfig` 仅暴露 `has_api_key`、`api_key_hint` 与 `api_key_origin`。主密钥 `load_or_create_vault_key` 优先解析 `TYPERIARY_VAULT_KEY`（64 位十六进制），缺失时读取 DPAPI 保护的 `vault.key`（兼容旧版纯文本）。见 [配置与密钥](../../mvp/src/config.rs)。

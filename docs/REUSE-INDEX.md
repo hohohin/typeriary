@@ -65,6 +65,7 @@
 | [voice_input/](../mvp/src/voice_input/mod.rs) | `AltHoldMachine`, `WaveformHistory`, `VoiceHudPhase`, `VoiceWidthAnim`, `VoiceCoordinator`, `ASR_IDLE_UNLOAD`, `COUNTDOWN_WARNING_SECS` | 模块化（`state`/`hook`/`hud`/`worker`）小狼毫激活时长按右 Alt 触发纯本地离线语音输入、并发预热与空闲卸载、`KEYEVENTF_UNICODE` 上屏及 Firefly 真胶囊 Voice HUD |
 | [doctor.rs](../mvp/src/doctor.rs) · [mcp.rs](../mvp/src/mcp.rs) | `CheckStatus`, `DoctorCheck`, `DoctorReport`, `run_doctor`, `run_stdio`, `handle_json_line` | 环境/硬件/模型/密钥状态诊断与 stdio MCP JSON-RPC 工具分发 |
 | [gui_server.rs](../mvp/src/gui_server.rs) · [gui_window.rs](../mvp/src/gui_window.rs) | `GuiServer`, `TrayMenuState`, `gui_window::run`, `sync_autostart` | 回环 HTTP 服务、隐私锁 423 门控与白名单、SSR 首屏、WebView2 窗口几何持久化、深色托盘与自启同步 |
+| [updater.rs](../mvp/src/updater.rs) | `CURRENT_VERSION`, `SemVer`, `UpdateSourceConfig`, `UpdatePhase`, `UpdateStatus`, `AppUpdateManager`, `parse_sha256_for_asset` | GitHub Release 自动更新检测（`ETag` `304` + `302` 回退）、HTTPS/域名白名单与重定向校验、流式下载双重 `SHA256SUMS.txt` 核验与静默重启安装 |
 | [app_icon.rs](../mvp/src/app_icon.rs) · [app_icon_render.rs](../mvp/src/app_icon_render.rs) | `favicon_ico_bytes`, `favicon_ico_bytes_for`, `tao_icon`, `tao_icon_for`, `create_tray_icon`, `create_tray_icon_for`, `APP_ICON_SIZES`, `IconPalette`, `render_rgba`, `encode_ico` | 窗口、按任务栏实时 DPI 缩放的托盘图标、PE 资源与 `/favicon.ico` 共享的品牌图标渲染 |
 
 ## WebView2 控制台共享样式与交互基元（[gui.html](../mvp/src/gui.html)）

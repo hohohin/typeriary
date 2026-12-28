@@ -56,8 +56,8 @@ flowchart LR
 适用环境：**Windows 10 / 11（x86_64）**，系统需具备 WebView2 Runtime（Windows 11 默认自带）。[下载 GitHub Release](https://github.com/hohohin/typeriary/releases) · [版本变更](CHANGELOG.md)
 
 1. **下载与启动**
-   在 [GitHub Releases](https://github.com/hohohin/typeriary/releases) 下载最新 `typeriary-windows-x86_64.zip`，解压后双击 **`typeriary-gui.exe`** 即可打开本地记忆控制台。
-   也可以直接在 PowerShell 运行安装脚本（自动校验 SHA-256、安装至 `%LOCALAPPDATA%\Typeriary\bin`、写入当前用户 `PATH` 并创建「开始菜单 → Typeriary」快捷方式）：
+   在 [GitHub Releases](https://github.com/hohohin/typeriary/releases) 下载最新 **`Typeriary-Setup-<version>-x64.exe`** 一键安装（自动静默清理散落的旧绿色版残留与失效 `PATH`/自启项，完整保留全部历史记忆、隐私词表与已下载模型；安装后可在控制台 **`软件更新`** 标签页自动检测并后台校验 GitHub Release 新版本，仅在你点击「立即重启更新」时执行升级）。
+   也可以下载 `typeriary-windows-x86_64.zip` 解压即用，或直接在 PowerShell 运行安装脚本：
    ```powershell
    .\packaging\install.ps1
    ```
@@ -150,7 +150,7 @@ flowchart LR
 
 ### 安装脚本与哈希核验
 
-普通用户可直接下载 Release 中的 `Typeriary-Setup-1.0.0-x64.exe` 双击一键安装；命令行或便携场景可用下方脚本与压缩包：
+普通用户可直接下载 Release 中的 `Typeriary-Setup-1.1.0-x64.exe` 双击一键安装；命令行或便携场景可用下方脚本与压缩包：
 
 ```powershell
 # 手动校验 Release 压缩包
@@ -158,7 +158,7 @@ Get-FileHash -Algorithm SHA256 .\typeriary-windows-x86_64.zip
 
 # install.ps1 常用参数
 .\packaging\install.ps1                  # 拉取最新 Release、校验 SHA-256 并创建开始菜单快捷方式
-.\packaging\install.ps1 -Version v1.0.0  # 安装指定 tag 版本
+.\packaging\install.ps1 -Version v1.1.0  # 安装指定 tag 版本
 .\packaging\install.ps1 -NoShortcut      # 安装但跳过开始菜单快捷方式
 .\packaging\install.ps1 -FromLocal       # 从当前本地工作区编译安装
 .\packaging\install.ps1 -Uninstall       # 卸载程序、清理 PATH、快捷方式与自启项（保留个人数据）

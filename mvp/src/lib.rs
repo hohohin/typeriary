@@ -23,6 +23,7 @@ pub mod theme;
 pub mod translate;
 #[cfg(windows)]
 pub mod translate_hud;
+pub mod updater;
 pub mod voice_asr;
 pub mod voice_input;
 

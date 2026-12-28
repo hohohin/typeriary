@@ -130,6 +130,40 @@
     nav button[aria-selected=true], nav button[aria-selected=true]:hover {
       color: var(--sidebar-active-text); background: var(--sidebar-active-bg); font-weight: 650;
     }
+    .nav-badge-dot {
+      flex: none; width: 7px; height: 7px; border-radius: 50%; margin-inline-start: auto;
+      background: var(--spark); box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .nav-badge-dot.ready { animation: updateDotPulse 2.2s ease-in-out infinite; }
+    @keyframes updateDotPulse {
+      0%, 100% { box-shadow: 0 0 0 2px var(--accent-soft); }
+      50% { box-shadow: 0 0 0 5px var(--accent-soft); }
+    }
+    .update-hero-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 16px; }
+    .update-version-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; }
+    .update-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .update-release-card {
+      display: grid; gap: 10px; padding: 14px 16px; border-radius: var(--r-card);
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+    }
+    .update-release-card:not([hidden]) { animation: panelIn 180ms var(--ease-out); }
+    .update-notes {
+      margin: 0; padding: 12px 14px; border-radius: var(--r-input);
+      background: var(--bg-field); border: 1px solid var(--border-subtle);
+      max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+      font-family: var(--mono); font-size: .86rem; line-height: 1.55; color: var(--text-primary);
+    }
+    .update-badge-pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px;
+      border-radius: var(--r-pill); font-size: .82rem; font-weight: 600;
+      background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle);
+    }
+    .update-badge-pill.good { background: var(--success-soft); color: var(--success-text); border-color: transparent; }
+    .update-badge-pill.accent { background: var(--accent-soft); color: var(--accent-text); border-color: transparent; }
+    .update-badge-pill.warn { background: var(--warning-soft); color: var(--warning-text); border-color: transparent; }
+    .update-badge-pill.bad { background: var(--danger-soft); color: var(--danger-text); border-color: transparent; }
+    .update-progress-wrap { display: grid; gap: 6px; }
+    .update-guarantee { margin: 0; line-height: 1.55; }
     .sidebar-footer { margin-top: auto; display: grid; gap: 10px; }
     .daemon-card { padding: 12px; background: var(--sidebar-card-bg); border: 1px solid var(--sidebar-card-border); border-radius: var(--r-card); color: var(--sidebar-text); }
     .capture { display: flex; align-items: center; gap: 8px; }
@@ -181,7 +215,7 @@
     .columns { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); align-items: start; gap: 16px; }
     .review-columns { grid-template-columns: minmax(300px, 356px) minmax(0, 1fr); }
     .memory-columns { grid-template-columns: minmax(0,1.25fr) minmax(0,1fr); }
-    #page-model, #page-translate { max-width: 880px; }
+    #page-model, #page-translate, #page-update { max-width: 880px; }
     .panel { min-width: 0; border: 1px solid var(--border-subtle); background: var(--bg-surface); border-radius: var(--r-panel); box-shadow: var(--shadow); padding: 20px; }
 
     .segmented { display: flex; gap: 3px; padding: 3px; background: var(--bg-elevated); border-radius: var(--r-pill); border: 1px solid var(--border-subtle); }
@@ -773,7 +807,8 @@
       .theme-actions { display: grid; grid-template-columns: minmax(0, 1fr) 36px; width: 100%; }
       #theme-picker-open { width: 100%; }
       .nav-divider { display: none; }
-      nav button { flex: 1 0 auto; flex-direction: column; gap: 3px; padding: 6px 4px; font-size: .86rem; white-space: nowrap; }
+      nav button { flex: 1 0 auto; flex-direction: column; gap: 3px; padding: 6px 4px; font-size: .86rem; white-space: nowrap; position: relative; }
+      .nav-badge-dot { position: absolute; top: 6px; right: 10px; margin-inline-start: 0; }
       .onboarding-steps { grid-template-columns: minmax(0, 1fr); }
       .voice-hold-inputs { flex-wrap: wrap; }
     }
@@ -784,6 +819,7 @@
       .voice-preset.active { outline: 2px solid Highlight; border-color: Highlight; }
       .impact-warning-banner, .coverage-gap-notice, .daily-review-disclosure.warn { border-color: Highlight; }
       .daily-review-card, .daily-review-status-bar, .chunk-progress-wrap { border-color: CanvasText; }
+      .nav-badge-dot { border: 1px solid Highlight; background: Highlight; }
     }
     @media (max-width: 460px) {
       #memory-tabs { width: 100%; }
@@ -817,6 +853,7 @@
         <button type="button" role="tab" id="tab-model" aria-controls="page-model" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2M6.5 6.5h3v3h-3z"/></svg><span>模型配置</span></button>
         <button type="button" role="tab" id="tab-capture" aria-controls="page-capture" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><rect x="1" y="3" width="14" height="10" rx="2"/><path d="M4 6h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M4 8.5h.1m2.5 0h.1m2.5 0h.1m2.5 0h.1M5.5 11h5"/></svg><span>输入法与采集</span></button>
         <button type="button" role="tab" id="tab-privacy" aria-controls="page-privacy" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5l5.5 2v4c0 3.6-2.5 5.8-5.5 7-3-1.2-5.5-3.4-5.5-7v-4z"/><path d="m5.5 7.8 1.7 1.7 3.4-3.6"/></svg><span>系统与安全</span></button>
+        <button type="button" role="tab" id="tab-update" aria-controls="page-update" aria-selected="false" tabindex="-1"><svg aria-hidden="true" class="icon" width="16" height="16" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg><span>软件更新</span><span id="update-nav-dot" class="nav-badge-dot" hidden aria-label="有可用更新"></span></button>
       </nav>
       <div class="sidebar-footer">
         <div class="daemon-card">
@@ -1537,6 +1574,52 @@
             <p id="advanced-message" class="message small" role="status"></p>
           </section>
         </section>
+
+        <section id="page-update" role="tabpanel" aria-labelledby="tab-update" class="stack" hidden>
+          <section class="panel stack" aria-labelledby="update-heading">
+            <div class="update-hero-head">
+              <div class="stack">
+                <div class="update-version-row">
+                  <h2 id="update-heading" class="tabular">Typeriary <span id="update-current-version" class="mono">v…</span></h2>
+                  <span id="update-status-badge" class="update-badge-pill">正在读取…</span>
+                </div>
+                <p id="update-meta" class="small muted tabular">更新源：GitHub Release（hohohin/typeriary） · 尚未检查</p>
+              </div>
+              <div class="update-actions">
+                <button type="button" id="update-install" class="primary" hidden>立即重启更新</button>
+                <button type="button" id="update-download" class="primary" hidden>下载更新</button>
+                <button type="button" id="update-cancel" class="secondary" hidden>取消下载</button>
+                <button type="button" id="update-check" class="secondary">检查更新</button>
+              </div>
+            </div>
+            <div id="update-progress-wrap" class="update-progress-wrap" hidden>
+              <progress id="update-progress-bar" max="100" value="0" aria-label="更新下载进度"></progress>
+              <p id="update-progress-text" class="small muted mono tabular"></p>
+            </div>
+            <div id="update-release-card" class="update-release-card" hidden>
+              <div class="row spread">
+                <div class="update-version-row">
+                  <strong id="update-latest-title" class="tabular"></strong>
+                  <span id="update-verified-badge" class="update-badge-pill good" hidden>SHA-256 已校验</span>
+                </div>
+                <button type="button" id="update-open-github" class="secondary small">在 GitHub 查看</button>
+              </div>
+              <p id="update-release-meta" class="small muted mono tabular"></p>
+              <pre id="update-release-notes" class="update-notes" hidden></pre>
+            </div>
+            <p id="update-message" class="message small" role="status"></p>
+          </section>
+          <section class="panel stack" aria-labelledby="update-policy-heading">
+            <h2 id="update-policy-heading">自动更新策略</h2>
+            <fieldset class="capture-fields" id="update-toggles" disabled>
+              <label class="switch-row"><span>启动及定期自动检测新版本</span><input class="toggle-switch" type="checkbox" id="update-auto-check"></label>
+              <label class="switch-row"><span>发现新版本时自动在后台静默下载并校验</span><input class="toggle-switch" type="checkbox" id="update-auto-download"></label>
+            </fieldset>
+            <div class="setting-divider" aria-hidden="true"></div>
+            <p class="small muted update-guarantee">升级时会自动保留全部历史记忆、隐私词表与已下载模型，并静默清理旧版程序残留；下载就绪后仅在你点击「立即重启更新」时执行安装。</p>
+            <p id="update-policy-message" class="message small" role="status"></p>
+          </section>
+        </section>
       </div>
     </main>
   </div>
@@ -1706,7 +1789,7 @@
     let config;
     let configRevision = 0;
     let defaultPrompts, savedPrompts;
-    const tabs = ['memory', 'translate', 'model', 'capture', 'privacy'];
+    const tabs = ['memory', 'translate', 'model', 'capture', 'privacy', 'update'];
     const serverInitialTab = document.documentElement.dataset.initialTab;
     let currentTab = tabs.includes(serverInitialTab) ? serverInitialTab : 'memory';
     let memoryTab = 'review';
@@ -1806,6 +1889,9 @@
     let voiceStarting = false;
     let checkingVoice = false;
     let voiceVersion = 0;
+    let updateState = null;
+    let checkingUpdate = false;
+    let updateStarting = false;
     let fuzzyDirty = false;
     let fuzzyDeploying = false;
     let savedTranslate;
@@ -1889,7 +1975,12 @@
           el('memory-unlock-password').focus();
         }
       }
-      if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+      if (!response.ok) {
+        const err = new Error(result.error || `HTTP ${response.status}`);
+        err.status = response.status;
+        err.data = result;
+        throw err;
+      }
       return result;
     }
 
@@ -2114,13 +2205,14 @@
         el(`tab-${tab}`).setAttribute('aria-selected', String(name === tab));
         el(`tab-${tab}`).tabIndex = name === tab ? 0 : -1;
       }
-      el('page-title').textContent = el(`tab-${name}`).textContent.trim();
+      el('page-title').textContent = el(`tab-${name}`).querySelector('span')?.textContent.trim() || el(`tab-${name}`).textContent.trim();
       if (!initial) document.querySelector('.canvas').scrollTop = 0;
       if (name === 'memory' && config) {
         if (privacyLock.locked) el('memory-unlock-password').focus();
         else loadMemoryPane();
       }
       if (name === 'capture' && !initial) { refreshRime(); refreshVoice(); }
+      if (name === 'update' && !initial) { refreshUpdate(); }
       if (name === 'privacy' && !doctorAutoRan && !el('doctor-checks').children.length) {
         doctorAutoRan = true;
         runDoctorCheck();
@@ -2702,6 +2794,10 @@
       el('recall-hud-hotkey-wrap').hidden = !saved.recall_hud_enabled;
       if (!el('minimize-to-tray').dataset.busy) el('minimize-to-tray').checked = saved.minimize_to_tray;
       if (!el('autostart').dataset.busy) el('autostart').checked = saved.autostart;
+      if (saved.update) {
+        if (!el('update-auto-check').dataset.busy) el('update-auto-check').checked = saved.update.auto_check !== false;
+        if (!el('update-auto-download').dataset.busy) el('update-auto-download').checked = saved.update.auto_download !== false;
+      }
       renderFuzzyConfig(saved.rime_fuzzy);
       if (!privacyLock.locked) renderDailyReviewConfig(saved.daily_review);
       if (saved.ui_theme && (saved.ui_theme !== uiTheme || saved.ui_color_mode !== uiColorMode)) {
@@ -2742,6 +2838,9 @@
       el('recall-hud-hotkey-wrap').hidden = !saved.recall_hud_enabled;
       el('minimize-to-tray').checked = saved.minimize_to_tray;
       el('autostart').checked = saved.autostart;
+      el('update-auto-check').checked = saved.update?.auto_check !== false;
+      el('update-auto-download').checked = saved.update?.auto_download !== false;
+      el('update-toggles').disabled = false;
       advancedDirty = false;
       setUnsaved('advanced-unsaved', false);
       el('advanced-toggles').disabled = el('advanced-fields').disabled = el('save-retention').disabled = false;
@@ -2853,6 +2952,210 @@
       s => message('advanced-message', s.minimize_to_tray ? '关闭窗口时将保留在系统托盘。' : '关闭窗口时将直接退出。'));
     bindAutoToggle('autostart', v => ({ autostart: v }), c => c.autostart, 'advanced-message',
       s => message('advanced-message', s.autostart ? '已开启登录 Windows 时自动启动。' : '已关闭开机自启。'));
+    bindAutoToggle('update-auto-check', v => ({ expected_revision: configRevision, update: { auto_check: v } }),
+      c => c.update?.auto_check !== false, 'update-policy-message',
+      s => message('update-policy-message', s.update?.auto_check ? '已开启自动检测新版本。' : '已关闭自动检测新版本。'));
+    bindAutoToggle('update-auto-download', v => ({ expected_revision: configRevision, update: { auto_download: v } }),
+      c => c.update?.auto_download !== false, 'update-policy-message',
+      s => message('update-policy-message', s.update?.auto_download ? '已开启后台自动静默下载与校验。' : '已关闭自动下载，发现新版本后将由你手动下载。'));
+
+    function isUpdateBusy(status) {
+      return status && ['checking', 'downloading', 'verifying', 'installing'].includes(status.phase);
+    }
+
+    function formatUpdateBytes(bytes) {
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function renderUpdate(status) {
+      if (!status) return;
+      updateState = status;
+      const navDot = el('update-nav-dot');
+      const showDot = Boolean(status.has_update || status.ready_to_install);
+      navDot.hidden = !showDot;
+      navDot.classList.toggle('ready', Boolean(status.ready_to_install));
+
+      el('update-current-version').textContent = `v${status.current_version}`;
+      const badge = el('update-status-badge');
+      const badgeMap = {
+        idle: ['待检查', ''],
+        checking: ['正在检查…', 'accent'],
+        up_to_date: ['已是最新版本', 'good'],
+        available: ['发现新版本', 'accent'],
+        downloading: ['正在后台下载…', 'accent'],
+        verifying: ['正在校验 SHA-256…', 'accent'],
+        ready_to_install: ['已下载并校验就绪', 'good'],
+        installing: ['正在重启更新…', 'warn'],
+        failed: ['更新失败', 'bad'],
+      };
+      const [label, tone] = badgeMap[status.phase] || ['未知状态', ''];
+      badge.textContent = label;
+      badge.className = tone ? `update-badge-pill ${tone}` : 'update-badge-pill';
+
+      const lastChecked = status.last_checked_at_ms
+        ? `上次检查：${dateFormat.format(new Date(status.last_checked_at_ms))}`
+        : '尚未检查';
+      el('update-meta').textContent = `更新源：GitHub Release（${status.repo}） · ${lastChecked}`;
+
+      const checkBtn = el('update-check');
+      const downloadBtn = el('update-download');
+      const cancelBtn = el('update-cancel');
+      const installBtn = el('update-install');
+      const busy = isUpdateBusy(status);
+
+      checkBtn.hidden = status.phase === 'downloading' || status.phase === 'verifying' || status.phase === 'installing';
+      checkBtn.disabled = busy || updateStarting;
+      downloadBtn.hidden = !(status.has_update && (status.phase === 'available' || status.phase === 'failed'));
+      downloadBtn.disabled = busy || updateStarting;
+      cancelBtn.hidden = status.phase !== 'downloading';
+      cancelBtn.disabled = updateStarting;
+      installBtn.hidden = !status.ready_to_install;
+      installBtn.disabled = status.phase === 'installing' || updateStarting;
+
+      const progWrap = el('update-progress-wrap');
+      const showProg = status.phase === 'downloading' || status.phase === 'verifying';
+      progWrap.hidden = !showProg;
+      if (showProg) {
+        const bar = el('update-progress-bar');
+        const txt = el('update-progress-text');
+        if (status.phase === 'verifying') {
+          bar.removeAttribute('value');
+          txt.textContent = '正在核验安装包 SHA-256 签名完整性…';
+        } else if (status.bytes_total && status.bytes_total > 0) {
+          const pct = Math.min(100, Math.round((status.bytes_done / status.bytes_total) * 100));
+          bar.value = pct;
+          txt.textContent = `${formatUpdateBytes(status.bytes_done)} / ${formatUpdateBytes(status.bytes_total)}（${pct}%）`;
+        } else {
+          bar.removeAttribute('value');
+          txt.textContent = `已下载 ${formatUpdateBytes(status.bytes_done)}`;
+        }
+      }
+
+      const relCard = el('update-release-card');
+      const showRel = Boolean(status.latest_version);
+      relCard.hidden = !showRel;
+      if (showRel) {
+        el('update-latest-title').textContent = status.has_update
+          ? `新版本 ${status.latest_tag || `v${status.latest_version}`}`
+          : `当前最新 ${status.latest_tag || `v${status.latest_version}`}`;
+        el('update-verified-badge').hidden = !status.ready_to_install;
+        const metaParts = [];
+        if (status.published_at) {
+          const ts = Date.parse(status.published_at);
+          if (Number.isFinite(ts)) metaParts.push(`发布于 ${dateFormat.format(new Date(ts))}`);
+        }
+        if (status.installer_name) metaParts.push(status.installer_name);
+        if (status.installer_size_bytes) metaParts.push(formatUpdateBytes(status.installer_size_bytes));
+        el('update-release-meta').textContent = metaParts.join(' · ');
+        const notesEl = el('update-release-notes');
+        const notes = (status.release_notes || '').trim();
+        notesEl.hidden = !notes;
+        notesEl.textContent = notes;
+      }
+
+      if (status.phase === 'failed' && status.error) {
+        message('update-message', status.error, true);
+      } else if (status.phase === 'installing') {
+        message('update-message', '正在启动静默更新程序并重启 Typeriary，请稍候…');
+      } else if (el('update-message').classList.contains('error') && status.phase !== 'failed') {
+        message('update-message');
+      }
+    }
+
+    async function refreshUpdate() {
+      if (checkingUpdate) return;
+      checkingUpdate = true;
+      try {
+        const status = await api('/api/update');
+        renderUpdate(status);
+      } catch { /* ignore transient poll errors */ }
+      finally { checkingUpdate = false; }
+    }
+
+    listen('update-check', 'click', async () => {
+      if (updateStarting) return;
+      updateStarting = true;
+      message('update-message', '正在检测 GitHub Release 最新版本…');
+      try {
+        const status = await api('/api/update/check', {
+          auto_download: el('update-auto-download').checked,
+        });
+        renderUpdate(status);
+        message('update-message');
+      } catch (error) {
+        message('update-message', error.message, true);
+      } finally {
+        updateStarting = false;
+      }
+    });
+
+    listen('update-download', 'click', async () => {
+      if (updateStarting) return;
+      updateStarting = true;
+      message('update-message');
+      try {
+        const status = await api('/api/update/download', {});
+        renderUpdate(status);
+      } catch (error) {
+        message('update-message', error.message, true);
+      } finally {
+        updateStarting = false;
+      }
+    });
+
+    listen('update-cancel', 'click', async () => {
+      try {
+        const status = await api('/api/update/cancel', {});
+        renderUpdate(status);
+        message('update-message', '已取消下载。');
+      } catch (error) {
+        message('update-message', error.message, true);
+      }
+    });
+
+    listen('update-open-github', 'click', async () => {
+      try {
+        await api('/api/update/open-release', {});
+      } catch (error) {
+        message('update-message', error.message, true);
+      }
+    });
+
+    listen('update-install', 'click', async () => {
+      if (updateStarting) return;
+      updateStarting = true;
+      message('update-message');
+      try {
+        let res;
+        try {
+          res = await api('/api/update/install', { force: false });
+        } catch (error) {
+          if (error.status === 409 && Array.isArray(error.data?.busy_tasks) && error.data.busy_tasks.length) {
+            const list = error.data.busy_tasks.join('、');
+            const ok = await confirmAction({
+              title: '有后台任务正在进行',
+              body: `当前正在运行：${list}。继续立即重启更新将中断这些任务（已保存的记忆与模型不受影响）。`,
+              confirmLabel: '仍要立即重启更新',
+              danger: true,
+              returnFocusTo: el('update-install'),
+            });
+            if (!ok) return;
+            res = await api('/api/update/install', { force: true });
+          } else {
+            throw error;
+          }
+        }
+        if (res?.status) renderUpdate(res.status);
+        message('update-message', '正在启动静默更新程序并重启 Typeriary，请稍候…');
+      } catch (error) {
+        message('update-message', error.message, true);
+      } finally {
+        updateStarting = false;
+      }
+    });
     for (const id of ['recall-hud-hotkey', 'blocked-processes', 'adapters-path']) {
       listen(id, 'input', () => {
         advancedDirty = true;
@@ -5344,6 +5647,9 @@
         if (data.voice && (!voiceStatus || (!voiceStarting && !checkingVoice))) {
           renderVoice(data.voice, data.voice_setup_job);
         }
+        if (data.update && (!checkingUpdate && !updateStarting)) {
+          renderUpdate(data.update);
+        }
         renderTranslate(data.config.translate);
         renderTranslatePause(data.translate_pause);
         if (refreshSetup) {
@@ -5419,6 +5725,7 @@
     setInterval(() => {
       if (!document.hidden && !trayHidden && (currentTab === 'capture' || rimeJob?.running)) refreshRime();
       if (!document.hidden && !trayHidden && (currentTab === 'capture' || voiceJob?.running)) refreshVoice();
+      if (!document.hidden && !trayHidden && (currentTab === 'update' || isUpdateBusy(updateState))) refreshUpdate();
     }, 750);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden || trayHidden) return;
@@ -5426,6 +5733,7 @@
       pollJobs();
       if (currentTab === 'capture' || rimeJob?.running) refreshRime();
       if (currentTab === 'capture' || voiceJob?.running) refreshVoice();
+      if (currentTab === 'update' || isUpdateBusy(updateState)) refreshUpdate();
     });
   </script>
 </body>

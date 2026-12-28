@@ -20,7 +20,7 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/state` | 无请求体。返回 `data_dir`、`config_revision`、`routing_revision`、`daemon_running`、`daemon_error`、`translate_pause`（含 `compile_paused` 与未锁定的 `compile_pause_reason`）、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`local_llm`（含 `installed_backends` 与可选 `runtime.fallback` 回退通知）、`external_local`、`active_local_target`、`setup_job`、`compile_job`（解锁态省略重型 `trace` 正文仅保留 `has_trace`；兼容回退需下载时含 `fallback_download_required`）、`trace_report_ids`（仅解锁态，当前运行内存中保留智能体轨迹的报告 ID 列表）、`latest_compilation`、`daily_review_status`（锁定时仅保留非敏感状态摘要）、`daily_review_impact_warning`（锁定时为 `false`）；Windows 另提供 `rime`、`rime_setup_job`、`voice`、`voice_setup_job`。 |
+| `GET /api/state` | 无请求体。返回 `data_dir`、`config_revision`、`routing_revision`、`daemon_running`、`daemon_error`、`translate_pause`（含 `compile_paused` 与未锁定的 `compile_pause_reason`）、公开 `config`、`privacy_lock`、`default_prompts`、`stats`、`local_llm`（含 `installed_backends` 与可选 `runtime.fallback` 回退通知）、`external_local`、`active_local_target`、`setup_job`、`compile_job`（解锁态省略重型 `trace` 正文仅保留 `has_trace`；兼容回退需下载时含 `fallback_download_required`）、`trace_report_ids`（仅解锁态，当前运行内存中保留智能体轨迹的报告 ID 列表）、`latest_compilation`、`update`（当前版本、GitHub Release 状态、校验和、进度与策略）、`daily_review_status`（锁定时仅保留非敏感状态摘要）、`daily_review_impact_warning`（锁定时为 `false`）；Windows 另提供 `rime`、`rime_setup_job`、`voice`、`voice_setup_job`。 |
 | `GET /api/themes` | 返回 `active_theme`、`color_mode`、`themes_dir`、`themes` 与 `custom_css_rules`。 |
 | `POST /api/themes/reload` | 重新扫描 `<data_dir>/themes/*.json`，通过安全 CSS 颜色校验后刷新服务端注册表与原生窗口/浮窗。 |
 | `GET /api/config` | 返回当前 `PublicConfig`（包含 `config_revision` 与 `routing_revision`）。 |
@@ -98,6 +98,17 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 | `POST /api/vault/forget` | 遗忘指定实体映射（递增 `vault_meta.privacy_revision` 并使受影响队列任务失效）。 |
 | `POST /api/commits/delete` | 删除指定 ID 的提交（递增 `store_revisions` 并使受影响队列任务失效）。 |
 | `POST /api/commits/purge` | 按保留时间清理过期提交并联动清理/失效 `queue-v2.sqlite3`。 |
+
+## 软件更新（GitHub Release，不受隐私锁限制）
+
+| 方法和路径 | 请求与返回 |
+| --- | --- |
+| `GET /api/update` | 返回当前版本、更新源（`github_release` / `hohohin/typeriary`）、`phase`、`has_update`、`ready_to_install`、`latest_version`、`release_notes`、`expected_sha256`、`bytes_done`、`bytes_total`、`last_checked_at_ms`、`error` 及 `auto_check` / `auto_download`。 |
+| `POST /api/update/check` | 可选 `{"auto_download":bool}`。异步触发 GitHub Release 检测（`ETag` `304` + 限流 `302` 回退）；若发现新版且启用 `auto_download` 则自动流式下载并校验 `SHA256SUMS.txt`。 |
+| `POST /api/update/download` | 手动启动已发现新版本的后台下载与 `SHA256SUMS.txt` 校验。 |
+| `POST /api/update/cancel` | 取消当前下载并清理 `.part` 临时文件（对 `ready_to_install` 为安全空操作）。 |
+| `POST /api/update/install` | 可选 `{"force":bool}`。存在活跃复盘/模型/输入法/语音任务且 `force != true` 时返回 **409** 及 `busy_tasks`；否则重新核验磁盘安装包 SHA-256，分离启动静默安装器（`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /AUTORELAUNCH=1`）并触发应用干净退出重启。 |
+| `POST /api/update/open-release` | 仅允许打开 `https://github.com/hohohin/typeriary/releases` 前缀的发布页 URL（系统默认浏览器）。 |
 | `GET /api/compilations` | 读取已保存的编译报告列表（含 §8.4 溯源与覆盖字段）。 |
 
 协议依据为 [请求分派与响应](../../mvp/src/gui_server.rs)、[配置类型](../../mvp/src/config.rs) 和 [存储结构](storage-schema.md)。

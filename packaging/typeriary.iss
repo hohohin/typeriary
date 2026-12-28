@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
 #endif
 #ifndef MySourceRoot
   #define MySourceRoot ".."
@@ -53,6 +53,7 @@ Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:Gro
 Name: "addpath"; Description: "{cm:TaskAddPath}"; GroupDescription: "{cm:GroupAdditional}"
 
 [Files]
+Source: "{#MySourceRoot}\packaging\legacy-cleanup.ps1"; Flags: dontcopy
 Source: "{#MySourceRoot}\target\release\typeriary.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#MySourceRoot}\target\release\typeriary-gui.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#MySourceRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,6 +67,7 @@ Name: "{userdesktop}\Typeriary"; Filename: "{app}\bin\typeriary-gui.exe"; Workin
 [Run]
 Filename: "{app}\bin\typeriary.exe"; Parameters: "rime deploy"; Flags: runhidden waituntilterminated skipifdoesntexist; Check: HasExistingRimePlugin
 Filename: "{app}\bin\typeriary-gui.exe"; Description: "{cm:LaunchApp}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\bin\typeriary-gui.exe"; Flags: nowait skipifnotsilent; Check: ShouldAutoRelaunch
 
 [UninstallRun]
 Filename: "{app}\bin\typeriary.exe"; Parameters: "rime uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallRimePlugin"
@@ -172,9 +174,41 @@ begin
   StopManagedLlamaServer;
 end;
 
+var
+  LegacyCleanupExtracted: Boolean;
+
+function ShouldAutoRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:AUTORELAUNCH|0}') = '1';
+end;
+
+procedure RunLegacyCleanup(const Phase: String);
+var
+  Code: Integer;
+  ScriptPath, Cmd: String;
+begin
+  try
+    if not LegacyCleanupExtracted then
+    begin
+      ExtractTemporaryFile('legacy-cleanup.ps1');
+      LegacyCleanupExtracted := True;
+    end;
+    ScriptPath := ExpandConstant('{tmp}\legacy-cleanup.ps1');
+    if not FileExists(ScriptPath) then
+      Exit;
+    Cmd :=
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
+      '" -Phase ' + Phase +
+      ' -TargetAppDir "' + ExpandConstant('{app}') + '"';
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Cmd, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  except
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  RunLegacyCleanup('Prepare');
   StopRunningApp;
 end;
 
@@ -183,7 +217,8 @@ var
   ErrorCode: Integer;
 begin
   Result := True;
-  if not HasWebView2 then
+  LegacyCleanupExtracted := False;
+  if (not WizardSilent) and (not HasWebView2) then
   begin
     if MsgBox(CustomMessage('WebView2Missing'), mbConfirmation, MB_YESNO) = IDYES then
       ShellExec('open', WEBVIEW2_URL, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
@@ -302,7 +337,8 @@ begin
   end;
   NormAppDir := Lowercase(NormalizePathNoSlash(AppDir) + '\');
   NormExe := Lowercase(NormalizePathNoSlash(ExePart));
-  if Pos(NormAppDir, NormExe) = 1 then
+  if (Pos(NormAppDir, NormExe) = 1) or
+     ((CompareText(ExtractFileName(ExePart), 'typeriary-gui.exe') = 0) and (not FileExists(ExePart))) then
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Typeriary');
 end;
 
@@ -310,6 +346,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    RunLegacyCleanup('PostInstall');
     if WizardIsTaskSelected('addpath') then
       AddToUserPath(ExpandConstant('{app}\bin'));
   end;

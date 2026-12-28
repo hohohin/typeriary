@@ -75,6 +75,7 @@ use crate::{
     store::MemoryStore,
     theme::{ThemeRegistry, ThemeVisualSnapshot, UiColorMode},
     translate::{StreamControl, StreamError, translate_text_stream_with_target},
+    updater::{AppUpdateManager, UpdateSourceConfig},
 };
 #[cfg(windows)]
 use crate::{
@@ -95,6 +96,8 @@ const COMPILE_HISTORY_CAP: usize = 16;
 const LOCK_DENIED_SENTINEL: &str = "__TYPERIARY_PRIVACY_LOCKED__";
 const DEFAULT_SCHEDULE_ID: &str = "daily-default";
 const SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(15);
+const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(15);
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 const DISALLOWED_TRANSLATE_OVERRIDE_FIELDS: &[&str] = &[
     "provider_mode",
@@ -111,6 +114,7 @@ const DISALLOWED_TRANSLATE_OVERRIDE_FIELDS: &[&str] = &[
 
 pub type ThemeObserver = Arc<dyn Fn(ThemeVisualSnapshot) + Send + Sync>;
 pub type OpenConsoleCallback = Arc<dyn Fn() + Send + Sync>;
+pub type ExitAppCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrayMenuState {
@@ -131,10 +135,32 @@ pub struct GuiServer {
     state: Arc<AppState>,
     listener: Option<JoinHandle<()>>,
     scheduler: Option<JoinHandle<()>>,
+    update_scheduler: Option<JoinHandle<()>>,
 }
 
 impl GuiServer {
     pub fn start(data_dir: &Path, start_daemon: bool) -> Result<Self> {
+        Self::start_inner(
+            data_dir,
+            start_daemon,
+            UpdateSourceConfig::github_official(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_update_source(
+        data_dir: &Path,
+        start_daemon: bool,
+        update_source: UpdateSourceConfig,
+    ) -> Result<Self> {
+        Self::start_inner(data_dir, start_daemon, update_source)
+    }
+
+    fn start_inner(
+        data_dir: &Path,
+        start_daemon: bool,
+        update_source: UpdateSourceConfig,
+    ) -> Result<Self> {
         let data_dir = std::path::absolute(data_dir)?;
         let config = GuiConfig::load_and_migrate(&data_dir)?;
         MemoryStore::open(&data_dir)?;
@@ -166,6 +192,7 @@ impl GuiServer {
             .set_translate_config(controls.config.clone());
         let themes = ThemeRegistry::load(&data_dir);
         let coordinator = CompileCoordinator::new(&data_dir);
+        let updater = Arc::new(AppUpdateManager::new(data_dir.clone(), update_source));
         let state = Arc::new(AppState {
             data_dir,
             port,
@@ -177,6 +204,8 @@ impl GuiServer {
             themes: Mutex::new(themes),
             theme_observer: Mutex::new(None),
             open_console: Mutex::new(None),
+            exit_app: Mutex::new(None),
+            updater,
             external_display_cache: DisplayStatusCache::new(DISPLAY_CACHE_TTL),
             external_fetch_lock: Mutex::new(()),
             hardware_cache: Mutex::new(None),
@@ -214,11 +243,16 @@ impl GuiServer {
         let scheduler = thread::Builder::new()
             .name("DailyReviewScheduler".into())
             .spawn(move || run_daily_review_scheduler(sched_state))?;
+        let update_sched_state = Arc::clone(&state);
+        let update_scheduler = thread::Builder::new()
+            .name("AppUpdateScheduler".into())
+            .spawn(move || run_update_scheduler(update_sched_state))?;
         Ok(Self {
             base_url,
             state,
             listener: Some(listener),
             scheduler: Some(scheduler),
+            update_scheduler: Some(update_scheduler),
         })
     }
 
@@ -249,6 +283,10 @@ impl GuiServer {
 
     pub fn set_open_console_handler(&self, handler: OpenConsoleCallback) {
         *self.state.open_console.lock().unwrap() = Some(handler);
+    }
+
+    pub fn set_exit_handler(&self, handler: ExitAppCallback) {
+        *self.state.exit_app.lock().unwrap() = Some(handler);
     }
 
     pub fn window_bounds(&self) -> Option<WindowBounds> {
@@ -337,8 +375,15 @@ impl Drop for GuiServer {
             cv.notify_all();
         }
         self.state.llm_setup.cancel_active();
+        {
+            let update_cfg = self.state.config().update;
+            let _ = self.state.updater.cancel_download(&update_cfg);
+        }
         if let Some(scheduler) = self.scheduler.take() {
             let _ = scheduler.join();
+        }
+        if let Some(update_scheduler) = self.update_scheduler.take() {
+            let _ = update_scheduler.join();
         }
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();
@@ -554,6 +599,8 @@ struct AppState {
     themes: Mutex<ThemeRegistry>,
     theme_observer: Mutex<Option<ThemeObserver>>,
     open_console: Mutex<Option<OpenConsoleCallback>>,
+    exit_app: Mutex<Option<ExitAppCallback>>,
+    updater: Arc<AppUpdateManager>,
     // 20-second display-only status cache. NEVER use for unload or busy gating!
     external_display_cache: DisplayStatusCache,
     external_fetch_lock: Mutex<()>,
@@ -1618,6 +1665,7 @@ impl AppState {
             "daily_review_status": daily_review_status,
             "daily_review_impact_warning": impact_warning,
             "latest_compilation": latest,
+            "update": self.updater.status_snapshot(&config.update),
         });
         if let Some(ids) = trace_report_ids {
             state["trace_report_ids"] = json!(ids);
@@ -2840,6 +2888,33 @@ fn local_date_hm_and_day_start(now_ms: u64) -> (String, String, u64) {
     )
 }
 
+fn run_update_scheduler(state: Arc<AppState>) {
+    if cfg!(test) || std::env::var_os("TYPERIARY_DISABLE_AUTO_UPDATE").is_some() {
+        return;
+    }
+    let wait_or_stop = |dur: Duration| -> bool {
+        let (lock, cv) = &state.scheduler_stop;
+        let stop = lock.lock().unwrap();
+        if *stop || state.closing.load(Ordering::Relaxed) {
+            return true;
+        }
+        let (stop, _) = cv.wait_timeout(stop, dur).unwrap();
+        *stop || state.closing.load(Ordering::Relaxed)
+    };
+    if wait_or_stop(UPDATE_INITIAL_DELAY) {
+        return;
+    }
+    loop {
+        let cfg = state.config().update;
+        if cfg.auto_check {
+            let _ = state.updater.start_check(cfg.auto_download, &cfg);
+        }
+        if wait_or_stop(UPDATE_POLL_INTERVAL) {
+            break;
+        }
+    }
+}
+
 fn run_daily_review_scheduler(state: Arc<AppState>) {
     loop {
         if state.closing.load(Ordering::Relaxed) {
@@ -2858,6 +2933,26 @@ fn run_daily_review_scheduler(state: Arc<AppState>) {
 }
 
 impl AppState {
+    fn active_busy_tasks(&self) -> Vec<&'static str> {
+        let mut busy = Vec::new();
+        if self.compile.lock().unwrap().running {
+            busy.push("隐私复盘分析");
+        }
+        if self.llm_setup.state().running {
+            busy.push("内置模型安装");
+        }
+        #[cfg(windows)]
+        {
+            if self.rime_setup.state().running {
+                busy.push("小狼毫输入法部署");
+            }
+            if self.voice_setup.state().running {
+                busy.push("离线语音模型安装");
+            }
+        }
+        busy
+    }
+
     /// Evaluates one tick of the internal DailyReviewScheduler (RFC-001 §7.3).
     /// Clean seam: integrator may delegate target resolution / execution to `compile::schedule::DailyReviewScheduler`.
     ///
@@ -4949,6 +5044,73 @@ fn route(
             Ok(json!(job))
         }
         (&Method::Get, "/api/doctor") => Ok(json!(crate::doctor::run_doctor(&state.data_dir))),
+        (&Method::Get, "/api/update") => {
+            let cfg = state.config().update;
+            Ok(json!(state.updater.status_snapshot(&cfg)))
+        }
+        (&Method::Post, "/api/update/check") => {
+            state.check_open()?;
+            #[derive(Default, Deserialize)]
+            struct CheckReq {
+                auto_download: Option<bool>,
+            }
+            let input: CheckReq = read_optional_json(request)?;
+            let cfg = state.config().update;
+            let auto_dl = input.auto_download.unwrap_or(cfg.auto_download);
+            Ok(json!(state.updater.start_check(auto_dl, &cfg)))
+        }
+        (&Method::Post, "/api/update/download") => {
+            state.check_open()?;
+            let cfg = state.config().update;
+            let status = state
+                .updater
+                .start_download(&cfg)
+                .map_err(ApiError::bad_request)?;
+            Ok(json!(status))
+        }
+        (&Method::Post, "/api/update/cancel") => {
+            state.check_open()?;
+            let cfg = state.config().update;
+            Ok(json!(state.updater.cancel_download(&cfg)))
+        }
+        (&Method::Post, "/api/update/install") => {
+            state.check_open()?;
+            #[derive(Default, Deserialize)]
+            struct InstallReq {
+                #[serde(default)]
+                force: bool,
+            }
+            let input: InstallReq = read_optional_json(request)?;
+            let busy = state.active_busy_tasks();
+            if !busy.is_empty() && !input.force {
+                return Err(ApiError::with_extra(
+                    409,
+                    anyhow!("有后台任务正在进行，请等待完成或确认强制重启更新"),
+                    json!({ "busy_tasks": busy }),
+                ));
+            }
+            let version = state.updater.prepare_and_spawn_installer()?;
+            let exit_cb = state.exit_app.lock().unwrap().clone();
+            if let Some(cb) = exit_cb {
+                let _ = thread::Builder::new()
+                    .name("AppUpdateExit".into())
+                    .spawn(move || {
+                        thread::sleep(Duration::from_millis(250));
+                        cb();
+                    });
+            }
+            let cfg = state.config().update;
+            Ok(json!({
+                "installing": true,
+                "version": version,
+                "status": state.updater.status_snapshot(&cfg),
+            }))
+        }
+        (&Method::Post, "/api/update/open-release") => {
+            state.check_open()?;
+            let url = state.updater.open_release_page()?;
+            Ok(json!({ "url": url }))
+        }
         (&Method::Get, "/api/vault") => Ok(json!(state.vault()?.list_entities()?)),
         (&Method::Post, "/api/vault/register") => {
             #[derive(Deserialize)]

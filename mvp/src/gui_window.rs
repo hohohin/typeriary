@@ -493,6 +493,10 @@ fn native_window(data_dir: &Path, url: &str, class: &str, server: &GuiServer) ->
     server.set_theme_observer(Arc::new(move |snapshot| {
         let _ = theme_proxy.send_event(TrayAction::ThemeChanged(snapshot));
     }));
+    let exit_proxy = event_loop.create_proxy();
+    server.set_exit_handler(Arc::new(move || {
+        let _ = exit_proxy.send_event(TrayAction::Exit);
+    }));
 
     let mut last_normal_bounds = restored_bounds.map(|mut b| {
         b.maximized = false;

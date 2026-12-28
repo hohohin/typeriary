@@ -2384,3 +2384,138 @@ fn newcomer_capture_page_and_rime_setup_all_contract() -> Result<()> {
     )?;
     Ok(())
 }
+
+#[test]
+fn update_api_routes_work_while_locked_and_expose_update_tab() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let dir = ScratchDir::new()?;
+    let payload = b"MZ-fake-installer-9.9.9".to_vec();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let sums = format!("{expected_sha}  Typeriary-Setup-9.9.9-x64.exe\n");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base_url = format!("http://{addr}");
+    let mock_server = tiny_http::Server::from_listener(listener, None)
+        .map_err(|e| anyhow!("bind mock update server: {e}"))?;
+    let base_clone = base_url.clone();
+    let _mock_handle = std::thread::spawn(move || {
+        for req in mock_server.incoming_requests() {
+            match req.url() {
+                "/api/releases/latest" => {
+                    let body = json!({
+                        "tag_name": "v9.9.9",
+                        "draft": false,
+                        "prerelease": false,
+                        "published_at": "2026-12-28T03:00:00Z",
+                        "body": "Mock release notes for v9.9.9",
+                        "html_url": format!("{base_clone}/releases/tag/v9.9.9"),
+                        "assets": [
+                            {
+                                "name": "Typeriary-Setup-9.9.9-x64.exe",
+                                "browser_download_url": format!("{base_clone}/releases/download/v9.9.9/Typeriary-Setup-9.9.9-x64.exe"),
+                                "size": payload.len()
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": format!("{base_clone}/releases/download/v9.9.9/SHA256SUMS.txt"),
+                                "size": sums.len()
+                            }
+                        ]
+                    })
+                    .to_string()
+                    .into_bytes();
+                    let _ = req.respond(tiny_http::Response::from_data(body));
+                }
+                "/releases/download/v9.9.9/SHA256SUMS.txt" => {
+                    let _ = req.respond(tiny_http::Response::from_data(sums.clone().into_bytes()));
+                }
+                "/releases/download/v9.9.9/Typeriary-Setup-9.9.9-x64.exe" => {
+                    let _ = req.respond(tiny_http::Response::from_data(payload.clone()));
+                }
+                _ => {
+                    let _ = req.respond(tiny_http::Response::empty(404));
+                }
+            }
+        }
+    });
+
+    let server = GuiServer::start_with_update_source(
+        dir.path(),
+        false,
+        crate::updater::UpdateSourceConfig::for_test(&base_url),
+    )?;
+    let client = Client::new(&server);
+
+    // 1. Verify UI tab and controls exist in served HTML.
+    let html = client
+        .agent
+        .get(server.url())
+        .call()?
+        .body_mut()
+        .read_to_string()?;
+    for id in [
+        "tab-update",
+        "page-update",
+        "update-nav-dot",
+        "update-check",
+        "update-download",
+        "update-cancel",
+        "update-install",
+        "update-auto-check",
+        "update-auto-download",
+        "update-open-github",
+    ] {
+        assert!(html.contains(&format!(r#"id="{id}""#)), "missing #{id}");
+    }
+
+    // 2. Enable & lock privacy lock; update APIs & update config toggles MUST stay accessible.
+    client.post(
+        "/api/privacy-lock/enable",
+        json!({ "password": "secret-pass" }),
+    )?;
+    client.post("/api/privacy-lock/lock", json!({}))?;
+
+    let state = client.get("/api/state")?;
+    assert_eq!(state["privacy_lock"]["locked"], true);
+    assert_eq!(state["update"]["source"], "github_release");
+
+    let cfg = client.post(
+        "/api/config",
+        json!({ "update": { "auto_check": true, "auto_download": true } }),
+    )?;
+    assert_eq!(cfg["update"]["auto_check"], true);
+    assert_eq!(cfg["update"]["auto_download"], true);
+
+    // 3. End-to-end check + auto-download + SHA-256 verification while locked.
+    client.post("/api/update/check", json!({ "auto_download": true }))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let final_status = loop {
+        let s = client.get("/api/update")?;
+        let phase = s["phase"].as_str().unwrap_or("");
+        if !matches!(phase, "checking" | "downloading" | "verifying") {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "update timed out: {s}");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(final_status["phase"], "ready_to_install", "{final_status}");
+    assert_eq!(final_status["has_update"], true);
+    assert_eq!(final_status["ready_to_install"], true);
+    assert_eq!(final_status["latest_version"], "9.9.9");
+    assert_eq!(final_status["expected_sha256"], expected_sha);
+
+    // Cancel on ReadyToInstall is a safe no-op returning current state.
+    let after_cancel = client.post("/api/update/cancel", json!({}))?;
+    assert_eq!(after_cancel["phase"], "ready_to_install");
+
+    // 4. Never auto-installed on check/download completion; /api/update/install requires explicit call.
+    // Simulate busy compile task returning 409 with busy_tasks when force=false.
+    server.state.compile.lock().unwrap().running = true;
+    let (status, body) = client.post_raw("/api/update/install", json!({ "force": false }))?;
+    assert_eq!(status, 409);
+    assert_eq!(body["busy_tasks"][0], "隐私复盘分析");
+    server.state.compile.lock().unwrap().running = false;
+    Ok(())
+}

@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.0 — 2026-12-28
+
+- **「软件更新」侧栏标签页与 GitHub Release 自动更新引擎**：新增 [mvp/src/updater.rs](mvp/src/updater.rs) 与控制台独立第 6 个侧栏标签页 **`软件更新`**（有新版本或下载就绪时侧栏显示微光圆点 `#update-nav-dot`）。自动检测官方 GitHub Release（`hohohin/typeriary`，启动 15 秒后及每 6 小时周期检测，使用 `ETag` `304` 节省配额并在 `403`/`429` 限流时自动回退解析 `/releases/latest` 的 `302` 跳转），严格校验 HTTPS、域名白名单与重定向目标；后台静默流式下载 `Typeriary-Setup-<ver>-x64.exe` 至 `<data_dir>/updates/`，下载完成及启动安装前双重比对 `SHA256SUMS.txt` 校验和，支持持久化断点恢复与重启自动清理过期旧安装包。**下载就绪后绝不自动安装或退出时偷装**，仅在用户主动点击「立即重启更新」时执行（并检测活跃复盘/模型/输入法/语音任务提供 `409` 确认门禁）；`config.json` 新增 `update.{auto_check, auto_download}`（均默认 `true`，不受隐私锁锁定拦截）。
+- **安装包静默清理旧版残留（保留全部历史与模型）**：新增 [packaging/legacy-cleanup.ps1](packaging/legacy-cleanup.ps1) 并接入 [packaging/typeriary.iss](packaging/typeriary.iss)。安装前按运行中进程、`Run\Typeriary` 自启项、用户 `PATH`、开始菜单/桌面快捷方式及历史默认目录 `%LOCALAPPDATA%\Typeriary\bin` 精准定位散落的旧绿色版/未安装版程序，静默清理旧 `typeriary.exe` / `typeriary-gui.exe` 及 `*.bak/*.tmp` 并剔除失效 `PATH` 项（自动排除开发 `target\` 目录及源码树，且绝不触碰 `%USERPROFILE%\.typeriary` 全部历史记忆、隐私词表、语音模型与自定义 `builtin.llm_root` 本地模型）；安装后自动接管并重写旧 `Run\Typeriary` 开机自启路径（保留额外参数）与旧桌面快捷方式，避免重启或误点拉起旧版；同时补齐静默更新重拉参数 `/AUTORELAUNCH=1`，确保应用内点击更新后无缝重启回新版。
+
 ## v1.0.0 — 2026-12-28
 
 - **Windows 一键安装包与可复现发版流水线**：新增 Inno Setup 6 安装脚本（[packaging/typeriary.iss](packaging/typeriary.iss)）与一键打包脚本（[packaging/build-installer.ps1](packaging/build-installer.ps1)），生成免管理员权限、自动结束旧进程与受管 `llama-server.exe`、支持 WebView2 引导/桌面快捷方式/用户 `PATH`/卸载保留数据的 `Typeriary-Setup-1.0.0-x64.exe`；`mvp/build.rs` 同步导出多分辨率 `typeriary.ico`；GitHub Release 工作流同步发布 `.exe` 安装器、`.zip` 便携包、`install.ps1` 与 `SHA256SUMS.txt`。
