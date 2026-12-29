@@ -586,16 +586,28 @@ impl OpenAiCompatBackend {
             );
         }
 
+        let thinking_enabled =
+            self.param_mode == ApiParamMode::LocalCompat && self.enable_thinking == Some(true);
         if let Some(budget) = self.token_budget {
-            let thinking_enabled =
-                self.param_mode == ApiParamMode::LocalCompat && self.enable_thinking == Some(true);
             fields.insert(
                 "max_tokens".to_owned(),
                 json!(budget.total_max_tokens(thinking_enabled)),
             );
         }
 
-        match caps.structured_output {
+        // RFC-001 §6: when thinking mode is enabled, only combine structured output
+        // constraints when that combination is verified. Defaulting to plain JSON
+        // (enforced by system prompt + client-side `parse_compilation`) avoids
+        // grammar/thinking collisions on llama-server and post-generation buffering
+        // / `structured_output_failed` failures on Strata while keeping live SSE
+        // streaming responsive.
+        let effective_structured = if thinking_enabled && caps.supports_enable_thinking {
+            StructuredOutputMode::PlainJson
+        } else {
+            caps.structured_output
+        };
+
+        match effective_structured {
             StructuredOutputMode::JsonSchema => {
                 fields.insert(
                     "response_format".to_owned(),
@@ -750,7 +762,7 @@ impl InferenceBackend for OpenAiCompatBackend {
             let status = self.check_response_status(&mut response);
             match status {
                 Ok(()) => {
-                    let is_sse = use_stream && response_is_event_stream(&response);
+                    let is_sse = use_stream && !response_is_json(&response);
                     if is_sse {
                         let (choice, ttft_ms) = match self.read_sse_choice(
                             &mut response,
@@ -761,14 +773,33 @@ impl InferenceBackend for OpenAiCompatBackend {
                             &params_summary,
                         ) {
                             Ok(res) => res,
-                            Err(err) => {
-                                emit_failure(&err, "", "", None, None, &params_summary);
-                                return Err(err);
+                            Err(failure) => {
+                                emit_failure(
+                                    &failure.error,
+                                    &failure.thinking,
+                                    &failure.raw_output,
+                                    failure.finish_reason,
+                                    failure.ttft_ms,
+                                    &params_summary,
+                                );
+                                return Err(failure.error);
                             }
                         };
                         if let Err(err) = self.check_cancelled() {
                             emit_failure(&err, "", "", None, ttft_ms, &params_summary);
                             return Err(err);
+                        }
+                        if choice.has_no_output_and_not_truncated() && use_stream {
+                            // Some local proxies or engines silently drop or return an empty
+                            // SSE body for certain parameter combinations. Retry once without
+                            // streaming before surfacing `EmptyResponse`.
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.remove("stream");
+                            }
+                            use_stream = false;
+                            params_summary =
+                                format_request_params_summary(&payload, caps, use_stream);
+                            continue;
                         }
                         let (thinking, raw_output, parsed) =
                             parse_openai_choice_with_trace(&choice, perspective);
@@ -810,6 +841,16 @@ impl InferenceBackend for OpenAiCompatBackend {
                             }
                         };
                         if let Err(err) = self.check_cancelled() {
+                            emit_failure(&err, "", "", None, None, &params_summary);
+                            return Err(err);
+                        }
+                        if let Some(err_val) = chat.error.as_ref().filter(|v| !v.is_null()) {
+                            let err_json = serde_json::json!({ "error": err_val }).to_string();
+                            let err = classify_in_stream_error(
+                                &serde_json::json!({ "error": err_val }),
+                                &err_json,
+                                token,
+                            );
                             emit_failure(&err, "", "", None, None, &params_summary);
                             return Err(err);
                         }
@@ -917,6 +958,14 @@ impl InferenceBackend for OpenAiCompatBackend {
     }
 }
 
+struct SseReadFailure {
+    error: BackendError,
+    thinking: String,
+    raw_output: String,
+    finish_reason: Option<String>,
+    ttft_ms: Option<u64>,
+}
+
 impl OpenAiCompatBackend {
     fn read_sse_choice(
         &self,
@@ -926,8 +975,8 @@ impl OpenAiCompatBackend {
         system: &str,
         user_payload: &str,
         params_summary: &str,
-    ) -> BackendResult<(Choice, Option<u64>)> {
-        use std::io::BufRead;
+    ) -> std::result::Result<(Choice, Option<u64>), SseReadFailure> {
+        use std::io::{BufRead, Read};
 
         let mut reader = std::io::BufReader::new(
             response
@@ -943,35 +992,193 @@ impl OpenAiCompatBackend {
         let mut ttft_ms: Option<u64> = None;
         let mut last_emit = Instant::now() - Duration::from_millis(100);
         let throttle = Duration::from_millis(60);
+        let mut saw_sse_syntax = false;
+        let token = self.bearer_token();
+
+        let make_failure = |error: BackendError,
+                            reasoning_buf: &str,
+                            content_buf: &str,
+                            finish_reason: &Option<String>,
+                            ttft_ms: Option<u64>| {
+            let (inline_think, raw_tail) = split_streaming_think_blocks(content_buf);
+            SseReadFailure {
+                error,
+                thinking: merge_thinking_text(reasoning_buf, &inline_think),
+                raw_output: raw_tail.trim().to_owned(),
+                finish_reason: finish_reason.clone(),
+                ttft_ms,
+            }
+        };
+
+        let apply_chunk_value = |chunk: &Value,
+                                 raw_json: &str,
+                                 reasoning_buf: &mut String,
+                                 content_buf: &mut String,
+                                 finish_reason: &mut Option<String>,
+                                 ttft_ms: &mut Option<u64>|
+         -> std::result::Result<bool, BackendError> {
+            if chunk.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(classify_in_stream_error(chunk, raw_json, token));
+            }
+            let Some(choice_val) = chunk
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+            else {
+                return Ok(false);
+            };
+            if let Some(reason) = choice_val
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                *finish_reason = Some(reason.to_owned());
+            }
+            let mut changed = false;
+            for part_key in ["delta", "message"] {
+                let Some(part) = choice_val.get(part_key).filter(|v| v.is_object()) else {
+                    continue;
+                };
+                if let Some(r) = extract_reasoning_text(part) {
+                    if ttft_ms.is_none() {
+                        *ttft_ms = Some(started_at.elapsed().as_millis() as u64);
+                    }
+                    reasoning_buf.push_str(&r);
+                    changed = true;
+                }
+                if let Some(c) = extract_content_text(part) {
+                    if ttft_ms.is_none() {
+                        *ttft_ms = Some(started_at.elapsed().as_millis() as u64);
+                    }
+                    content_buf.push_str(&c);
+                    changed = true;
+                }
+                if changed {
+                    break;
+                }
+            }
+            Ok(changed)
+        };
 
         loop {
-            self.check_cancelled()?;
+            if let Err(err) = self.check_cancelled() {
+                return Err(make_failure(
+                    err,
+                    &reasoning_buf,
+                    &content_buf,
+                    &finish_reason,
+                    ttft_ms,
+                ));
+            }
             if Instant::now() >= deadline {
-                return Err(BackendError::DeadlineExceeded);
+                return Err(make_failure(
+                    BackendError::DeadlineExceeded,
+                    &reasoning_buf,
+                    &content_buf,
+                    &finish_reason,
+                    ttft_ms,
+                ));
             }
             line.clear();
             let read = match reader.read_line(&mut line) {
                 Ok(n) => n,
                 Err(_) => {
-                    self.check_cancelled()?;
-                    if Instant::now() >= deadline {
-                        return Err(BackendError::DeadlineExceeded);
-                    }
-                    return Err(BackendError::Unavailable);
+                    let err = if self.check_cancelled().is_err() {
+                        BackendError::Cancelled
+                    } else if Instant::now() >= deadline {
+                        BackendError::DeadlineExceeded
+                    } else {
+                        BackendError::Unavailable
+                    };
+                    return Err(make_failure(
+                        err,
+                        &reasoning_buf,
+                        &content_buf,
+                        &finish_reason,
+                        ttft_ms,
+                    ));
                 }
             };
-            self.check_cancelled()?;
+            if let Err(err) = self.check_cancelled() {
+                return Err(make_failure(
+                    err,
+                    &reasoning_buf,
+                    &content_buf,
+                    &finish_reason,
+                    ttft_ms,
+                ));
+            }
             if Instant::now() >= deadline {
-                return Err(BackendError::DeadlineExceeded);
+                return Err(make_failure(
+                    BackendError::DeadlineExceeded,
+                    &reasoning_buf,
+                    &content_buf,
+                    &finish_reason,
+                    ttft_ms,
+                ));
             }
             if read == 0 {
                 break;
             }
             let trimmed = line.trim();
-            let Some(data) = trimmed.strip_prefix("data:") else {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with(':') || trimmed.starts_with("event:") {
+                saw_sse_syntax = true;
+                continue;
+            }
+            let data = if let Some(data) = trimmed.strip_prefix("data:") {
+                saw_sse_syntax = true;
+                data.trim()
+            } else if !saw_sse_syntax && trimmed.starts_with('{') {
+                // Server sent a plain JSON payload despite `stream: true` / `text/event-stream`.
+                let mut full = line.clone();
+                if reader.read_to_string(&mut full).is_err() {
+                    let err = if self.check_cancelled().is_err() {
+                        BackendError::Cancelled
+                    } else if Instant::now() >= deadline {
+                        BackendError::DeadlineExceeded
+                    } else {
+                        BackendError::Unavailable
+                    };
+                    return Err(make_failure(
+                        err,
+                        &reasoning_buf,
+                        &content_buf,
+                        &finish_reason,
+                        ttft_ms,
+                    ));
+                }
+                let Ok(value) = serde_json::from_str::<Value>(full.trim()) else {
+                    return Err(make_failure(
+                        BackendError::InvalidResponse,
+                        &reasoning_buf,
+                        &content_buf,
+                        &finish_reason,
+                        ttft_ms,
+                    ));
+                };
+                if let Err(err) = apply_chunk_value(
+                    &value,
+                    full.trim(),
+                    &mut reasoning_buf,
+                    &mut content_buf,
+                    &mut finish_reason,
+                    &mut ttft_ms,
+                ) {
+                    return Err(make_failure(
+                        err,
+                        &reasoning_buf,
+                        &content_buf,
+                        &finish_reason,
+                        ttft_ms,
+                    ));
+                }
+                break;
+            } else {
                 continue;
             };
-            let data = data.trim();
             if data.is_empty() {
                 continue;
             }
@@ -981,46 +1188,25 @@ impl OpenAiCompatBackend {
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
-            let Some(choice_val) = chunk
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-            else {
-                continue;
+            let changed = match apply_chunk_value(
+                &chunk,
+                data,
+                &mut reasoning_buf,
+                &mut content_buf,
+                &mut finish_reason,
+                &mut ttft_ms,
+            ) {
+                Ok(changed) => changed,
+                Err(err) => {
+                    return Err(make_failure(
+                        err,
+                        &reasoning_buf,
+                        &content_buf,
+                        &finish_reason,
+                        ttft_ms,
+                    ));
+                }
             };
-            if let Some(reason) = choice_val
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                finish_reason = Some(reason.to_owned());
-            }
-            let mut changed = false;
-            if let Some(delta) = choice_val.get("delta") {
-                if let Some(r) = delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(started_at.elapsed().as_millis() as u64);
-                    }
-                    reasoning_buf.push_str(r);
-                    changed = true;
-                }
-                if let Some(c) = delta
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(started_at.elapsed().as_millis() as u64);
-                    }
-                    content_buf.push_str(c);
-                    changed = true;
-                }
-            }
             if changed && self.trace_observer.is_some() && last_emit.elapsed() >= throttle {
                 let (inline_think, raw_tail) = split_streaming_think_blocks(&content_buf);
                 let combined_think = merge_thinking_text(&reasoning_buf, &inline_think);
@@ -1047,23 +1233,85 @@ impl OpenAiCompatBackend {
                 content: (!content_buf.is_empty()).then_some(content_buf),
                 reasoning_content: (!reasoning_buf.is_empty()).then_some(reasoning_buf),
                 reasoning: None,
+                thinking: None,
             },
         };
         Ok((choice, ttft_ms))
     }
 }
 
-fn response_is_event_stream(response: &Response<Body>) -> bool {
+fn response_is_json(response: &Response<Body>) -> bool {
     response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"))
+}
+
+fn extract_reasoning_text(part: &Value) -> Option<String> {
+    ["reasoning_content", "reasoning", "thinking"]
+        .into_iter()
+        .find_map(|key| {
+            part.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn extract_content_text(part: &Value) -> Option<String> {
+    match part.get("content") {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(text) = item
+                    .get("text")
+                    .or_else(|| item.get("content"))
+                    .and_then(Value::as_str)
+                {
+                    out.push_str(text);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn classify_in_stream_error(chunk: &Value, raw_json: &str, token: Option<&str>) -> BackendError {
+    let status = chunk
+        .pointer("/error/status")
+        .or_else(|| chunk.pointer("/error/status_code"))
+        .or_else(|| chunk.get("status"))
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .unwrap_or(502);
+    let detail = http_error_detail(raw_json, token);
+    if body_indicates_structured_output_failed(Some(raw_json), detail.as_deref()) {
+        return BackendError::StructuredOutputFailed { detail };
+    }
+    if let Some(ref d) = detail {
+        let lower = d.to_ascii_lowercase();
+        if indicates_context_length_exceeded(&lower) {
+            return BackendError::ContextLengthExceeded {
+                status: 400,
+                detail: d.clone(),
+            };
+        }
+        if indicates_invalid_schema(&lower) {
+            return BackendError::InvalidSchema {
+                status: 400,
+                detail: d.clone(),
+            };
+        }
+    }
+    classify_http_error(status, Some(raw_json), detail)
 }
 
 fn format_request_params_summary(
     payload: &Value,
-    caps: BackendCapabilities,
+    _caps: BackendCapabilities,
     use_stream: bool,
 ) -> String {
     let mut parts: Vec<&'static str> = Vec::with_capacity(3);
@@ -1076,10 +1324,14 @@ fn format_request_params_summary(
     } else {
         parts.push("标准兼容参数");
     }
-    match caps.structured_output {
-        StructuredOutputMode::JsonSchema => parts.push("JSON Schema"),
-        StructuredOutputMode::JsonObject => parts.push("JSON Object"),
-        StructuredOutputMode::PlainJson => parts.push("纯 JSON"),
+    match payload
+        .get("response_format")
+        .and_then(|rf| rf.get("type"))
+        .and_then(Value::as_str)
+    {
+        Some("json_schema") => parts.push("JSON Schema"),
+        Some("json_object") => parts.push("JSON Object"),
+        _ => parts.push("纯 JSON"),
     }
     if use_stream {
         parts.push("流式");
@@ -1184,6 +1436,13 @@ fn parse_openai_choice_with_trace(
             choice
                 .message
                 .reasoning
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            choice
+                .message
+                .thinking
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
         })
@@ -1443,6 +1702,13 @@ fn parses_as_json(candidate: &str) -> bool {
         || serde_json::from_str::<Value>(&escape_control_chars_in_json_strings(candidate)).is_ok()
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn split_leading_think_blocks(content: &str) -> BackendResult<(String, &str, bool)> {
     const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &[u8] = b"</think>";
@@ -1454,10 +1720,7 @@ fn split_leading_think_blocks(content: &str) -> BackendResult<(String, &str, boo
         .is_some_and(|tag| tag.eq_ignore_ascii_case(THINK_OPEN))
     {
         let thought = &content[THINK_OPEN.len()..];
-        let end = thought
-            .as_bytes()
-            .windows(THINK_CLOSE.len())
-            .position(|tag| tag.eq_ignore_ascii_case(THINK_CLOSE))
+        let end = find_ascii_case_insensitive(thought, THINK_CLOSE)
             .ok_or(BackendError::InvalidResponse)?;
         let piece = thought[..end].trim();
         if !piece.is_empty() {
@@ -1469,6 +1732,21 @@ fn split_leading_think_blocks(content: &str) -> BackendResult<(String, &str, boo
         content = thought[end + THINK_CLOSE.len()..].trim_start();
         stripped_any = true;
     }
+    // Handle models whose chat template pre-fills `<think>\n` in the prompt so
+    // generated text starts with reasoning and only emits a closing `</think>`.
+    if !stripped_any
+        && !content.starts_with('{')
+        && !content.starts_with("```")
+        && let Some(end) = find_ascii_case_insensitive(content, THINK_CLOSE)
+        && find_ascii_case_insensitive(&content[..end], THINK_OPEN.as_bytes()).is_none()
+    {
+        let piece = content[..end].trim();
+        if !piece.is_empty() {
+            extracted.push_str(piece);
+        }
+        content = content[end + THINK_CLOSE.len()..].trim_start();
+        stripped_any = true;
+    }
     Ok((extracted, content, stripped_any))
 }
 
@@ -1477,6 +1755,7 @@ fn split_streaming_think_blocks(content: &str) -> (String, &str) {
     const THINK_CLOSE: &[u8] = b"</think>";
     let mut rest = content.trim_start();
     let mut extracted = String::new();
+    let mut stripped_any = false;
     while !rest.is_empty() {
         if rest.len() < THINK_OPEN.len()
             && THINK_OPEN
@@ -1490,11 +1769,7 @@ fn split_streaming_think_blocks(content: &str) -> (String, &str) {
             .is_some_and(|tag| tag.eq_ignore_ascii_case(THINK_OPEN))
         {
             let thought = &rest[THINK_OPEN.len()..];
-            if let Some(end) = thought
-                .as_bytes()
-                .windows(THINK_CLOSE.len())
-                .position(|tag| tag.eq_ignore_ascii_case(THINK_CLOSE))
-            {
+            if let Some(end) = find_ascii_case_insensitive(thought, THINK_CLOSE) {
                 let piece = thought[..end].trim();
                 if !piece.is_empty() {
                     if !extracted.is_empty() {
@@ -1503,6 +1778,7 @@ fn split_streaming_think_blocks(content: &str) -> (String, &str) {
                     extracted.push_str(piece);
                 }
                 rest = thought[end + THINK_CLOSE.len()..].trim_start();
+                stripped_any = true;
                 continue;
             }
             let partial = thought.trim_start();
@@ -1515,6 +1791,18 @@ fn split_streaming_think_blocks(content: &str) -> (String, &str) {
             return (extracted, "");
         }
         break;
+    }
+    if !stripped_any
+        && !rest.starts_with('{')
+        && !rest.starts_with("```")
+        && let Some(end) = find_ascii_case_insensitive(rest, THINK_CLOSE)
+        && find_ascii_case_insensitive(&rest[..end], THINK_OPEN.as_bytes()).is_none()
+    {
+        let piece = rest[..end].trim();
+        if !piece.is_empty() {
+            extracted.push_str(piece);
+        }
+        rest = rest[end + THINK_CLOSE.len()..].trim_start();
     }
     (extracted, rest)
 }
@@ -1765,7 +2053,10 @@ fn request_error(error: ureq::Error) -> BackendError {
 
 #[derive(Deserialize)]
 struct ChatResponse {
+    #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1773,6 +2064,19 @@ struct Choice {
     #[serde(default)]
     finish_reason: Option<String>,
     message: Message,
+}
+
+impl Choice {
+    fn has_no_output_and_not_truncated(&self) -> bool {
+        !self
+            .finish_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("length"))
+            && self.message.content.is_none()
+            && self.message.reasoning_content.is_none()
+            && self.message.reasoning.is_none()
+            && self.message.thinking.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1783,6 +2087,8 @@ struct Message {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 pub fn default_prompt_instructions(perspective: Perspective) -> &'static str {
@@ -3087,5 +3393,194 @@ mod tests {
         let _ = server.join();
         assert_eq!(res, Err(BackendError::Cancelled));
         Ok(())
+    }
+
+    #[test]
+    fn openai_thinking_enabled_omits_response_format_and_reports_plain_json_trace() -> Result<()> {
+        let events = Arc::new(Mutex::new(Vec::<AgentTraceEvent>::new()));
+        let events_obs = Arc::clone(&events);
+        let bodies = mock_openai(
+            &[(
+                "POST /v1/chat/completions",
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "reasoning_content": "先分析项目主线",
+                            "content": DAILY_JSON
+                        }
+                    }]
+                }),
+            )],
+            |base_url| {
+                let backend = OpenAiCompatBackend::new(
+                    &base_url,
+                    None,
+                    "qwen3.5-35b",
+                    Duration::from_secs(5),
+                    None,
+                )?
+                .with_enable_thinking(Some(true))
+                .with_trace_observer(Arc::new(move |ev| {
+                    events_obs.lock().unwrap().push(ev);
+                }));
+                assert_eq!(
+                    backend.compile(&daily_request()?)?,
+                    serde_json::from_str(DAILY_JSON)?
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(bodies[0]["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(
+            bodies[0].get("response_format").is_none(),
+            "thinking-enabled compilation must omit unverified response_format: {}",
+            bodies[0]
+        );
+        let last = events.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            last.request_params_summary.contains("纯 JSON"),
+            "unexpected params summary: {}",
+            last.request_params_summary
+        );
+        assert!(!last.request_params_summary.contains("JSON Schema"));
+        Ok(())
+    }
+
+    #[test]
+    fn openai_sse_classifies_in_stream_error_and_handles_empty_stream_retry() -> Result<()> {
+        // Case 1: in-stream SSE error frame must be classified rather than misreported as EmptyResponse.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base_url = format!("http://{}/v1", listener.local_addr()?);
+        let server = thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut length = 0usize;
+            for line in (&mut reader).lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = val.trim().parse()?;
+                }
+            }
+            let mut body_buf = vec![0u8; length];
+            reader.read_exact(&mut body_buf)?;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )?;
+            let err_frame = json!({
+                "error": {
+                    "code": "structured_output_failed",
+                    "message": "structured_output_failed: schema check failed"
+                }
+            });
+            write!(stream, "data: {err_frame}\n\ndata: [DONE]\n\n")?;
+            stream.flush()?;
+            Ok(())
+        });
+
+        let backend = OpenAiCompatBackend::new(
+            &base_url,
+            None,
+            "strata-model",
+            Duration::from_secs(5),
+            None,
+        )?
+        .with_stream(true);
+        let err = backend.compile(&daily_request()?).unwrap_err();
+        server.join().unwrap()?;
+        assert!(
+            matches!(err, BackendError::StructuredOutputFailed { .. }),
+            "expected StructuredOutputFailed, got {err:?}"
+        );
+
+        // Case 2: empty SSE stream retries once with stream=false and succeeds.
+        let listener2 = TcpListener::bind("127.0.0.1:0")?;
+        let base_url2 = format!("http://{}/v1", listener2.local_addr()?);
+        let server2 = thread::spawn(move || -> Result<Vec<Value>> {
+            let mut seen = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = listener2.accept()?;
+                let mut reader = BufReader::new(stream.try_clone()?);
+                let mut length = 0usize;
+                for line in (&mut reader).lines() {
+                    let line = line?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = val.trim().parse()?;
+                    }
+                }
+                let mut body_buf = vec![0u8; length];
+                reader.read_exact(&mut body_buf)?;
+                seen.push(serde_json::from_slice(&body_buf)?);
+                if attempt == 0 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n"
+                    )?;
+                } else {
+                    let reply = openai_ok(json!(DAILY_JSON), "stop").to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )?;
+                }
+                stream.flush()?;
+            }
+            Ok(seen)
+        });
+
+        let backend2 = OpenAiCompatBackend::new(
+            &base_url2,
+            None,
+            "strata-model",
+            Duration::from_secs(5),
+            None,
+        )?
+        .with_enable_thinking(Some(true))
+        .with_stream(true);
+        assert_eq!(
+            backend2.compile(&daily_request()?)?,
+            serde_json::from_str(DAILY_JSON)?
+        );
+        let seen = server2.join().unwrap()?;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["stream"], true);
+        assert!(seen[1].get("stream").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_json_after_orphan_closing_think_tag_without_breaking_json_literals() {
+        let with_orphan =
+            format!("模板已预填开头标签，这里推理含 {{fake: 1}} 花括号\n</think>\n{DAILY_JSON}");
+        let (think, stripped, had_think) = split_leading_think_blocks(&with_orphan).unwrap();
+        assert!(had_think);
+        assert!(think.contains("模板已预填开头标签"));
+        assert_eq!(stripped, DAILY_JSON);
+        assert_daily(&with_orphan);
+
+        // Literal `</think>` inside a JSON string must NOT be stripped.
+        let json_with_literal = r#"{"perspective":"daily","main_work":["排查 </think> 解析问题"],"problems":[],"side_tracks":[]}"#;
+        let parsed = parse_compilation(json_with_literal, Perspective::Daily).unwrap();
+        assert_eq!(
+            parsed,
+            Compilation::Daily {
+                main_work: vec!["排查 </think> 解析问题".into()],
+                problems: vec![],
+                side_tracks: vec![],
+            }
+        );
     }
 }

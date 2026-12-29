@@ -866,7 +866,16 @@ fn build_config_backend(data_dir: &Path, config: &GuiConfig) -> Result<ResolvedB
                 _ => None,
             };
             let resolver = PinnedSocketResolver::new(vec![verified.socket_addr])?;
-            let budget = typeriary::compile::TokenBudget::for_context(8_192, config.analysis_think);
+            let external_ctx = typeriary::local_llm::external::probe_external_model_context(
+                &verified.base_url,
+                api_key,
+                &model,
+                Duration::from_secs(3),
+            );
+            let budget = typeriary::compile::TokenBudget::for_context(
+                external_ctx.unwrap_or(8_192),
+                config.analysis_think,
+            );
             let backend = OpenAiCompatBackend::new_with_resolver(
                 &verified.base_url,
                 api_key,
@@ -892,7 +901,7 @@ fn build_config_backend(data_dir: &Path, config: &GuiConfig) -> Result<ResolvedB
                     routing_revision,
                     auth_scope: "cli_config".into(),
                 },
-                ctx_tokens: None,
+                ctx_tokens: external_ctx.and_then(|c| u32::try_from(c).ok()),
                 thinking_enabled: config.analysis_think,
                 _builtin_lease: None,
             })

@@ -7,6 +7,7 @@ use typeriary_poc_privacy_gateway::{compiler::PreparedCompilation, ingest::Captu
 pub const DEFAULT_EFFECTIVE_CTX_TOKENS: usize = 32_768;
 pub const DEFAULT_OUTPUT_RESERVE_TOKENS: usize = 4_096;
 pub const DEFAULT_THINKING_OUTPUT_RESERVE_TOKENS: usize = 8_192;
+pub const DEFAULT_LARGE_THINKING_OUTPUT_RESERVE_TOKENS: usize = 16_384;
 pub const DEFAULT_SAFETY_MARGIN_TOKENS: usize = 1_024;
 pub const MIN_CONSERVATIVE_CTX_TOKENS: usize = 4_096;
 pub const CHAT_TEMPLATE_OVERHEAD_TOKENS: usize = 256;
@@ -60,7 +61,16 @@ impl TokenBudget {
         } else {
             ctx_tokens
         };
-        let (output_reserve, safety_margin) = if effective >= 32_768 {
+        let (output_reserve, safety_margin) = if effective >= 65_536 {
+            (
+                if thinking_enabled {
+                    DEFAULT_LARGE_THINKING_OUTPUT_RESERVE_TOKENS
+                } else {
+                    DEFAULT_OUTPUT_RESERVE_TOKENS
+                },
+                DEFAULT_SAFETY_MARGIN_TOKENS,
+            )
+        } else if effective >= 32_768 {
             (
                 if thinking_enabled {
                     DEFAULT_THINKING_OUTPUT_RESERVE_TOKENS
@@ -69,8 +79,10 @@ impl TokenBudget {
                 },
                 DEFAULT_SAFETY_MARGIN_TOKENS,
             )
+        } else if effective >= 16_384 {
+            (if thinking_enabled { 4_096 } else { 2_048 }, 512)
         } else if effective >= 8_192 {
-            (if thinking_enabled { 2_048 } else { 1_536 }, 512)
+            (if thinking_enabled { 3_072 } else { 1_536 }, 512)
         } else if effective >= 4_096 {
             (if thinking_enabled { 1_536 } else { 1_024 }, 256)
         } else {
@@ -521,11 +533,29 @@ mod tests {
         let b8k = TokenBudget::for_context(8_192, false);
         assert_eq!(b8k.allowed_input_tokens(), 8_192 - 1_536 - 512);
 
+        let b8k_think = TokenBudget::for_context(8_192, true);
+        assert_eq!(b8k_think.output_reserve_tokens, 3_072);
+        assert_eq!(b8k_think.allowed_input_tokens(), 8_192 - 3_072 - 512);
+
+        let b16k_think = TokenBudget::for_context(16_384, true);
+        assert_eq!(b16k_think.output_reserve_tokens, 4_096);
+        assert_eq!(b16k_think.allowed_input_tokens(), 16_384 - 4_096 - 512);
+
         let b32k = TokenBudget::for_context(32_768, false);
         assert_eq!(b32k.allowed_input_tokens(), 32_768 - 4_096 - 1_024);
 
         let b32k_think = TokenBudget::for_context(32_768, true);
         assert_eq!(b32k_think.allowed_input_tokens(), 32_768 - 8_192 - 1_024);
+
+        let b512k_think = TokenBudget::for_context(524_288, true);
+        assert_eq!(
+            b512k_think.output_reserve_tokens,
+            DEFAULT_LARGE_THINKING_OUTPUT_RESERVE_TOKENS
+        );
+        assert_eq!(
+            b512k_think.allowed_input_tokens(),
+            524_288 - DEFAULT_LARGE_THINKING_OUTPUT_RESERVE_TOKENS - 1_024
+        );
 
         let b0 = TokenBudget::for_context(0, false);
         assert_eq!(b0.effective_ctx_tokens, MIN_CONSERVATIVE_CTX_TOKENS);

@@ -4955,6 +4955,29 @@
       return `${(ms / 1000).toFixed(1)} s`;
     }
 
+    function formatCoverageGap(raw) {
+      const text = String(raw ?? '').trim();
+      const match = /^(\d+)\.\.(\d+)$/.exec(text);
+      if (!match) return text;
+      const startMs = Number(match[1]);
+      const endMs = Number(match[2]);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return text;
+      const start = new Date(startMs);
+      const end = new Date(endMs);
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return text;
+      const pad = n => String(n).padStart(2, '0');
+      const dayOf = d => `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+      const hmOf = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      const startDay = dayOf(start);
+      const endDay = dayOf(end);
+      const startHm = hmOf(start);
+      const endHm = hmOf(end);
+      if (startDay === endDay) {
+        return startHm === endHm ? `${startDay} ${startHm}` : `${startDay} ${startHm} ~ ${endHm}`;
+      }
+      return `${startDay} ${startHm} ~ ${endDay} ${endHm}`;
+    }
+
     function stopCompileElapsedTimer() {
       if (compileElapsedTimer) {
         clearInterval(compileElapsedTimer);
@@ -5082,7 +5105,7 @@
 
     function populateTraceSurface(prefix, trace, step) {
       const entityMap = trace?.entity_map || {};
-      const modelEl = el(prefix + '-model');
+      const modelEl = el(prefix === 'trace' ? 'trace-summary-model' : prefix + '-model');
       if (modelEl) modelEl.textContent = step?.model || trace?.model_id || '—';
       const metaParts = [step?.model || trace?.model_id || '—', traceStepStatusLabels[step?.status] || '空闲'];
       if (step?.ttft_ms != null) metaParts.push(`首字 ${formatElapsed(step.ttft_ms)}`);
@@ -5574,18 +5597,24 @@
 
       const chunkTotal = Number(job.chunk_total || 0);
       const chunkIndex = Number(job.chunk_index || 0);
+      const gaps = Array.isArray(job.coverage_gaps) ? job.coverage_gaps : [];
       const showChunkBar = chunkTotal > 1;
       el('compile-chunk-progress-wrap').hidden = !showChunkBar;
       if (showChunkBar) {
         const clamped = Math.max(0, Math.min(chunkTotal, chunkIndex));
         const pct = Math.round((clamped * 100) / chunkTotal);
         el('compile-chunk-progress').value = pct;
-        el('compile-chunk-label').textContent = `第 ${clamped}/${chunkTotal} 段 (${pct}%)`;
+        if (compileRunning) {
+          el('compile-chunk-label').textContent = `第 ${Math.min(chunkTotal, clamped + 1)}/${chunkTotal} 段 (${pct}%)`;
+        } else if (gaps.length > 0) {
+          el('compile-chunk-label').textContent = `已处理 ${clamped}/${chunkTotal} 段 · 失败 ${gaps.length} 段`;
+        } else {
+          el('compile-chunk-label').textContent = `已完成 ${clamped}/${chunkTotal} 段 (${pct}%)`;
+        }
       }
-      const gaps = Array.isArray(job.coverage_gaps) ? job.coverage_gaps : [];
       el('compile-coverage-gaps').hidden = gaps.length === 0;
       if (gaps.length > 0) {
-        el('compile-coverage-gaps-detail').textContent = gaps.join('；');
+        el('compile-coverage-gaps-detail').textContent = gaps.map(formatCoverageGap).join('；');
       }
 
       const budget = job.budget_error;

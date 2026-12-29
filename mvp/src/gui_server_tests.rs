@@ -2929,4 +2929,177 @@ fn gui_html_has_no_tdz_before_initialization_and_isolates_refresh_sections() {
             && html.contains("weasel_ipc_warning"),
         "gui.html must expose Weasel IPC mismatch warning and one-click Windows sign-out"
     );
+    assert!(
+        html.contains("el(prefix === 'trace' ? 'trace-summary-model' : prefix + '-model')")
+            && html.contains("function formatCoverageGap("),
+        "gui.html must bind trace-summary-model and format coverage gap intervals"
+    );
+}
+
+#[test]
+fn external_local_compile_live_probes_512k_context_and_omits_schema_when_thinking() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let seen_chat_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_chat_srv = Arc::clone(&seen_chat_reqs);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    listener.set_nonblocking(true)?;
+    let server_thread = thread::spawn(move || -> Result<()> {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false)?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line)? == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            for line in (&mut reader).lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = val.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body_buf)?;
+            }
+            if request_line.starts_with("POST /v1/chat/completions") {
+                let parsed: Value = serde_json::from_slice(&body_buf)?;
+                seen_chat_srv.lock().unwrap().push(parsed);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                )?;
+                let output_json = serde_json::json!({
+                    "perspective": "daily",
+                    "main_work": ["项目A：完成了 512K 上下文单次直出日报分析"],
+                    "problems": [],
+                    "side_tracks": []
+                })
+                .to_string();
+                let frames = [
+                    json!({"choices": [{"delta": {"reasoning_content": "梳理整天记录并按项目归纳"}}]}),
+                    json!({"choices": [{"delta": {"content": output_json}, "finish_reason": "stop"}]}),
+                ];
+                for frame in frames {
+                    write!(stream, "data: {frame}\n\n")?;
+                    stream.flush()?;
+                }
+                write!(stream, "data: [DONE]\n\n")?;
+                stream.flush()?;
+            } else if request_line.starts_with("GET /v1/models") {
+                let body =
+                    r#"{"data":[{"id":"qwen3.5-512k","max_model_len":524288,"loaded":true}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            } else if request_line.starts_with("GET /health") {
+                let body = r#"{"service":"strata","model":"qwen3.5-512k","max_context":524288,"loaded":true}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            } else {
+                write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+            }
+        }
+        Ok(())
+    });
+
+    let dir = ScratchDir::new()?;
+    let mut store = MemoryStore::open(dir.path())?;
+    // Insert >10,000 tokens worth of commits (would split into 3+ chunks under 8K fallback,
+    // but must compile in 1 direct pass when live-probed 512K context is respected!).
+    let base_ts = 1_798_506_000_000u64;
+    for i in 0..8u64 {
+        store.insert_commit(&crate::store::NewCommit {
+            timestamp_ms: base_ts + i * 1_800_000,
+            app: "antigravity.exe".into(),
+            window_title: format!("项目A 窗口 {i}"),
+            peer_name: None,
+            session_id: i + 1,
+            origin: "ime".into(),
+            reason: "enter".into(),
+            text: format!(
+                "第{i}段较长工作记录：{}",
+                "推进核心功能与联调排查细节。".repeat(80)
+            ),
+            dwell_ms: Some(5_000),
+        })?;
+    }
+
+    let server = GuiServer::start(dir.path(), false)?;
+    let client = Client::new(&server);
+    client.post(
+        "/api/config",
+        json!({
+            "mode": "external_local",
+            "analysis_think": true,
+            "external_local": {
+                "base_url": format!("http://{addr}"),
+                "model": "qwen3.5-512k"
+            }
+        }),
+    )?;
+
+    let started = client.post(
+        "/api/compile",
+        json!({ "perspective": "daily", "range": "all" }),
+    )?;
+    assert_eq!(started["running"], true);
+
+    let mut final_job = Value::Null;
+    for _ in 0..100 {
+        let cur = client.get("/api/compile")?;
+        if cur["running"] == false {
+            final_job = cur;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    assert_eq!(final_job["phase"], "ready", "{final_job}");
+    assert_eq!(
+        final_job["chunk_total"], 1,
+        "512K ctx must use single direct pass: {final_job}"
+    );
+
+    let reqs = seen_chat_reqs.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "expected exactly 1 single-pass completion request"
+    );
+    assert_eq!(reqs[0]["chat_template_kwargs"]["enable_thinking"], true);
+    assert!(
+        reqs[0].get("response_format").is_none(),
+        "thinking mode must not attach unverified response_format: {}",
+        reqs[0]
+    );
+    assert_eq!(
+        reqs[0]["max_tokens"], 16_384,
+        "512K ctx with thinking enabled must reserve 16K output tokens"
+    );
+    Ok(())
 }
