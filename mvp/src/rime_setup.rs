@@ -946,11 +946,12 @@ pub use windows_setup::{
 #[cfg(windows)]
 mod windows_setup {
     use super::*;
-    use crate::net_util::{
-        apply_windows_proxy, is_loopback, parse_windows_proxy_server, quiet_command,
-        windows_proxy_server,
+    use crate::download::{
+        RedirectPolicy, RetryPolicy, download_file_resumable, format_error_chain,
     };
+    use crate::net_util::{apply_windows_proxy, is_loopback, quiet_command};
     use std::{
+        cell::Cell,
         env,
         io::{Read, Write},
         os::windows::ffi::OsStringExt,
@@ -960,7 +961,6 @@ mod windows_setup {
         time::{Duration, Instant},
     };
 
-    use sha2::{Digest, Sha256};
     use typeriary_poc_privacy_gateway::vault::Vault;
     use windows::{
         Win32::{
@@ -1233,7 +1233,7 @@ mod windows_setup {
                                 "文件操作完成，检测到小狼毫后可重新部署。".into()
                             });
                         }
-                        Err(error) => job.error = Some(format!("{error:#}")),
+                        Err(error) => job.error = Some(format_error_chain(&error)),
                     }
                 });
             if let Err(error) = worker {
@@ -1379,28 +1379,11 @@ mod windows_setup {
         temp_dir: &InstallLogs,
         log: &impl Fn(String),
     ) -> Result<PathBuf> {
-        let uri: ureq::http::Uri = RECOMMENDED_WEASEL_INSTALLER_URL
-            .parse()
-            .context("小狼毫安装包地址无效")?;
-        let config = ureq::Agent::config_builder()
-            .https_only(true)
-            .proxy(archive_proxy(&uri)?)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .timeout_per_read(Some(Duration::from_secs(60)))
-            .build();
-        log(format!(
-            "正在下载小狼毫 {RECOMMENDED_WEASEL_VERSION} 官方安装包…"
-        ));
-        let mut response = ureq::Agent::new_with_config(config)
-            .get(uri)
-            .call()
-            .context("无法下载小狼毫官方安装包")?;
         let installer_path = temp_dir.0.join(format!(
             "weasel-{RECOMMENDED_WEASEL_VERSION}.0-installer.exe"
         ));
-        copy_stream_verified_sha256(
-            response.body_mut().as_reader(),
+        download_verified_weasel_installer(
+            RECOMMENDED_WEASEL_INSTALLER_URL,
             &installer_path,
             RECOMMENDED_WEASEL_INSTALLER_SHA256,
             MAX_WEASEL_INSTALLER_BYTES,
@@ -1409,8 +1392,8 @@ mod windows_setup {
         Ok(installer_path)
     }
 
-    fn copy_stream_verified_sha256(
-        mut reader: impl Read,
+    fn download_verified_weasel_installer(
+        url: &str,
         dest: &Path,
         expected_sha256: &str,
         max_bytes: u64,
@@ -1425,42 +1408,38 @@ mod windows_setup {
             hex::encode(Vault::generate_key().as_ref())
         ));
         let mut guard = TempFileGuard(Some(temp.clone()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .context("无法创建小狼毫临时安装包")?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut written = 0u64;
-        let mut last_log = Instant::now();
-        loop {
-            let n = reader.read(&mut buf).context("读取小狼毫安装包失败")?;
-            if n == 0 {
-                break;
-            }
-            written = written
-                .checked_add(n as u64)
-                .filter(|&total| total <= max_bytes)
-                .with_context(|| format!("小狼毫安装包超出上限（{max_bytes} 字节）"))?;
-            hasher.update(&buf[..n]);
-            file.write_all(&buf[..n]).context("写入小狼毫安装包失败")?;
-            if last_log.elapsed() >= Duration::from_secs(2) {
-                log(format!(
-                    "正在下载小狼毫 {RECOMMENDED_WEASEL_VERSION} 安装包… {:.1} MB",
-                    written as f64 / (1024.0 * 1024.0)
-                ));
-                last_log = Instant::now();
-            }
-        }
-        ensure!(written > 0, "下载的小狼毫安装包为空");
-        let actual_sha256 = hex::encode(hasher.finalize());
+        let label = format!("小狼毫 {RECOMMENDED_WEASEL_VERSION} 安装包");
+        log(format!(
+            "正在下载小狼毫 {RECOMMENDED_WEASEL_VERSION} 官方安装包…"
+        ));
+        let last_log = Cell::new(Instant::now());
+        let policy = RedirectPolicy::Standard {
+            require_https_non_loopback: true,
+        };
+        let downloaded = download_file_resumable(
+            url,
+            &temp,
+            max_bytes,
+            &label,
+            &policy,
+            &[],
+            &RetryPolicy::for_asset(),
+            None,
+            &|prog| {
+                if last_log.get().elapsed() >= Duration::from_secs(2) {
+                    log(format!(
+                        "正在下载小狼毫 {RECOMMENDED_WEASEL_VERSION} 安装包… {:.1} MB",
+                        prog.bytes_done as f64 / (1024.0 * 1024.0)
+                    ));
+                    last_log.set(Instant::now());
+                }
+            },
+        )?;
         ensure!(
-            actual_sha256.eq_ignore_ascii_case(expected_sha256),
-            "小狼毫安装包 SHA-256 校验失败（期望 {expected_sha256}，实际 {actual_sha256}）"
+            downloaded.sha256.eq_ignore_ascii_case(expected_sha256),
+            "小狼毫安装包 SHA-256 校验失败（期望 {expected_sha256}，实际 {}）",
+            downloaded.sha256
         );
-        file.sync_all().context("刷新小狼毫安装包失败")?;
-        drop(file);
         fs::rename(&temp, dest).context("保存小狼毫安装包失败")?;
         guard.disarm();
         Ok(())
@@ -2017,31 +1996,60 @@ exit $p.ExitCode
                     matches!(uri.scheme_str(), Some("http" | "https")) && uri.host().is_some(),
                     "{label}下载地址必须使用 HTTP 或 HTTPS"
                 );
-                let config = ureq::Agent::config_builder()
-                    .https_only(uri.scheme_str() == Some("https"))
-                    .proxy(archive_proxy(&uri)?)
-                    .timeout_connect(Some(Duration::from_secs(15)))
-                    .timeout_recv_response(Some(Duration::from_secs(60)))
-                    .timeout_per_read(Some(Duration::from_secs(60)))
-                    .build();
+                let parent = dest
+                    .parent()
+                    .with_context(|| format!("{label}路径缺少父目录"))?;
+                check_destination(parent)?;
+                fs::create_dir_all(parent)?;
+                check_destination(&dest)?;
+                let temp = parent.join(format!(
+                    ".{}.{}.tmp",
+                    spec.file_name,
+                    hex::encode(Vault::generate_key().as_ref())
+                ));
+                let mut guard = TempFileGuard(Some(temp.clone()));
                 log(format!("正在下载{label}…"));
-                let mut response = ureq::Agent::new_with_config(config)
-                    .get(uri)
-                    .call()
-                    .with_context(|| format!("无法下载{label}"))?;
-                let expected_len = response
-                    .headers()
-                    .get("Content-Length")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.trim().parse::<u64>().ok());
-                copy_stream_to_asset_with_limit(
-                    response.body_mut().as_reader(),
-                    &dest,
-                    spec,
-                    expected_len,
+                let last_log = Cell::new(Instant::now());
+                let last_pct = Cell::new(0u64);
+                let policy = RedirectPolicy::Standard {
+                    require_https_non_loopback: false,
+                };
+                download_file_resumable(
+                    &url,
+                    &temp,
                     spec.max_bytes,
-                    log,
-                )
+                    label,
+                    &policy,
+                    &[],
+                    &RetryPolicy::for_asset(),
+                    None,
+                    &|prog| {
+                        let elapsed = last_log.get().elapsed() >= Duration::from_secs(2);
+                        if let Some(total) = prog.bytes_total.filter(|&len| len > 0) {
+                            let pct = (prog.bytes_done.saturating_mul(100) / total).min(100);
+                            if (pct >= last_pct.get() + 5 && elapsed)
+                                || (prog.bytes_done == total && pct > last_pct.get())
+                            {
+                                log(format!(
+                                    "正在下载{label}… {:.1} MB / {:.1} MB ({pct}%)",
+                                    prog.bytes_done as f64 / (1024.0 * 1024.0),
+                                    total as f64 / (1024.0 * 1024.0)
+                                ));
+                                last_pct.set(pct);
+                                last_log.set(Instant::now());
+                            }
+                        } else if elapsed {
+                            log(format!(
+                                "正在下载{label}… {:.1} MB",
+                                prog.bytes_done as f64 / (1024.0 * 1024.0)
+                            ));
+                            last_log.set(Instant::now());
+                        }
+                    },
+                )?;
+                fs::rename(&temp, &dest).with_context(|| format!("替换{label}文件失败"))?;
+                guard.disarm();
+                Ok(())
             }
         }
     }
@@ -2271,62 +2279,28 @@ exit $p.ExitCode
         }
     }
 
-    fn archive_proxy(uri: &ureq::http::Uri) -> Result<Option<ureq::Proxy>> {
-        if uri.host().is_some_and(is_loopback)
-            || ureq::Proxy::try_from_env().is_some_and(|proxy| proxy.is_no_proxy(uri))
-        {
-            return Ok(None);
-        }
-        let https = uri.scheme_str() == Some("https");
-        let key = if https { "HTTPS_PROXY" } else { "HTTP_PROXY" };
-        let proxy = [key, "ALL_PROXY"]
-            .into_iter()
-            .find_map(|key| env::var(key).ok().filter(|v| !v.trim().is_empty()))
-            .or_else(|| {
-                let (http_proxy, https_proxy) =
-                    parse_windows_proxy_server(&windows_proxy_server()?);
-                if https { https_proxy } else { http_proxy }
-            });
-        let proxy = proxy
-            .map(|value| ureq::Proxy::new(value.trim()))
-            .transpose()
-            .context("ZIP 下载代理地址无效")?;
-        if let Some(proxy) = &proxy {
-            ensure!(
-                matches!(
-                    proxy.protocol(),
-                    ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-                ),
-                "ZIP 下载需要 HTTP(S) 代理。请配置 {key} 或使用本地 ZIP 文件"
-            );
-        }
-        Ok(proxy)
-    }
-
     fn download_archive(url: &str, files: &InstallLogs, log: &impl Fn(String)) -> Result<PathBuf> {
         let uri: ureq::http::Uri = url.parse().context("ZIP 下载地址无效")?;
         ensure!(
             matches!(uri.scheme_str(), Some("http" | "https")) && uri.host().is_some(),
             "ZIP 下载地址必须使用 HTTP 或 HTTPS"
         );
-        let config = ureq::Agent::config_builder()
-            .https_only(uri.scheme_str() == Some("https"))
-            .proxy(archive_proxy(&uri)?)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(180)))
-            .build();
         log("正在下载雾凇拼音 ZIP…".into());
-        let mut response = ureq::Agent::new_with_config(config)
-            .get(uri)
-            .call()
-            .context("无法下载雾凇拼音 ZIP")?;
         let zip = files.0.join("rime-ice.zip");
-        {
-            let mut file = fs::File::create_new(&zip)?;
-            io::copy(&mut response.body_mut().as_reader(), &mut file)
-                .context("无法保存雾凇拼音 ZIP")?;
-            file.flush()?;
-        }
+        let policy = RedirectPolicy::Standard {
+            require_https_non_loopback: false,
+        };
+        download_file_resumable(
+            url,
+            &zip,
+            256 * 1024 * 1024,
+            "雾凇拼音 ZIP",
+            &policy,
+            &[],
+            &RetryPolicy::for_asset(),
+            None,
+            &|_| {},
+        )?;
         log("正在解压雾凇拼音 ZIP…".into());
         expand_archive(&zip, files)
     }
@@ -2447,18 +2421,24 @@ exit $p.ExitCode
                 server.server_addr()
             );
             let logs = RefCell::new(Vec::new());
+            let done = std::sync::atomic::AtomicBool::new(false);
             let error = thread::scope(|scope| -> Result<anyhow::Error> {
                 let mirror = scope.spawn(|| -> Result<()> {
-                    for response in [
-                        Response::from_data(archive),
-                        Response::from_data(Vec::new()).with_status_code(503),
-                    ] {
-                        let request = server
-                            .recv_timeout(Duration::from_secs(15))?
-                            .context("ZIP 回退未访问测试镜像")?;
-                        assert_eq!(request.url(), "/mirror.zip?version=1");
-                        request.respond(response)?;
+                    let first = server
+                        .recv_timeout(Duration::from_secs(15))?
+                        .context("ZIP 回退未访问测试镜像")?;
+                    assert_eq!(first.url(), "/mirror.zip?version=1");
+                    first.respond(Response::from_data(archive))?;
+                    let mut saw_503 = false;
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        if let Some(request) = server.recv_timeout(Duration::from_millis(50))? {
+                            assert_eq!(request.url(), "/mirror.zip?version=1");
+                            request
+                                .respond(Response::from_data(Vec::new()).with_status_code(503))?;
+                            saw_503 = true;
+                        }
                     }
+                    ensure!(saw_503, "ZIP 回退未触发 503 测试请求");
                     Ok(())
                 });
                 let install = || {
@@ -2468,6 +2448,7 @@ exit $p.ExitCode
                 };
                 install()?;
                 let error = install().unwrap_err();
+                done.store(true, std::sync::atomic::Ordering::Release);
                 mirror.join().unwrap()?;
                 Ok(error)
             })?;
@@ -2726,11 +2707,31 @@ exit $p.ExitCode
             assert!(err.to_string().contains("0.18.0"), "{err:#}");
 
             // SHA-256 verified installer download rejects tampered stream and leaves no .tmp file.
-            let payload = b"fake-weasel-installer-bytes";
-            let expected = hex::encode(Sha256::digest(payload));
+            use sha2::{Digest, Sha256};
+            use std::net::TcpListener;
+            use tiny_http::{Response, Server};
+
+            let payload = b"fake-weasel-installer-bytes".to_vec();
+            let expected = hex::encode(Sha256::digest(&payload));
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let server = Server::from_listener(listener, None)
+                .map_err(|err| anyhow::anyhow!("mock server: {err}"))?;
+            let payload_srv = payload.clone();
+            let _srv = thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    let body = if req.url() == "/ok.exe" {
+                        payload_srv.clone()
+                    } else {
+                        b"tampered".to_vec()
+                    };
+                    let _ = req.respond(Response::from_data(body));
+                }
+            });
+
             let dest_ok = dir.path().join("ok.exe");
-            copy_stream_verified_sha256(
-                std::io::Cursor::new(payload),
+            download_verified_weasel_installer(
+                &format!("http://{addr}/ok.exe"),
                 &dest_ok,
                 &expected,
                 1024,
@@ -2739,8 +2740,8 @@ exit $p.ExitCode
             assert_eq!(fs::read(&dest_ok)?, payload);
 
             let dest_bad = dir.path().join("bad.exe");
-            let mismatch = copy_stream_verified_sha256(
-                std::io::Cursor::new(b"tampered"),
+            let mismatch = download_verified_weasel_installer(
+                &format!("http://{addr}/bad.exe"),
                 &dest_bad,
                 &expected,
                 1024,

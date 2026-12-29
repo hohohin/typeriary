@@ -7,12 +7,11 @@
 //! automatically until the user explicitly triggers installation.
 
 use std::{
-    env, fs,
-    io::{Read, Write},
+    fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -21,9 +20,12 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::UpdateConfig,
+    download::{
+        RedirectPolicy, RetryPolicy, download_file_resumable, format_error_chain,
+        http_get_following_redirects_with_retry, http_get_single_hop_with_retry, validate_url,
+    },
     keystore::atomic_write,
     local_llm::install::{CancelToken, check_not_reparse},
-    net_util::{is_loopback, parse_windows_proxy_server, windows_proxy_server},
 };
 
 pub const GITHUB_REPO: &str = "hohohin/typeriary";
@@ -32,14 +34,10 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UPDATES_DIR_NAME: &str = "updates";
 const STATE_FILE_NAME: &str = "state.json";
 const SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
-const MAX_REDIRECTS: usize = 5;
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_NOTES_BYTES: usize = 16 * 1024;
-const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
-const REQUEST_TIMEOUT_CHECK: Duration = Duration::from_secs(20);
-const REQUEST_TIMEOUT_DOWNLOAD: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
@@ -140,6 +138,49 @@ impl UpdateSourceConfig {
             require_https: false,
         }
     }
+
+    fn redirect_policy(&self) -> RedirectPolicy<'_> {
+        RedirectPolicy::AllowHosts {
+            allowed_hosts: &self.allowed_hosts,
+            require_https: self.require_https,
+        }
+    }
+
+    fn asset_retry_policy(&self) -> RetryPolicy {
+        if self.require_https {
+            RetryPolicy::for_asset()
+        } else {
+            RetryPolicy {
+                max_attempts: 4,
+                max_stream_resumes: 6,
+                base_backoff: std::time::Duration::from_millis(10),
+                max_backoff: std::time::Duration::from_millis(40),
+                connect_timeout: std::time::Duration::from_secs(3),
+                recv_response_timeout: std::time::Duration::from_secs(5),
+                per_read_timeout: std::time::Duration::from_secs(5),
+                max_redirects: 5,
+                retry_429: true,
+            }
+        }
+    }
+
+    fn metadata_retry_policy(&self) -> RetryPolicy {
+        if self.require_https {
+            RetryPolicy::for_metadata()
+        } else {
+            RetryPolicy {
+                max_attempts: 3,
+                max_stream_resumes: 0,
+                base_backoff: std::time::Duration::from_millis(10),
+                max_backoff: std::time::Duration::from_millis(40),
+                connect_timeout: std::time::Duration::from_secs(3),
+                recv_response_timeout: std::time::Duration::from_secs(5),
+                per_read_timeout: std::time::Duration::from_secs(5),
+                max_redirects: 5,
+                retry_429: false,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +241,8 @@ struct CachedReleaseInfo {
     installer_name: String,
     installer_url: String,
     installer_size_bytes: Option<u64>,
+    #[serde(default)]
+    installer_sha256: Option<String>,
     sums_url: String,
 }
 
@@ -659,7 +702,7 @@ fn run_check_worker(
         Err(err) => {
             let mut guard = state.lock().unwrap();
             guard.phase = UpdatePhase::Failed;
-            guard.error = Some(err.to_string());
+            guard.error = Some(format_error_chain(&err));
         }
     }
 }
@@ -724,7 +767,7 @@ fn run_download_worker(
                 guard.error = None;
             } else {
                 guard.phase = UpdatePhase::Failed;
-                guard.error = Some(err.to_string());
+                guard.error = Some(format_error_chain(&err));
             }
         }
     }
@@ -744,104 +787,71 @@ fn download_and_verify_release(
     check_not_reparse(updates_dir)?;
     fs::create_dir_all(updates_dir).context("创建更新缓存目录失败")?;
 
-    // 1. Download and parse SHA256SUMS.txt first.
-    cancel.ensure_not_cancelled()?;
-    let sums_resp = http_get_following_allowed_redirects(
-        &release.sums_url,
-        source,
-        &[("User-Agent", user_agent().as_str())],
-        REQUEST_TIMEOUT_CHECK,
-    )
-    .context("无法下载 SHA256SUMS.txt 校验文件")?;
-    ensure!(
-        sums_resp.status().as_u16() == 200,
-        "获取 SHA256SUMS.txt 失败（HTTP {}）",
-        sums_resp.status().as_u16()
-    );
-    let sums_bytes = read_body_capped(sums_resp.into_body(), MAX_SUMS_BYTES)
-        .context("读取 SHA256SUMS.txt 失败")?;
-    let sums_text = String::from_utf8(sums_bytes).context("SHA256SUMS.txt 不是有效的 UTF-8")?;
-    let expected_sha = parse_sha256_for_asset(&sums_text, &release.installer_name)?;
+    let policy = source.redirect_policy();
+    let asset_retry = source.asset_retry_policy();
+    let ua = user_agent();
+    let headers = [("User-Agent", ua.as_str())];
 
-    // 2. Stream installer into .part file while computing SHA-256.
+    // 1. Prefer authoritative SHA-256 digest returned by api.github.com; fall back
+    //    to downloading SHA256SUMS.txt (with retries) when digest is absent.
     cancel.ensure_not_cancelled()?;
-    let resp = http_get_following_allowed_redirects(
-        &release.installer_url,
-        source,
-        &[("User-Agent", user_agent().as_str())],
-        REQUEST_TIMEOUT_DOWNLOAD,
-    )
-    .context("无法下载更新安装包")?;
-    ensure!(
-        resp.status().as_u16() == 200,
-        "下载安装包失败（HTTP {}）",
-        resp.status().as_u16()
-    );
-    let content_length = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-    if let Some(len) = content_length {
-        ensure!(len <= MAX_INSTALLER_BYTES, "安装包体积超出安全上限");
-        let mut guard = state.lock().unwrap();
-        guard.bytes_total = Some(len);
-    }
+    let expected_sha = if let Some(sha) = release
+        .installer_sha256
+        .as_deref()
+        .and_then(normalize_sha256_hex)
+    {
+        sha
+    } else {
+        let sums_resp = http_get_following_redirects_with_retry(
+            &release.sums_url,
+            &policy,
+            &headers,
+            &asset_retry,
+            Some(cancel),
+        )
+        .context("无法下载 SHA256SUMS.txt 校验文件")?;
+        ensure!(
+            sums_resp.status().as_u16() == 200,
+            "获取 SHA256SUMS.txt 失败（HTTP {}）",
+            sums_resp.status().as_u16()
+        );
+        let sums_bytes = read_body_capped(sums_resp.into_body(), MAX_SUMS_BYTES)
+            .context("读取 SHA256SUMS.txt 失败")?;
+        let sums_text = String::from_utf8(sums_bytes).context("SHA256SUMS.txt 不是有效的 UTF-8")?;
+        parse_sha256_for_asset(&sums_text, &release.installer_name)?
+    };
 
+    // 2. Stream installer into .part with automatic retry + Range resume + incremental SHA-256.
+    cancel.ensure_not_cancelled()?;
     let part_path = updates_dir.join(format!("{}.part", release.installer_name));
     let final_path = updates_dir.join(&release.installer_name);
     check_not_reparse(&part_path)?;
     check_not_reparse(&final_path)?;
-    let _ = fs::remove_file(&part_path);
 
-    let mut file = fs::File::create(&part_path).context("无法创建临时安装包文件")?;
-    let mut reader = resp.into_body().into_reader();
-    let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-
-    loop {
-        if cancel.is_cancelled() {
-            drop(file);
-            let _ = fs::remove_file(&part_path);
-            bail!("操作已取消");
-        }
-        let n = match reader.read(&mut buf) {
-            Ok(n) => n,
-            Err(err) => {
-                drop(file);
-                let _ = fs::remove_file(&part_path);
-                return Err(err).context("下载安装包中断");
+    let downloaded = download_file_resumable(
+        &release.installer_url,
+        &part_path,
+        MAX_INSTALLER_BYTES,
+        "更新安装包",
+        &policy,
+        &headers,
+        &asset_retry,
+        Some(cancel),
+        &|prog| {
+            let mut guard = state.lock().unwrap();
+            guard.bytes_done = prog.bytes_done;
+            if let Some(total) = prog.bytes_total {
+                guard.bytes_total = Some(total);
             }
-        };
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > MAX_INSTALLER_BYTES {
-            drop(file);
-            let _ = fs::remove_file(&part_path);
-            bail!("安装包体积超出安全上限");
-        }
-        if let Err(err) = file.write_all(&buf[..n]) {
-            drop(file);
-            let _ = fs::remove_file(&part_path);
-            return Err(err).context("写入临时安装包失败");
-        }
-        hasher.update(&buf[..n]);
-        let mut guard = state.lock().unwrap();
-        guard.bytes_done = total;
-    }
-    file.flush().context("刷新安装包文件失败")?;
-    drop(file);
+        },
+    )?;
 
     // 3. Verify SHA-256 before moving into final path.
     {
         let mut guard = state.lock().unwrap();
         guard.phase = UpdatePhase::Verifying;
     }
-    let actual_sha = hex::encode(hasher.finalize());
-    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+    if !downloaded.sha256.eq_ignore_ascii_case(&expected_sha) {
         let _ = fs::remove_file(&part_path);
         bail!("安装包 SHA-256 校验失败，已自动删除受损文件");
     }
@@ -851,7 +861,7 @@ fn download_and_verify_release(
     }
     fs::rename(&part_path, &final_path).context("提交已校验安装包失败")?;
 
-    Ok((actual_sha, total))
+    Ok((downloaded.sha256, downloaded.bytes))
 }
 
 enum FetchOutcome {
@@ -867,6 +877,22 @@ struct GithubAsset {
     name: String,
     browser_download_url: String,
     size: Option<u64>,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let hex = raw.trim();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+fn parse_github_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let (prefix, hex_part) = raw?.trim().split_once(':')?;
+    if !prefix.eq_ignore_ascii_case("sha256") {
+        return None;
+    }
+    normalize_sha256_hex(hex_part)
 }
 
 #[derive(Deserialize)]
@@ -901,11 +927,14 @@ fn fetch_latest_release(
         headers.push(("If-None-Match", etag));
     }
 
-    let api_result = http_get_following_allowed_redirects(
+    let policy = source.redirect_policy();
+    let meta_retry = source.metadata_retry_policy();
+    let api_result = http_get_following_redirects_with_retry(
         &source.api_latest_url,
-        source,
+        &policy,
         &headers,
-        REQUEST_TIMEOUT_CHECK,
+        &meta_retry,
+        None,
     );
 
     if let Ok(resp) = api_result {
@@ -946,6 +975,8 @@ fn fetch_latest_release(
                 .html_url
                 .unwrap_or_else(|| format!("{}{tag}", source.release_page_prefix));
             let release_notes = parsed.body.map(|b| truncate_utf8(&b, MAX_NOTES_BYTES));
+            let installer_sha256 =
+                installer_asset.and_then(|a| parse_github_sha256_digest(a.digest.as_deref()));
 
             validate_allowed_url(&installer_url, source)?;
             validate_allowed_url(&sums_url, source)?;
@@ -960,6 +991,7 @@ fn fetch_latest_release(
                     installer_name,
                     installer_url,
                     installer_size_bytes: installer_asset.and_then(|a| a.size),
+                    installer_sha256,
                     sums_url,
                 }),
                 etag: new_etag,
@@ -972,20 +1004,17 @@ fn fetch_latest_release(
 }
 
 fn fetch_latest_via_redirect_fallback(source: &UpdateSourceConfig) -> Result<FetchOutcome> {
-    let uri = validate_allowed_url(&source.web_latest_url, source)?;
-    let config = ureq::Agent::config_builder()
-        .https_only(source.require_https)
-        .proxy(update_proxy(&uri)?)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(12)))
-        .timeout_global(Some(REQUEST_TIMEOUT_CHECK))
-        .build();
-    let resp = ureq::Agent::new_with_config(config)
-        .get(uri)
-        .header("User-Agent", user_agent().as_str())
-        .call()
-        .context("无法连接 GitHub Release 页面")?;
+    let policy = source.redirect_policy();
+    let meta_retry = source.metadata_retry_policy();
+    let ua = user_agent();
+    let resp = http_get_single_hop_with_retry(
+        &source.web_latest_url,
+        &policy,
+        &[("User-Agent", ua.as_str())],
+        &meta_retry,
+        None,
+    )
+    .context("无法连接 GitHub Release 页面")?;
     let status = resp.status().as_u16();
     ensure!(
         matches!(status, 301 | 302 | 303 | 307 | 308),
@@ -1018,6 +1047,7 @@ fn fetch_latest_via_redirect_fallback(source: &UpdateSourceConfig) -> Result<Fet
             installer_name,
             installer_url,
             installer_size_bytes: None,
+            installer_sha256: None,
             sums_url,
         }),
         etag: None,
@@ -1030,125 +1060,8 @@ fn extract_tag_from_location(location: &str) -> Option<&str> {
     (!tag.is_empty()).then_some(tag)
 }
 
-fn http_get_following_allowed_redirects(
-    url: &str,
-    source: &UpdateSourceConfig,
-    headers: &[(&str, &str)],
-    timeout: Duration,
-) -> Result<ureq::http::Response<ureq::Body>> {
-    let mut current_url = url.to_owned();
-    let initial_host = validate_allowed_url(&current_url, source)?
-        .host()
-        .map(str::to_ascii_lowercase);
-
-    for hop in 0..=MAX_REDIRECTS {
-        let uri = validate_allowed_url(&current_url, source)?;
-        let current_host = uri.host().map(str::to_ascii_lowercase);
-        let config = ureq::Agent::config_builder()
-            .https_only(source.require_https)
-            .proxy(update_proxy(&uri)?)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(12)))
-            .timeout_global(Some(timeout))
-            .build();
-        let mut req = ureq::Agent::new_with_config(config).get(&uri);
-        for &(name, value) in headers {
-            if name.eq_ignore_ascii_case("If-None-Match") && current_host != initial_host {
-                continue;
-            }
-            req = req.header(name, value);
-        }
-        let resp = req.call().with_context(|| format!("请求失败：{uri}"))?;
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            ensure!(hop < MAX_REDIRECTS, "重定向次数过多");
-            let location = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| anyhow!("重定向响应缺少 Location 头"))?;
-            let next_url = resolve_redirect_url(&uri, location)?;
-            validate_allowed_url(&next_url, source)?;
-            current_url = next_url;
-            continue;
-        }
-        return Ok(resp);
-    }
-    bail!("重定向次数过多")
-}
-
-fn resolve_redirect_url(base: &ureq::http::Uri, location: &str) -> Result<String> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Ok(location.to_owned());
-    }
-    if location.starts_with('/') {
-        let scheme = base.scheme_str().ok_or_else(|| anyhow!("缺少协议头"))?;
-        let authority = base
-            .authority()
-            .map(|a| a.as_str())
-            .ok_or_else(|| anyhow!("缺少主机头"))?;
-        return Ok(format!("{scheme}://{authority}{location}"));
-    }
-    bail!("不支持的相对重定向地址")
-}
-
 fn validate_allowed_url(raw: &str, source: &UpdateSourceConfig) -> Result<ureq::http::Uri> {
-    let uri: ureq::http::Uri = raw.parse().context("更新地址无效")?;
-    let scheme = uri
-        .scheme_str()
-        .ok_or_else(|| anyhow!("更新地址缺少协议"))?;
-    if source.require_https {
-        ensure!(
-            scheme.eq_ignore_ascii_case("https"),
-            "更新源必须使用 HTTPS 协议"
-        );
-    } else {
-        ensure!(
-            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"),
-            "更新地址协议无效"
-        );
-    }
-    let host = uri.host().ok_or_else(|| anyhow!("更新地址缺少主机名"))?;
-    ensure!(
-        source
-            .allowed_hosts
-            .iter()
-            .any(|allowed| host.eq_ignore_ascii_case(allowed)),
-        "拒绝访问未授权的更新域名：{host}"
-    );
-    Ok(uri)
-}
-
-fn update_proxy(uri: &ureq::http::Uri) -> Result<Option<ureq::Proxy>> {
-    if uri.host().is_some_and(is_loopback)
-        || ureq::Proxy::try_from_env().is_some_and(|proxy| proxy.is_no_proxy(uri))
-    {
-        return Ok(None);
-    }
-    let https = uri.scheme_str() == Some("https");
-    let key = if https { "HTTPS_PROXY" } else { "HTTP_PROXY" };
-    let proxy = [key, "ALL_PROXY"]
-        .into_iter()
-        .find_map(|k| env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        .or_else(|| {
-            let (http_proxy, https_proxy) = parse_windows_proxy_server(&windows_proxy_server()?);
-            if https { https_proxy } else { http_proxy }
-        });
-    let proxy = proxy
-        .map(|value| ureq::Proxy::new(value.trim()))
-        .transpose()
-        .context("更新检测代理地址无效")?;
-    if let Some(proxy) = &proxy {
-        ensure!(
-            matches!(
-                proxy.protocol(),
-                ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-            ),
-            "更新下载需要 HTTP(S) 代理"
-        );
-    }
-    Ok(proxy)
+    validate_url(raw, &source.redirect_policy(), false)
 }
 
 pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String> {
@@ -1303,7 +1216,7 @@ mod tests {
     }
 
     fn wait_until_idle(mgr: &AppUpdateManager, cfg: &UpdateConfig) -> UpdateStatus {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let snap = mgr.status_snapshot(cfg);
             if !snap.phase.is_busy() {
@@ -1314,7 +1227,7 @@ mod tests {
                 "timed out waiting for updater phase: {:?}",
                 snap.phase
             );
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(std::time::Duration::from_millis(25));
         }
     }
 
@@ -1405,12 +1318,15 @@ mod tests {
             }
         });
         let src = UpdateSourceConfig::for_test(&base);
+        let policy = src.redirect_policy();
+        let retry = src.metadata_retry_policy();
         assert!(
-            http_get_following_allowed_redirects(
+            http_get_following_redirects_with_retry(
                 &src.api_latest_url,
-                &src,
+                &policy,
                 &[],
-                Duration::from_secs(3),
+                &retry,
+                None
             )
             .is_err()
         );
@@ -1659,5 +1575,218 @@ mod tests {
         assert!(!cur_exe.exists());
         assert!(!part.exists());
         assert!(new_exe.exists());
+    }
+
+    #[test]
+    fn check_and_download_uses_api_digest_without_fetching_sums_txt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = ScratchDir::new().unwrap();
+        let payload = b"MZ-api-digest-installer-9.9.9".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let sums_hits = Arc::new(AtomicUsize::new(0));
+        let sums_hits_srv = Arc::clone(&sums_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server = Server::from_listener(listener, None).unwrap();
+        let base_clone = base_url.clone();
+        let expected_sha_srv = expected_sha.clone();
+        let _handle = thread::spawn(move || {
+            for request in server.incoming_requests() {
+                match request.url() {
+                    "/api/releases/latest" => {
+                        let body = serde_json::json!({
+                            "tag_name": "v9.9.9",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [{
+                                "name": "Typeriary-Setup-9.9.9-x64.exe",
+                                "browser_download_url": format!("{base_clone}/releases/download/v9.9.9/Typeriary-Setup-9.9.9-x64.exe"),
+                                "size": payload.len(),
+                                "digest": format!("sha256:{expected_sha_srv}")
+                            }]
+                        })
+                        .to_string()
+                        .into_bytes();
+                        let _ = request.respond(Response::from_data(body));
+                    }
+                    "/releases/download/v9.9.9/SHA256SUMS.txt" => {
+                        sums_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = request.respond(Response::empty(500));
+                    }
+                    "/releases/download/v9.9.9/Typeriary-Setup-9.9.9-x64.exe" => {
+                        let _ = request.respond(Response::from_data(payload.clone()));
+                    }
+                    _ => {
+                        let _ = request.respond(Response::empty(404));
+                    }
+                }
+            }
+        });
+
+        let cfg = UpdateConfig::default();
+        let mgr = AppUpdateManager::new(
+            dir.path().to_path_buf(),
+            UpdateSourceConfig::for_test(&base_url),
+        );
+        mgr.start_check(true, &cfg);
+        let status = wait_until_idle(&mgr, &cfg);
+        assert_eq!(status.phase, UpdatePhase::ReadyToInstall);
+        assert_eq!(
+            status.expected_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(
+            sums_hits.load(Ordering::SeqCst),
+            0,
+            "SHA256SUMS.txt should not be fetched when API provides a valid digest"
+        );
+        assert_eq!(parse_github_sha256_digest(Some("md5:1234")), None);
+        assert_eq!(parse_github_sha256_digest(Some("sha256:not-hex")), None);
+    }
+
+    #[test]
+    fn download_recovers_from_502_and_mid_stream_disconnect_and_surfaces_failure_reason() {
+        use std::io::{BufRead, BufReader};
+
+        let dir = ScratchDir::new().unwrap();
+        let payload: Vec<u8> = (0..8192u32).map(|i| (i % 241) as u8).collect();
+        let split = 3072usize;
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+        let payload_srv = payload.clone();
+        let sha_srv = expected_sha.clone();
+
+        let _handle = thread::spawn(move || {
+            let mut installer_hits = 0usize;
+            for incoming in listener.incoming().flatten() {
+                let mut stream = incoming;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut has_range = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if t.eq_ignore_ascii_case(&format!("Range: bytes={split}-")) {
+                        has_range = true;
+                    }
+                }
+
+                if req_line.starts_with("GET /api/releases/latest ") {
+                    let body = serde_json::json!({
+                        "tag_name": "v9.9.9",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [{
+                            "name": "Typeriary-Setup-9.9.9-x64.exe",
+                            "browser_download_url": format!("{base_srv}/releases/download/v9.9.9/Typeriary-Setup-9.9.9-x64.exe"),
+                            "size": payload_srv.len(),
+                            "digest": format!("sha256:{sha_srv}")
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req_line
+                    .starts_with("GET /releases/download/v9.9.9/Typeriary-Setup-9.9.9-x64.exe ")
+                {
+                    installer_hits += 1;
+                    match installer_hits {
+                        1 => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        2 => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"e999\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                payload_srv.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&payload_srv[..split]);
+                        }
+                        _ if has_range => {
+                            let rem = &payload_srv[split..];
+                            let head = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                                rem.len(),
+                                split,
+                                payload_srv.len() - 1,
+                                payload_srv.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(rem);
+                        }
+                        _ => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = UpdateConfig::default();
+        let mgr = AppUpdateManager::new(
+            dir.path().to_path_buf(),
+            UpdateSourceConfig::for_test(&base_url),
+        );
+        mgr.start_check(true, &cfg);
+        let status = wait_until_idle(&mgr, &cfg);
+        assert_eq!(status.phase, UpdatePhase::ReadyToInstall);
+        assert_eq!(
+            status.expected_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+
+        // Verify a failing download surfaces an actionable cause rather than a bare label.
+        let dir2 = ScratchDir::new().unwrap();
+        let (fail_base, _fh) = start_mock_server(move |req| match req.url() {
+            "/api/releases/latest" => {
+                let body = serde_json::json!({
+                    "tag_name": "v9.9.9",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [{
+                        "name": "Typeriary-Setup-9.9.9-x64.exe",
+                        "browser_download_url": format!("http://127.0.0.1:1/releases/download/v9.9.9/Typeriary-Setup-9.9.9-x64.exe"),
+                        "digest": format!("sha256:{}", "a".repeat(64))
+                    }]
+                })
+                .to_string()
+                .into_bytes();
+                Response::from_data(body)
+            }
+            _ => Response::from_data(Vec::new()).with_status_code(404),
+        });
+        let mgr2 = AppUpdateManager::new(
+            dir2.path().to_path_buf(),
+            UpdateSourceConfig::for_test(&fail_base),
+        );
+        mgr2.start_check(true, &cfg);
+        let failed = wait_until_idle(&mgr2, &cfg);
+        assert_eq!(failed.phase, UpdatePhase::Failed);
+        let err = failed.error.unwrap_or_default();
+        assert!(err.contains("无法下载更新安装包"), "got: {err}");
+        assert!(err.contains('：'), "should preserve root cause, got: {err}");
     }
 }

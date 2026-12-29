@@ -4973,7 +4973,7 @@ fn route(
                                     bg_state.llm_setup.finish_task(&bg_task_id, |job| {
                                         job.phase = "error";
                                         job.stage = Some("error".into());
-                                        job.error = Some(format!("{err:#}"));
+                                        job.error = Some(crate::download::format_error_chain(&err));
                                     });
                                 }
                             }

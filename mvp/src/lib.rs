@@ -5,6 +5,7 @@ pub mod compile;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod download;
 pub mod gui_server;
 #[cfg(windows)]
 pub mod gui_window;

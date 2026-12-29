@@ -3,6 +3,7 @@
 //! (RFC-001 §3.3).
 
 use std::{
+    cell::Cell,
     env, fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 use typeriary_poc_privacy_gateway::vault::Vault;
 
 use crate::{
+    download::{RedirectPolicy, RetryPolicy, download_file_resumable, resolve_http_proxy},
     keystore::atomic_write,
     local_llm::{
         gguf::validate_qwen35_text_gguf,
@@ -28,7 +30,7 @@ use crate::{
             find_preset_by_sha256, model_manifest, runtime_manifest,
         },
     },
-    net_util::{is_loopback, parse_windows_proxy_server, windows_proxy_server},
+    net_util::is_loopback,
 };
 
 pub const ENV_RUNTIME_URL: &str = "TYPERIARY_LLM_RUNTIME_URL";
@@ -317,38 +319,9 @@ pub fn validate_download_url(raw: &str, label: &str) -> Result<ureq::http::Uri> 
 
 /// Resolves download proxy from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, or
 /// Windows system proxy settings, honoring `NO_PROXY` and bypassing loopback.
+#[allow(dead_code)]
 pub(crate) fn resolve_download_proxy(uri: &ureq::http::Uri) -> Result<Option<ureq::Proxy>> {
-    if uri.host().is_some_and(is_loopback)
-        || ureq::Proxy::try_from_env().is_some_and(|p| p.is_no_proxy(uri))
-    {
-        return Ok(None);
-    }
-    let https = uri
-        .scheme_str()
-        .is_some_and(|s| s.eq_ignore_ascii_case("https"));
-    let primary_key = if https { "HTTPS_PROXY" } else { "HTTP_PROXY" };
-    let candidate = [primary_key, "ALL_PROXY"]
-        .into_iter()
-        .find_map(|k| env::var(k).ok().filter(|v| !v.trim().is_empty()));
-    #[cfg(windows)]
-    let candidate = candidate.or_else(|| {
-        let (http_p, https_p) = parse_windows_proxy_server(&windows_proxy_server()?);
-        if https { https_p } else { http_p }
-    });
-    let proxy = candidate
-        .map(|val| ureq::Proxy::new(val.trim()))
-        .transpose()
-        .context("下载代理配置无效")?;
-    if let Some(p) = &proxy {
-        ensure!(
-            matches!(
-                p.protocol(),
-                ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-            ),
-            "下载资产仅支持 HTTP(S) 代理（请检查 {primary_key} 或系统代理设置）"
-        );
-    }
-    Ok(proxy)
+    resolve_http_proxy(uri)
 }
 
 /// Validates every entry line from `tar.exe -tf` and `tar.exe -tvf`.
@@ -427,8 +400,9 @@ pub fn compute_file_sha256(path: &Path, cancel: Option<&CancelToken>) -> Result<
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-/// Downloads a URL to `dest` on the staging volume while computing SHA-256
-/// incrementally and enforcing exact size ceiling + cancellation.
+/// Downloads a URL to `dest` on the staging volume with automatic retry and
+/// HTTP `Range` breakpoint resume while computing SHA-256 incrementally and
+/// enforcing exact size ceiling + cancellation.
 pub fn download_and_hash(
     url: &str,
     dest: &Path,
@@ -437,88 +411,42 @@ pub fn download_and_hash(
     cancel: &CancelToken,
     on_progress: &impl Fn(InstallProgress),
 ) -> Result<(u64, String)> {
-    let uri = validate_download_url(url, label)?;
-    let proxy = resolve_download_proxy(&uri)?;
-    let config = ureq::Agent::config_builder()
-        .https_only(
-            uri.scheme_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("https")),
-        )
-        .max_redirects(3)
-        .proxy(proxy)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .build();
+    let _ = validate_download_url(url, label)?;
+    let last_emit = Cell::new(Instant::now() - Duration::from_secs(1));
+    let policy = RedirectPolicy::Standard {
+        require_https_non_loopback: true,
+    };
+    let retry = RetryPolicy::for_asset();
 
-    let mut resp = ureq::Agent::new_with_config(config)
-        .get(uri)
-        .call()
-        .with_context(|| format!("下载{label}失败"))?;
+    let downloaded = download_file_resumable(
+        url,
+        dest,
+        max_bytes,
+        label,
+        &policy,
+        &[],
+        &retry,
+        Some(cancel),
+        &|prog| {
+            let now = Instant::now();
+            if now.duration_since(last_emit.get()) >= Duration::from_millis(250) {
+                let message = if prog.resumed {
+                    format!("网络波动，正在断点续传{label}…")
+                } else {
+                    format!("正在下载{label}…")
+                };
+                on_progress(InstallProgress {
+                    phase: InstallPhase::Downloading,
+                    message,
+                    bytes_done: prog.bytes_done,
+                    bytes_total: prog.bytes_total,
+                });
+                last_emit.set(now);
+            }
+        },
+    )?;
 
-    let content_len = resp
-        .headers()
-        .get("Content-Length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    if let Some(expected) = content_len {
-        ensure!(
-            expected <= max_bytes,
-            "{label}响应大小超出上限（{expected} > {max_bytes} 字节）"
-        );
-    }
-
-    if let Some(parent) = dest.parent() {
-        check_not_reparse(parent)?;
-        fs::create_dir_all(parent)?;
-    }
-    check_not_reparse(dest)?;
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .with_context(|| format!("无法创建暂存文件：{}", dest.display()))?;
-
-    let mut reader = resp.body_mut().as_reader();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut written = 0u64;
-    let mut last_emit = Instant::now();
-
-    loop {
-        cancel.ensure_not_cancelled()?;
-        let n = reader
-            .read(&mut buf)
-            .with_context(|| format!("读取{label}下载流失败"))?;
-        if n == 0 {
-            break;
-        }
-        written = written
-            .checked_add(n as u64)
-            .filter(|&t| t <= max_bytes)
-            .with_context(|| format!("{label}下载超出上限（{max_bytes} 字节）"))?;
-        hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
-        if last_emit.elapsed() >= Duration::from_millis(250) {
-            on_progress(InstallProgress {
-                phase: InstallPhase::Downloading,
-                message: format!("正在下载{label}…"),
-                bytes_done: written,
-                bytes_total: content_len,
-            });
-            last_emit = Instant::now();
-        }
-    }
-
-    ensure!(written > 0, "{label}下载内容为空");
-    if let Some(expected) = content_len {
-        ensure!(
-            written == expected,
-            "{label}下载不完整（{written} / {expected} 字节）"
-        );
-    }
-    out.sync_all()?;
-    Ok((written, hex::encode(hasher.finalize())))
+    Ok((downloaded.bytes, downloaded.sha256))
 }
 
 /// Copies a local file to `dest` on the staging volume while computing SHA-256.

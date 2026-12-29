@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.3 — 2026-12-29
+
+- **修复应用内更新在 GitHub TLS 抖动下极易失败并统一全链路抗抖动下载器**：新增共享模块 [mvp/src/download.rs](mvp/src/download.rs)，统一应用内自动更新（[updater.rs](mvp/src/updater.rs)）、小狼毫 `0.17.4` 兜底/万象语法模型/雾凇 ZIP（[rime_setup.rs](mvp/src/rime_setup.rs)）、本地 `llama-server` 与 GGUF 权重（[local_llm/install.rs](mvp/src/local_llm/install.rs)）及离线语音模型/运行时（[voice_asr.rs](mvp/src/voice_asr.rs)）的下载管线。逐跳校验代理、HTTPS 防降级与域名白名单，对 TLS 握手重置、连接超时与 `408/429/5xx` 自动退避重试（支持取消即时响应），增设 25 s 单次读取超时防半开连接假死，并落地 RFC 9110 `Range`/`If-Range` 断点续传与增量 SHA-256（支持服务端退回 `200` 或 `416` 安全重置）；自动更新同时优先直接采用 `api.github.com` 返回的 `assets[].digest`（省去 `SHA256SUMS.txt` 的 2 次额外 TLS 握手，缺失时自动回退），并将吞掉的底层错误链转为可读中文诊断（自动剥离 URL 签名查询参数）。
+
 ## v1.2.2 — 2026-12-29
 
 - **钉钉全链路零 UIA 隔离与全局组词态物理暂停 UIA**：根治其他用户在钉钉 Windows 客户端（Qt5 `QWindowsUia` + CEF）中出现的卡死与闪退问题。`poc/capture-win`（`privacy.rs` / `win_sensor.rs` / `adapter.rs` / `adapters.example.json`）、`mvp/src/rime_pipe.rs` 与 `poc/hud-win/src/win_anchor.rs` 对 `DingTalk.exe` / `DingTalkLauncher.exe` 全面启用零 UIA 模式（彻底移除 `capture-win-dingtalk-uia` 树遍历与钉钉 `title_bar_paths`，不激活 Qt 无障碍桥接），改用纯 Win32 进程/完整性/登录锁屏标题/`ES_PASSWORD` 门控与盲打翻译；同时新增 `UiaPauseGate` 在任意应用 Rime/Weasel 组词态物理暂停该前台窗口的跨进程 UIA 轮询（15 s 安全超时上限，切窗即放行），彻底消除 TSF × UIA 重入。

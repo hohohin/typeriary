@@ -277,7 +277,7 @@ mod win {
     use std::{
         env,
         ffi::{CStr, CString},
-        io::{self, Read, Write},
+        io,
         mem::size_of,
         os::windows::{
             ffi::OsStrExt,
@@ -321,7 +321,11 @@ mod win {
     };
     use zeroize::Zeroizing;
 
-    use crate::net_util::{is_loopback, parse_windows_proxy_server, windows_proxy_server};
+    use crate::{
+        download::{RedirectPolicy, RetryPolicy, download_file_resumable, format_error_chain},
+        net_util::is_loopback,
+    };
+    use std::cell::Cell;
 
     // ---------------------------------------------------------------------
     // VoiceSetupManager & installer
@@ -385,7 +389,7 @@ mod win {
                             }
                         }
                         Err(err) => {
-                            job.error = Some(format!("{err:#}"));
+                            job.error = Some(format_error_chain(&err));
                         }
                     }
                 });
@@ -487,38 +491,6 @@ mod win {
         Ok(AssetSource::LocalArchive(path.into()))
     }
 
-    fn archive_proxy(uri: &ureq::http::Uri) -> Result<Option<ureq::Proxy>> {
-        if uri.host().is_some_and(is_loopback)
-            || ureq::Proxy::try_from_env().is_some_and(|proxy| proxy.is_no_proxy(uri))
-        {
-            return Ok(None);
-        }
-        let https = uri.scheme_str() == Some("https");
-        let key = if https { "HTTPS_PROXY" } else { "HTTP_PROXY" };
-        let proxy = [key, "ALL_PROXY"]
-            .into_iter()
-            .find_map(|k| env::var(k).ok().filter(|v| !v.trim().is_empty()))
-            .or_else(|| {
-                let (http_proxy, https_proxy) =
-                    parse_windows_proxy_server(&windows_proxy_server()?);
-                if https { https_proxy } else { http_proxy }
-            });
-        let proxy = proxy
-            .map(|value| ureq::Proxy::new(value.trim()))
-            .transpose()
-            .context("语音模型下载代理地址无效")?;
-        if let Some(proxy) = &proxy {
-            ensure!(
-                matches!(
-                    proxy.protocol(),
-                    ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-                ),
-                "下载离线语音资产需要 HTTP(S) 代理（请检查 {key} 或系统代理设置）"
-            );
-        }
-        Ok(proxy)
-    }
-
     struct TempDirGuard(PathBuf);
     impl TempDirGuard {
         fn new(prefix: &str) -> Result<Self> {
@@ -594,81 +566,45 @@ mod win {
             matches!(uri.scheme_str(), Some("http" | "https")) && uri.host().is_some(),
             "{label}下载地址必须使用 HTTP 或 HTTPS"
         );
-        let config = ureq::Agent::config_builder()
-            .https_only(uri.scheme_str() == Some("https"))
-            .proxy(archive_proxy(&uri)?)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .timeout_per_read(Some(Duration::from_secs(60)))
-            .build();
         log(format!("正在下载{label}…"));
-        let mut response = ureq::Agent::new_with_config(config)
-            .get(uri)
-            .call()
-            .with_context(|| format!("无法下载{label}"))?;
-        let expected_len = response
-            .headers()
-            .get("Content-Length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        if let Some(expected) = expected_len {
-            ensure!(
-                expected <= spec.max_bytes,
-                "{label}大小超过上限（{expected} > {} 字节）",
-                spec.max_bytes
-            );
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .with_context(|| format!("无法创建下载临时文件 {}", dest.display()))?;
-        let mut reader = response.body_mut().as_reader();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut written = 0u64;
-        let mut last_log = Instant::now();
-        let mut last_pct = 0u64;
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .with_context(|| format!("读取{label}下载流失败"))?;
-            if n == 0 {
-                break;
-            }
-            written = written
-                .checked_add(n as u64)
-                .filter(|&total| total <= spec.max_bytes)
-                .with_context(|| format!("{label}大小超过上限（{} 字节）", spec.max_bytes))?;
-            file.write_all(&buf[..n])
-                .with_context(|| format!("写入{label}临时文件失败"))?;
-            let elapsed = last_log.elapsed() >= Duration::from_secs(2);
-            if let Some(total) = expected_len.filter(|&t| t > 0) {
-                let pct = (written.saturating_mul(100) / total).min(100);
-                if (pct >= last_pct + 5 && elapsed) || (written == total && pct > last_pct) {
+        let last_log = Cell::new(Instant::now());
+        let last_pct = Cell::new(0u64);
+        let policy = RedirectPolicy::Standard {
+            require_https_non_loopback: false,
+        };
+        download_file_resumable(
+            url,
+            dest,
+            spec.max_bytes,
+            label,
+            &policy,
+            &[],
+            &RetryPolicy::for_asset(),
+            None,
+            &|prog| {
+                let elapsed = last_log.get().elapsed() >= Duration::from_secs(2);
+                if let Some(total) = prog.bytes_total.filter(|&t| t > 0) {
+                    let pct = (prog.bytes_done.saturating_mul(100) / total).min(100);
+                    if (pct >= last_pct.get() + 5 && elapsed)
+                        || (prog.bytes_done == total && pct > last_pct.get())
+                    {
+                        log(format!(
+                            "正在下载{label}… {:.1} MB / {:.1} MB ({pct}%)",
+                            prog.bytes_done as f64 / (1024.0 * 1024.0),
+                            total as f64 / (1024.0 * 1024.0)
+                        ));
+                        last_pct.set(pct);
+                        last_log.set(Instant::now());
+                    }
+                } else if elapsed {
                     log(format!(
-                        "正在下载{label}… {:.1} MB / {:.1} MB ({pct}%)",
-                        written as f64 / (1024.0 * 1024.0),
-                        total as f64 / (1024.0 * 1024.0)
+                        "正在下载{label}… {:.1} MB",
+                        prog.bytes_done as f64 / (1024.0 * 1024.0)
                     ));
-                    last_pct = pct;
-                    last_log = Instant::now();
+                    last_log.set(Instant::now());
                 }
-            } else if elapsed {
-                log(format!(
-                    "正在下载{label}… {:.1} MB",
-                    written as f64 / (1024.0 * 1024.0)
-                ));
-                last_log = Instant::now();
-            }
-        }
-        ensure!(written > 0, "下载的{label}文件为空");
-        if let Some(expected) = expected_len {
-            ensure!(
-                written == expected,
-                "{label}下载不完整（收到 {written} / {expected} 字节）"
-            );
-        }
-        file.sync_all()?;
+            },
+        )?;
         Ok(())
     }
 
