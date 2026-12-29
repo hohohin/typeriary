@@ -389,15 +389,35 @@ fn configured_cli_backends_receive_masked_sessions_and_prompt_overrides() -> Res
     });
     json_command(&data, &["config", "set", &config.to_string(), "--json"])?;
     let worker = std::thread::spawn(move || -> Result<()> {
-        let next = || {
-            mock.recv_timeout(Duration::from_secs(8))?
-                .ok_or_else(|| anyhow::anyhow!("missing backend request"))
-        };
-        let health = next()?;
-        assert_eq!(health.url(), "/v1/models");
-        health.respond(Response::from_string("{}"))?;
-        let mut chat = next()?;
-        assert_eq!(chat.url(), "/v1/chat/completions");
+        let mut saw_models = false;
+        let mut chat = None;
+        for _ in 0..8 {
+            let req = mock
+                .recv_timeout(Duration::from_secs(8))?
+                .ok_or_else(|| anyhow::anyhow!("missing backend request"))?;
+            match req.url() {
+                "/v1/models" => {
+                    saw_models = true;
+                    req.respond(Response::from_string(
+                        r#"{"data":[{"id":"fixture","max_model_len":32768}]}"#,
+                    ))?;
+                }
+                "/health" | "/v1/status" | "/props" => {
+                    req.respond(Response::from_string("{}"))?;
+                }
+                "/v1/chat/completions" => {
+                    chat = Some(req);
+                    break;
+                }
+                other => anyhow::bail!("unexpected backend request path: {other}"),
+            }
+        }
+        assert!(
+            saw_models,
+            "expected /v1/models probe before /v1/chat/completions"
+        );
+        let mut chat =
+            chat.ok_or_else(|| anyhow::anyhow!("missing /v1/chat/completions request"))?;
         let payload: Value = serde_json::from_reader(chat.as_reader())?;
         assert_eq!(payload["model"], "fixture");
         assert!(payload.get("think").is_none());
