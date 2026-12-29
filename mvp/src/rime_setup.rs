@@ -32,6 +32,16 @@ const ASCII_PLUGIN: &str = "lua/typeriary_capture_ascii.lua";
 const CORRECTOR_PLUGIN: &str = "lua/typeriary_corrector.lua";
 const CONTEXT_PLUGIN: &str = "lua/typeriary_context.lua";
 const LEGACY_PREDICT_GUARD_PLUGIN: &str = "lua/typeriary_predict_guard.lua";
+pub const RECOMMENDED_WEASEL_VERSION: &str = "0.17.4";
+#[cfg(any(windows, test))]
+const RECOMMENDED_WEASEL_INSTALLER_URL: &str =
+    "https://github.com/rime/weasel/releases/download/0.17.4/weasel-0.17.4.0-installer.exe";
+#[cfg(any(windows, test))]
+const RECOMMENDED_WEASEL_INSTALLER_SHA256: &str =
+    "cf509534a8f5f8af9c98ed7cbb8f135439f145a8cbe7e50ede42bb5b5ab45c29";
+#[cfg(any(windows, test))]
+const MAX_WEASEL_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
+
 const DEFAULT_SCHEMAS: &[&str] = &[
     "luna_pinyin_simp",
     "luna_pinyin",
@@ -42,6 +52,8 @@ const DEFAULT_SCHEMAS: &[&str] = &[
 #[derive(Serialize)]
 pub struct RimeStatus {
     pub weasel_installed: bool,
+    pub weasel_version: Option<String>,
+    pub weasel_version_warning: Option<String>,
     pub rime_ice_installed: bool,
     pub grammar_installed: bool,
     pub grammar_size_bytes: u64,
@@ -53,6 +65,73 @@ pub struct RimeStatus {
     pub pipe_listening: bool,
     pub events_received: u64,
     pub last_event_ms: u64,
+}
+
+fn clean_weasel_version(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .split('#')
+        .next()?
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() < 2
+        || parts.len() > 4
+        || !parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+pub(crate) fn parse_weasel_version_from_deployer(deployer: &Path) -> Option<String> {
+    let dir_name = deployer.parent()?.file_name()?.to_str()?;
+    let lower = dir_name.to_ascii_lowercase();
+    let suffix = lower.strip_prefix("weasel-")?;
+    clean_weasel_version(&dir_name[dir_name.len() - suffix.len()..])
+}
+
+pub(crate) fn parse_weasel_version_from_yaml(yaml: &str) -> Option<String> {
+    for line in yaml.trim_start_matches('\u{feff}').lines() {
+        let trimmed = line.trim();
+        if let Some(("distribution_version", value)) = yaml_entry(trimmed)
+            && let Some(ver) = clean_weasel_version(value)
+        {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+pub(crate) fn detect_weasel_version(deployer: Option<&Path>, user_dir: &Path) -> Option<String> {
+    if let Some(version) = deployer.and_then(parse_weasel_version_from_deployer) {
+        return Some(version);
+    }
+    for file in ["installation.yaml", "weasel.custom.yaml"] {
+        if let Ok(yaml) = fs::read_to_string(user_dir.join(file))
+            && let Some(version) = parse_weasel_version_from_yaml(&yaml)
+        {
+            return Some(version);
+        }
+    }
+    None
+}
+
+pub fn weasel_version_warning(version: Option<&str>) -> Option<String> {
+    let version = version?;
+    let mut parts = version.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let (major, minor, patch) = (parts.next()?, parts.next()?, parts.next().unwrap_or(0));
+    if (major, minor, patch) == (0, 18, 0) {
+        return Some(format!(
+            "当前小狼毫 {version} 存在兼容性问题，建议切回 {RECOMMENDED_WEASEL_VERSION}。"
+        ));
+    }
+    None
 }
 
 fn asset_file_size(user_dir: &Path, file: &str) -> u64 {
@@ -67,8 +146,17 @@ pub fn detect_rime_status(telemetry: &RimeTelemetry) -> RimeStatus {
     let (user_dir, deployer_path) = windows_setup::locations();
     let telemetry = telemetry.snapshot();
     let grammar_size_bytes = asset_file_size(&user_dir, WANXIANG_GRAMMAR_FILE);
+    let weasel_installed = deployer_path.is_some();
+    let weasel_version = if weasel_installed {
+        detect_weasel_version(deployer_path.as_deref(), &user_dir)
+    } else {
+        None
+    };
+    let weasel_version_warning = weasel_version_warning(weasel_version.as_deref());
     RimeStatus {
-        weasel_installed: deployer_path.is_some(),
+        weasel_installed,
+        weasel_version,
+        weasel_version_warning,
         rime_ice_installed: user_dir.join("rime_ice.schema.yaml").is_file(),
         grammar_installed: grammar_size_bytes > 0,
         grammar_size_bytes,
@@ -456,7 +544,7 @@ fn locate_ice_root(extracted_or_dir: &Path) -> Result<PathBuf> {
 #[cfg(any(windows, test))]
 fn weasel_manual_install_hint(reason: &str) -> String {
     format!(
-        "{reason}。请从 https://github.com/rime/weasel/releases 下载并手动安装小狼毫。安装完成后按提示注销并重新登录，再点击“部署小狼毫采集插件”重新部署。"
+        "{reason}。请从 https://github.com/rime/weasel/releases 下载并手动安装小狼毫（推荐稳定版 {RECOMMENDED_WEASEL_VERSION}）。安装完成后按提示注销并重新登录，再点击“部署小狼毫采集插件”重新部署。"
     )
 }
 
@@ -850,7 +938,10 @@ fn finish_action(
 }
 
 #[cfg(windows)]
-pub use windows_setup::{RimeInstallManager, RimeSetupAction, deploy_plugin, uninstall_plugin};
+pub use windows_setup::{
+    RimeInstallManager, RimeSetupAction, WeaselRepairResult, deploy_plugin,
+    repair_weasel_if_needed, uninstall_plugin,
+};
 
 #[cfg(windows)]
 mod windows_setup {
@@ -869,11 +960,23 @@ mod windows_setup {
         time::{Duration, Instant},
     };
 
+    use sha2::{Digest, Sha256};
     use typeriary_poc_privacy_gateway::vault::Vault;
     use windows::{
-        Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_EXPAND_SZ,
-            RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+        Win32::{
+            Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0},
+            System::{
+                Registry::{
+                    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS,
+                    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
+                    RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+                },
+                Threading::{GetExitCodeProcess, WaitForSingleObject},
+            },
+            UI::{
+                Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+                WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL},
+            },
         },
         core::{PCWSTR, w},
     };
@@ -998,6 +1101,8 @@ mod windows_setup {
     #[serde(rename_all = "snake_case")]
     pub enum RimeSetupAction {
         Install,
+        #[serde(rename = "switch_weasel")]
+        SwitchWeasel,
         #[serde(rename = "install_ice")]
         InstallRimeIce,
         #[serde(rename = "install_grammar")]
@@ -1057,10 +1162,16 @@ mod windows_setup {
         ) -> Result<()> {
             let mut job = self.job.lock().unwrap();
             ensure!(!job.running, "a RIME setup operation is already running");
-            let step_total = if action == RimeSetupAction::SetupAll {
-                if include_grammar { 4 } else { 3 }
-            } else {
-                0
+            let step_total = match action {
+                RimeSetupAction::SetupAll => {
+                    if include_grammar {
+                        4
+                    } else {
+                        3
+                    }
+                }
+                RimeSetupAction::SwitchWeasel => 4,
+                _ => 0,
             };
             *job = RimeSetupJob {
                 running: true,
@@ -1082,6 +1193,9 @@ mod windows_setup {
                     let mut warning = None;
                     let result = match action {
                         RimeSetupAction::Install => install(&log, &fuzzy),
+                        RimeSetupAction::SwitchWeasel => {
+                            switch_weasel_to_recommended(&on_step, &log, &fuzzy)
+                        }
                         RimeSetupAction::InstallRimeIce => install_rime_ice(&log, &fuzzy),
                         RimeSetupAction::InstallGrammar => install_grammar(&log, &fuzzy),
                         RimeSetupAction::SetupAll => {
@@ -1131,30 +1245,21 @@ mod windows_setup {
         }
     }
 
-    fn install_weasel_only(log: &impl Fn(String)) -> Result<()> {
-        if locations().1.is_some() {
-            log("已检测到小狼毫。".into());
-            return Ok(());
+    struct OwnedWinHandle(HANDLE);
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                let _ = unsafe { CloseHandle(self.0) };
+            }
         }
-        let manual_install = |reason: String| {
-            let hint = weasel_manual_install_hint(&reason);
-            log(hint.clone());
-            anyhow::Error::msg(hint)
-        };
-        let args = [
-            "install",
-            "--id",
-            "Rime.Weasel",
-            "-e",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-            "--silent",
-        ];
+    }
+
+    fn run_winget(args: &[&str], timeout: Duration, log: &impl Fn(String)) -> Result<()> {
         log(format!("winget {}", args.join(" ")));
         let files = InstallLogs::new()?;
         let mut stdout = files.open("stdout")?;
         let mut stderr = files.open("stderr")?;
-        // Keep the installer independent of GUI and daemon lifetime.
         let mut command = quiet_command(Path::new("winget.exe"));
         apply_windows_proxy(&mut command);
         let mut child = command
@@ -1164,12 +1269,12 @@ mod windows_setup {
             .spawn()
             .map_err(|err| {
                 if err.kind() == io::ErrorKind::NotFound {
-                    manual_install("未找到 winget.exe".into())
+                    anyhow::anyhow!("未找到 winget.exe")
                 } else {
-                    manual_install(format!("无法启动 winget.exe（{err}）"))
+                    anyhow::anyhow!("无法启动 winget.exe（{err}）")
                 }
             })?;
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = Instant::now() + timeout;
         let status = loop {
             let status = child.try_wait().context("wait for winget.exe")?;
             stdout.drain(status.is_some(), log)?;
@@ -1180,22 +1285,510 @@ mod windows_setup {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(manual_install(
-                    "winget 安装小狼毫超时（超过 5 分钟）".into(),
-                ));
+                anyhow::bail!("winget 执行超时（超过 {} 秒）", timeout.as_secs());
             }
             thread::sleep(Duration::from_millis(150));
         };
         log(format!("winget 退出状态  {status}"));
-        if !status.success() {
-            return Err(manual_install(format!("winget 安装小狼毫失败（{status}）")));
+        ensure!(status.success(), "winget 退出状态为 {status}");
+        Ok(())
+    }
+
+    fn run_elevated_exe_with_show(
+        exe: &Path,
+        args: &str,
+        show: i32,
+        timeout: Duration,
+    ) -> Result<()> {
+        let meta =
+            fs::symlink_metadata(exe).with_context(|| format!("无法访问 {}", exe.display()))?;
+        ensure!(
+            meta.is_file() && !is_link(&meta),
+            "目标不是常规可执行文件：{}",
+            exe.display()
+        );
+        let file_w: Vec<u16> = exe
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let params_w: Vec<u16> = args.encode_utf16().chain([0]).collect();
+        let dir_w: Option<Vec<u16>> = exe.parent().map(|dir| {
+            dir.as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain([0])
+                .collect()
+        });
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: PCWSTR(params_w.as_ptr()),
+            lpDirectory: dir_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr())),
+            nShow: show,
+            ..Default::default()
+        };
+        if let Err(err) = unsafe { ShellExecuteExW(&mut info) } {
+            if err.code() == ERROR_CANCELLED.to_hresult() {
+                anyhow::bail!("已取消系统管理员授权（UAC），操作未完成");
+            }
+            return Err(err).with_context(|| format!("无法以管理员权限启动 {}", exe.display()));
         }
-        if locations().1.is_none() {
-            return Err(manual_install(
-                "winget 安装完成后仍未找到 WeaselDeployer.exe".into(),
+        let process = OwnedWinHandle(info.hProcess);
+        ensure!(
+            !process.0.is_invalid(),
+            "未能获取安装程序进程句柄：{}",
+            exe.display()
+        );
+        let wait_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        let state = unsafe { WaitForSingleObject(process.0, wait_ms) };
+        ensure!(
+            state == WAIT_OBJECT_0,
+            "等待 {} 执行超时（超过 {} 秒）",
+            exe.display(),
+            timeout.as_secs()
+        );
+        let mut exit_code = 0u32;
+        unsafe { GetExitCodeProcess(process.0, &mut exit_code) }
+            .with_context(|| format!("无法读取 {} 退出码", exe.display()))?;
+        ensure!(exit_code == 0, "{} 退出码为 {exit_code}", exe.display());
+        Ok(())
+    }
+
+    fn run_elevated_exe(exe: &Path, args: &str, timeout: Duration) -> Result<()> {
+        run_elevated_exe_with_show(exe, args, SW_SHOWNORMAL.0, timeout)
+    }
+
+    fn system_powershell_exe() -> PathBuf {
+        env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    }
+
+    fn quote_win_arg(value: &str) -> String {
+        format!("\"{}\"", value.replace('"', "\\\""))
+    }
+
+    fn download_official_weasel_installer(
+        temp_dir: &InstallLogs,
+        log: &impl Fn(String),
+    ) -> Result<PathBuf> {
+        let uri: ureq::http::Uri = RECOMMENDED_WEASEL_INSTALLER_URL
+            .parse()
+            .context("小狼毫安装包地址无效")?;
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .proxy(archive_proxy(&uri)?)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .build();
+        log(format!(
+            "正在下载小狼毫 {RECOMMENDED_WEASEL_VERSION} 官方安装包…"
+        ));
+        let mut response = ureq::Agent::new_with_config(config)
+            .get(uri)
+            .call()
+            .context("无法下载小狼毫官方安装包")?;
+        let installer_path = temp_dir.0.join(format!(
+            "weasel-{RECOMMENDED_WEASEL_VERSION}.0-installer.exe"
+        ));
+        copy_stream_verified_sha256(
+            response.body_mut().as_reader(),
+            &installer_path,
+            RECOMMENDED_WEASEL_INSTALLER_SHA256,
+            MAX_WEASEL_INSTALLER_BYTES,
+            log,
+        )?;
+        Ok(installer_path)
+    }
+
+    fn copy_stream_verified_sha256(
+        mut reader: impl Read,
+        dest: &Path,
+        expected_sha256: &str,
+        max_bytes: u64,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        let parent = dest.parent().context("安装包路径缺少父目录")?;
+        check_destination(parent)?;
+        fs::create_dir_all(parent)?;
+        check_destination(dest)?;
+        let temp = parent.join(format!(
+            ".weasel-{}.tmp",
+            hex::encode(Vault::generate_key().as_ref())
+        ));
+        let mut guard = TempFileGuard(Some(temp.clone()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .context("无法创建小狼毫临时安装包")?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut written = 0u64;
+        let mut last_log = Instant::now();
+        loop {
+            let n = reader.read(&mut buf).context("读取小狼毫安装包失败")?;
+            if n == 0 {
+                break;
+            }
+            written = written
+                .checked_add(n as u64)
+                .filter(|&total| total <= max_bytes)
+                .with_context(|| format!("小狼毫安装包超出上限（{max_bytes} 字节）"))?;
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n]).context("写入小狼毫安装包失败")?;
+            if last_log.elapsed() >= Duration::from_secs(2) {
+                log(format!(
+                    "正在下载小狼毫 {RECOMMENDED_WEASEL_VERSION} 安装包… {:.1} MB",
+                    written as f64 / (1024.0 * 1024.0)
+                ));
+                last_log = Instant::now();
+            }
+        }
+        ensure!(written > 0, "下载的小狼毫安装包为空");
+        let actual_sha256 = hex::encode(hasher.finalize());
+        ensure!(
+            actual_sha256.eq_ignore_ascii_case(expected_sha256),
+            "小狼毫安装包 SHA-256 校验失败（期望 {expected_sha256}，实际 {actual_sha256}）"
+        );
+        file.sync_all().context("刷新小狼毫安装包失败")?;
+        drop(file);
+        fs::rename(&temp, dest).context("保存小狼毫安装包失败")?;
+        guard.disarm();
+        Ok(())
+    }
+
+    fn install_weasel_from_official_installer(log: &impl Fn(String)) -> Result<()> {
+        let temp_dir = InstallLogs::new()?;
+        let installer_path = download_official_weasel_installer(&temp_dir, log)?;
+        log(format!(
+            "安装包校验通过，正在静默安装小狼毫 {RECOMMENDED_WEASEL_VERSION}…"
+        ));
+        run_elevated_exe(&installer_path, "/S", Duration::from_secs(180))
+    }
+
+    fn install_weasel_version(log: &impl Fn(String)) -> Result<()> {
+        let args = [
+            "install",
+            "--id",
+            "Rime.Weasel",
+            "--version",
+            RECOMMENDED_WEASEL_VERSION,
+            "-e",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+            "--silent",
+        ];
+        let winget_err = match run_winget(&args, Duration::from_secs(300), log) {
+            Ok(()) if locations().1.is_some() => return Ok(()),
+            Ok(()) => anyhow::anyhow!("winget 安装完成后仍未找到 WeaselDeployer.exe"),
+            Err(err) => err,
+        };
+        log(format!(
+            "winget 安装未完成（{winget_err:#}），改用官方安装包（SHA-256 校验）继续安装…"
+        ));
+        install_weasel_from_official_installer(log)?;
+        ensure!(
+            locations().1.is_some(),
+            "官方安装包执行完成后仍未找到 WeaselDeployer.exe"
+        );
+        Ok(())
+    }
+
+    fn install_weasel_only(log: &impl Fn(String)) -> Result<()> {
+        if locations().1.is_some() {
+            log("已检测到小狼毫。".into());
+            return Ok(());
+        }
+        install_weasel_version(log).map_err(|err| {
+            let hint = weasel_manual_install_hint(&format!("{err:#}"));
+            log(hint.clone());
+            anyhow::Error::msg(hint)
+        })
+    }
+
+    fn stop_weasel_service(deployer: Option<&Path>, log: &impl Fn(String)) {
+        let Some(server) = deployer
+            .and_then(Path::parent)
+            .map(|dir| dir.join("WeaselServer.exe"))
+        else {
+            return;
+        };
+        let Ok(meta) = fs::symlink_metadata(&server) else {
+            return;
+        };
+        if !meta.is_file() || is_link(&meta) {
+            return;
+        }
+        log("正在停止小狼毫后台服务…".into());
+        let mut command = quiet_command(&server);
+        if let Some(dir) = server.parent() {
+            command.current_dir(dir);
+        }
+        if let Ok(mut child) = command
+            .arg("/q")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+
+    fn uninstall_weasel_current(
+        previous_deployer: Option<&Path>,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        let uninstall_args = [
+            "uninstall",
+            "--id",
+            "Rime.Weasel",
+            "-e",
+            "--silent",
+            "--accept-source-agreements",
+        ];
+        if let Err(err) = run_winget(&uninstall_args, Duration::from_secs(180), log) {
+            log(format!(
+                "winget 卸载未完成（{err:#}），尝试调用小狼毫自带卸载程序…"
             ));
         }
+        if locations().1.is_none() {
+            return Ok(());
+        }
+        let Some(uninstaller) = previous_deployer
+            .and_then(Path::parent)
+            .map(|dir| dir.join("uninstall.exe"))
+            .filter(|p| p.is_file())
+        else {
+            return Ok(());
+        };
+        log(format!(
+            "正在静默卸载现有小狼毫（如弹出 UAC 请点击允许）：{}",
+            uninstaller.display()
+        ));
+        run_elevated_exe(&uninstaller, "/S", Duration::from_secs(120))?;
+        // NSIS uninstaller copies itself to %TEMP% and finishes asynchronously after the stub exits.
+        let wait_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < wait_deadline {
+            let current = locations().1;
+            if current.is_none() || current.as_deref() != previous_deployer {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn switch_weasel_with(
+        on_step: &impl Fn(u8, u8, &str),
+        log: &impl Fn(String),
+        stop_service: impl FnOnce(),
+        uninstall_current: impl FnOnce() -> Result<()>,
+        install_recommended: impl FnOnce() -> Result<()>,
+        inspect_installed: impl Fn() -> (bool, Option<String>),
+        deploy: impl FnOnce() -> Result<RimeActionResult>,
+    ) -> Result<RimeActionResult> {
+        const TOTAL: u8 = 4;
+        on_step(1, TOTAL, "停止小狼毫后台服务");
+        stop_service();
+
+        on_step(2, TOTAL, "卸载当前小狼毫版本");
+        uninstall_current()?;
+
+        on_step(
+            3,
+            TOTAL,
+            &format!("安装小狼毫 {RECOMMENDED_WEASEL_VERSION} 稳定版"),
+        );
+        install_recommended()?;
+        let (installed, version) = inspect_installed();
+        ensure!(
+            installed,
+            "未能检测到新安装的小狼毫 {RECOMMENDED_WEASEL_VERSION}，请确认已允许系统管理员授权后重试"
+        );
+        if let Some(warning) = weasel_version_warning(version.as_deref()) {
+            anyhow::bail!("当前小狼毫版本仍未切出异常版本：{warning}");
+        }
+
+        on_step(4, TOTAL, "重新部署插件与配置");
+        log("正在重新部署小狼毫采集插件与外观配置…".into());
+        let result = deploy()?;
+        log(format!(
+            "已切回小狼毫 {} 并完成部署。若部分旧软件仍加载旧版组件，注销并重新登录 Windows 即可彻底生效。",
+            version.as_deref().unwrap_or(RECOMMENDED_WEASEL_VERSION)
+        ));
+        Ok(result)
+    }
+
+    fn replace_weasel_single_uac(
+        previous_deployer: Option<&Path>,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        let temp_dir = InstallLogs::new()?;
+        let installer = download_official_weasel_installer(&temp_dir, log)?;
+        let uninstaller = previous_deployer
+            .and_then(Path::parent)
+            .map(|dir| dir.join("uninstall.exe"))
+            .filter(|p| {
+                fs::symlink_metadata(p).is_ok_and(|meta| meta.is_file() && !is_link(&meta))
+            });
+        let script_path = temp_dir.0.join("switch-weasel.ps1");
+        let script = r#"param(
+  [string]$Uninstaller,
+  [string]$OldDeployer,
+  [Parameter(Mandatory=$true)][string]$Installer
+)
+$ErrorActionPreference = 'Stop'
+if ($Uninstaller -and (Test-Path -LiteralPath $Uninstaller)) {
+  Start-Process -FilePath $Uninstaller -ArgumentList '/S' -Wait | Out-Null
+  if ($OldDeployer) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ((Test-Path -LiteralPath $OldDeployer) -and ([DateTime]::UtcNow -lt $deadline)) {
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
+$p = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru
+exit $p.ExitCode
+"#;
+        fs::write(&script_path, script).context("无法写入小狼毫切换脚本")?;
+        let mut params = format!(
+            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File {} -Installer {}",
+            quote_win_arg(&script_path.to_string_lossy()),
+            quote_win_arg(&installer.to_string_lossy()),
+        );
+        if let Some(uninst) = uninstaller.as_deref() {
+            params.push_str(&format!(
+                " -Uninstaller {}",
+                quote_win_arg(&uninst.to_string_lossy())
+            ));
+        }
+        if let Some(old_dep) = previous_deployer {
+            params.push_str(&format!(
+                " -OldDeployer {}",
+                quote_win_arg(&old_dep.to_string_lossy())
+            ));
+        }
+        log(format!(
+            "正在静默卸载旧版并安装小狼毫 {RECOMMENDED_WEASEL_VERSION}…"
+        ));
+        run_elevated_exe_with_show(
+            &system_powershell_exe(),
+            &params,
+            SW_HIDE.0,
+            Duration::from_secs(240),
+        )
+    }
+
+    fn replace_weasel_to_recommended(
+        previous_deployer: Option<&Path>,
+        log: &impl Fn(String),
+    ) -> Result<()> {
+        match replace_weasel_single_uac(previous_deployer, log) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.to_string().contains("UAC") => return Err(err),
+            Err(err) => {
+                log(format!(
+                    "官方安装包切换未完成（{err:#}），尝试通过 winget 回退切换…"
+                ));
+            }
+        }
+        uninstall_weasel_current(previous_deployer, log)?;
+        install_weasel_version(log)
+    }
+
+    fn switch_weasel_to_recommended(
+        on_step: &impl Fn(u8, u8, &str),
+        log: &impl Fn(String),
+        fuzzy: &RimeFuzzyConfig,
+    ) -> Result<RimeActionResult> {
+        let (_, previous_deployer) = locations();
+        switch_weasel_with(
+            on_step,
+            log,
+            || stop_weasel_service(previous_deployer.as_deref(), log),
+            || Ok(()),
+            || replace_weasel_to_recommended(previous_deployer.as_deref(), log),
+            || {
+                let (user_dir, deployer) = locations();
+                let version = deployer
+                    .as_deref()
+                    .and_then(|dep| detect_weasel_version(Some(dep), &user_dir));
+                (deployer.is_some(), version)
+            },
+            || deploy_plugin(&[], fuzzy),
+        )
+    }
+
+    #[derive(Debug, Serialize)]
+    pub struct WeaselRepairResult {
+        pub needed: bool,
+        pub repaired: bool,
+        pub previous_version: Option<String>,
+        pub current_version: Option<String>,
+        pub redeployed: bool,
+    }
+
+    /// Silently repairs Weasel 0.18.0 -> 0.17.4 when detected; returns immediately (<5 ms,
+    /// zero network / zero UAC) for all healthy or uninstalled environments.
+    pub fn repair_weasel_if_needed(
+        redeploy: bool,
+        fuzzy: &RimeFuzzyConfig,
+        log: &impl Fn(String),
+    ) -> Result<WeaselRepairResult> {
+        let (user_dir, previous_deployer) = locations();
+        let previous_version = previous_deployer
+            .as_deref()
+            .and_then(|dep| detect_weasel_version(Some(dep), &user_dir));
+        if weasel_version_warning(previous_version.as_deref()).is_none() {
+            return Ok(WeaselRepairResult {
+                needed: false,
+                repaired: false,
+                previous_version: previous_version.clone(),
+                current_version: previous_version,
+                redeployed: false,
+            });
+        }
+        stop_weasel_service(previous_deployer.as_deref(), log);
+        replace_weasel_to_recommended(previous_deployer.as_deref(), log)?;
+        let (user_dir, next_deployer) = locations();
+        let current_version = next_deployer
+            .as_deref()
+            .and_then(|dep| detect_weasel_version(Some(dep), &user_dir));
+        ensure!(
+            next_deployer.is_some() && weasel_version_warning(current_version.as_deref()).is_none(),
+            "未能切回小狼毫 {RECOMMENDED_WEASEL_VERSION}"
+        );
+        let redeployed = if redeploy {
+            deploy_plugin(&[], fuzzy)?.redeployed
+        } else {
+            false
+        };
+        Ok(WeaselRepairResult {
+            needed: true,
+            repaired: true,
+            previous_version,
+            current_version,
+            redeployed,
+        })
     }
 
     fn install(log: &impl Fn(String), fuzzy: &RimeFuzzyConfig) -> Result<RimeActionResult> {
@@ -2087,6 +2680,77 @@ mod windows_setup {
             assert_eq!(steps2.borrow()[2].0, 3);
             Ok(())
         }
+
+        #[test]
+        fn switch_weasel_verifies_version_and_deploys_or_rejects_stale_0_18_0() -> Result<()> {
+            let dir = crate::test_support::ScratchDir::new()?;
+            let user_dir = dir.path().join("rime");
+            fs::create_dir(&user_dir)?;
+
+            // Happy path: 4 ordered steps, verifies 0.17.4, deploys once.
+            let steps = RefCell::new(Vec::new());
+            let deployed = RefCell::new(0usize);
+            let res = switch_weasel_with(
+                &|idx, total, label| steps.borrow_mut().push((idx, total, label.to_owned())),
+                &|_| {},
+                || {},
+                || Ok(()),
+                || Ok(()),
+                || (true, Some("0.17.4".into())),
+                || {
+                    *deployed.borrow_mut() += 1;
+                    Ok(RimeActionResult {
+                        user_dir: user_dir.clone(),
+                        updated_schemas: vec!["rime_ice".into()],
+                        lua_changed: false,
+                        redeployed: true,
+                    })
+                },
+            )?;
+            assert!(res.redeployed);
+            assert_eq!(*deployed.borrow(), 1);
+            assert_eq!(steps.borrow().len(), 4);
+            assert_eq!(steps.borrow()[3].0, 4);
+
+            // Failure path: if 0.18.0 is still installed (e.g., UAC cancelled), refuse to report success.
+            let err = switch_weasel_with(
+                &|_, _, _| {},
+                &|_| {},
+                || {},
+                || Ok(()),
+                || Ok(()),
+                || (true, Some("0.18.0".into())),
+                || anyhow::bail!("must not deploy when 0.18.0 remains"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("0.18.0"), "{err:#}");
+
+            // SHA-256 verified installer download rejects tampered stream and leaves no .tmp file.
+            let payload = b"fake-weasel-installer-bytes";
+            let expected = hex::encode(Sha256::digest(payload));
+            let dest_ok = dir.path().join("ok.exe");
+            copy_stream_verified_sha256(
+                std::io::Cursor::new(payload),
+                &dest_ok,
+                &expected,
+                1024,
+                &|_| {},
+            )?;
+            assert_eq!(fs::read(&dest_ok)?, payload);
+
+            let dest_bad = dir.path().join("bad.exe");
+            let mismatch = copy_stream_verified_sha256(
+                std::io::Cursor::new(b"tampered"),
+                &dest_bad,
+                &expected,
+                1024,
+                &|_| {},
+            )
+            .unwrap_err();
+            assert!(mismatch.to_string().contains("SHA-256"), "{mismatch:#}");
+            assert!(!dest_bad.exists());
+            Ok(())
+        }
     }
 }
 
@@ -2729,6 +3393,56 @@ mod tests {
         assert_eq!(redeploy_timeout(dir.path()), Duration::from_secs(60));
         fs::write(dir.path().join(WANXIANG_GRAMMAR_FILE), b"grammar")?;
         assert_eq!(redeploy_timeout(dir.path()), Duration::from_secs(120));
+        Ok(())
+    }
+
+    #[test]
+    fn detects_weasel_version_from_deployer_or_yaml_and_warns_only_on_0_18_0() -> Result<()> {
+        let dir = ScratchDir::new()?;
+        let dep_0174 = Path::new(r"C:\Program Files\Rime\weasel-0.17.4\WeaselDeployer.exe");
+        let dep_0180 = Path::new(r"C:\Program Files\Rime\weasel-0.18.0\WeaselDeployer.exe");
+        let dep_0181 = Path::new(r"C:\Program Files\Rime\weasel-0.18.1\WeaselDeployer.exe");
+        let dep_custom = Path::new(r"C:\CustomRime\WeaselDeployer.exe");
+
+        assert_eq!(
+            detect_weasel_version(Some(dep_0174), dir.path()).as_deref(),
+            Some("0.17.4")
+        );
+        assert_eq!(
+            detect_weasel_version(Some(dep_0180), dir.path()).as_deref(),
+            Some("0.18.0")
+        );
+        assert_eq!(detect_weasel_version(Some(dep_custom), dir.path()), None);
+
+        // Fallback to installation.yaml / weasel.custom.yaml when directory name has no version.
+        fs::write(
+            dir.path().join("installation.yaml"),
+            "distribution_code_name: Weasel\ndistribution_version: \"0.18.0\"\n",
+        )?;
+        assert_eq!(
+            detect_weasel_version(Some(dep_custom), dir.path()).as_deref(),
+            Some("0.18.0")
+        );
+        // Deployer directory remains authoritative over stale YAML metadata.
+        assert_eq!(
+            detect_weasel_version(Some(dep_0174), dir.path()).as_deref(),
+            Some("0.17.4")
+        );
+
+        assert!(weasel_version_warning(None).is_none());
+        assert!(weasel_version_warning(Some("0.17.4")).is_none());
+        assert!(weasel_version_warning(Some("0.18.1")).is_none());
+        assert!(
+            weasel_version_warning(Some("0.18.0"))
+                .is_some_and(|msg| msg.contains("0.18.0") && msg.contains("0.17.4"))
+        );
+        assert!(
+            weasel_version_warning(Some("0.18.0.0")).is_some_and(|msg| msg.contains("0.18.0.0"))
+        );
+        assert_eq!(
+            parse_weasel_version_from_deployer(dep_0181).as_deref(),
+            Some("0.18.1")
+        );
         Ok(())
     }
 }

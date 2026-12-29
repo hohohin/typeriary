@@ -1,6 +1,6 @@
 use crate::{
     core::{ContextSnapshot, SensorError},
-    privacy::process_basename,
+    privacy::{is_uia_excluded_process, process_basename},
 };
 use regex::Regex;
 use serde::Deserialize;
@@ -211,7 +211,7 @@ impl ContextResolver {
             .and_then(|name| nonempty(name.as_str()));
         let (label, resolved) = if let Some(name) = title_name {
             (name.to_owned(), true)
-        } else if rule.paths.is_empty() {
+        } else if rule.paths.is_empty() || is_uia_excluded_process(&context.process_name) {
             (APP_SESSION.to_owned(), false)
         } else {
             let now = Instant::now();
@@ -432,47 +432,67 @@ mod tests {
             let _ = req.reply.send(Some("丙群".into()));
         });
 
-        let mut miss = snapshot("dingtalk.exe", "钉钉");
+        let mut miss = snapshot("feishu.exe", "飞书");
         resolver.resolve(&mut miss, false);
         assert!(miss.peer_name.is_none());
         assert_eq!(miss.session_label, APP_SESSION);
 
         // refresh_peer must NOT re-query a cached Miss.
-        let mut miss_refresh = snapshot("dingtalk.exe", "钉钉");
+        let mut miss_refresh = snapshot("feishu.exe", "飞书");
         resolver.resolve(&mut miss_refresh, true);
         assert!(miss_refresh.peer_name.is_none());
         assert_eq!(miss_refresh.session_label, APP_SESSION);
 
         // PID change bypasses Miss cache.
-        let mut pid_changed = snapshot("dingtalk.exe", "钉钉");
+        let mut pid_changed = snapshot("feishu.exe", "飞书");
         pid_changed.process_id = 12;
         resolver.resolve(&mut pid_changed, false);
         assert_eq!(pid_changed.peer_name.as_deref(), Some("甲群"));
 
         // refresh_peer DOES re-query a cached Hit.
-        let mut hit_refresh = snapshot("dingtalk.exe", "钉钉");
+        let mut hit_refresh = snapshot("feishu.exe", "飞书");
         hit_refresh.process_id = 12;
         resolver.resolve(&mut hit_refresh, true);
         assert_eq!(hit_refresh.peer_name.as_deref(), Some("乙群"));
 
         // Window title change triggers timeout.
-        let mut title_a = snapshot("dingtalk.exe", "钉钉 A");
+        let mut title_a = snapshot("feishu.exe", "飞书 A");
         title_a.process_id = 12;
         resolver.resolve(&mut title_a, false);
         assert!(title_a.peer_name.is_none());
 
         // refresh_peer must NOT re-query a cached TimedOut entry.
-        let mut title_a_refresh = snapshot("dingtalk.exe", "钉钉 A");
+        let mut title_a_refresh = snapshot("feishu.exe", "飞书 A");
         title_a_refresh.process_id = 12;
         resolver.resolve(&mut title_a_refresh, true);
         assert!(title_a_refresh.peer_name.is_none());
 
         // New window title bypasses timeout cache.
-        let mut title_b = snapshot("dingtalk.exe", "钉钉 B");
+        let mut title_b = snapshot("feishu.exe", "飞书 B");
         title_b.process_id = 12;
         resolver.resolve(&mut title_b, false);
         assert_eq!(title_b.peer_name.as_deref(), Some("丙群"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn uia_excluded_process_resolves_title_regex_without_title_bar_uia() {
+        // Even if a custom adapter specifies title_bar_paths for DingTalk, UIA title queries must be skipped.
+        let custom = Adapters::from_json(
+            r#"{"rules":[{"process_names":["DingTalk.exe"],"target":"peer_name","title_regex":"^(?P<name>.+?) [—–-] 钉钉$","title_bar_paths":[[{"role":"title_bar"},{"role":"text","automation_id":"ConversationTitle"}]]}]}"#,
+        )
+        .unwrap();
+        let (mut resolver, worker) = ContextResolver::new(custom);
+        let mut titled = snapshot("dingtalk.exe", "项目群 - 钉钉");
+        resolver.resolve(&mut titled, false);
+        assert_eq!(titled.peer_name.as_deref(), Some("项目群"));
+        assert_eq!(titled.session_label, "项目群");
+
+        let mut bare = snapshot("dingtalk.exe", "钉钉");
+        resolver.resolve(&mut bare, false);
+        assert!(bare.peer_name.is_none());
+        assert_eq!(bare.session_label, APP_SESSION);
+        assert!(worker.try_recv().is_err());
     }
 
     #[test]

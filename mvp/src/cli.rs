@@ -42,7 +42,7 @@ Usage: typeriary [--data-dir DIR] <command> [options]
   hud                    Open the Windows /recall HUD (Ctrl+C to stop)
     [--hotkey CHORD] [--limit N]
   doctor [--json]
-  rime status|deploy|uninstall|install-ice|install-grammar|setup-all [--no-grammar] [--json]
+  rime status|deploy|uninstall|install-ice|install-grammar|setup-all [--no-grammar]|repair-weasel [--no-deploy] [--json]
   voice status|install|check [--json]
   vault list [--json]
   vault register --kind person|project CANONICAL [--alias A]... [--json]
@@ -142,6 +142,7 @@ pub(crate) enum RimeAction {
     InstallIce,
     InstallGrammar,
     SetupAll { include_grammar: bool },
+    RepairWeasel { redeploy: bool },
 }
 
 pub(crate) enum VoiceAction {
@@ -287,6 +288,9 @@ impl Cli {
                     ("rime", Some("setup-all")) => Command::Rime(RimeAction::SetupAll {
                         include_grammar: true,
                     }),
+                    ("rime", Some("repair-weasel")) => {
+                        Command::Rime(RimeAction::RepairWeasel { redeploy: true })
+                    }
                     ("voice", Some("status")) => Command::Voice(VoiceAction::Status),
                     ("voice", Some("install")) => Command::Voice(VoiceAction::Install),
                     ("voice", Some("check")) => Command::Voice(VoiceAction::Check),
@@ -479,6 +483,9 @@ impl Cli {
                 (Command::Compile(config), "--use-config") => config.use_config = true,
                 (Command::Rime(RimeAction::SetupAll { include_grammar }), "--no-grammar") => {
                     *include_grammar = false
+                }
+                (Command::Rime(RimeAction::RepairWeasel { redeploy }), "--no-deploy") => {
+                    *redeploy = false
                 }
                 (Command::Compile(config), "--register-peers") => config.register_peers = true,
                 (Command::Compile(config), "--endpoint") => {
@@ -1157,6 +1164,14 @@ mod tests {
             Command::Rime(RimeAction::SetupAll {
                 include_grammar: false
             })
+        ));
+        assert!(matches!(
+            parse(&["rime", "repair-weasel", "--json"]).command,
+            Command::Rime(RimeAction::RepairWeasel { redeploy: true })
+        ));
+        assert!(matches!(
+            parse(&["rime", "repair-weasel", "--no-deploy"]).command,
+            Command::Rime(RimeAction::RepairWeasel { redeploy: false })
         ));
         assert!(Cli::parse(["rime", "install-predict"].into_iter().map(OsString::from)).is_err());
     }

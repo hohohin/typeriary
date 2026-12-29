@@ -19,6 +19,51 @@ const SENSITIVE_PROCESSES: &[&str] = &[
     "abcnetbankclient.exe",
 ];
 
+/// Processes whose native UIA bridge (e.g., DingTalk Qt5 `QWindowsUia` + CEF)
+/// can freeze or crash when queried by external UIA clients. Typeriary never invokes
+/// `IUIAutomation` against these processes and captures via the Rime named pipe instead.
+pub const UIA_EXCLUDED_PROCESSES: &[&str] = &["dingtalk.exe", "dingtalklauncher.exe"];
+
+pub fn is_uia_excluded_process(process_name: &str) -> bool {
+    let base = process_basename(process_name);
+    UIA_EXCLUDED_PROCESSES.contains(&base.as_str())
+}
+
+/// Pure-Win32 window-title guard used when UIA is disabled for a process,
+/// blocking login, unlock, and password dialogs without invoking UIA.
+pub fn is_sensitive_window_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const EXACT: &[&str] = &[
+        "登录", "登陆", "锁定", "解锁", "密码", "login", "log in", "sign in", "signin", "unlock",
+        "lock", "password",
+    ];
+    if EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    const MARKERS: &[&str] = &[
+        "钉钉登录",
+        "钉钉登陆",
+        "钉钉锁定",
+        "解锁钉钉",
+        "扫描登录",
+        "扫码登录",
+        "密码登录",
+        "账号登录",
+        "手机号登录",
+        "输入密码",
+        "解锁密码",
+        "dingtalk login",
+        "dingtalk sign in",
+        "enter password",
+        "unlock dingtalk",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 #[derive(Clone)]
 pub struct LocalPrivacyGuard {
     blocked: HashSet<String>,
@@ -99,6 +144,41 @@ mod tests {
             assert_eq!(snapshot.window_title, "[Elevated-App]");
             assert!(snapshot.process_name.is_empty());
             assert!(snapshot.peer_name.is_none());
+        }
+    }
+
+    #[test]
+    fn uia_excluded_processes_and_sensitive_window_titles_match_expected_cases() {
+        assert!(is_uia_excluded_process("DingTalk.exe"));
+        assert!(is_uia_excluded_process(
+            r"D:\DingDing\main\current_new\DingTalk.exe"
+        ));
+        assert!(is_uia_excluded_process("dingtalklauncher.exe"));
+        assert!(!is_uia_excluded_process("Weixin.exe"));
+        assert!(!is_uia_excluded_process("notepad.exe"));
+
+        for sensitive in [
+            "登录",
+            " 钉钉登录 ",
+            "钉钉锁定",
+            "解锁钉钉",
+            "扫码登录",
+            "DingTalk Login",
+            "Sign In",
+            "Unlock",
+            "Password",
+        ] {
+            assert!(is_sensitive_window_title(sensitive), "{sensitive:?}");
+        }
+        for normal in [
+            "",
+            "钉钉",
+            "DingTalk",
+            "项目群 - 钉钉",
+            "产品解锁会 - 钉钉",
+            "密码学讨论 - 钉钉",
+        ] {
+            assert!(!is_sensitive_window_title(normal), "{normal:?}");
         }
     }
 }

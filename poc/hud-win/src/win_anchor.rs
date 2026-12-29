@@ -7,7 +7,7 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{CloseHandle, HWND, POINT, RECT},
         Graphics::Gdi::{
             ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromPoint, MonitorFromRect,
@@ -18,11 +18,15 @@ use windows::{
                 CoUninitialize, SAFEARRAY,
             },
             Ole::*,
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
             Variant::VT_R8,
         },
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
-    core::BOOL,
+    core::{BOOL, PWSTR},
 };
 
 use crate::layout::{Anchors, Rect, WorkArea};
@@ -214,22 +218,27 @@ impl AnchorProbe {
     }
 
     pub fn read(&self, target: FocusTarget) -> Anchors {
-        let (reply, response) = mpsc::channel();
         let native_caret = gui_info(target.thread).and_then(native_caret);
-        // A one-element queue accommodates the worker returning from its previous request.
-        let automation = if self
-            .worker
-            .try_send(AutomationRequest {
-                foreground: target.window.0 as usize,
-                reply,
-            })
-            .is_ok()
-        {
-            response
-                .recv_timeout(Duration::from_millis(110))
-                .unwrap_or_default()
-        } else {
+        // Never touch UIA on processes with fragile Qt/CEF accessibility bridges (e.g. DingTalk).
+        let automation = if is_uia_excluded_pid(target.process) {
             AutomationRects::default()
+        } else {
+            let (reply, response) = mpsc::channel();
+            // A one-element queue accommodates the worker returning from its previous request.
+            if self
+                .worker
+                .try_send(AutomationRequest {
+                    foreground: target.window.0 as usize,
+                    reply,
+                })
+                .is_ok()
+            {
+                response
+                    .recv_timeout(Duration::from_millis(110))
+                    .unwrap_or_default()
+            } else {
+                AutomationRects::default()
+            }
         };
         Anchors {
             caret: native_caret.or(automation.caret).or(automation.selection),
@@ -238,6 +247,38 @@ impl AnchorProbe {
                 .or_else(|| target.control.and_then(window_rect)),
             mouse: mouse_position(),
         }
+    }
+}
+
+fn is_uia_excluded_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = path
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(base.as_str(), "dingtalk.exe" | "dingtalklauncher.exe")
     }
 }
 

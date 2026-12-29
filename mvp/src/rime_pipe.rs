@@ -17,11 +17,14 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 pub(crate) use typeriary_poc_capture_win::win_sensor::{
-    Apartment, create_automation, integrity_level, process_identity as process_identity_for_pid,
+    Apartment, UiaPauseGate, create_automation, integrity_level,
+    process_identity as process_identity_for_pid,
 };
 use typeriary_poc_capture_win::{
     core::{Access, ContextSnapshot, FocusTextScope, PrivacyGuard},
-    privacy::{LocalPrivacyGuard, window_access},
+    privacy::{
+        LocalPrivacyGuard, is_sensitive_window_title, is_uia_excluded_process, window_access,
+    },
 };
 use windows::{
     Win32::{
@@ -74,8 +77,9 @@ use windows::{
                 VK_RSHIFT,
             },
             WindowsAndMessaging::{
-                GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
-                GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
+                GUITHREADINFO, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
+                GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, WindowFromPoint,
             },
         },
     },
@@ -229,6 +233,7 @@ pub struct RimeContextSources {
     uia: Arc<Mutex<Option<(WindowKey, ContextSnapshot, Instant)>>>,
     wechat: Arc<Mutex<Option<(WindowKey, String)>>>,
     editable: Arc<Mutex<EditableTracker>>,
+    uia_pause: UiaPauseGate,
     focus_clock: Arc<Mutex<Option<FocusClock>>>,
     context_reranker: Arc<Mutex<Option<Arc<ContextReranker>>>>,
     last_rime_window: Arc<Mutex<Option<(WindowKey, Instant)>>>,
@@ -787,17 +792,23 @@ impl RimeContextSources {
         })
     }
 
+    pub(crate) fn uia_pause_gate(&self) -> UiaPauseGate {
+        self.uia_pause.clone()
+    }
+
     pub(crate) fn suppress_uia_edit(&self, window: WindowKey, until: Option<Instant>) {
         let mut edits = self.editable.lock().unwrap();
         match until {
             None => {
                 edits.composing_window = Some(window);
                 edits.uia_suppress_until = None;
+                self.uia_pause.set_composing(window, true);
             }
             Some(deadline) => {
                 if edits.composing_window == Some(window) {
                     edits.composing_window = None;
                 }
+                self.uia_pause.set_composing(window, false);
                 edits.uia_suppress_until = Some(
                     edits
                         .uia_suppress_until
@@ -941,6 +952,7 @@ impl RimeContextSources {
             edits.rime_settle_until = None;
         }
         drop(edits);
+        self.uia_pause.clear_if_not(window);
         // The header watcher reports context transitions. Its last peer stays current
         // while that HWND remains foreground, until the watcher reports a different peer.
         let mut wechat = self.wechat.lock().unwrap();
@@ -2995,6 +3007,33 @@ fn window_title(window: WindowKey) -> String {
     String::from_utf16_lossy(&title[..length.max(0) as usize])
 }
 
+fn is_win32_edit_password_control(hwnd: HWND) -> bool {
+    const ES_PASSWORD: u32 = 0x0020;
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&class_buf[..len as usize]).to_ascii_lowercase();
+    if !(class == "edit" || class.contains("richedit") || class == "tedit") {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    (style & ES_PASSWORD) != 0
+}
+
+fn is_win32_password_window(window: WindowKey, title: &str) -> bool {
+    if is_sensitive_window_title(title) {
+        return true;
+    }
+    gui_thread_info(window)
+        .map(|info| info.hwndFocus)
+        .is_some_and(is_win32_edit_password_control)
+}
+
 #[derive(Clone)]
 pub(crate) enum InspectOutcome {
     Approved(InspectedWindow),
@@ -3172,6 +3211,24 @@ impl ForegroundInspector {
                 return InspectOutcome::Denied;
             }
         };
+        // Zero-UIA path for processes with fragile Qt/CEF accessibility bridges (e.g. DingTalk):
+        // validate purely via Win32 foreground, integrity, process list, and login/password title guards.
+        if is_uia_excluded_process(&process) {
+            self.focus_cache.borrow_mut().take();
+            *self.transient_cooldown.borrow_mut() = None;
+            if foreground_window() != window {
+                return InspectOutcome::Denied;
+            }
+            let title = window_title(window);
+            if is_win32_password_window(window, &title) {
+                return InspectOutcome::Denied;
+            }
+            return InspectOutcome::Approved(InspectedWindow {
+                app: process,
+                title,
+                anchor: None,
+            });
+        }
         let now = Instant::now();
         // Fast path: verify password status and CompareElements against the cached element
         // before walking up to 96 UIA ancestors. Do NOT require CurrentHasKeyboardFocus()
@@ -3281,10 +3338,19 @@ impl ForegroundInspector {
         required_selection: Option<&str>,
         expected_full: Option<&str>,
     ) -> Result<()> {
-        anyhow::ensure!(
-            self.allowed_process(window)?.is_some(),
-            "无法确认当前输入焦点"
-        );
+        let Some(process) = self.allowed_process(window)? else {
+            anyhow::bail!("无法确认当前输入焦点");
+        };
+        if is_uia_excluded_process(&process) {
+            anyhow::ensure!(required_selection.is_none(), "当前应用暂不支持选区替换");
+            anyhow::ensure!(foreground_window() == window, "输入焦点已改变");
+            let title = window_title(window);
+            anyhow::ensure!(
+                !is_win32_password_window(window, &title),
+                "无法确认当前输入焦点"
+            );
+            return Ok(());
+        }
         let focused = self.approved_element(window)?;
         let check_focus = || -> Result<()> {
             let current = self.approved_element(window)?;
@@ -6247,5 +6313,29 @@ mod tests {
         );
         assert_eq!(draft.composer.draft_text(), Some("【重要】"));
         assert_eq!(draft.composer.caret_from_end(), "】".len());
+    }
+
+    #[test]
+    fn composing_suppress_drives_uia_pause_gate_and_foreground_switch_clears_it() {
+        let sources = RimeContextSources::default();
+        let gate = sources.uia_pause_gate();
+        let win_a = (10, 100);
+        let win_b = (20, 200);
+        let now = Instant::now();
+
+        assert!(!gate.is_paused_for(win_a, now));
+        sources.suppress_uia_edit(win_a, None);
+        assert!(gate.is_paused_for(win_a, Instant::now()));
+        assert!(!gate.is_paused_for(win_b, Instant::now()));
+
+        // Ending composing releases the physical UIA pause immediately even during settle.
+        sources.suppress_uia_edit(win_a, Some(Instant::now() + COMPOSING_UIA_SETTLE));
+        assert!(!gate.is_paused_for(win_a, Instant::now()));
+
+        // Switching foreground clears an active composing pause on the previous window.
+        sources.suppress_uia_edit(win_a, None);
+        assert!(gate.is_paused_for(win_a, Instant::now()));
+        sources.observe_foreground(win_b, None, Instant::now());
+        assert!(!gate.is_paused_for(win_a, Instant::now()));
     }
 }

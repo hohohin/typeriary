@@ -548,8 +548,22 @@ fn check_config_credentials(dir: &Path) -> DoctorCheck {
 #[cfg(windows)]
 fn windows_checks(checks: &mut Vec<DoctorCheck>) {
     let rime = crate::rime_setup::detect_rime_status(&Default::default());
+    checks.push(if !rime.weasel_installed {
+        let fix = format!(
+            "Install Weasel {}.",
+            crate::rime_setup::RECOMMENDED_WEASEL_VERSION
+        );
+        DoctorCheck::warn("weasel", "Installation not detected.", &fix)
+    } else if let Some(warning) = rime.weasel_version_warning {
+        let fix = format!(
+            "Switch to Weasel {}.",
+            crate::rime_setup::RECOMMENDED_WEASEL_VERSION
+        );
+        DoctorCheck::warn("weasel", &warning, &fix)
+    } else {
+        DoctorCheck::ok("weasel", "Installed.")
+    });
     for (name, present, fix) in [
-        ("weasel", rime.weasel_installed, "Install Weasel."),
         (
             "rime_ice",
             rime.rime_ice_installed,

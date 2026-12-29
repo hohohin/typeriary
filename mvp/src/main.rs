@@ -620,6 +620,14 @@ fn run_rime(dir: &Path, action: RimeAction) -> Result<serde_json::Value> {
         RimeAction::InstallIce => run_rime_setup_job(dir, RimeSetupAction::InstallRimeIce)?,
         RimeAction::InstallGrammar => run_rime_setup_job(dir, RimeSetupAction::InstallGrammar)?,
         RimeAction::SetupAll { include_grammar } => run_rime_setup_all(dir, include_grammar)?,
+        RimeAction::RepairWeasel { redeploy } => {
+            let fuzzy = GuiConfig::load(dir).unwrap_or_default().rime_fuzzy;
+            serde_json::to_value(rime_setup::repair_weasel_if_needed(
+                redeploy,
+                &fuzzy,
+                &|line| eprintln!("{line}"),
+            )?)?
+        }
     })
 }
 

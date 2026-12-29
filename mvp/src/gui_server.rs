@@ -1282,6 +1282,8 @@ impl AppState {
             let telemetry = telemetry.snapshot();
             crate::rime_setup::RimeStatus {
                 weasel_installed: false,
+                weasel_version: None,
+                weasel_version_warning: None,
                 rime_ice_installed: false,
                 grammar_installed: false,
                 grammar_size_bytes: 0,
@@ -4310,6 +4312,7 @@ fn route(
         (
             &Method::Post,
             "/api/rime/install"
+            | "/api/rime/switch-weasel"
             | "/api/rime/install-ice"
             | "/api/rime/install-grammar"
             | "/api/rime/setup-all"
@@ -4349,6 +4352,7 @@ fn route(
             }
             let (action, schemas) = match path {
                 "/api/rime/install" => (RimeSetupAction::Install, Vec::new()),
+                "/api/rime/switch-weasel" => (RimeSetupAction::SwitchWeasel, Vec::new()),
                 "/api/rime/install-ice" => (RimeSetupAction::InstallRimeIce, Vec::new()),
                 "/api/rime/install-grammar" => (RimeSetupAction::InstallGrammar, Vec::new()),
                 "/api/rime/deploy" => (

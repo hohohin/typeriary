@@ -536,6 +536,8 @@
     .rime-readiness-strip dt { color: var(--text-secondary); font-size: .78rem; }
     .rime-readiness-strip dd { margin: 0; font-weight: 560; overflow-wrap: anywhere; }
     .rime-readiness-strip dd.good { color: var(--success-text); }
+    .rime-readiness-strip dd.warn { color: var(--warning-text); }
+    .rime-version-warning { gap: 10px; justify-items: start; }
     .rime-setup-cta {
       display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
       padding-top: 2px;
@@ -1462,6 +1464,10 @@
               <div><dt>语法模型</dt><dd id="rime-grammar-status">正在检测…</dd></div>
               <div><dt>采集通道</dt><dd class="capture"><span id="rime-dot" class="dot" aria-hidden="true"></span><span id="rime-listening">等待状态</span> · <span id="rime-events" class="mono tabular">—</span></dd></div>
             </dl>
+            <div id="rime-version-warning" class="impact-warning-banner rime-version-warning" role="alert" hidden>
+              <span id="rime-version-warning-text"></span>
+              <button type="button" id="rime-switch-weasel" class="secondary">切回 0.17.4</button>
+            </div>
             <div id="rime-setup-cta-row" class="rime-setup-cta">
               <button type="button" id="rime-setup-all" class="primary" disabled>一键配齐中文输入法</button>
               <label id="rime-setup-grammar-wrap" class="checkbox small">
@@ -1937,7 +1943,7 @@
     let recallLoaded = 0;
     let recallDebounceTimer;
     let checkingJobs = false;
-    const rimeActions = { setup_all: '一键配置输入法', install: '安装', install_ice: '安装 / 更新雾凇拼音', install_grammar: '安装 / 更新语法模型', deploy: '部署', uninstall: '卸载' };
+    const rimeActions = { setup_all: '一键配置输入法', install: '安装', switch_weasel: '切换小狼毫至 0.17.4 稳定版', install_ice: '安装 / 更新雾凇拼音', install_grammar: '安装 / 更新语法模型', deploy: '部署', uninstall: '卸载' };
     const fuzzyFields = {
       enabled: 'fuzzy-enabled', zh_ch_sh: 'fuzzy-zh-ch-sh', n_l: 'fuzzy-n-l',
       r_l: 'fuzzy-r-l', f_h: 'fuzzy-f-h', an_ang: 'fuzzy-an-ang', en_eng: 'fuzzy-en-eng',
@@ -3407,8 +3413,11 @@
             head.append(btnAct);
           }
           li.append(head, node('p', doctorSummaryMap[check.summary] || check.summary, 'small'));
-          if (check.status !== 'ok' && meta.hint) {
-            li.append(node('p', `建议 · ${meta.hint}`, 'small muted'));
+          const hint = check.name === 'weasel' && String(check.summary || '').includes('0.18.0')
+            ? '前往「输入法与采集」点击「切回 0.17.4」。'
+            : meta.hint;
+          if (check.status !== 'ok' && hint) {
+            li.append(node('p', `建议 · ${hint}`, 'small muted'));
           }
           return li;
         }));
@@ -3607,11 +3616,22 @@
         rimeJob = job;
       }
       if (!rimeStatus || !rimeJob) return;
-      const { weasel_installed, rime_ice_installed, grammar_installed, grammar_size_bytes, user_dir, patched_schemas, detected_schemas,
+      const { weasel_installed, weasel_version, weasel_version_warning, rime_ice_installed, grammar_installed, grammar_size_bytes, user_dir, patched_schemas, detected_schemas,
         plugin_deployed, pipe_listening, events_received, last_event_ms } = rimeStatus;
       const installed = el('rime-installed');
-      installed.textContent = weasel_installed ? '已安装' : '未安装';
-      installed.classList.toggle('good', weasel_installed);
+      installed.textContent = weasel_installed
+        ? (weasel_version ? `已安装 (${weasel_version})` : '已安装')
+        : '未安装';
+      installed.classList.toggle('good', weasel_installed && !weasel_version_warning);
+      installed.classList.toggle('warn', Boolean(weasel_version_warning));
+      const verWarnEl = el('rime-version-warning');
+      verWarnEl.hidden = !weasel_version_warning;
+      el('rime-version-warning-text').textContent = weasel_version_warning || '';
+      const switchBtn = el('rime-switch-weasel');
+      switchBtn.disabled = busy;
+      switchBtn.textContent = busy && rimeJob.action === 'switch_weasel'
+        ? '正在切换…'
+        : '切回 0.17.4';
       const iceEl = el('rime-ice-status');
       iceEl.textContent = rime_ice_installed ? '已安装' : '未安装';
       iceEl.classList.toggle('good', rime_ice_installed);
@@ -3788,10 +3808,22 @@
       if (saved) refreshState();
     }
     for (const action of Object.keys(rimeActions)) {
-      if (action === 'setup_all') continue;
+      if (action === 'setup_all' || action === 'switch_weasel') continue;
       const path = action.replace('_', '-');
       listen('rime-' + path, 'click', () => startRimeAction(path));
     }
+    listen('rime-switch-weasel', 'click', async () => {
+      if (rimeStarting || rimeJob?.running) return;
+      const confirmed = await confirmAction({
+        title: '切回小狼毫 0.17.4',
+        body: '将自动替换为小狼毫 0.17.4 并重新部署，词库与设置不受影响。',
+        confirmLabel: '切回 0.17.4',
+        danger: false,
+        returnFocusTo: el('rime-switch-weasel'),
+      });
+      if (!confirmed) return;
+      return startRimeAction('switch-weasel');
+    });
     listen('rime-setup-all', 'click', () => {
       const coreReady = Boolean(rimeStatus?.weasel_installed && rimeStatus?.rime_ice_installed && rimeStatus?.plugin_deployed);
       const includeGrammar = coreReady ? true : el('rime-setup-include-grammar').checked;

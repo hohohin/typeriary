@@ -28,12 +28,7 @@
       "process_names": ["DingTalk.exe", "DingTalkLauncher.exe"],
       "target": "peer_name",
       "title_regex": "^(?P<name>.+?) [—–-] (?:钉钉|DingTalk)$",
-      "title_bar_paths": [
-        [
-          {"role": "title_bar"},
-          {"role": "text", "automation_id": "ConversationTitle"}
-        ]
-      ]
+      "title_bar_paths": []
     },
     {
       "process_names": ["Code.exe", "Code - Insiders.exe", "Cursor.exe"],

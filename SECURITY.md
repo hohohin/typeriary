@@ -4,7 +4,7 @@ Typeriary 在用户的 Windows 会话中采集、检索和处理工作记忆。�
 
 | 边界 | 实际处理 |
 | --- | --- |
-| 密码框、黑名单 | UIA `UIA_IsPasswordPropertyId`、内置 `SENSITIVE_PROCESSES` 和额外 `blocked_processes` 在读取输入前阻断。UIA 只产生 `[BLOCKED:PASSWORD]` 占位语境，丢弃输入，不入库、不发送。用户黑名单同时贯通 Rime、UIA 与微信标题 OCR 等采集入口；独立 `typeriary daemon` 启动时也会合并 `config.json` 的 `blocked_processes`、`adapters_path`、`disable_wechat` 与 `retention_days`。 |
+| 密码框、黑名单 | UIA `UIA_IsPasswordPropertyId`、内置 `SENSITIVE_PROCESSES` 和额外 `blocked_processes` 在读取输入前阻断。UIA 只产生 `[BLOCKED:PASSWORD]` 占位语境，丢弃输入，不入库、不发送。对已知存在 Qt5 `QWindowsUia` 崩溃/卡死缺陷的进程（`DingTalk.exe` / `DingTalkLauncher.exe`），Typeriary 启用**零 UIA 模式**（绝不调用 `IUIAutomation`，改走 Rime 命名管道采字与翻译），并改用纯 Win32 进程名/完整性校验、登录与锁屏窗口标题识别及原生编辑框 `ES_PASSWORD` 样式门控阻断敏感输入。用户黑名单同时贯通 Rime、UIA 与微信标题 OCR 等采集入口；独立 `typeriary daemon` 启动时也会合并 `config.json` 的 `blocked_processes`、`adapters_path`、`disable_wechat` 与 `retention_days`。 |
 | 权限与自排除 | 高完整性或访问拒绝的窗口降级为 `[Elevated-App]`；Rime 无法安全确认前台时丢弃事件；微信标题 OCR 在采集前校验目标进程令牌完整性（`TokenIntegrityLevel <= 当前进程`），高完整性或无法访问进程直接跳过。排除 `typeriary.exe`、`typeriary-gui.exe`、`msedgewebview2.exe`，避免回采控制面板。 |
 | 本机通道与剪贴板 | Rime 命名管道 `\\.\pipe\typeriary-rime-v1` 使用当前进程 `TokenUser` SID 构造显式 DACL（仅允许当前用户 `FILE_ALL_ACCESS`），首实例带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，设置 `PIPE_REJECT_REMOTE_CLIENTS` 且 `nMaxInstances = 4`。Recall HUD 与 Translate HUD 在暂存待粘贴文本时写入 `ExcludeClipboardContentFromMonitorProcessing = 0` 与 `CanIncludeInClipboardHistory = 0`，避免临时文本进入 Windows `Win+V` 剪贴板历史，并在粘贴后恢复原剪贴板快照。 |
 | 本机明文 | `memory.sqlite3` 保存采集原文、窗口语境与已编译报告。可选 NDJSON 采集日志也可能含原文。请按私人工作资料保护这些文件、WAL 和备份。 |

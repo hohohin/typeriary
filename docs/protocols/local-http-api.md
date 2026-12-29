@@ -64,9 +64,10 @@ JSON/流响应使用 `no-store` 和 `nosniff`。配置返回 `PublicConfig`，�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `GET /api/rime/setup` | 返回部署任务状态（含 `step_index`、`step_total`、`step_label`、`warning`）和 `rime` 检测结果（含 `grammar_installed`、`grammar_size_bytes`）。 |
-| `POST /api/rime/setup-all` | 一键配齐「小狼毫 → 雾凇拼音 → 可选万象语法模型（默认 `include_grammar: true`）→ 单次部署插件与最佳配置」；已装项自动跳过，语法下载失败时写 `warning` 并保底部署雾凇与插件。 |
-| `POST /api/rime/install` | 启动 Weasel 安装流程。 |
+| `GET /api/rime/setup` | 返回部署任务状态（含 `step_index`、`step_total`、`step_label`、`warning`）和 `rime` 检测结果（含 `weasel_version`、`weasel_version_warning`、`grammar_installed`、`grammar_size_bytes`）。 |
+| `POST /api/rime/setup-all` | 一键配齐「小狼毫（锁定经验证稳定版 `0.17.4`）→ 雾凇拼音 → 可选万象语法模型（默认 `include_grammar: true`）→ 单次部署插件与最佳配置」；已装项自动跳过，语法下载失败时写 `warning` 并保底部署雾凇与插件。 |
+| `POST /api/rime/install` | 启动 Weasel 安装流程（`winget` 锁定 `--version 0.17.4` 并在不可用时回退官方 GitHub Release SHA-256 校验静默安装包，规避 `0.18.0` 跨 DPI 候选框裁切与卡死回归）。 |
+| `POST /api/rime/switch-weasel` | 将异常版本小狼毫（`0.18.0`）单次 UAC 静默替换为经 SHA-256 校验的 `0.17.4` 官方安装包并重新部署（保留 `%APPDATA%\Rime` 全部词库与配置）；安装包更新时亦通过 `typeriary rime repair-weasel --no-deploy` 自动静默触发。 |
 | `POST /api/rime/install-ice` | 安装/更新雾凇拼音；支持 Git 失败回退 ZIP 与 `TYPERIARY_RIME_ICE_URL` 离线源。 |
 | `POST /api/rime/install-grammar` | 下载并挂载万象中文语法模型（`wanxiang-lts-zh-hans.gram`）后重新部署；支持 `TYPERIARY_RIME_GRAMMAR_URL`。 |
 | `POST /api/rime/deploy` | 部署 Typeriary 插件、横排样式、`default.custom.yaml`（含 `ascii_commit_code` 与 `lock_half_shape`）、`typeriary_context` 滤镜、粤语混输词表、`auto_pair_punct` 及条件语法补丁。 |

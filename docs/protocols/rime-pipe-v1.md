@@ -21,7 +21,7 @@ Windows 采集后台监听本机 `\\.\pipe\typeriary-rime-v1`。Weasel 的 `type
 | `ascii` | 单个可打印 ASCII 字节，范围 `0x20..0x7e`。 | 追加该字符。 |
 | `paste` | 空串或省略 | Ctrl+V 或 Shift+Insert 提示服务端在本机检查前台焦点后读取 Unicode 纯文本剪贴板。粘贴内容不经过管道。 |
 | `backspace` | 空串或省略 | 弹出末尾一个 Unicode 标量。 |
-| `composing` | 仅允许 `"0"` 或 `"1"` | `update_notifier` 边沿报告小狼毫 `is_composing()` 组词态：`"1"` 进入候选组词期间抑制 `Edit::Uia` 行内预编辑串并挂起翻译防抖/思考精翻，`"0"` 退出后保留 220 ms UIA 沉降窗口再恢复。后台同时以可见 `Weasel` 候选窗作兜底检测。 |
+| `composing` | 仅允许 `"0"` 或 `"1"` | `update_notifier` 边沿报告小狼毫 `is_composing()` 组词态：`"1"` 进入候选组词期间通过 `UiaPauseGate` **物理暂停**该前台窗口的跨进程 UIA 轮询（避免 TSF × UIA 重入，上限 15 s 安全 TTL，切换窗口立即放行）、抑制 `Edit::Uia` 行内预编辑串并挂起翻译防抖/思考精翻，`"0"` 退出后立即恢复 UIA 并保留 220 ms UIA 沉降窗口。后台同时以可见 `Weasel` 候选窗作兜底检测。 |
 | `enter` | 空串或省略 | 普通回车将非空白草稿生成为 `EnterCommit`，并立即清空当前窗口下所有活动及暂存草稿（绝不转入挂起态）。 |
 | `clear` | 空串或省略 | 丢弃当前草稿、清空同窗口所有暂存草稿与语境重排前文（`Ctrl+A` 后编辑、微信/IM `Alt+S` 或 `Ctrl+Enter` 发送快捷键均触发 `clear`）。 |
 | `cancel` | 空串或省略 | 丢弃当前草稿、清空同窗口所有暂存草稿与语境重排前文。 |
@@ -45,6 +45,6 @@ Ctrl+A 后粘贴依次产生 `clear` 和 `paste`。服务端将剪贴板中的 C
 
 ## 前台门控
 
-窗口身份由服务端在本机获取。处理前核对前台窗口、进程完整性和焦点至窗口根节点的 UIA `IsPassword`，并应用敏感进程、自排除和用户配置的 `blocked_processes`。高完整性目标直接拒绝。UIA 采样器只在非提权的 Typeriary 进程中启动。等待回车答复时可用已批准的焦点决定是否拦截按键，答复后重新检查当前焦点，再发送或入库。无法确认隐私状态时销毁相应草稿。
+窗口身份由服务端在本机获取。处理前核对前台窗口、进程完整性和焦点至窗口根节点的 UIA `IsPassword`，并应用敏感进程、自排除和用户配置的 `blocked_processes`。高完整性目标直接拒绝。UIA 采样器只在非提权的 Typeriary 进程中启动。对 `UIA_EXCLUDED_PROCESSES`（如 `DingTalk.exe` / `DingTalkLauncher.exe`），`ForegroundInspector`、`win_sensor` 与 Recall HUD 锚点探测均不发起任何 `IUIAutomation` 调用，改为纯 Win32 进程/完整性/前台核验 + 登录/锁屏标题与原生编辑框 `ES_PASSWORD` 样式门控，翻译与发送走盲打模式与 `WeaselFallback` 锚点。等待回车答复时可用已批准的焦点决定是否拦截按键，答复后重新检查当前焦点，再发送或入库。无法确认隐私状态时销毁相应草稿。
 
 实现见 [事件与 Lua](../../mvp/src/rime.rs)、[语境重排](../../mvp/src/rime_context.rs)、[管道与前台检查](../../mvp/src/rime_pipe.rs)。

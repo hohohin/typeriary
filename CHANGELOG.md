@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.2 — 2026-12-29
+
+- **钉钉全链路零 UIA 隔离与全局组词态物理暂停 UIA**：根治其他用户在钉钉 Windows 客户端（Qt5 `QWindowsUia` + CEF）中出现的卡死与闪退问题。`poc/capture-win`（`privacy.rs` / `win_sensor.rs` / `adapter.rs` / `adapters.example.json`）、`mvp/src/rime_pipe.rs` 与 `poc/hud-win/src/win_anchor.rs` 对 `DingTalk.exe` / `DingTalkLauncher.exe` 全面启用零 UIA 模式（彻底移除 `capture-win-dingtalk-uia` 树遍历与钉钉 `title_bar_paths`，不激活 Qt 无障碍桥接），改用纯 Win32 进程/完整性/登录锁屏标题/`ES_PASSWORD` 门控与盲打翻译；同时新增 `UiaPauseGate` 在任意应用 Rime/Weasel 组词态物理暂停该前台窗口的跨进程 UIA 轮询（15 s 安全超时上限，切窗即放行），彻底消除 TSF × UIA 重入。
+- **锁定小狼毫 `0.17.4` 稳定版与更新自动静默切回（修复候选框半截渲染）**：根治小狼毫 `0.18.0`（2026-12-18 发布）在多屏/高 DPI 缩放下对 `SystemAware` 宿主窗口（如钉钉）导致的 DirectComposition 候选框半截裁切与偶发卡死回归。一键安装与补齐小狼毫锁定 `--version 0.17.4` 并支持官方 GitHub Release SHA-256 校验安装包兜底；Typeriary 安装包更新（`typeriary.iss`）自动执行 `typeriary rime repair-weasel --no-deploy`，仅在检测到 `0.18.0` 时通过单次 UAC 静默替换为 `0.17.4` 并重新部署（保留 `%APPDATA%\Rime` 全部词库与配置，非 `0.18.0` 零耗时跳过）；若更新期离线或取消授权，控制台与 `doctor` 保留极简「切回 0.17.4」兜底入口（`POST /api/rime/switch-weasel`）。
+
 ## v1.2.1 — 2026-12-28
 
 - **实时翻译云端链路升级与 `+ 自定义` 通道**：内置 3 链路（火山豆包 / DeepSeek / 智谱 GLM）改为固定只读模型（火山豆包升级至 `doubao-seed-2-1-lite-260915`、DeepSeek `deepseek-chat`、智谱 GLM `glm-4.5-flash`），移除内置链路模型下拉覆盖；新增 `+ 自定义` 通道支持 HTTP/HTTPS 节点地址、自定义模型与可选来源绑定 DPAPI 密钥（禁用重定向），同样仅在停止输入满 1000 ms 后执行单段直译并在出站前执行本机秘密拦截。

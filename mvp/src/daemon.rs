@@ -1088,8 +1088,12 @@ mod windows {
         let mut sensor_error = None;
         let mut consecutive_failures = 0usize;
         'reconnect: while !stop.load(Ordering::Relaxed) {
-            let sensor = match WindowsSensor::start(SensorMode::Live, adapters.clone())
-                .map_err(anyhow::Error::from_boxed)
+            let sensor = match WindowsSensor::start_with_pause(
+                SensorMode::Live,
+                adapters.clone(),
+                voice.sources.uia_pause_gate(),
+            )
+            .map_err(anyhow::Error::from_boxed)
             {
                 Ok(sensor) => sensor,
                 Err(error) => {
