@@ -73,8 +73,8 @@ use windows::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VK_LBUTTON, VK_LEFT, VK_LSHIFT,
-                VK_RSHIFT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
+                VK_BACK, VK_DELETE, VK_LBUTTON, VK_LEFT, VK_LSHIFT, VK_RSHIFT,
             },
             WindowsAndMessaging::{
                 GUITHREADINFO, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
@@ -90,6 +90,7 @@ use crate::{
     rime::{
         MAX_DRAFT_BYTES, MAX_EVENT_BYTES, RecentRimeDeduper, RimeComposerEngine, RimeContext,
         RimeOp, RimePipeEvent, WireEvent, parse_wire_event, reconcile_uia_with_commit,
+        upgraded_pair_source,
     },
     rime_context::ContextReranker,
     store::{MIN_FOCUS_DWELL_MS, NewCommit},
@@ -1789,7 +1790,11 @@ impl PipeDraft {
                 let pending = live.as_ref().is_some_and(|s| s.pending);
                 if matches!(
                     event.op,
-                    RimeOp::Commit | RimeOp::Ascii | RimeOp::Pair | RimeOp::Paste
+                    RimeOp::Commit
+                        | RimeOp::Ascii
+                        | RimeOp::Pair
+                        | RimeOp::PairUpgrade
+                        | RimeOp::Paste
                 ) && self.blind_click_reset
                     && live_text.is_none()
                 {
@@ -1844,14 +1849,19 @@ impl PipeDraft {
                     }
                     _ => None,
                 };
-                if matches!(event.op, RimeOp::Commit | RimeOp::Pair) {
+                if matches!(
+                    event.op,
+                    RimeOp::Commit | RimeOp::Pair | RimeOp::PairUpgrade
+                ) {
                     deduper
                         .lock()
                         .unwrap()
                         .record(&context.app, &event.text, now);
                 }
-                let is_direct_insert =
-                    matches!(event.op, RimeOp::Commit | RimeOp::Ascii | RimeOp::Pair);
+                let is_direct_insert = matches!(
+                    event.op,
+                    RimeOp::Commit | RimeOp::Ascii | RimeOp::Pair | RimeOp::PairUpgrade
+                );
                 let was_merged = merged.is_some();
                 if let Some(text) = merged {
                     self.composer
@@ -2340,11 +2350,27 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                 RimeOp::Commit
                                 | RimeOp::Ascii
                                 | RimeOp::Pair
+                                | RimeOp::PairUpgrade
                                 | RimeOp::Backspace
                                 | RimeOp::Paste => {
                                     let is_pair = wire.event.op == RimeOp::Pair;
+                                    let mut event = wire.event;
+                                    let mut upgrade_action = None;
+                                    if event.op == RimeOp::PairUpgrade {
+                                        let can_upgrade = !state.blind_click_reset
+                                            && state.composer.can_upgrade_empty_pair(&event.text);
+                                        if can_upgrade {
+                                            upgrade_action = Some((true, event.text.clone()));
+                                        } else if let Some((_, _, base_pair)) =
+                                            upgraded_pair_source(&event.text)
+                                        {
+                                            event.op = RimeOp::Pair;
+                                            event.text = base_pair.to_owned();
+                                            upgrade_action = Some((false, event.text.clone()));
+                                        }
+                                    }
                                     state.edit(
-                                        Edit::Rime(wire.event),
+                                        Edit::Rime(event),
                                         target,
                                         &sources,
                                         &deduper,
@@ -2359,12 +2385,19 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                                             })
                                         },
                                     );
-                                    if is_pair
-                                        && state.composer.caret_from_end() > 0
+                                    if state.composer.caret_from_end() > 0
                                         && !bridge.is_some_and(RimeTranslateBridge::is_injecting)
                                         && target.still_current()
                                     {
-                                        inject_cursor_left_for_pair(window);
+                                        if let Some((replace_existing, text)) = upgrade_action {
+                                            inject_pair_upgrade_for_window(
+                                                window,
+                                                &text,
+                                                replace_existing,
+                                            );
+                                        } else if is_pair {
+                                            inject_cursor_left_for_pair(window);
+                                        }
                                     }
                                 }
                                 RimeOp::Clear | RimeOp::Cancel | RimeOp::Enter => {
@@ -2983,6 +3016,68 @@ fn inject_cursor_left_for_pair(expected_window: WindowKey) {
     }
     if unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0 {
         events.push(vk_input(VK_RSHIFT, KEYEVENTF_KEYUP));
+    }
+    events.push(vk_input(VK_LEFT, KEYEVENTF_EXTENDEDKEY));
+    events.push(vk_input(VK_LEFT, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    let _ = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+}
+
+fn inject_pair_upgrade_for_window(
+    expected_window: WindowKey,
+    pair_text: &str,
+    replace_enclosing_pair: bool,
+) {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if (hwnd.0 as usize as u64, pid) != expected_window {
+        return;
+    }
+    let vk_input = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let unicode_input = |unit: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: if up {
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                } else {
+                    KEYEVENTF_UNICODE
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let mut events = Vec::with_capacity(12);
+    // Release Shift before VK_DELETE / VK_LEFT so editors never interpret Shift+Delete as Cut.
+    if unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0 {
+        events.push(vk_input(VK_LSHIFT, KEYEVENTF_KEYUP));
+    }
+    if unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0 {
+        events.push(vk_input(VK_RSHIFT, KEYEVENTF_KEYUP));
+    }
+    if replace_enclosing_pair {
+        events.push(vk_input(VK_BACK, Default::default()));
+        events.push(vk_input(VK_BACK, KEYEVENTF_KEYUP));
+        events.push(vk_input(VK_DELETE, KEYEVENTF_EXTENDEDKEY));
+        events.push(vk_input(VK_DELETE, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    }
+    for unit in pair_text.encode_utf16() {
+        events.push(unicode_input(unit, false));
+        events.push(unicode_input(unit, true));
     }
     events.push(vk_input(VK_LEFT, KEYEVENTF_EXTENDEDKEY));
     events.push(vk_input(VK_LEFT, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));

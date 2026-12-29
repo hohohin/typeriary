@@ -16,15 +16,15 @@ use crate::{
     config::{RimeFuzzyConfig, atomic_write},
     rime::{
         CANTONESE_DICT_FILE, PROCESSOR, RIME_ASCII_LUA_SCRIPT, RIME_CANTONESE_DICT,
-        RIME_CONTEXT_LUA_SCRIPT, RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, WANXIANG_GRAMMAR_FILE,
-        insert_schema_patch, patch_default_ascii_yaml, patch_default_half_shape_yaml,
-        patch_schema_auto_pair_yaml, patch_schema_cantonese_yaml, patch_schema_context_yaml,
-        patch_schema_corrector_yaml, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
-        patch_schema_grammar_yaml, patch_schema_half_shape_yaml, patch_schema_punct_yaml,
-        patch_schema_uppercase_yaml, patch_value_offset, patch_weasel_custom_yaml_with_theme,
-        schema_speller_handles_uppercase, unpatch_default_ascii_yaml,
-        unpatch_default_half_shape_yaml, unpatch_schema_custom_yaml, unpatch_weasel_custom_yaml,
-        yaml_entry,
+        RIME_CONTEXT_LUA_SCRIPT, RIME_CORRECTOR_LUA_SCRIPT, RIME_LUA_SCRIPT, RIME_SYMBOLS_DICT,
+        SYMBOLS_DICT_FILE, WANXIANG_GRAMMAR_FILE, insert_schema_patch, patch_default_ascii_yaml,
+        patch_default_half_shape_yaml, patch_schema_auto_pair_yaml, patch_schema_cantonese_yaml,
+        patch_schema_context_yaml, patch_schema_corrector_yaml, patch_schema_custom_yaml,
+        patch_schema_fuzzy_yaml, patch_schema_grammar_yaml, patch_schema_half_shape_yaml,
+        patch_schema_punct_yaml, patch_schema_symbols_yaml, patch_schema_uppercase_yaml,
+        patch_value_offset, patch_weasel_custom_yaml_with_theme, schema_speller_handles_uppercase,
+        unpatch_default_ascii_yaml, unpatch_default_half_shape_yaml, unpatch_schema_custom_yaml,
+        unpatch_weasel_custom_yaml, yaml_entry,
     },
 };
 
@@ -811,7 +811,7 @@ pub fn deploy_plugin_to(
     )
 }
 
-enum CantoneseDictSync {
+enum ManagedDictSync {
     Unchanged,
     Write,
     Remove,
@@ -830,7 +830,9 @@ struct PreparedDeployment {
     lua_updates: Vec<(&'static str, &'static str)>,
     remove_legacy_guard: bool,
     cantonese_path: PathBuf,
-    cantonese_sync: CantoneseDictSync,
+    cantonese_sync: ManagedDictSync,
+    symbols_path: PathBuf,
+    symbols_sync: ManagedDictSync,
 }
 
 impl PreparedDeployment {
@@ -840,7 +842,8 @@ impl PreparedDeployment {
             || self.default_changed
             || !self.lua_updates.is_empty()
             || self.remove_legacy_guard
-            || !matches!(self.cantonese_sync, CantoneseDictSync::Unchanged)
+            || !matches!(self.cantonese_sync, ManagedDictSync::Unchanged)
+            || !matches!(self.symbols_sync, ManagedDictSync::Unchanged)
     }
 }
 
@@ -882,6 +885,7 @@ fn prepare_plugin_deployment(
         let (yaml, _) = patch_schema_fuzzy_yaml(&yaml, &schema, fuzzy);
         let (yaml, _) = patch_schema_corrector_yaml(&yaml, &schema, fuzzy.smart_corrector);
         let (yaml, _) = patch_schema_punct_yaml(&yaml, fuzzy.direct_punct);
+        let (yaml, _) = patch_schema_symbols_yaml(&yaml, &schema, fuzzy.direct_punct);
         let (yaml, _) =
             patch_schema_grammar_yaml(&yaml, &schema, fuzzy.grammar_model && grammar_ready);
         let (yaml, _) = patch_schema_cantonese_yaml(&yaml, &schema, fuzzy.cantonese_mix);
@@ -925,14 +929,26 @@ fn prepare_plugin_deployment(
     let cantonese_path = user_dir.join(CANTONESE_DICT_FILE);
     let cantonese_sync = if fuzzy.cantonese_mix {
         if read_optional(&cantonese_path)?.as_deref() != Some(RIME_CANTONESE_DICT) {
-            CantoneseDictSync::Write
+            ManagedDictSync::Write
         } else {
-            CantoneseDictSync::Unchanged
+            ManagedDictSync::Unchanged
         }
     } else if cantonese_path.exists() {
-        CantoneseDictSync::Remove
+        ManagedDictSync::Remove
     } else {
-        CantoneseDictSync::Unchanged
+        ManagedDictSync::Unchanged
+    };
+    let symbols_path = user_dir.join(SYMBOLS_DICT_FILE);
+    let symbols_sync = if fuzzy.direct_punct {
+        if read_optional(&symbols_path)?.as_deref() != Some(RIME_SYMBOLS_DICT) {
+            ManagedDictSync::Write
+        } else {
+            ManagedDictSync::Unchanged
+        }
+    } else if symbols_path.exists() {
+        ManagedDictSync::Remove
+    } else {
+        ManagedDictSync::Unchanged
     };
 
     Ok(PreparedDeployment {
@@ -949,6 +965,8 @@ fn prepare_plugin_deployment(
         remove_legacy_guard,
         cantonese_path,
         cantonese_sync,
+        symbols_path,
+        symbols_sync,
     })
 }
 
@@ -980,19 +998,34 @@ pub fn deploy_plugin_with_fuzzy_to(
             }
         }
     }
-    match plan.cantonese_sync {
-        CantoneseDictSync::Write => {
-            atomic_write(&plan.cantonese_path, RIME_CANTONESE_DICT.as_bytes(), true)
-                .with_context(|| format!("write {CANTONESE_DICT_FILE}"))?;
-        }
-        CantoneseDictSync::Remove => match fs::remove_file(&plan.cantonese_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("remove {CANTONESE_DICT_FILE}"));
+    for (sync, dict_path, dict_file, dict_body) in [
+        (
+            plan.cantonese_sync,
+            &plan.cantonese_path,
+            CANTONESE_DICT_FILE,
+            RIME_CANTONESE_DICT,
+        ),
+        (
+            plan.symbols_sync,
+            &plan.symbols_path,
+            SYMBOLS_DICT_FILE,
+            RIME_SYMBOLS_DICT,
+        ),
+    ] {
+        match sync {
+            ManagedDictSync::Write => {
+                atomic_write(dict_path, dict_body.as_bytes(), true)
+                    .with_context(|| format!("write {dict_file}"))?;
             }
-        },
-        CantoneseDictSync::Unchanged => {}
+            ManagedDictSync::Remove => match fs::remove_file(dict_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("remove {dict_file}"));
+                }
+            },
+            ManagedDictSync::Unchanged => {}
+        }
     }
     let mut updated_schemas = Vec::new();
     for (schema, path, yaml) in plan.patches {
@@ -1090,10 +1123,12 @@ pub fn uninstall_plugin_from(user_dir: &Path, deployer: Option<&Path>) -> Result
             Err(error) => return Err(error).with_context(|| format!("remove {name}")),
         }
     }
-    match fs::remove_file(user_dir.join(CANTONESE_DICT_FILE)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("remove {CANTONESE_DICT_FILE}")),
+    for dict_file in [CANTONESE_DICT_FILE, SYMBOLS_DICT_FILE] {
+        match fs::remove_file(user_dir.join(dict_file)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("remove {dict_file}")),
+        }
     }
     finish_action(user_dir, deployer, updated_schemas, lua_changed)
 }

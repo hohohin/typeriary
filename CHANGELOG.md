@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.5 — 2026-12-29
+
+- **修复直角引号 `「」`、间隔号 `·` 及嵌套符号无法打出的问题**：保持 `[` 直出 `【】` 并自动居中，将中文模式下的 `Shift+[` / `Shift+]`（`{` / `}`）映射为直出直角引号 **`「` / `」`**（开启自动成对时自动补全为 `「|」`）；支持在空的 `「|」` 或 `《|》` 中心**紧接着再按一次同键**（`{` 或 `<`）自动原子替换为双直角引号 **`『|』`** 或单书名号 **`〈|〉`** 并保持光标居中（若期间移动光标或点击鼠标则安全退化为插入外层标点，绝不误删文字）；将中文空闲态下的反引号 `` ` `` 映射为中文间隔号 **`·`**（组词态仍保留雾凇部件拆字辅码，英文模式仍为 `` ` ``）。
+- **新增自然拼音常用符号词表（`typeriary_symbols.txt`）**：在保持 `* / % $` 单键直出不弹候选框的前提下，为全拼方案自动挂载轻量只读符号表 `table_translator@typeriary_symbols`（权重紧随原中文词之后，不抢占常规打字首选），支持输入自然拼音直接选出 `yinhao` / `zjyh`（`「」` `『』`）、`kuohao` / `liujiaokuohao`（`〔〕` `〖〗`）、`shuminghao`（`《》` `〈〉`）、`jiangehao`（`·`）、`sheshidu` / `ssd`（`℃`）、`dushu`（`°`）、`chenghao`（`×`）、`chuhao`（`÷`）、`zhengfu`（`±`）、`qianfenhao`（`‰`）、`ouyuan`（`€`）、`jiantou`（`→ ← ↑ ↓ ↔`）等符号。
+
 ## v1.2.4 — 2026-12-29
 
 - **修复中文模式下输入含大写英文后按数字无法选词（数字直接上屏）**：雾凇拼音（`rime_ice`、`melt_eng` 及雾凇 `double_pinyin*`）在 `speller/alphabet` 中原生接管 `A-Z`，但因未覆盖用户全局 `default.yaml` 而继承了小狼毫默认 `recognizer/patterns/uppercase`（`[A-Z][-_+.'0-9A-Za-z]*$`），导致 `recognizer` 先于 `selector` 将数字 `1`–`9` 吞入内嵌预编辑。现新增按方案字母表精准判定（`schema_speller_handles_uppercase` + `patch_schema_uppercase_yaml`），对 `speller/alphabet` 含 `A-Z` 且不含 `0-9` 的方案自动写入 `"recognizer/patterns/uppercase": ""` 补丁（保留原生 `luna_pinyin` 与 `t9` 行为及手工覆盖），并在启动后台采集时通过 `plugin_needs_sync` 自动同步存量插件差异。

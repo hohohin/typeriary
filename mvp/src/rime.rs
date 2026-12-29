@@ -35,6 +35,10 @@ pub(crate) const CANTONESE_DICT_NAME: &str = "typeriary_cantonese";
 pub(crate) const CANTONESE_DICT_FILE: &str = "typeriary_cantonese.txt";
 pub(crate) const CANTONESE_TRANSLATOR: &str = "table_translator@typeriary_cantonese";
 pub(crate) const CANTONESE_PATCH_MARKER: &str = "# typeriary-cantonese";
+pub(crate) const SYMBOLS_DICT_NAME: &str = "typeriary_symbols";
+pub(crate) const SYMBOLS_DICT_FILE: &str = "typeriary_symbols.txt";
+pub(crate) const SYMBOLS_TRANSLATOR: &str = "table_translator@typeriary_symbols";
+pub(crate) const SYMBOLS_PATCH_MARKER: &str = "# typeriary-symbols";
 pub(crate) const CONTEXT_FILTER: &str = "lua_filter@*typeriary_context";
 pub(crate) const CONTEXT_PATCH_MARKER: &str = "# typeriary-context";
 pub(crate) const ASCII_SWITCH_PATCH_MARKER: &str = "# typeriary-ascii";
@@ -55,6 +59,7 @@ pub enum RimeOp {
     Commit,
     Ascii,
     Pair,
+    PairUpgrade,
     Paste,
     Backspace,
     Composing,
@@ -63,6 +68,14 @@ pub enum RimeOp {
     Clear,
     Cancel,
     Resync,
+}
+
+pub fn upgraded_pair_source(upgraded: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match upgraded {
+        "『』" => Some(("「", "」", "「」")),
+        "〈〉" => Some(("《", "》", "《》")),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -118,6 +131,7 @@ pub(crate) fn parse_wire_event(line: &str) -> Result<WireEvent> {
         RimeOp::Pair => {
             event.text.chars().count() == 2 && event.text.chars().all(|ch| !ch.is_control())
         }
+        RimeOp::PairUpgrade => upgraded_pair_source(&event.text).is_some(),
         RimeOp::Composing => matches!(event.text.as_str(), "0" | "1"),
         RimeOp::Paste
         | RimeOp::Backspace
@@ -429,6 +443,28 @@ impl RimeComposerEngine {
                         (draft.caret_from_end + close_len).min(draft.buffer.len());
                 }
             }
+            RimeOp::PairUpgrade => {
+                if let Some((old_open, old_close, _)) = upgraded_pair_source(&event.text) {
+                    let pos = draft.caret_byte_pos();
+                    if draft.buffer[..pos].ends_with(old_open)
+                        && draft.buffer[pos..].starts_with(old_close)
+                    {
+                        let start = pos - old_open.len();
+                        let end = pos + old_close.len();
+                        draft.buffer.replace_range(start..end, &event.text);
+                        let new_open_len = event.text.chars().next().map_or(0, char::len_utf8);
+                        draft.caret_from_end =
+                            draft.buffer.len().saturating_sub(start + new_open_len);
+                    } else {
+                        let inserted = draft.insert_at_caret(&event.text);
+                        if inserted == event.text.len() {
+                            let close_len = event.text.chars().last().map_or(0, char::len_utf8);
+                            draft.caret_from_end =
+                                (draft.caret_from_end + close_len).min(draft.buffer.len());
+                        }
+                    }
+                }
+            }
             RimeOp::Backspace => {
                 draft.backspace_at_caret();
             }
@@ -461,6 +497,17 @@ impl RimeComposerEngine {
 
     pub(crate) fn caret_from_end(&self) -> usize {
         self.draft.as_ref().map_or(0, |draft| draft.caret_from_end)
+    }
+
+    pub(crate) fn can_upgrade_empty_pair(&self, upgraded: &str) -> bool {
+        let Some((old_open, old_close, _)) = upgraded_pair_source(upgraded) else {
+            return false;
+        };
+        let Some(draft) = self.draft.as_ref() else {
+            return false;
+        };
+        let pos = draft.caret_byte_pos();
+        draft.buffer[..pos].ends_with(old_open) && draft.buffer[pos..].starts_with(old_close)
     }
 
     pub(crate) fn reset_caret(&mut self) {
@@ -554,6 +601,7 @@ pub const RIME_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_capture
 pub const RIME_ASCII_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_capture_ascii.lua");
 pub const RIME_CONTEXT_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_context.lua");
 pub const RIME_CANTONESE_DICT: &str = include_str!("../assets/rime/typeriary_cantonese.txt");
+pub const RIME_SYMBOLS_DICT: &str = include_str!("../assets/rime/typeriary_symbols.txt");
 pub const RIME_CORRECTOR_LUA_SCRIPT: &str = include_str!("../assets/rime/typeriary_corrector.lua");
 
 pub fn is_fuzzy_pinyin_schema(schema: &str) -> bool {
@@ -763,10 +811,10 @@ pub fn patch_schema_punct_yaml(existing: &str, enabled: bool) -> (String, bool) 
                 ("]", "】", "】"),
                 ("^", "……", "……"),
                 ("_", "——", "——"),
-                ("`", "`", "｀"),
-                ("{", "{", "｛"),
+                ("`", "·", "·"),
+                ("{", "「", "「"),
                 ("|", "|", "｜"),
-                ("}", "}", "｝"),
+                ("}", "」", "」"),
                 ("~", "～", "～"),
             ] {
                 mapping.insert(
@@ -1241,6 +1289,39 @@ pub fn patch_schema_cantonese_yaml(existing: &str, schema: &str, enabled: bool) 
     (yaml, changed)
 }
 
+pub fn patch_schema_symbols_yaml(existing: &str, schema: &str, enabled: bool) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[SYMBOLS_PATCH_MARKER]);
+    if enabled
+        && is_fuzzy_pinyin_schema(schema)
+        && !yaml.contains(SYMBOLS_TRANSLATOR)
+        && patch_value_offset(&yaml, SYMBOLS_DICT_NAME).is_none()
+        && patch_value_offset(&yaml, "typeriary_symbols/user_dict").is_none()
+    {
+        let translator_key = free_list_key(
+            &yaml,
+            "engine/translators/@next",
+            "engine/translators/@after last",
+        );
+        let translator_entry =
+            format!("\"{translator_key}\": {SYMBOLS_TRANSLATOR} {SYMBOLS_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &translator_entry, None).0;
+        for (key, value) in [
+            ("typeriary_symbols/dictionary", "\"\""),
+            ("typeriary_symbols/user_dict", SYMBOLS_DICT_NAME),
+            ("typeriary_symbols/db_class", "stabledb"),
+            ("typeriary_symbols/enable_completion", "false"),
+            ("typeriary_symbols/enable_sentence", "false"),
+            ("typeriary_symbols/initial_quality", "1.05"),
+            ("typeriary_symbols/comment_format", "[\"xform/^.+$//\"]"),
+        ] {
+            let entry = format!("\"{key}\": {value} {SYMBOLS_PATCH_MARKER}");
+            yaml = insert_schema_patch(&yaml, &entry, Some(key)).0;
+        }
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
 pub fn patch_schema_context_yaml(existing: &str, schema: &str, enabled: bool) -> (String, bool) {
     let mut yaml = remove_patch_lines(existing, &[CONTEXT_PATCH_MARKER, PREDICT_PATCH_MARKER]);
     if enabled && is_fuzzy_pinyin_schema(schema) && !yaml.contains(CONTEXT_FILTER) {
@@ -1652,6 +1733,7 @@ pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
             PUNCT_PATCH_MARKER,
             GRAMMAR_PATCH_MARKER,
             CANTONESE_PATCH_MARKER,
+            SYMBOLS_PATCH_MARKER,
             CONTEXT_PATCH_MARKER,
             PREDICT_PATCH_MARKER,
             AUTO_PAIR_PATCH_MARKER,
@@ -2408,6 +2490,11 @@ mod tests {
                     }
                 }
                 assert_eq!(map["\\"]["commit"], "、");
+                assert_eq!(map["["]["commit"], "【");
+                assert_eq!(map["]"]["commit"], "】");
+                assert_eq!(map["{"]["commit"], "「");
+                assert_eq!(map["}"]["commit"], "」");
+                assert_eq!(map["`"]["commit"], "·");
                 assert_eq!(
                     map["#"]["commit"],
                     if key.ends_with("half_shape") {
@@ -3008,5 +3095,108 @@ mod tests {
                 "{manual}"
             );
         }
+    }
+
+    #[test]
+    fn pair_upgrade_and_natural_pinyin_symbols_dict_round_trip_cleanly() -> Result<()> {
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"pair_upgrade","text":"『』"}"#)?,
+            event(RimeOp::PairUpgrade, "『』")
+        );
+        assert_eq!(
+            parse_rime_event(r#"{"v":1,"op":"pair_upgrade","text":"〈〉"}"#)?,
+            event(RimeOp::PairUpgrade, "〈〉")
+        );
+        for bad in [
+            r#"{"v":1,"op":"pair_upgrade","text":""}"#,
+            r#"{"v":1,"op":"pair_upgrade","text":"【】"}"#,
+            r#"{"v":1,"op":"pair_upgrade","text":"“”"}"#,
+        ] {
+            assert!(parse_rime_event(bad).is_err(), "{bad}");
+        }
+
+        let now = Instant::now();
+        let scope = context(1, None);
+        let mut engine = RimeComposerEngine::new();
+        engine.ingest(scope.clone(), event(RimeOp::Commit, "引用"), now);
+        engine.ingest(scope.clone(), event(RimeOp::Pair, "「」"), now);
+        assert_eq!(engine.draft_text(), Some("引用「」"));
+        assert!(engine.can_upgrade_empty_pair("『』"));
+        assert!(!engine.can_upgrade_empty_pair("〈〉"));
+
+        // Immediate second `{` upgrades `「|」` -> `『|』` keeping caret centered.
+        engine.ingest(scope.clone(), event(RimeOp::PairUpgrade, "『』"), now);
+        assert_eq!(engine.draft_text(), Some("引用『』"));
+        assert_eq!(engine.caret_from_end(), "』".len());
+        assert!(!engine.can_upgrade_empty_pair("『』"));
+
+        // Nested `<` twice inside `『|』` produces `『〈|〉』`.
+        engine.ingest(scope.clone(), event(RimeOp::Pair, "《》"), now);
+        assert!(engine.can_upgrade_empty_pair("〈〉"));
+        engine.ingest(scope.clone(), event(RimeOp::PairUpgrade, "〈〉"), now);
+        engine.ingest(scope.clone(), event(RimeOp::Commit, "卷一"), now);
+        assert_eq!(engine.draft_text(), Some("引用『〈卷一〉』"));
+
+        // Validate typeriary_symbols.txt Rime table format and patch round-trip.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut after_header = false;
+        for (idx, line) in RIME_SYMBOLS_DICT.lines().enumerate() {
+            if line.starts_with('#') {
+                assert!(
+                    !after_header,
+                    "comment not allowed after table header on line {idx}"
+                );
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            after_header = true;
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(
+                cols.len(),
+                3,
+                "expected 3 tab columns on line {idx}: {line}"
+            );
+            assert!(!cols[0].is_empty() && !cols[1].is_empty());
+            assert!(
+                cols[1].bytes().all(|b| b.is_ascii_lowercase()),
+                "invalid pinyin code on line {idx}: {line}"
+            );
+            assert!(cols[2].parse::<u32>().is_ok_and(|w| w > 0));
+            assert!(
+                seen.insert((cols[0], cols[1])),
+                "duplicate symbol entry on line {idx}: {line}"
+            );
+        }
+        for expected in [
+            ("「」", "yinhao"),
+            ("『』", "shuangzhijiao"),
+            ("·", "jiangehao"),
+            ("℃", "sheshidu"),
+            ("×", "chenghao"),
+            ("÷", "chuhao"),
+            ("±", "zhengfu"),
+            ("→", "jiantou"),
+        ] {
+            assert!(seen.contains(&expected), "missing {expected:?}");
+        }
+
+        let base = "patch:\n  menu/page_size: 5\n";
+        let (patched, changed) = patch_schema_symbols_yaml(base, "rime_ice", true);
+        assert!(changed && patched.contains(SYMBOLS_TRANSLATOR));
+        assert_eq!(
+            patch_schema_symbols_yaml(&patched, "rime_ice", true),
+            (patched.clone(), false)
+        );
+        assert_eq!(
+            patch_schema_symbols_yaml(&patched, "rime_ice", false),
+            (base.to_owned(), true)
+        );
+        assert_eq!(
+            unpatch_schema_custom_yaml(&patched),
+            (Some(base.to_owned()), true)
+        );
+        Ok(())
     }
 }

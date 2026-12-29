@@ -19,6 +19,8 @@ Windows 采集后台监听本机 `\\.\pipe\typeriary-rime-v1`。Weasel 的 `type
 | --- | --- | --- |
 | `commit` | 非空。控制字符仅允许 CR、LF、TAB。 | 追加上屏文本。 |
 | `ascii` | 单个可打印 ASCII 字节，范围 `0x20..0x7e`。 | 追加该字符。 |
+| `pair` | 恰好 2 个非控制 Unicode 字符（如 `"【】"`、`"「」"`、`"《》"`）。 | 在光标处插入成对闭合标点并将草稿内部光标置于两符号中心，服务端校验前台未变后释放 Shift 并注入 `VK_LEFT` 使宿主编辑器光标居中。 |
+| `pair_upgrade` | 仅允许 `"『』"` 或 `"〈〉"`。 | 在空的 `"「|」"` 或 `"《|》"` 中心紧接着再次按下同键（`{` 或 `<`）时触发：若草稿光标两侧确为对应外层空对且期间无鼠标点击重定位，则原地替换为内层嵌套标点并由服务端原子注入 `[ShiftUp, VK_BACK, VK_DELETE, KEYEVENTF_UNICODE(pair), VK_LEFT]`；否则安全退化为插入外层成对标点，绝不误删用户已有文本。 |
 | `paste` | 空串或省略 | Ctrl+V 或 Shift+Insert 提示服务端在本机检查前台焦点后读取 Unicode 纯文本剪贴板。粘贴内容不经过管道。 |
 | `backspace` | 空串或省略 | 弹出末尾一个 Unicode 标量。 |
 | `composing` | 仅允许 `"0"` 或 `"1"` | `update_notifier` 边沿报告小狼毫 `is_composing()` 组词态：`"1"` 进入候选组词期间通过 `UiaPauseGate` **物理暂停**该前台窗口的跨进程 UIA 轮询（避免 TSF × UIA 重入，上限 15 s 安全 TTL，切换窗口立即放行）、抑制 `Edit::Uia` 行内预编辑串并挂起翻译防抖/思考精翻，`"0"` 退出后立即恢复 UIA 并保留 220 ms UIA 沉降窗口。后台同时以可见 `Weasel` 候选窗作兜底检测。 |

@@ -5,12 +5,18 @@ local sequence = 0
 local select_all = false
 local suppress_next_commit = nil
 local ignore_next_left_until = 0
+local last_empty_pair = nil
 local zh_pairs = {
   [0x5b] = "【】", -- [
+  [0x7b] = "「」", -- { (Shift+[)
   [0x28] = "（）", -- (
   [0x3c] = "《》", -- <
   [0x22] = "“”",   -- "
   [0x27] = "‘’",   -- '
+}
+local zh_pair_upgrades = {
+  ["「」"] = "『』",
+  ["《》"] = "〈〉",
 }
 local escapes = {
   ['\\'] = '\\\\', ['"'] = '\\"',
@@ -82,6 +88,7 @@ function M.init(env)
   select_all = false
   suppress_next_commit = nil
   ignore_next_left_until = 0
+  last_empty_pair = nil
   env.composing = false
   env.lock_half_shape = read_bool_opt(env, "typeriary/lock_half_shape", false)
   pcall(function()
@@ -97,6 +104,7 @@ function M.init(env)
             suppress_next_commit = nil
             return
           end
+          last_empty_pair = nil
           if select_all then
             select_all = false
             send("clear")
@@ -108,6 +116,9 @@ function M.init(env)
     env.update_connection = env.engine.context.update_notifier:connect(function(ctx)
       pcall(function()
         local active = ctx:is_composing()
+        if active then
+          last_empty_pair = nil
+        end
         if active ~= env.composing then
           env.composing = active
           send("composing", active and "1" or "0")
@@ -207,6 +218,14 @@ function M.handle_pre_key(key, env, is_ascii)
   local ctx = env.engine and env.engine.context
   if not ctx then return 2 end
   local code = key.keycode
+  local is_modifier = code >= 0xffe1 and code <= 0xffee
+  local is_injected_left = code == 0xff51
+      and ignore_next_left_until > 0
+      and os.clock() <= ignore_next_left_until
+  local prev_empty_pair = last_empty_pair
+  if not is_modifier and not is_injected_left then
+    last_empty_pair = nil
+  end
   if env.lock_half_shape then
     pcall(function()
       if ctx:get_option("full_shape") then
@@ -223,9 +242,28 @@ function M.handle_pre_key(key, env, is_ascii)
       and not ctx:is_composing()
       and not ctx:get_option("ascii_punct")
       and not key:ctrl() and not key:alt() and not key:super() then
-    local pair = zh_pairs[code]
-    if code == 0x5b and key:shift() then pair = nil end
+    local pair = (code == 0x5b and key:shift()) and "「」" or zh_pairs[code]
     if pair then
+      local upgraded = (prev_empty_pair == pair) and zh_pair_upgrades[pair] or nil
+      if upgraded then
+        local pipe = io.open(pipe_name, "wb")
+        if pipe then
+          ignore_next_left_until = os.clock() + 0.25
+          sequence = sequence + 1
+          local line = '{"v":1,"op":"pair_upgrade","text":' .. quote(upgraded)
+              .. ',"source":' .. quote(source)
+              .. ',"sequence":' .. sequence .. '}\n'
+          local ok_write = pcall(function()
+            pipe:write(line)
+            pipe:flush()
+          end)
+          pipe:close()
+          if ok_write then
+            return 1
+          end
+          ignore_next_left_until = 0
+        end
+      end
       local pipe = io.open(pipe_name, "wb")
       if not pipe then return 2 end
       if select_all then
@@ -233,10 +271,11 @@ function M.handle_pre_key(key, env, is_ascii)
         send("clear")
       end
       suppress_next_commit = pair
-      ignore_next_left_until = os.clock() + 0.15
+      ignore_next_left_until = os.clock() + 0.25
       local ok_commit = pcall(function() env.engine:commit_text(pair) end)
       suppress_next_commit = nil
       if ok_commit then
+        last_empty_pair = zh_pair_upgrades[pair] and pair or nil
         sequence = sequence + 1
         local line = '{"v":1,"op":"pair","text":' .. quote(pair)
             .. ',"source":' .. quote(source)
