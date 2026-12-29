@@ -6,6 +6,11 @@ local select_all = false
 local suppress_next_commit = nil
 local ignore_next_left_until = 0
 local last_empty_pair = nil
+local XK_SHIFT_L = 0xffe1
+local XK_SHIFT_R = 0xffe2
+local SHIFT_TAP_MAX_SEC = 0.5
+local SHIFT_REPEAT_STALE_SEC = 1.25
+local SHIFT_PAIR_SUPPRESS_SEC = 0.15
 local zh_pairs = {
   [0x5b] = "【】", -- [
   [0x7b] = "「」", -- { (Shift+[)
@@ -71,9 +76,131 @@ local function read_bool_opt(env, key, default_val)
   return default_val
 end
 
+local function shift_guard_state(env)
+  local s = env.shift_guard
+  if not s then
+    s = {
+      down = { [XK_SHIFT_L] = false, [XK_SHIFT_R] = false },
+      last_at = 0,
+      down_at = nil,
+      candidate = nil,
+      combo = false,
+      replaying = false,
+      held_back = false,
+      suppress_until = 0,
+    }
+    env.shift_guard = s
+  end
+  return s
+end
+
+local function make_shift_press_event(code)
+  if KeyEvent == nil then return nil end
+  local ok, ev = pcall(KeyEvent, code, 0)
+  if ok and ev and ev.keycode == code and not ev:release() then return ev end
+  local name = (code == XK_SHIFT_L) and "Shift_L" or "Shift_R"
+  ok, ev = pcall(KeyEvent, name)
+  if ok and ev and ev.keycode == code and not ev:release() then return ev end
+  return nil
+end
+
+function M.handle_shift_guard(key, env)
+  local s = shift_guard_state(env)
+  if s.replaying then
+    return 2
+  end
+  local code = key.keycode
+  local is_shift = (code == XK_SHIFT_L or code == XK_SHIFT_R)
+  local now = os.clock()
+  if not is_shift then
+    -- Note: Weasel strips kShiftMask for ASCII symbols translated by ToUnicodeEx
+    -- (e.g. Shift+4 -> '$', Shift+[ -> '{'), so never clear s.down on printable keys.
+    if s.down[XK_SHIFT_L] or s.down[XK_SHIFT_R] or s.candidate ~= nil then
+      s.combo = true
+      s.candidate = nil
+    end
+    return nil
+  end
+
+  local other = (code == XK_SHIFT_L) and XK_SHIFT_R or XK_SHIFT_L
+  local other_mod = key:ctrl() or key:alt() or key:super()
+
+  if key:release() then
+    local was_candidate = (s.candidate == code)
+    local was_held_back = s.held_back
+    local down_at = s.down_at
+    local combo = s.combo
+    s.down[code] = false
+    s.candidate = nil
+    if not s.down[other] then
+      s.combo = false
+      s.down_at = nil
+      s.held_back = false
+    else
+      s.combo = true
+    end
+    local within_tap = down_at ~= nil and now >= down_at and (now - down_at) <= SHIFT_TAP_MAX_SEC
+    if was_candidate and not combo and not s.down[other] and not other_mod and within_tap then
+      if was_held_back then
+        local press_ev = make_shift_press_event(code)
+        if press_ev and env.engine and env.engine.process_key then
+          s.replaying = true
+          pcall(function() env.engine:process_key(press_ev) end)
+          s.replaying = false
+        end
+      end
+      return 2
+    end
+    -- Return kRejected (0) so ascii_composer never sees combo/repeat/long-hold/orphan
+    -- Shift releases, while Windows and the host app still receive the native keyup.
+    return 0
+  end
+
+  local stale = s.down[code] and (now < s.last_at or (now - s.last_at) > SHIFT_REPEAT_STALE_SEC)
+  if stale then
+    s.down[code] = false
+    if not s.down[other] then
+      s.candidate = nil
+      s.combo = false
+      s.down_at = nil
+      s.held_back = false
+    end
+  end
+  if s.down[code] then
+    -- Ignore Windows typematic key-repeat on an already-held Shift key so ascii_composer
+    -- cannot re-arm shift_key_pressed_ after a combo key like Shift+4 (￥).
+    s.last_at = now
+    return 0
+  end
+
+  s.down[code] = true
+  s.last_at = now
+  local suppressed = s.suppress_until > 0 and now <= s.suppress_until
+  if s.down[other] or other_mod or suppressed then
+    s.combo = true
+    s.candidate = nil
+    s.held_back = true
+    return 0
+  end
+
+  s.candidate = code
+  s.combo = false
+  s.down_at = now
+  local can_replay = env.engine and env.engine.process_key and (make_shift_press_event(code) ~= nil)
+  if can_replay then
+    -- Hold Shift press back from ascii_composer until a clean standalone release confirms a tap.
+    s.held_back = true
+    return 0
+  end
+  s.held_back = false
+  return 2
+end
+
 function M.init_pre(env)
   env.lock_half_shape = read_bool_opt(env, "typeriary/lock_half_shape", false)
   env.auto_pair_punct = read_bool_opt(env, "typeriary/auto_pair_punct", false)
+  env.shift_guard = nil
+  shift_guard_state(env)
   if env.lock_half_shape then
     pcall(function()
       local ctx = env.engine and env.engine.context
@@ -259,6 +386,11 @@ function M.handle_pre_key(key, env, is_ascii)
           end)
           pipe:close()
           if ok_write then
+            local sg = shift_guard_state(env)
+            if key:shift() or sg.down[XK_SHIFT_L] or sg.down[XK_SHIFT_R]
+                or code == 0x7b or code == 0x28 or code == 0x3c or code == 0x22 then
+              sg.suppress_until = os.clock() + SHIFT_PAIR_SUPPRESS_SEC
+            end
             return 1
           end
           ignore_next_left_until = 0
@@ -275,6 +407,11 @@ function M.handle_pre_key(key, env, is_ascii)
       local ok_commit = pcall(function() env.engine:commit_text(pair) end)
       suppress_next_commit = nil
       if ok_commit then
+        local sg = shift_guard_state(env)
+        if key:shift() or sg.down[XK_SHIFT_L] or sg.down[XK_SHIFT_R]
+            or code == 0x7b or code == 0x28 or code == 0x3c or code == 0x22 then
+          sg.suppress_until = os.clock() + SHIFT_PAIR_SUPPRESS_SEC
+        end
         last_empty_pair = zh_pair_upgrades[pair] and pair or nil
         sequence = sequence + 1
         local line = '{"v":1,"op":"pair","text":' .. quote(pair)

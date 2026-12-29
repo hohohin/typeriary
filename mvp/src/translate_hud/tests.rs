@@ -3915,3 +3915,105 @@ fn cloud_translate_loop_waits_full_1000ms_and_blocks_secret_without_hitting_serv
     let _ = worker.join();
     let _ = mock.join();
 }
+
+#[test]
+fn can_probe_selection_respects_enabled_and_pause_scopes() {
+    let mut cfg = GuiConfig::default();
+    cfg.translate.enabled = true;
+    let (bar, _actions) = test_coordinator(cfg);
+    let window = foreground_window();
+    let ctx_a = RimeContext {
+        window_id: window.0,
+        process_id: window.1,
+        app: "dingtalk.exe".into(),
+        window_title: "钉钉".into(),
+        peer_name: Some("Alice".into()),
+    };
+    let ctx_b = RimeContext {
+        peer_name: Some("Bob".into()),
+        ..ctx_a.clone()
+    };
+
+    assert!(bar.can_probe_selection(window, &ctx_a));
+
+    // Muting one dialog blocks probing in that dialog while keeping others active.
+    bar.shared.pause.lock().unwrap().mute_scope(TranslatePauseScope {
+        window_id: window.0,
+        process_id: window.1,
+        control_id: 0,
+        peer_name: Some("Alice".into()),
+        app: "dingtalk.exe".into(),
+    });
+    assert!(!bar.can_probe_selection(window, &ctx_a));
+    assert!(bar.can_probe_selection(window, &ctx_b));
+
+    // Session pause blocks all dialogs.
+    bar.shared.pause.lock().unwrap().pause_session();
+    assert!(!bar.can_probe_selection(window, &ctx_b));
+    bar.shared.pause.lock().unwrap().resume_all();
+    assert!(bar.can_probe_selection(window, &ctx_a));
+
+    // Disabling live translation permanently blocks probing.
+    bar.shared.config.lock().unwrap().translate.enabled = false;
+    assert!(!bar.can_probe_selection(window, &ctx_a));
+    bar.shared.config.lock().unwrap().translate.enabled = true;
+    assert!(bar.can_probe_selection(window, &ctx_a));
+
+    // Stopped coordinator never probes.
+    bar.shared.stopped.store(true, std::sync::atomic::Ordering::Release);
+    assert!(!bar.can_probe_selection(window, &ctx_a));
+}
+
+#[test]
+fn read_only_selection_reopens_after_close_when_new_text_is_selected() {
+    let mut cfg = GuiConfig::default();
+    cfg.translate.enabled = true;
+    let mut state = State::default();
+    let target = FocusTarget {
+        window: (77, 88),
+        control: 0,
+        anchor: Some(AnchorRect {
+            left: 100,
+            top: 200,
+            right: 250,
+            bottom: 224,
+        }),
+        anchor_window: None,
+    };
+    let ctx = RimeContext {
+        window_id: 77,
+        process_id: 88,
+        app: "dingtalk.exe".into(),
+        window_title: "钉钉".into(),
+        peer_name: None,
+    };
+    let first = TranslatePayload {
+        kind: TranslateScopeKind::ReadOnlySelection,
+        text: "第一段文本".into(),
+        full_text: None,
+        multiline: false,
+    };
+    state.set_draft(target, ctx.clone(), &first, &cfg);
+    state.temporary_position = Some((300, 400));
+    state.draft.as_mut().unwrap().closed = true;
+
+    // Re-selecting a DIFFERENT read-only text in the same window must reopen the bar at the new anchor.
+    let second = TranslatePayload {
+        kind: TranslateScopeKind::ReadOnlySelection,
+        text: "第二段文本".into(),
+        full_text: None,
+        multiline: false,
+    };
+    state.set_draft(target, ctx.clone(), &second, &cfg);
+    let draft = state.draft.as_ref().unwrap();
+    assert!(!draft.closed);
+    assert!(state.temporary_position.is_none());
+    assert_eq!(draft.original, "第二段文本");
+
+    // In contrast, closing an EditableCurrentLine draft still keeps it closed across further edits in the same box.
+    state.clear_draft();
+    state.set_draft(target, ctx.clone(), &input("草稿一"), &cfg);
+    state.draft.as_mut().unwrap().closed = true;
+    state.set_draft(target, ctx, &input("草稿一二"), &cfg);
+    assert!(state.draft.as_ref().unwrap().closed);
+}

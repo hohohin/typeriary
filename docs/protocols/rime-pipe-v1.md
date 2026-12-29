@@ -45,8 +45,14 @@ Ctrl+A 后粘贴依次产生 `clear` 和 `paste`。服务端将剪贴板中的 C
 
 跨连接保序可附带同一发送端的 `source`（1–64 UTF-8 字节）及递增 `sequence`（`u64`）。无有效排序信息仍可发送旧格式事件。若首事件带排序信息，接收端在 12 ms 窗口内聚合至多 16 条，仅对连续、同前台窗口且同源的组按序号排序。协议不提供全局排序、持久投递或重传。
 
-## 前台门控
+## 前台门控与划词回退
 
 窗口身份由服务端在本机获取。处理前核对前台窗口、进程完整性和焦点至窗口根节点的 UIA `IsPassword`，并应用敏感进程、自排除和用户配置的 `blocked_processes`。高完整性目标直接拒绝。UIA 采样器只在非提权的 Typeriary 进程中启动。对 `UIA_EXCLUDED_PROCESSES`（如 `DingTalk.exe` / `DingTalkLauncher.exe`），`ForegroundInspector`、`win_sensor` 与 Recall HUD 锚点探测均不发起任何 `IUIAutomation` 调用，改为纯 Win32 进程/完整性/前台核验 + 登录/锁屏标题与原生编辑框 `ES_PASSWORD` 样式门控，翻译与发送走盲打模式与 `WeaselFallback` 锚点。等待回车答复时可用已批准的焦点决定是否拦截按键，答复后重新检查当前焦点，再发送或入库。无法确认隐私状态时销毁相应草稿。
 
-实现见 [事件与 Lua](../../mvp/src/rime.rs)、[语境重排](../../mvp/src/rime_context.rs)、[管道与前台检查](../../mvp/src/rime_pipe.rs)。
+针对不暴露 UIA `TextPattern::GetSelection()` 或处于 `UIA_EXCLUDED_PROCESSES`（如钉钉）的应用，服务端通过轻量 `WH_MOUSE_LL`（仅观察 `WM_LBUTTONDOWN` / `WM_LBUTTONUP`，Per-Monitor V2 DPI）识别划词拖选、双/三击与 `Shift+点击`（过滤窗口拖动/缩放、修饰键点击与点击 Typeriary 自身浮窗）。仅在实时翻译启用、未暂停/未静音、非组词态、通过前台隐私与密码门控、不在剪贴板探测排除列表（终端/SSH/IDE/文件管理器/远控/表格/CAD 等）且原生 UIA 未返回选区时，使用 `ClipboardProbeSnapshot` 执行非破坏性 `Ctrl+C` 探测（剪贴板未变化时不触碰用户剪贴板；有变化时读取至多 4096 字节 `CF_UNICODETEXT` 并在同一 `OpenClipboard` 内携带隐私标记原子还原），以只读划词（`ReadOnlySelection`）展示翻译条。
+
+## Shift 组合键防误切守卫
+
+位于 `engine/processors/@before 0` 的 `typeriary_capture_ascii.lua` 在检查 `key:release()` 之前先调用 `typeriary_capture.lua` 中的 `handle_shift_guard`：暂存 `Shift_L`/`Shift_R` 按下事件并返回 `kRejected (0)`（不进入 `ascii_composer`，同时保留宿主/系统原始按键状态），屏蔽 Windows 按住 `Shift` 产生的自动重复键、组合键（如 `Shift+4` 输出 `￥`、`Shift+标点` 自动成对、`Shift+Space`、`Ctrl+Shift`、双 Shift）及超过 0.5 s 的长按释放；仅当确认是一次无组合键、无重复、短于 0.5 s 的独立 `Shift` 轻点释放时，才重放一次 `Shift` 按下事件并放行释放事件给 `ascii_composer`，保持用户原有的中英文切换行为不变。
+
+实现见 [事件与 Lua](../../mvp/src/rime.rs)、[语境重排](../../mvp/src/rime_context.rs)、[管道与前台检查](../../mvp/src/rime_pipe.rs)、[划词回退](../../mvp/src/selection_fallback.rs)。

@@ -12,7 +12,16 @@ function M.init(env)
 end
 
 function M.func(key, env)
-  if not ok_mod or not capture or not capture.handle_key or key:release() then
+  if not ok_mod or not capture or not capture.handle_key then
+    return 2
+  end
+  if capture.handle_shift_guard then
+    local ok_shift, shift_res = pcall(capture.handle_shift_guard, key, env)
+    if ok_shift and shift_res ~= nil then
+      return shift_res
+    end
+  end
+  if key:release() then
     return 2
   end
   local ok, ascii = pcall(is_ascii_mode, env)

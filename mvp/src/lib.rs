@@ -19,6 +19,8 @@ pub mod rime_context;
 #[cfg(windows)]
 pub mod rime_pipe;
 pub mod rime_setup;
+#[cfg(windows)]
+pub(crate) mod selection_fallback;
 pub mod store;
 pub mod theme;
 pub mod translate;

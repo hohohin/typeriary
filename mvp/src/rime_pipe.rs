@@ -26,6 +26,7 @@ use typeriary_poc_capture_win::{
         LocalPrivacyGuard, is_sensitive_window_title, is_uia_excluded_process, window_access,
     },
 };
+use typeriary_poc_hud_win::win_clipboard::MAX_PROBE_TEXT_BYTES;
 use windows::{
     Win32::{
         Foundation::{
@@ -93,6 +94,12 @@ use crate::{
         upgraded_pair_source,
     },
     rime_context::ContextReranker,
+    selection_fallback::{
+        MouseSelectionAction, MouseSelectionHook, MouseSelectionMachine, SETTLE_UIA_ENABLED,
+        SETTLE_UIA_EXCLUDED, SHIFT_RELEASE_WAIT_MAX, SelectionProbeRequest,
+        any_modifier_or_mouse_down, is_clipboard_probe_excluded_process, probe_selection_via_copy,
+        shift_only_down,
+    },
     store::{MIN_FOCUS_DWELL_MS, NewCommit},
     unix_time_ms,
 };
@@ -222,6 +229,16 @@ pub(crate) trait RimeTranslateBridge: Send + Sync {
     // Button sends bypass the physical Enter event that normally empties the composer.
     fn take_draft_reset(&self) -> Option<(RimeContext, Option<usize>)> {
         None
+    }
+
+    // Allows fallback clipboard selection probing only when live translation is active and unpaused.
+    fn can_probe_selection(&self, _window: WindowKey, _context: &RimeContext) -> bool {
+        false
+    }
+
+    // Window handle used as the Win32 clipboard owner during non-destructive selection probes.
+    fn clipboard_owner_hwnd(&self) -> usize {
+        0
     }
 }
 
@@ -1051,6 +1068,16 @@ impl InputFocus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FallbackSelection {
+    window: WindowKey,
+    focus: Option<usize>,
+    peer: Option<String>,
+    dialog_title: Option<String>,
+    text: String,
+    anchor: AnchorRect,
+}
+
 #[derive(Default)]
 struct PipeDraft {
     composer: RimeComposerEngine,
@@ -1067,6 +1094,7 @@ struct PipeDraft {
     lua_composing: Option<WindowKey>,
     fallback_composing: bool,
     reported_composing: bool,
+    fallback_selection: Option<FallbackSelection>,
     translation: ScopeTranslation,
     reranker: Option<Arc<ContextReranker>>,
 }
@@ -1306,12 +1334,54 @@ impl PipeDraft {
     ) {
         if active {
             self.lua_composing = Some(window);
+            self.fallback_selection = None;
             sources.suppress_uia_edit(window, None);
         } else {
             self.lua_composing = None;
             sources.suppress_uia_edit(window, Some(now + COMPOSING_UIA_SETTLE));
         }
         self.sync_composing(window, bridge);
+    }
+
+    fn set_fallback_selection(
+        &mut self,
+        target: InputFocus,
+        sources: &RimeContextSources,
+        now: Instant,
+        text: String,
+        anchor: AnchorRect,
+    ) {
+        let peer = sources.peer_name(target.window, now);
+        let dialog_title = if peer.is_none() {
+            sources.dialog_title(target.window, now)
+        } else {
+            None
+        };
+        self.translation.last_rime_edit = None;
+        self.fallback_selection = Some(FallbackSelection {
+            window: target.window,
+            focus: target.hwnd,
+            peer,
+            dialog_title,
+            text,
+            anchor,
+        });
+    }
+
+    fn clear_fallback_selection(&mut self, bridge: Option<&dyn RimeTranslateBridge>) {
+        if self.fallback_selection.take().is_some()
+            && self
+                .translation
+                .active
+                .as_ref()
+                .is_some_and(|p| p.kind == TranslateScopeKind::ReadOnlySelection)
+        {
+            self.translation.active = None;
+            self.translation.selection_anchor = None;
+            if let Some(bridge) = bridge {
+                bridge.on_clear();
+            }
+        }
     }
 
     fn clear_composing(
@@ -1333,6 +1403,7 @@ impl PipeDraft {
     fn hide(&mut self, bridge: Option<&dyn RimeTranslateBridge>) {
         self.approved_dialog_title = None;
         self.approved_anchor = None;
+        self.fallback_selection = None;
         self.translation = ScopeTranslation::default();
         self.deferred = false;
         self.uia_changed_at = None;
@@ -1372,6 +1443,7 @@ impl PipeDraft {
         now: Instant,
         bridge: Option<&dyn RimeTranslateBridge>,
     ) {
+        self.fallback_selection = None;
         if let Some(scope) = sources
             .uia_scope(target, now)
             .filter(|s| s.scope.editable && s.full_text.is_some())
@@ -1426,6 +1498,7 @@ impl PipeDraft {
     ) -> Result<()> {
         let composing =
             self.is_composing(window) || crate::translate_hud::weasel_candidate_visible();
+        self.fallback_selection = None;
         self.clear_composing(window, sources, now, bridge);
         // A waiting IME can hold the host UI thread. When there is no
         // active draft, Enter cannot be intercepted — release the IME
@@ -1744,6 +1817,7 @@ impl PipeDraft {
         {
             return;
         }
+        self.fallback_selection = None;
         let Some(inspected) = inspect().filter(|_| !sources.privacy_denied(target.window, now))
         else {
             self.reject(target, sources, bridge);
@@ -2020,25 +2094,78 @@ impl PipeDraft {
             return;
         };
         if sources.privacy_denied(target.window, now) {
+            self.fallback_selection = None;
             if self.translation.active.is_some() {
                 bridge.on_clear();
             }
             self.translation = ScopeTranslation::default();
             return;
         }
-        let scope = sources.uia_scope(target, now);
-        let scope_control = scope.as_ref().and_then(|scope| scope.control);
-        let peer = scope
+        let uia_scope = sources.uia_scope(target, now);
+        let scope_control = uia_scope.as_ref().and_then(|scope| scope.control);
+        let peer = uia_scope
             .as_ref()
             .and_then(|scope| scope.peer.clone())
             .or_else(|| sources.peer_name(target.window, now));
         let dialog_title = if peer.is_some() {
             None
         } else {
-            scope
+            uia_scope
                 .as_ref()
                 .and_then(|scope| scope.dialog_title.clone())
                 .or_else(|| sources.dialog_title(target.window, now))
+        };
+        let fresh_uia = sources.has_fresh_uia(target.window, now);
+        if uia_scope
+            .as_ref()
+            .and_then(ObservedScope::selection)
+            .is_some()
+        {
+            // Native UIA TextPattern selection supersedes any clipboard fallback.
+            self.fallback_selection = None;
+        } else if let Some(fb) = self.fallback_selection.as_mut() {
+            let same_window = fb.window == target.window;
+            let same_focus = fb.focus == target.hwnd || fb.focus.is_none() || target.hwnd.is_none();
+            let peer_ok = !(peers_conflict(fb.peer.as_deref(), peer.as_deref())
+                || (fb.peer.is_some() && peer.is_none() && fresh_uia));
+            let title_ok = fb.peer.is_some()
+                || peer.is_some()
+                || fb.dialog_title.is_none()
+                || dialog_title.is_none()
+                || fb.dialog_title == dialog_title;
+            if !same_window || !same_focus || !peer_ok || !title_ok {
+                self.fallback_selection = None;
+            } else if fb.peer.is_none() && peer.is_some() {
+                fb.peer.clone_from(&peer);
+                fb.dialog_title = None;
+            } else if fb.peer.is_none() && fb.dialog_title.is_none() {
+                fb.dialog_title.clone_from(&dialog_title);
+            }
+        }
+        let scope = if let Some(fb) = self.fallback_selection.as_ref() {
+            Some(ObservedScope {
+                window: target.window,
+                focus: target.hwnd,
+                control: scope_control,
+                peer: peer.clone(),
+                dialog_title: dialog_title.clone(),
+                observed_at: now,
+                scope: FocusTextScope {
+                    editable: false,
+                    selection: Some(fb.text.clone()),
+                    current_line: None,
+                    multiline: fb.text.contains('\n'),
+                    anchor: Some([
+                        fb.anchor.left,
+                        fb.anchor.top,
+                        fb.anchor.right,
+                        fb.anchor.bottom,
+                    ]),
+                },
+                full_text: None,
+            })
+        } else {
+            uia_scope
         };
         let current_target = ScopeTarget {
             focus: target,
@@ -2046,7 +2173,6 @@ impl PipeDraft {
             peer,
             dialog_title,
         };
-        let fresh_uia = sources.has_fresh_uia(target.window, now);
         let allow_control_drop = scope.as_ref().is_some_and(|s| s.scope.editable)
             && self.composer.draft_text().is_some()
             && !self.translation.active.as_ref().is_some_and(|active| {
@@ -2156,6 +2282,7 @@ impl PipeDraft {
             return;
         }
         if sources.privacy_denied(target.window, now) {
+            self.fallback_selection = None;
             self.translation = ScopeTranslation::default();
             bridge.on_clear();
             return;
@@ -2164,6 +2291,7 @@ impl PipeDraft {
             InspectOutcome::Approved(inspected) => inspected,
             InspectOutcome::Transient => return,
             InspectOutcome::Denied => {
+                self.fallback_selection = None;
                 self.translation = ScopeTranslation::default();
                 bridge.on_clear();
                 return;
@@ -2237,6 +2365,123 @@ fn read_clipboard_text(still_allowed: impl Fn() -> bool) -> Option<String> {
     text.filter(|_| still_allowed())
 }
 
+struct PendingSelectionProbe {
+    request: SelectionProbeRequest,
+    ready_at: Instant,
+    deadline: Instant,
+}
+
+fn schedule_selection_probe(
+    request: SelectionProbeRequest,
+    inspector: &ForegroundInspector,
+) -> Option<PendingSelectionProbe> {
+    let process = inspector.allowed_process(request.window).ok()??;
+    if is_clipboard_probe_excluded_process(&process) {
+        return None;
+    }
+    let settle = if is_uia_excluded_process(&process) {
+        SETTLE_UIA_EXCLUDED
+    } else {
+        SETTLE_UIA_ENABLED
+    };
+    let ready_at = request.released_at + settle;
+    let grace = if request.wait_for_shift {
+        SHIFT_RELEASE_WAIT_MAX
+    } else {
+        Duration::from_millis(80)
+    };
+    Some(PendingSelectionProbe {
+        request,
+        ready_at,
+        deadline: ready_at + grace,
+    })
+}
+
+fn try_run_selection_probe(
+    mut probe: PendingSelectionProbe,
+    now: Instant,
+    state: &mut PipeDraft,
+    sources: &RimeContextSources,
+    inspector: &ForegroundInspector,
+    bridge: Option<&dyn RimeTranslateBridge>,
+) -> Option<PendingSelectionProbe> {
+    let bridge = bridge?;
+    if bridge.is_injecting() || sources.ignores_event(now) || state.deferred {
+        return None;
+    }
+    let target = InputFocus::foreground(sources, now);
+    if target.window != probe.request.window {
+        return None;
+    }
+    if state.is_composing(target.window)
+        || crate::translate_hud::weasel_candidate_visible()
+        || sources.privacy_denied(target.window, now)
+    {
+        return None;
+    }
+    // Native UIA TextPattern always wins with zero clipboard touch when available.
+    if sources
+        .uia_scope(target, now)
+        .as_ref()
+        .and_then(ObservedScope::selection)
+        .is_some()
+    {
+        return None;
+    }
+    if probe.request.wait_for_shift && shift_only_down() {
+        let next_try = now + Duration::from_millis(20);
+        if next_try <= probe.deadline {
+            probe.ready_at = next_try;
+            return Some(probe);
+        }
+        return None;
+    }
+    if any_modifier_or_mouse_down() {
+        return None;
+    }
+    let InspectOutcome::Approved(inspected) = inspector.inspect_outcome(target.window) else {
+        return None;
+    };
+    if !target.still_current()
+        || is_clipboard_probe_excluded_process(&inspected.app)
+        || is_win32_password_window(target.window, &inspected.title)
+    {
+        return None;
+    }
+    let context = sources.resolve(
+        target.window,
+        inspected.app.clone(),
+        inspected.title.clone(),
+        now,
+    );
+    if !bridge.can_probe_selection(target.window, &context) {
+        return None;
+    }
+    let owner = HWND(bridge.clipboard_owner_hwnd() as *mut _);
+    let text = probe_selection_via_copy(owner, target.window, MAX_PROBE_TEXT_BYTES)?;
+    let after = Instant::now();
+    if !target.still_current()
+        || bridge.is_injecting()
+        || sources.privacy_denied(target.window, after)
+        || state.is_composing(target.window)
+        || sources
+            .uia_scope(target, after)
+            .as_ref()
+            .and_then(ObservedScope::selection)
+            .is_some()
+    {
+        return None;
+    }
+    state.set_fallback_selection(target, sources, after, text, probe.request.anchor);
+    state.poll_translation_checked(target, sources, after, Some(bridge), || {
+        if !target.still_current() {
+            return InspectOutcome::Denied;
+        }
+        inspector.inspect_outcome(target.window)
+    });
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_rime_pipe_loop_with_translate(
     pipe_name: &str,
@@ -2255,6 +2500,9 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
         .context("start RIME password inspection")?;
     let mut state = PipeDraft::with_reranker(context_reranker.clone());
     let bridge = translate.as_deref();
+    let mouse_hook = bridge.and_then(|_| MouseSelectionHook::start());
+    let mut mouse_machine = MouseSelectionMachine::from_system_metrics();
+    let mut pending_probe: Option<PendingSelectionProbe> = None;
     let result = with_pipe_workers_with_context(
         pipe_name,
         &telemetry,
@@ -2263,9 +2511,13 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
         |receive| {
             let mut next_poll = Instant::now() + POLL;
             while !stop.load(Ordering::Relaxed) {
-                let wait = next_poll.saturating_duration_since(Instant::now());
+                let wake_at = pending_probe
+                    .as_ref()
+                    .map_or(next_poll, |probe| next_poll.min(probe.ready_at));
+                let wait = wake_at.saturating_duration_since(Instant::now());
                 match receive.recv_timeout(wait) {
                     Ok(first) => {
+                        pending_probe = None;
                         for Received {
                             wire,
                             window,
@@ -2421,6 +2673,37 @@ pub(crate) fn run_rime_pipe_loop_with_translate(
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         return Err(anyhow!("all RIME pipe listeners stopped"));
+                    }
+                }
+                if let Some(hook) = &mouse_hook {
+                    while let Ok(ev) = hook.try_recv() {
+                        match mouse_machine.handle(ev) {
+                            MouseSelectionAction::None => {}
+                            MouseSelectionAction::ClearFallback => {
+                                pending_probe = None;
+                                state.clear_fallback_selection(bridge);
+                            }
+                            MouseSelectionAction::ScheduleProbe(req) => {
+                                pending_probe = schedule_selection_probe(req, &inspector);
+                            }
+                        }
+                    }
+                }
+                let now = Instant::now();
+                if let Some(probe) = pending_probe.take() {
+                    if now < probe.ready_at {
+                        pending_probe = Some(probe);
+                    } else if now <= probe.deadline
+                        && let Some(deferred) = try_run_selection_probe(
+                            probe,
+                            now,
+                            &mut state,
+                            &sources,
+                            &inspector,
+                            bridge,
+                        )
+                    {
+                        pending_probe = Some(deferred);
                     }
                 }
                 let now = Instant::now();
@@ -3767,6 +4050,7 @@ mod tests {
         injecting: AtomicBool,
         drafts: Mutex<Vec<String>>,
         payloads: Mutex<Vec<TranslatePayload>>,
+        anchors: Mutex<Vec<Option<AnchorRect>>>,
         clears: AtomicU64,
         contexts: Mutex<Vec<Option<String>>>,
         reset: Mutex<Option<(RimeContext, Option<usize>)>>,
@@ -3797,10 +4081,11 @@ mod tests {
             _: WindowKey,
             _: &RimeContext,
             payload: &TranslatePayload,
-            _: Option<AnchorRect>,
+            anchor: Option<AnchorRect>,
         ) {
             self.drafts.lock().unwrap().push(payload.text.clone());
             self.payloads.lock().unwrap().push(payload.clone());
+            self.anchors.lock().unwrap().push(anchor);
         }
         fn should_intercept_enter(&self, _: WindowKey, _: &RimeContext, _: &str) -> bool {
             false
@@ -6432,5 +6717,120 @@ mod tests {
         assert!(gate.is_paused_for(win_a, Instant::now()));
         sources.observe_foreground(win_b, None, Instant::now());
         assert!(!gate.is_paused_for(win_a, Instant::now()));
+    }
+
+    #[test]
+    fn fallback_selection_shows_read_only_selection_survives_polls_and_yields_to_uia_or_clear() {
+        let now = Instant::now();
+        let sources = RimeContextSources::default();
+        let bridge = TestBridge::default();
+        let mut draft = PipeDraft::default();
+        let target = InputFocus {
+            window: (77, 88),
+            hwnd: None,
+            control: None,
+        };
+        let dingtalk = || {
+            Some(InspectedWindow {
+                app: "dingtalk.exe".into(),
+                title: "钉钉".into(),
+                anchor: None,
+            })
+        };
+        let anchor = AnchorRect {
+            left: 320,
+            top: 240,
+            right: 520,
+            bottom: 268,
+        };
+
+        // 1. Zero-UIA app (DingTalk): fallback selection triggers ReadOnlySelection at the selection rect.
+        draft.set_fallback_selection(target, &sources, now, "你好钉钉".into(), anchor);
+        draft.poll_translation(target, &sources, now, Some(&bridge), dingtalk);
+        let payloads = bridge.payloads.lock().unwrap().clone();
+        let anchors = bridge.anchors.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].kind, TranslateScopeKind::ReadOnlySelection);
+        assert_eq!(payloads[0].text, "你好钉钉");
+        assert_eq!(payloads[0].full_text, None);
+        assert_eq!(anchors[0], Some(anchor));
+
+        // 2. Subsequent poll ticks keep the fallback selection alive without re-emitting or clearing.
+        let clears_before = bridge.clears.load(Ordering::Relaxed);
+        draft.poll_translation(
+            target,
+            &sources,
+            now + Duration::from_millis(100),
+            Some(&bridge),
+            dingtalk,
+        );
+        assert_eq!(bridge.payloads.lock().unwrap().len(), 1);
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), clears_before);
+
+        // 3. Clearing fallback (e.g. single click in host) immediately clears the ReadOnlySelection HUD.
+        draft.clear_fallback_selection(Some(&bridge));
+        assert!(draft.fallback_selection.is_none());
+        assert_eq!(bridge.clears.load(Ordering::Relaxed), clears_before + 1);
+
+        // 4. Native UIA selection supersedes any active fallback selection.
+        let t2 = now + Duration::from_millis(200);
+        draft.set_fallback_selection(target, &sources, t2, "回退选区".into(), anchor);
+        draft.poll_translation(target, &sources, t2, Some(&bridge), dingtalk);
+        let mut ctx = ContextSnapshot::restricted(target.window.0, target.window.1, Access::Normal);
+        ctx.process_name = "chrome.exe".into();
+        let t3 = t2 + Duration::from_millis(50);
+        sources.publish_uia_scope(
+            &ctx,
+            None,
+            Some(9),
+            Some(FocusTextScope {
+                editable: false,
+                selection: Some("UIA选区".into()),
+                current_line: None,
+                multiline: false,
+                anchor: Some([10, 20, 110, 40]),
+            }),
+            t3,
+        );
+        draft.poll_translation(target, &sources, t3, Some(&bridge), || {
+            Some(InspectedWindow {
+                app: "chrome.exe".into(),
+                title: "Docs".into(),
+                anchor: None,
+            })
+        });
+        assert!(draft.fallback_selection.is_none());
+        let last_payload = bridge.payloads.lock().unwrap().last().cloned().unwrap();
+        let last_anchor = bridge.anchors.lock().unwrap().last().copied().unwrap();
+        assert_eq!(last_payload.text, "UIA选区");
+        assert_eq!(
+            last_anchor,
+            Some(AnchorRect {
+                left: 10,
+                top: 20,
+                right: 110,
+                bottom: 40,
+            })
+        );
+
+        // 5. Privacy denial or switching windows clears fallback selection and hides the HUD.
+        let t4 = t3 + Duration::from_millis(600);
+        draft.set_fallback_selection(target, &sources, t4, "另一段文本".into(), anchor);
+        draft.poll_translation(target, &sources, t4, Some(&bridge), dingtalk);
+        let clears_before = bridge.clears.load(Ordering::Relaxed);
+        let other = InputFocus {
+            window: (99, 100),
+            hwnd: None,
+            control: None,
+        };
+        draft.poll_translation(other, &sources, t4 + Duration::from_millis(50), Some(&bridge), || {
+            Some(InspectedWindow {
+                app: "notepad.exe".into(),
+                title: "Notes".into(),
+                anchor: None,
+            })
+        });
+        assert!(draft.fallback_selection.is_none());
+        assert!(bridge.clears.load(Ordering::Relaxed) > clears_before);
     }
 }
