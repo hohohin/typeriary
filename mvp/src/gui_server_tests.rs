@@ -3103,3 +3103,87 @@ fn external_local_compile_live_probes_512k_context_and_omits_schema_when_thinkin
     );
     Ok(())
 }
+
+#[test]
+fn gui_html_compliance_redesign_invariants() {
+    let html = include_str!("gui.html");
+
+    // 1. Every POST /api/config call must route through saveConfig() (which sends expected_revision & handles 409).
+    let raw_config_posts = html.matches("api('/api/config'").count();
+    assert_eq!(
+        raw_config_posts, 1,
+        "expected exactly 1 api('/api/config') call inside saveConfig(), found {raw_config_posts}"
+    );
+    assert!(html.contains("async function saveConfig(patch)"));
+    assert!(html.contains("expected_revision: configRevision"));
+    assert!(html.contains("error.status === 409"));
+
+    // 2. Semantic WCAG & sidebar/canvas separation tokens must be wired cleanly.
+    for token in [
+        "var(--on-danger)",
+        "var(--on-success)",
+        "var(--sidebar-warning)",
+        "var(--sidebar-dot-on)",
+        "class=\"danger-subtle",
+        "class=\"key-input-row\"",
+        "class=\"review-rail\"",
+        "class=\"report-toolbar\"",
+        "class=\"columns translate-columns\"",
+        "class=\"columns vault-columns\"",
+        "class=\"columns privacy-columns\"",
+        "class=\"api-model-row\"",
+        "class=\"translate-timing-grid\"",
+        "role=\"switch\"",
+        "id=\"history-count\"",
+        "id=\"voice-hold-current\"",
+    ] {
+        assert!(html.contains(token), "gui.html missing redesign marker: {token}");
+    }
+
+    // 3. Doctor panel localizes all modern Rust doctor.rs check names and summaries.
+    for key in [
+        "builtin_runtime:",
+        "hardware:",
+        "queue_storage:",
+        "function formatDoctorSummary(check)",
+    ] {
+        assert!(html.contains(key), "gui.html missing doctor localization: {key}");
+    }
+
+    // 4. All built-in theme rules emit the new WCAG foreground/sidebar contrast tokens.
+    let all_css = crate::theme::ThemeRegistry::builtins_only().render_all_themes_css();
+    for css_var in [
+        "--on-danger:",
+        "--on-success:",
+        "--sidebar-warning:",
+        "--sidebar-dot-on:",
+    ] {
+        assert!(all_css.contains(css_var), "theme CSS missing {css_var}");
+    }
+
+    // 5. Minimal-label & instant-apply compliance: no duplicate engine banner, no manual apply for options,
+    // clear active daily-review plan summary, plain-text report editor, and accessible sr-only filter labels.
+    for removed in [
+        "active-engine-banner",
+        "id=\"prompt-help\"",
+        "rime-theme-head",
+        "theme-card-tags",
+        "id=\"fuzzy-apply\"",
+        "id=\"daily-review-save\"",
+        "id=\"save-advanced\"",
+        "id=\"save-retention\"",
+        "id=\"builtin-save-settings\"",
+        "id=\"report-save\"",
+    ] {
+        assert!(
+            !html.contains(removed),
+            "gui.html kept redundant label or manual-apply markup: {removed}"
+        );
+    }
+    assert!(html.contains(r#"id="daily-review-plan-summary""#));
+    assert!(html.contains(r#"class="report-editor""#));
+    assert!(!html.contains(r#"class="report-editor mono""#));
+    assert!(html.contains(r#"class="sr-only" for="query""#));
+    assert!(html.contains(r#"class="sr-only" for="peer""#));
+    assert!(html.contains(r#"class="sr-only" for="app""#));
+}
