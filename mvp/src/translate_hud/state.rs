@@ -721,7 +721,14 @@ impl State {
             {
                 restore_cached = previous.scope == TranslateScopeKind::EditableSelection
                     && payload.kind == TranslateScopeKind::EditableCurrentLine;
-                (previous.session, previous.closed)
+                if payload.kind == TranslateScopeKind::ReadOnlySelection
+                    && previous.original != payload.text
+                {
+                    self.temporary_position = None;
+                    (self.generation, false)
+                } else {
+                    (previous.session, previous.closed)
+                }
             }
             _ => {
                 self.temporary_position = None;
@@ -1339,6 +1346,26 @@ impl Shared {
 impl RimeTranslateBridge for TranslateCoordinator {
     fn is_injecting(&self) -> bool {
         self.shared.injecting.load(Ordering::Acquire)
+    }
+
+    fn can_probe_selection(&self, window: WindowKey, context: &RimeContext) -> bool {
+        if self.shared.stopped.load(Ordering::Acquire) || self.shared.is_compile_paused() {
+            return false;
+        }
+        if !self.shared.config.lock().unwrap().translate.enabled {
+            return false;
+        }
+        let target = FocusTarget::capture(window, None);
+        !self
+            .shared
+            .pause
+            .lock()
+            .unwrap()
+            .is_paused_for(target.window, target.control, context)
+    }
+
+    fn clipboard_owner_hwnd(&self) -> usize {
+        self.shared.hud_window.load(Ordering::Acquire)
     }
 
     fn take_draft_reset(&self) -> Option<(RimeContext, Option<usize>)> {

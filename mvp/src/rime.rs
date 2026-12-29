@@ -3199,4 +3199,34 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn shift_combo_guard_runs_before_release_early_return_and_blocks_combo_toggles() {
+        let guard_pos = RIME_ASCII_LUA_SCRIPT
+            .find("capture.handle_shift_guard")
+            .expect("typeriary_capture_ascii.lua must call capture.handle_shift_guard");
+        let release_pos = RIME_ASCII_LUA_SCRIPT
+            .find("if key:release() then")
+            .expect("typeriary_capture_ascii.lua must check key:release()");
+        assert!(
+            guard_pos < release_pos,
+            "Shift combo guard must inspect Shift release events before early-returning on key:release()"
+        );
+
+        for snippet in [
+            "function M.handle_shift_guard(key, env)",
+            "local XK_SHIFT_L = 0xffe1",
+            "local XK_SHIFT_R = 0xffe2",
+            "local function make_shift_press_event(code)",
+            "s.combo = true",
+            "s.replaying = true",
+            "env.engine:process_key(press_ev)",
+            "sg.suppress_until = os.clock() + SHIFT_PAIR_SUPPRESS_SEC",
+        ] {
+            assert!(
+                RIME_LUA_SCRIPT.contains(snippet),
+                "missing Shift guard logic in typeriary_capture.lua: {snippet}"
+            );
+        }
+    }
 }

@@ -12,7 +12,9 @@ use windows::{
         Foundation::{
             ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, SetLastError,
         },
-        Graphics::Gdi::{DeleteEnhMetaFile, DeleteObject, HENHMETAFILE, HGDIOBJ},
+        Graphics::Gdi::{
+            BITMAP, DeleteEnhMetaFile, DeleteObject, GetObjectW, HENHMETAFILE, HGDIOBJ,
+        },
         System::{DataExchange::*, Memory::*, Ole::*},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::GetForegroundWindow},
     },
@@ -27,6 +29,13 @@ use crate::{
 /// Default delay before restoring the previous clipboard contents after sending `Ctrl+V`.
 /// Gives Chromium/Electron/WeChat targets plenty of time to consume the staged paste.
 pub const DEFAULT_RESTORE_DELAY: Duration = Duration::from_millis(500);
+
+/// Maximum cumulative size of replayable clipboard formats snapshotted during an
+/// automatic selection probe. Protects against copying huge screenshots or buffers.
+pub const MAX_PROBE_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length decoded from `CF_UNICODETEXT` during a selection probe.
+pub const MAX_PROBE_TEXT_BYTES: usize = 4096;
 
 const PRIVACY_MARKERS: [PCWSTR; 3] = [
     w!("ExcludeClipboardContentFromMonitorProcessing"),
@@ -331,6 +340,140 @@ pub fn flush_pending_restore(owner: HWND) {
     scheduler().flush(owner);
 }
 
+/// Non-destructive clipboard snapshot for temporary read-only probes (such as fallback
+/// selection capture via `Ctrl+C` in apps that do not expose UIA `TextPattern`).
+///
+/// Unlike [`ClipboardSwap`], capture does not call `EmptyClipboard()`: if the target app
+/// does not modify the clipboard (sequence number unchanged), dropping the snapshot leaves
+/// the user's clipboard completely untouched. When the clipboard does change,
+/// [`ClipboardProbeSnapshot::read_and_restore`] reads `CF_UNICODETEXT` and atomically
+/// restores the saved formats with Windows privacy markers inside a single `OpenClipboard`.
+pub struct ClipboardProbeSnapshot {
+    owner: HWND,
+    sequence_before: u32,
+    formats: Vec<Data>,
+}
+
+impl ClipboardProbeSnapshot {
+    /// Captures all replayable clipboard formats up to [`MAX_PROBE_SNAPSHOT_BYTES`].
+    ///
+    /// Returns `Ok(None)` when the clipboard contains oversized data or only non-replayable
+    /// formats (so probing can safely abort without risking clipboard data loss).
+    pub fn capture(owner: HWND) -> Result<Option<Self>, InjectError> {
+        flush_pending_restore(owner);
+        let _open = OpenClipboardGuard::open(owner, Duration::from_millis(24))?;
+        let Some(formats) = snapshot_open_clipboard_bounded(MAX_PROBE_SNAPSHOT_BYTES)? else {
+            return Ok(None);
+        };
+        // Reading a delayed format can advance the sequence number; sample after snapshotting.
+        let sequence_before = unsafe { GetClipboardSequenceNumber() };
+        Ok(Some(Self {
+            owner,
+            sequence_before,
+            formats,
+        }))
+    }
+
+    /// Clipboard sequence number recorded right after capturing the snapshot.
+    pub fn sequence_before(&self) -> u32 {
+        self.sequence_before
+    }
+
+    /// Current system clipboard sequence number (does not open the clipboard).
+    pub fn current_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    /// Returns true if `CF_UNICODETEXT` is currently available on the clipboard.
+    pub fn is_unicode_available() -> bool {
+        unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)).is_ok() }
+    }
+
+    /// Reads `CF_UNICODETEXT` (up to `max_utf8_bytes`) and atomically restores the
+    /// captured clipboard formats inside the same `OpenClipboard` transaction.
+    ///
+    /// If the sequence number has not changed since [`Self::capture`], returns `Ok(None)`
+    /// without modifying the clipboard.
+    pub fn read_and_restore(
+        mut self,
+        max_utf8_bytes: usize,
+    ) -> Result<Option<String>, InjectError> {
+        let mut markers = Vec::new();
+        if !self.formats.is_empty() {
+            for marker in PRIVACY_MARKERS {
+                let data = Data::zero_u32(marker)?;
+                if !self.formats.iter().any(|saved| saved.format == data.format) {
+                    markers.push(data);
+                }
+            }
+        }
+        let _open = OpenClipboardGuard::open(self.owner, Duration::from_millis(80))?;
+        if unsafe { GetClipboardSequenceNumber() } == self.sequence_before {
+            return Ok(None);
+        }
+        let text = read_open_clipboard_unicode(max_utf8_bytes);
+        unsafe { EmptyClipboard() }
+            .map_err(|err| win_error("EmptyClipboard for probe restore", err))?;
+        let mut last_err = None;
+        for data in self
+            .formats
+            .iter_mut()
+            .filter(|data| !data.handle.is_invalid())
+        {
+            if let Err(err) = data.transfer() {
+                last_err = Some(err);
+            }
+        }
+        for marker in &mut markers {
+            if let Err(err) = marker.transfer() {
+                last_err = Some(err);
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(text)
+    }
+}
+
+fn read_open_clipboard_unicode(max_utf8_bytes: usize) -> Option<String> {
+    unsafe {
+        let handle = HGLOBAL(GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok()?.0);
+        let size = GlobalSize(handle);
+        if size < 2 || size > isize::MAX as usize {
+            return None;
+        }
+        let ptr = GlobalLock(handle).cast::<u16>();
+        if ptr.is_null() {
+            return None;
+        }
+        let text = decode_probe_unicode(std::slice::from_raw_parts(ptr, size / 2), max_utf8_bytes);
+        let _ = GlobalUnlock(handle);
+        text
+    }
+}
+
+fn decode_probe_unicode(units: &[u16], max_utf8_bytes: usize) -> Option<String> {
+    let end = units.iter().position(|&unit| unit == 0)?;
+    let mut text = String::new();
+    let mut chars = char::decode_utf16(units[..end].iter().copied()).peekable();
+    while let Some(ch) = chars.next() {
+        let mut ch = ch.ok()?;
+        if ch == '\r' {
+            let _ = chars.next_if_eq(&Ok('\n'));
+            ch = '\n';
+        }
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            return None;
+        }
+        if text.len() + ch.len_utf8() > max_utf8_bytes {
+            return None;
+        }
+        text.push(ch);
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn is_clipboard_owner(owner: HWND) -> bool {
     !owner.is_invalid() && unsafe { GetClipboardOwner() }.ok() == Some(owner)
 }
@@ -368,6 +511,37 @@ fn snapshot_open_clipboard() -> Result<Vec<Data>, InjectError> {
         }
     }
     Ok(formats)
+}
+
+fn snapshot_open_clipboard_bounded(max_total_bytes: usize) -> Result<Option<Vec<Data>>, InjectError> {
+    let mut formats = Vec::new();
+    let mut format = 0;
+    let mut saw_any = false;
+    let mut total_bytes = 0usize;
+    loop {
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            if unsafe { GetLastError() } != ERROR_SUCCESS {
+                return Err(win_error("EnumClipboardFormats", Error::from_thread()));
+            }
+            break;
+        }
+        saw_any = true;
+        let remaining = max_total_bytes.saturating_sub(total_bytes);
+        match Data::snapshot_bounded(format, remaining)? {
+            SnapshotItem::Saved(data, bytes) => {
+                total_bytes = total_bytes.saturating_add(bytes);
+                formats.push(data);
+            }
+            SnapshotItem::Skipped => {}
+            SnapshotItem::TooLarge => return Ok(None),
+        }
+    }
+    if saw_any && formats.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(formats))
 }
 
 fn restore_if_owned(
@@ -600,25 +774,58 @@ enum HandleKind {
     EnhancedMetafile,
 }
 
+enum SnapshotItem {
+    Saved(Data, usize),
+    Skipped,
+    TooLarge,
+}
+
 impl Data {
     fn snapshot(format: u32) -> Result<Option<Self>, InjectError> {
-        Self::snapshot_with(format, |fmt| unsafe { GetClipboardData(fmt) }.ok())
+        match Self::snapshot_bounded_with(format, None, |fmt| unsafe { GetClipboardData(fmt) }.ok())?
+        {
+            SnapshotItem::Saved(data, _) => Ok(Some(data)),
+            SnapshotItem::Skipped | SnapshotItem::TooLarge => Ok(None),
+        }
     }
 
+    fn snapshot_bounded(format: u32, max_bytes: usize) -> Result<SnapshotItem, InjectError> {
+        Self::snapshot_bounded_with(format, Some(max_bytes), |fmt| unsafe {
+            GetClipboardData(fmt)
+        }
+        .ok())
+    }
+
+    #[cfg(test)]
     fn snapshot_with(
         format: u32,
         read_handle: impl FnOnce(u32) -> Option<HANDLE>,
     ) -> Result<Option<Self>, InjectError> {
+        match Self::snapshot_bounded_with(format, None, read_handle)? {
+            SnapshotItem::Saved(data, _) => Ok(Some(data)),
+            SnapshotItem::Skipped | SnapshotItem::TooLarge => Ok(None),
+        }
+    }
+
+    fn snapshot_bounded_with(
+        format: u32,
+        max_bytes: Option<usize>,
+        read_handle: impl FnOnce(u32) -> Option<HANDLE>,
+    ) -> Result<SnapshotItem, InjectError> {
         let Ok(id) = u16::try_from(format) else {
-            return Ok(None);
+            return Ok(SnapshotItem::Skipped);
         };
         let (kind, duplicate_as) = match CLIPBOARD_FORMAT(id) {
             CF_BITMAP | CF_DSPBITMAP => (HandleKind::Gdi, CF_BITMAP),
             CF_PALETTE => (HandleKind::Gdi, CF_PALETTE),
             CF_ENHMETAFILE | CF_DSPENHMETAFILE => (HandleKind::EnhancedMetafile, CF_ENHMETAFILE),
             // Owner callbacks, private handles, and nested legacy metafile handles cannot be replayed safely.
-            CF_OWNERDISPLAY | CF_METAFILEPICT | CF_DSPMETAFILEPICT => return Ok(None),
-            _ if (CF_PRIVATEFIRST.0..=CF_GDIOBJLAST.0).contains(&id) => return Ok(None),
+            CF_OWNERDISPLAY | CF_METAFILEPICT | CF_DSPMETAFILEPICT => {
+                return Ok(SnapshotItem::Skipped);
+            }
+            _ if (CF_PRIVATEFIRST.0..=CF_GDIOBJLAST.0).contains(&id) => {
+                return Ok(SnapshotItem::Skipped);
+            }
             _ => (HandleKind::Global, CLIPBOARD_FORMAT(id)),
         };
         if id >= 0xc000 {
@@ -635,27 +842,60 @@ impl Data {
                 .iter()
                 .any(|skipped| name.eq_ignore_ascii_case(skipped))
             {
-                return Ok(None);
+                return Ok(SnapshotItem::Skipped);
             }
         }
         let Some(source) = read_handle(format) else {
-            return Ok(None);
+            return Ok(SnapshotItem::Skipped);
         };
         if source.is_invalid() {
-            return Ok(None);
+            return Ok(SnapshotItem::Skipped);
         }
-        if matches!(kind, HandleKind::Global) && unsafe { GlobalSize(HGLOBAL(source.0)) } == 0 {
-            return Ok(None);
-        }
+        let byte_size = match kind {
+            HandleKind::Global => {
+                let size = unsafe { GlobalSize(HGLOBAL(source.0)) };
+                if size == 0 {
+                    return Ok(SnapshotItem::Skipped);
+                }
+                if max_bytes.is_some_and(|limit| size > limit) {
+                    return Ok(SnapshotItem::TooLarge);
+                }
+                size
+            }
+            HandleKind::Gdi if duplicate_as == CF_BITMAP => {
+                let mut bmp = BITMAP::default();
+                let copied = unsafe {
+                    GetObjectW(
+                        HGDIOBJ(source.0),
+                        size_of::<BITMAP>() as i32,
+                        Some((&mut bmp as *mut BITMAP).cast()),
+                    )
+                };
+                if copied == size_of::<BITMAP>() as i32 {
+                    let bytes = (bmp.bmWidthBytes.unsigned_abs() as usize)
+                        .saturating_mul(bmp.bmHeight.unsigned_abs() as usize);
+                    if max_bytes.is_some_and(|limit| bytes > limit) {
+                        return Ok(SnapshotItem::TooLarge);
+                    }
+                    bytes
+                } else {
+                    0
+                }
+            }
+            HandleKind::Gdi | HandleKind::EnhancedMetafile => 0,
+        };
         let handle = unsafe { OleDuplicateData(source, duplicate_as, GMEM_MOVEABLE) };
         if handle.is_invalid() || handle == source {
-            return Ok(None);
+            return Ok(SnapshotItem::Skipped);
         }
-        Ok(Some(Self {
-            format,
-            handle,
-            kind,
-        }))
+        Ok(SnapshotItem::Saved(
+            Self {
+                format,
+                handle,
+                kind,
+            },
+            byte_size,
+        ))
     }
 
     fn unicode(text: &str) -> Result<Self, InjectError> {
@@ -820,5 +1060,53 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn snapshot_bounded_rejects_oversized_global_format_before_duplicating() {
+        let unicode_src = Data::unicode("0123456789abcdef").unwrap();
+        let unicode_fmt = u32::from(CF_UNICODETEXT.0);
+        // 17 UTF-16 code units = 34 bytes > 16-byte limit.
+        let oversized =
+            Data::snapshot_bounded_with(unicode_fmt, Some(16), |_| Some(unicode_src.handle))
+                .unwrap();
+        assert!(matches!(oversized, SnapshotItem::TooLarge));
+
+        let within =
+            Data::snapshot_bounded_with(unicode_fmt, Some(128), |_| Some(unicode_src.handle))
+                .unwrap();
+        match within {
+            SnapshotItem::Saved(data, bytes) => {
+                assert_eq!(data.format, unicode_fmt);
+                assert!(bytes >= 34);
+            }
+            _ => panic!("expected Saved when within limit"),
+        }
+    }
+
+    #[test]
+    fn decode_probe_unicode_normalizes_newlines_and_enforces_limits() {
+        let units: Vec<u16> = "Hello\r\n世界\rnext\tline".encode_utf16().chain([0]).collect();
+        assert_eq!(
+            decode_probe_unicode(&units, MAX_PROBE_TEXT_BYTES).as_deref(),
+            Some("Hello\n世界\nnext\tline")
+        );
+
+        // Whitespace-only selections are ignored.
+        let blank: Vec<u16> = "  \r\n\t ".encode_utf16().chain([0]).collect();
+        assert!(decode_probe_unicode(&blank, MAX_PROBE_TEXT_BYTES).is_none());
+
+        // Control characters other than \n/\t are rejected.
+        let bad_ctrl: Vec<u16> = "abc\u{0007}def".encode_utf16().chain([0]).collect();
+        assert!(decode_probe_unicode(&bad_ctrl, MAX_PROBE_TEXT_BYTES).is_none());
+
+        // Missing NUL terminator is rejected.
+        let unterminated: Vec<u16> = "hello".encode_utf16().collect();
+        assert!(decode_probe_unicode(&unterminated, MAX_PROBE_TEXT_BYTES).is_none());
+
+        // Oversized selections are rejected rather than truncated.
+        let exact_cap: Vec<u16> = "12345".encode_utf16().chain([0]).collect();
+        assert_eq!(decode_probe_unicode(&exact_cap, 5).as_deref(), Some("12345"));
+        assert!(decode_probe_unicode(&exact_cap, 4).is_none());
     }
 }

@@ -1147,11 +1147,11 @@ impl Worker {
         }
         if !editable {
             // The window root is the final node in an approved path.
+            // Bounded by MAX_ANCESTORS, `deadline`, and the Document/RootWebArea break below.
             for (ancestor, role) in path
                 .ancestors
                 .iter()
                 .take(path.ancestors.len().saturating_sub(1))
-                .take(8)
             {
                 if Instant::now() >= deadline {
                     return Err(Error::from(UIA_TIMEOUT_HR));
