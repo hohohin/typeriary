@@ -126,6 +126,14 @@ pub struct ThemeModeColors {
     pub mark_bg: Option<String>,
     #[serde(default)]
     pub mark_border: Option<String>,
+    #[serde(default)]
+    pub on_danger: Option<String>,
+    #[serde(default)]
+    pub on_success: Option<String>,
+    #[serde(default)]
+    pub sidebar_warning: Option<String>,
+    #[serde(default)]
+    pub sidebar_dot_on: Option<String>,
     pub dwm_caption: [u8; 3],
     pub dwm_border: [u8; 3],
 }
@@ -307,6 +315,22 @@ impl ThemeModeColors {
         self.mark_border.as_deref().unwrap_or("transparent")
     }
 
+    pub fn resolved_on_danger(&self) -> &str {
+        self.on_danger.as_deref().unwrap_or("#ffffff")
+    }
+
+    pub fn resolved_on_success(&self) -> &str {
+        self.on_success.as_deref().unwrap_or("#ffffff")
+    }
+
+    pub fn resolved_sidebar_warning(&self) -> &str {
+        self.sidebar_warning.as_deref().unwrap_or(&self.warning_text)
+    }
+
+    pub fn resolved_sidebar_dot_on(&self) -> &str {
+        self.sidebar_dot_on.as_deref().unwrap_or(&self.spark)
+    }
+
     fn validate(&self) -> bool {
         let required_ok = [
             &self.bg_app,
@@ -348,9 +372,17 @@ impl ThemeModeColors {
         ]
         .into_iter()
         .all(|c| is_safe_css_color(c));
-        let optional_ok = [&self.mark_fg, &self.mark_bg, &self.mark_border]
-            .into_iter()
-            .all(|opt| opt.as_deref().is_none_or(is_safe_css_color));
+        let optional_ok = [
+            &self.mark_fg,
+            &self.mark_bg,
+            &self.mark_border,
+            &self.on_danger,
+            &self.on_success,
+            &self.sidebar_warning,
+            &self.sidebar_dot_on,
+        ]
+        .into_iter()
+        .all(|opt| opt.as_deref().is_none_or(is_safe_css_color));
         required_ok && optional_ok
     }
 }
@@ -440,9 +472,10 @@ impl ThemeDefinition {
                 "--sidebar-text:{sidebar_text};--sidebar-muted:{sidebar_muted};--sidebar-border:{sidebar_border};",
                 "--sidebar-hover:{sidebar_hover};--sidebar-active-bg:{sidebar_active_bg};--sidebar-active-text:{sidebar_active_text};",
                 "--sidebar-card-bg:{sidebar_card_bg};--sidebar-card-border:{sidebar_card_border};",
-                "--success:{success};--success-soft:{success_soft};--success-text:{success_text};",
+                "--sidebar-warning:{sidebar_warning};--sidebar-dot-on:{sidebar_dot_on};",
+                "--success:{success};--on-success:{on_success};--success-soft:{success_soft};--success-text:{success_text};",
                 "--warning:{warning};--warning-soft:{warning_soft};--warning-text:{warning_text};",
-                "--danger:{danger};--danger-soft:{danger_soft};--danger-text:{danger_text};",
+                "--danger:{danger};--on-danger:{on_danger};--danger-soft:{danger_soft};--danger-text:{danger_text};",
                 "--shadow:0 2px 10px {shadow_color};",
                 "--r-panel:{rp}px;--r-control:{rc}px;--r-input:{ri}px;--r-card:{rk}px;--r-pill:{rl}px;--r-badge:{rb}px;",
                 "}}"
@@ -477,13 +510,17 @@ impl ThemeDefinition {
             sidebar_active_text = ld(&l.sidebar_active_text, &d.sidebar_active_text),
             sidebar_card_bg = ld(&l.sidebar_card_bg, &d.sidebar_card_bg),
             sidebar_card_border = ld(&l.sidebar_card_border, &d.sidebar_card_border),
+            sidebar_warning = ld(l.resolved_sidebar_warning(), d.resolved_sidebar_warning()),
+            sidebar_dot_on = ld(l.resolved_sidebar_dot_on(), d.resolved_sidebar_dot_on()),
             success = ld(&l.success, &d.success),
+            on_success = ld(l.resolved_on_success(), d.resolved_on_success()),
             success_soft = ld(&l.success_soft, &d.success_soft),
             success_text = ld(&l.success_text, &d.success_text),
             warning = ld(&l.warning, &d.warning),
             warning_soft = ld(&l.warning_soft, &d.warning_soft),
             warning_text = ld(&l.warning_text, &d.warning_text),
             danger = ld(&l.danger, &d.danger),
+            on_danger = ld(l.resolved_on_danger(), d.resolved_on_danger()),
             danger_soft = ld(&l.danger_soft, &d.danger_soft),
             danger_text = ld(&l.danger_text, &d.danger_text),
             shadow_color = ld(&l.shadow_color, &d.shadow_color),
@@ -785,6 +822,10 @@ fn firefly_cockpit() -> ThemeDefinition {
             mark_fg: Some("#d4f542".into()),
             mark_bg: Some("#211f33".into()),
             mark_border: Some("rgba(203,193,245,0.18)".into()),
+            on_danger: Some("#ffffff".into()),
+            on_success: Some("#ffffff".into()),
+            sidebar_warning: Some("#fcda56".into()),
+            sidebar_dot_on: Some("#d4f542".into()),
             dwm_caption: [244, 241, 252],
             dwm_border: [203, 193, 245],
         },
@@ -828,6 +869,10 @@ fn firefly_cockpit() -> ThemeDefinition {
             mark_fg: Some("#d4f542".into()),
             mark_bg: Some("#181826".into()),
             mark_border: Some("#322e4f".into()),
+            on_danger: Some("#15161d".into()),
+            on_success: Some("#15161d".into()),
+            sidebar_warning: Some("#fcda56".into()),
+            sidebar_dot_on: Some("#d4f542".into()),
             dwm_caption: [21, 22, 33],
             dwm_border: [70, 63, 112],
         },
@@ -974,6 +1019,10 @@ fn firefly_aster() -> ThemeDefinition {
             mark_fg: Some("#ffffff".into()),
             mark_bg: Some("#5e4cd8".into()),
             mark_border: Some("transparent".into()),
+            on_danger: Some("#ffffff".into()),
+            on_success: Some("#ffffff".into()),
+            sidebar_warning: Some("#8f3f05".into()),
+            sidebar_dot_on: Some("#0b875b".into()),
             dwm_caption: [246, 244, 253],
             dwm_border: [214, 205, 246],
         },
@@ -1017,6 +1066,10 @@ fn firefly_aster() -> ThemeDefinition {
             mark_fg: Some("#ffffff".into()),
             mark_bg: Some("#6452df".into()),
             mark_border: Some("transparent".into()),
+            on_danger: Some("#15161d".into()),
+            on_success: Some("#15161d".into()),
+            sidebar_warning: Some("#fcda56".into()),
+            sidebar_dot_on: Some("#d4f542".into()),
             dwm_caption: [19, 20, 31],
             dwm_border: [60, 55, 97],
         },
@@ -1170,8 +1223,8 @@ fn classic_fluent() -> ThemeDefinition {
             sidebar_active_text: "#1d4ed8".into(),
             sidebar_card_bg: "#ffffff".into(),
             sidebar_card_border: "rgba(15,23,42,0.09)".into(),
-            success: "#059669".into(),
-            success_soft: "rgba(5,150,105,0.10)".into(),
+            success: "#047857".into(),
+            success_soft: "rgba(4,120,87,0.10)".into(),
             success_text: "#04704f".into(),
             warning: "#b45309".into(),
             warning_soft: "rgba(180,83,9,0.10)".into(),
@@ -1183,6 +1236,10 @@ fn classic_fluent() -> ThemeDefinition {
             mark_fg: Some("#ffffff".into()),
             mark_bg: Some("#2563eb".into()),
             mark_border: Some("transparent".into()),
+            on_danger: Some("#ffffff".into()),
+            on_success: Some("#ffffff".into()),
+            sidebar_warning: Some("#92400e".into()),
+            sidebar_dot_on: Some("#047857".into()),
             dwm_caption: [248, 250, 252],
             dwm_border: [203, 213, 225],
         },
@@ -1226,6 +1283,10 @@ fn classic_fluent() -> ThemeDefinition {
             mark_fg: Some("#ffffff".into()),
             mark_bg: Some("#2563eb".into()),
             mark_border: Some("transparent".into()),
+            on_danger: Some("#0f172a".into()),
+            on_success: Some("#0f172a".into()),
+            sidebar_warning: Some("#fbbf24".into()),
+            sidebar_dot_on: Some("#34d399".into()),
             dwm_caption: [18, 20, 26],
             dwm_border: [52, 58, 74],
         },
@@ -1404,6 +1465,51 @@ mod tests {
                     mark_fg,
                     mark_bg,
                 );
+                let danger = parse_hex_rgb(&colors.danger).unwrap();
+                let on_danger = parse_hex_rgb(colors.resolved_on_danger()).unwrap();
+                assert_contrast(
+                    &format!("{}:{mode}:on_danger/danger", def.id),
+                    on_danger,
+                    danger,
+                );
+                let success = parse_hex_rgb(&colors.success).unwrap();
+                let on_success = parse_hex_rgb(colors.resolved_on_success()).unwrap();
+                assert_contrast(
+                    &format!("{}:{mode}:on_success/success", def.id),
+                    on_success,
+                    success,
+                );
+                let sidebar_warning = parse_hex_rgb(colors.resolved_sidebar_warning()).unwrap();
+                assert_contrast(
+                    &format!("{}:{mode}:sidebar_warning/sidebar_card", def.id),
+                    sidebar_warning,
+                    sidebar_card_bg,
+                );
+                let sidebar_dot_on = parse_hex_rgb(colors.resolved_sidebar_dot_on()).unwrap();
+                assert_contrast(
+                    &format!("{}:{mode}:sidebar_dot_on/sidebar_card", def.id),
+                    sidebar_dot_on,
+                    sidebar_card_bg,
+                );
+                let success_text = parse_hex_rgb(&colors.success_text).unwrap();
+                let warning_text = parse_hex_rgb(&colors.warning_text).unwrap();
+                let danger_text = parse_hex_rgb(&colors.danger_text).unwrap();
+                for (name, fg) in [
+                    ("success_text", success_text),
+                    ("warning_text", warning_text),
+                    ("danger_text", danger_text),
+                ] {
+                    assert_contrast(
+                        &format!("{}:{mode}:{name}/surface", def.id),
+                        fg,
+                        bg_surface,
+                    );
+                    assert_contrast(
+                        &format!("{}:{mode}:{name}/elevated", def.id),
+                        fg,
+                        bg_elevated,
+                    );
+                }
                 if let Some(active_bg) = parse_hex_rgb(&colors.sidebar_active_bg) {
                     let active_fg = parse_hex_rgb(&colors.sidebar_active_text).unwrap();
                     assert_contrast(
