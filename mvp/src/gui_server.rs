@@ -55,7 +55,7 @@ use crate::{
             DISPLAY_CACHE_TTL, DiscoveredService, DisplayStatusCache, RequestLogPolicy,
             ServiceReachability, StrataUnloadRequest, UnloadOutcome, discover_candidates,
             fetch_live_strata_status, is_owned_local_url, probe_service_with_key,
-            unload_strata_model,
+            resolve_discovered_model_context, unload_strata_model,
         },
         hardware::{HardwareRecommendation, HardwareReport, recommend_for_hardware},
         install::{
@@ -2206,19 +2206,25 @@ impl AppState {
                 let model = config.external_local.model.trim();
                 ensure!(!model.is_empty(), "请先选择本机引擎模型");
                 // Defect #7 (RFC-001 §7.1): use probed external model metadata context length
-                // when available, else None (-> TokenBudget::conservative_default()).
-                // NEVER pass config.builtin.ctx_size for external_local!
-                let external_ctx = self
+                // when available, probing live if the 20s display cache expired or omitted it,
+                // else None (-> conservative 8K cap). NEVER pass config.builtin.ctx_size for
+                // external_local!
+                let mut external_ctx = self
                     .external_display_cache
                     .get(&origin, config.routing_revision)
-                    .and_then(|svc| {
-                        svc.models
-                            .iter()
-                            .find(|m| m.id == model)
-                            .and_then(|m| m.context_length)
-                            .filter(|&n| n > 0)
-                            .map(|n| n as usize)
-                    });
+                    .and_then(|svc| resolve_discovered_model_context(&svc, model));
+                if external_ctx.is_none()
+                    && let Some(probed) = probe_service_with_key(
+                        &verified.base_url,
+                        api_key,
+                        "compile",
+                        Duration::from_secs(3),
+                    )
+                {
+                    external_ctx = resolve_discovered_model_context(&probed, model);
+                    self.external_display_cache
+                        .put(&origin, config.routing_revision, probed);
+                }
                 let budget = resolve_compile_budget(external_ctx, config.analysis_think);
                 let resolver = PinnedSocketResolver::new(vec![verified.socket_addr])?;
                 let mut backend = OpenAiCompatBackend::new_with_resolver(
@@ -2540,17 +2546,19 @@ impl AppState {
                 let next_label = match progress.stage {
                     crate::compile::summary::SummaryStage::Direct => "单次直出分析".to_owned(),
                     crate::compile::summary::SummaryStage::ChunkSummary => {
+                        let total = progress.chunk_total.max(1);
                         format!(
                             "分段摘要 {}/{}",
-                            progress.chunk_index.saturating_add(1),
-                            progress.chunk_total.max(1)
+                            progress.chunk_index.saturating_add(1).min(total),
+                            total
                         )
                     }
                     crate::compile::summary::SummaryStage::GapFill => {
+                        let total = progress.chunk_total.max(1);
                         format!(
                             "缺口补齐 {}/{}",
-                            progress.chunk_index.saturating_add(1),
-                            progress.chunk_total.max(1)
+                            progress.chunk_index.saturating_add(1).min(total),
+                            total
                         )
                     }
                     crate::compile::summary::SummaryStage::Reduce => "归并摘要".to_owned(),

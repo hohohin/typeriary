@@ -138,6 +138,8 @@ pub struct StrataStatus {
     pub instance_identity: Option<String>,
     pub request_log_policy: RequestLogPolicy,
     pub capacity: LiveCapacity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +262,52 @@ impl HealthMetadata {
     }
 }
 
+fn extract_context_length(json: &serde_json::Value) -> Option<u32> {
+    let direct_keys = [
+        "context_length",
+        "max_context_length",
+        "loaded_context_length",
+        "max_model_len",
+        "max_context",
+        "n_ctx",
+        "ctx_size",
+        "max_positions",
+        "contextMax",
+    ];
+    for key in direct_keys {
+        if let Some(val) = json
+            .get(key)
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            return Some(val);
+        }
+    }
+    let pointers = [
+        "/meta/n_ctx",
+        "/meta/n_ctx_train",
+        "/default_generation_settings/n_ctx",
+        "/model_info/context_length",
+        "/limits/max_context",
+        "/config/max_context",
+        "/config/n_ctx",
+        "/model/max_context",
+        "/model/context_length",
+    ];
+    for ptr in pointers {
+        if let Some(val) = json
+            .pointer(ptr)
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 fn probe_health_metadata(agent: &Agent, root_url: &str) -> Option<HealthMetadata> {
     let health_url = format!("{root_url}/health");
     let mut resp = agent.get(&health_url).call().ok()?;
@@ -281,12 +329,7 @@ fn probe_health_metadata(agent: &Agent, root_url: &str) -> Option<HealthMetadata
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let max_context = json
-        .get("max_context")
-        .or_else(|| json.get("context_length"))
-        .or_else(|| json.get("n_ctx"))
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok());
+    let max_context = extract_context_length(&json);
     let loaded = json.get("loaded").and_then(|v| v.as_bool());
     let api_key_enabled = json.get("api_key").and_then(|v| v.as_bool());
     Some(HealthMetadata {
@@ -529,27 +572,53 @@ pub fn probe_service_with_key(
 
     let body: serde_json::Value = resp.body_mut().read_json().ok()?;
     let mut models = parse_models_list(&body);
+    let strata = fetch_live_strata_status(root, key, timeout).ok().flatten();
+    let mut fallback_ctx = health
+        .as_ref()
+        .and_then(|h| h.max_context)
+        .or_else(|| strata.as_ref().and_then(|s| s.max_context));
+    if fallback_ctx.is_none()
+        && !strata.as_ref().is_some_and(|s| s.is_strata)
+        && models.iter().all(|m| m.context_length.is_none())
+    {
+        fallback_ctx = probe_props_context_length(&agent, root, key);
+    }
+
     if models.is_empty()
         && let Some(ref h) = health
         && let Some(model_id) = h.model.clone()
     {
         models.push(DiscoveredModel {
             id: model_id,
-            context_length: h.max_context,
+            context_length: fallback_ctx,
             loaded: h.loaded,
         });
-    } else if let Some(ref h) = health
-        && let Some(h_model) = h.model.as_deref()
-        && let Some(existing) = models.iter_mut().find(|m| m.id == h_model)
-    {
-        if existing.context_length.is_none() {
-            existing.context_length = h.max_context;
+    } else {
+        if let Some(ref h) = health
+            && let Some(h_model) = h.model.as_deref()
+            && let Some(existing) = models
+                .iter_mut()
+                .find(|m| m.id == h_model || m.id.eq_ignore_ascii_case(h_model))
+        {
+            if existing.context_length.is_none() {
+                existing.context_length = fallback_ctx;
+            }
+            if existing.loaded.is_none() {
+                existing.loaded = h.loaded;
+            }
         }
-        if existing.loaded.is_none() {
-            existing.loaded = h.loaded;
+        if let Some(ctx) = fallback_ctx {
+            if models.len() == 1 && models[0].context_length.is_none() {
+                models[0].context_length = Some(ctx);
+            } else {
+                for m in &mut models {
+                    if m.context_length.is_none() && m.loaded == Some(true) {
+                        m.context_length = Some(ctx);
+                    }
+                }
+            }
         }
     }
-    let strata = fetch_live_strata_status(root, key, timeout).ok().flatten();
 
     let reachability = if models.iter().any(|m| m.loaded == Some(true))
         || health.as_ref().is_some_and(|h| h.loaded == Some(true))
@@ -581,6 +650,120 @@ pub fn probe_service_with_key(
     })
 }
 
+fn probe_props_context_length(agent: &Agent, root_url: &str, key: Option<&str>) -> Option<u32> {
+    let props_url = format!("{root_url}/props");
+    let mut req = agent.get(&props_url);
+    if let Some(k) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.header("Authorization", &format!("Bearer {k}"));
+    }
+    let mut resp = req.call().ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let json: serde_json::Value = resp.body_mut().read_json().ok()?;
+    extract_context_length(&json)
+}
+
+/// Resolves the best known context length for `model_id` from a discovered service.
+pub fn resolve_discovered_model_context(svc: &DiscoveredService, model_id: &str) -> Option<usize> {
+    let needle = model_id.trim();
+    let exact = svc
+        .models
+        .iter()
+        .find(|m| m.id == needle)
+        .and_then(|m| m.context_length)
+        .filter(|&n| n > 0);
+    if let Some(n) = exact {
+        return Some(n as usize);
+    }
+    let ci = svc
+        .models
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(needle))
+        .and_then(|m| m.context_length)
+        .filter(|&n| n > 0);
+    if let Some(n) = ci {
+        return Some(n as usize);
+    }
+    if svc.models.len() == 1
+        && let Some(n) = svc.models[0].context_length.filter(|&n| n > 0)
+    {
+        return Some(n as usize);
+    }
+    let mut loaded_ctxs = svc
+        .models
+        .iter()
+        .filter(|m| m.loaded == Some(true))
+        .filter_map(|m| m.context_length.filter(|&n| n > 0));
+    if let Some(first) = loaded_ctxs.next()
+        && loaded_ctxs.next().is_none()
+    {
+        return Some(first as usize);
+    }
+    None
+}
+
+/// Lightweight live context-length probe for an external local `/v1` service.
+/// Short-circuits as soon as a positive context length is discovered.
+pub fn probe_external_model_context(
+    base_url: &str,
+    api_key: Option<&str>,
+    model_id: &str,
+    timeout: Duration,
+) -> Option<usize> {
+    if !is_owned_local_url(base_url) {
+        return None;
+    }
+    let root = strip_v1_root(base_url);
+    let agent = local_no_proxy_agent(timeout);
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+
+    // 1. Check `/v1/models` first (standard OpenAI endpoint; Strata v0.2.17+, vLLM, LM Studio).
+    let models_url = format!("{root}/v1/models");
+    let mut models_req = agent.get(&models_url);
+    if let Some(k) = key {
+        models_req = models_req.header("Authorization", &format!("Bearer {k}"));
+    }
+    if let Ok(mut resp) = models_req.call()
+        && resp.status().as_u16() == 200
+        && let Ok(body) = resp.body_mut().read_json::<serde_json::Value>()
+    {
+        let models = parse_models_list(&body);
+        let probe_svc = DiscoveredService {
+            base_url: root.to_owned(),
+            reachability: ServiceReachability::Reachable,
+            is_strata: false,
+            strata_version: None,
+            instance_identity: None,
+            request_log_policy: RequestLogPolicy::Unknown,
+            models,
+            capacity: LiveCapacity::unknown(),
+            source: "context_probe".into(),
+            auth_required: false,
+        };
+        if let Some(ctx) = resolve_discovered_model_context(&probe_svc, model_id) {
+            return Some(ctx);
+        }
+    }
+
+    // 2. Fall back to `/health` (Strata / llama-server health metadata).
+    if let Some(h) = probe_health_metadata(&agent, root)
+        && let Some(ctx) = h.max_context.filter(|&n| n > 0)
+    {
+        return Some(ctx as usize);
+    }
+
+    // 3. Fall back to `/v1/status` (Strata status metadata).
+    if let Ok(Some(strata)) = fetch_live_strata_status(root, key, timeout)
+        && let Some(ctx) = strata.max_context.filter(|&n| n > 0)
+    {
+        return Some(ctx as usize);
+    }
+
+    // 4. Fall back to `/props` (llama-server slot `default_generation_settings.n_ctx`).
+    probe_props_context_length(&agent, root, key).map(|n| n as usize)
+}
+
 fn parse_models_list(json: &serde_json::Value) -> Vec<DiscoveredModel> {
     let Some(arr) = json.get("data").and_then(|d| d.as_array()) else {
         return Vec::new();
@@ -591,12 +774,7 @@ fn parse_models_list(json: &serde_json::Value) -> Vec<DiscoveredModel> {
             if id.is_empty() {
                 return None;
             }
-            let context_length = item
-                .get("context_length")
-                .or_else(|| item.get("max_context_length"))
-                .or_else(|| item.get("n_ctx"))
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok());
+            let context_length = extract_context_length(item);
             let loaded = item.get("loaded").and_then(|v| v.as_bool());
             Some(DiscoveredModel {
                 id,
@@ -775,6 +953,7 @@ pub fn parse_strata_status(json: &serde_json::Value) -> StrataStatus {
         .unwrap_or(false);
 
     let known = active_requests.is_some();
+    let max_context = extract_context_length(json);
 
     StrataStatus {
         is_strata,
@@ -791,6 +970,7 @@ pub fn parse_strata_status(json: &serde_json::Value) -> StrataStatus {
             supports_busy_reject_unload,
             known,
         },
+        max_context,
     }
 }
 
@@ -1480,5 +1660,78 @@ mod tests {
                 "http://127.0.0.1:8000",
             ]
         );
+    }
+
+    #[test]
+    fn extract_context_length_supports_strata_vllm_and_llama_server_schemas() {
+        assert_eq!(
+            extract_context_length(&serde_json::json!({ "max_model_len": 524_288 })),
+            Some(524_288)
+        );
+        assert_eq!(
+            extract_context_length(&serde_json::json!({ "meta": { "n_ctx": 262_144 } })),
+            Some(262_144)
+        );
+        assert_eq!(
+            extract_context_length(
+                &serde_json::json!({ "default_generation_settings": { "n_ctx": 65_536 } })
+            ),
+            Some(65_536)
+        );
+        assert_eq!(
+            extract_context_length(&serde_json::json!({ "max_context": 524_288 })),
+            Some(524_288)
+        );
+        assert_eq!(
+            extract_context_length(&serde_json::json!({ "context_length": 0 })),
+            None
+        );
+    }
+
+    #[test]
+    fn probe_external_model_context_reads_512k_from_models_or_health() -> Result<()> {
+        let server = tiny_http::Server::http("127.0.0.1:0").map_err(anyhow::Error::msg)?;
+        let base_url = format!("http://{}/v1", server.server_addr());
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(2)) else {
+                    break;
+                };
+                let (code, body) = match req.url() {
+                    "/v1/models" => (
+                        200,
+                        r#"{"data":[{"id":"qwen3.5-512k","max_model_len":524288}]}"#,
+                    ),
+                    "/health" => (
+                        200,
+                        r#"{"service":"strata","model":"qwen3.5-512k","max_context":524288,"loaded":true}"#,
+                    ),
+                    _ => (404, "{}"),
+                };
+                let resp = tiny_http::Response::from_string(body)
+                    .with_status_code(code)
+                    .with_header(
+                        tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"application/json"[..],
+                        )
+                        .unwrap(),
+                    );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let probed =
+            probe_external_model_context(&base_url, None, "qwen3.5-512k", Duration::from_secs(2));
+        assert_eq!(probed, Some(524_288));
+
+        let svc = probe_service_with_key(&base_url, None, "test", Duration::from_secs(2))
+            .expect("service discovered");
+        assert_eq!(
+            resolve_discovered_model_context(&svc, "qwen3.5-512k"),
+            Some(524_288)
+        );
+        let _ = handle.join();
+        Ok(())
     }
 }

@@ -1113,6 +1113,37 @@ pub fn check_step_valid(
     Ok(())
 }
 
+fn extract_segment_error_reason(err: &anyhow::Error) -> String {
+    let raw = format!("{err:#}");
+    let trimmed = raw.trim();
+    // Unwrap `"layered compilation step <id> is <State> (<reason>)"` so callers see the
+    // concise root failure reason rather than internal queue boilerplate.
+    let inner = if let Some(rest) = trimmed.strip_prefix("layered compilation step ")
+        && let Some(open) = rest.find('(')
+        && let Some(reason) = rest[open + 1..].strip_suffix(')')
+    {
+        reason.trim()
+    } else {
+        trimmed
+    };
+    typeriary_poc_privacy_gateway::gateway::scrub_error_message(inner, None)
+        .unwrap_or_else(|| "unknown segment error".to_owned())
+}
+
+fn summarize_segment_errors(errors: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for err in errors {
+        let s = err.trim();
+        if !s.is_empty() && !unique.contains(&s) {
+            unique.push(s);
+            if unique.len() >= 3 {
+                break;
+            }
+        }
+    }
+    unique.join("; ")
+}
+
 fn is_abort_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<SummaryCancelled>().is_some()
         || err.downcast_ref::<StaleDestructiveRevision>().is_some()
@@ -1610,6 +1641,7 @@ pub fn compile_layered_with_slices(
     );
     let chunk_total = chunks.len();
     let mut coverage_gaps: Vec<TimeInterval> = Vec::new();
+    let mut segment_errors: Vec<String> = Vec::new();
     let mut completed_chunks = 0usize;
 
     // 4. Execute each chunk as a temporary segment summary (NEVER saved as standalone report).
@@ -1680,6 +1712,11 @@ pub fn compile_layered_with_slices(
             &anonymous_peers,
             options.custom_prompt,
         )?;
+        let stage = if chunk.is_gap_fill {
+            SummaryStage::GapFill
+        } else {
+            SummaryStage::ChunkSummary
+        };
         match run_redacted_step(vault, backend, &chunk_prepared, options.lease_ms) {
             Ok(seg_comp) => {
                 completed_chunks += 1;
@@ -1710,21 +1747,60 @@ pub fn compile_layered_with_slices(
                 };
                 intermediate_blocks.push(format_intermediate_summary(&label, &seg_comp));
                 intermediate_compilations.push(seg_comp);
+                on_progress(SummaryProgress {
+                    chunk_index: idx + 1,
+                    chunk_total,
+                    stage,
+                    coverage_gaps: coverage_gaps.clone(),
+                    detail: format!(
+                        "completed segment {}/{} ({})",
+                        idx + 1,
+                        chunk_total,
+                        chunk.local_date
+                    ),
+                });
             }
             Err(err) => {
                 if is_abort_error(&err) {
                     return Err(err);
                 }
+                if options
+                    .cancel_flag
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    let cancel_err: anyhow::Error = SummaryCancelled.into();
+                    on_progress(SummaryProgress {
+                        chunk_index: idx,
+                        chunk_total,
+                        stage: SummaryStage::Cancelled,
+                        coverage_gaps: coverage_gaps.clone(),
+                        detail: cancel_err.to_string(),
+                    });
+                    return Err(cancel_err);
+                }
+                let reason = extract_segment_error_reason(&err);
+                segment_errors.push(reason.clone());
                 coverage_gaps.push(TimeInterval {
                     start_ms: chunk.range_start_ms,
                     end_ms: chunk.range_end_ms,
+                });
+                on_progress(SummaryProgress {
+                    chunk_index: idx + 1,
+                    chunk_total,
+                    stage,
+                    coverage_gaps: coverage_gaps.clone(),
+                    detail: format!("segment {}/{} failed ({reason})", idx + 1, chunk_total),
                 });
             }
         }
     }
 
     if completed_chunks == 0 && reused_summary_ids.is_empty() {
-        bail!("all layered summary segments failed; refusing to save empty report");
+        let detail = summarize_segment_errors(&segment_errors);
+        if detail.is_empty() {
+            bail!("all layered summary segments failed; refusing to save empty report");
+        }
+        bail!("all layered summary segments failed ({detail}); refusing to save empty report");
     }
 
     // 5. Local evidence back-check strictly within [req_start_ms, req_end_ms].
@@ -2709,6 +2785,76 @@ mod tests {
                 .edited_markdown
                 .as_deref(),
             Some("用户手改内容-保持不变")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn all_failed_layered_segments_report_root_reason_and_all_gaps() -> Result<()> {
+        struct AlwaysEmptyBackend;
+        impl InferenceBackend for AlwaysEmptyBackend {
+            fn health_check(&self) -> BackendResult<()> {
+                Ok(())
+            }
+            fn compile(&self, _request: &PreparedCompilation) -> BackendResult<Compilation> {
+                Err(BackendError::EmptyResponse {
+                    reasoning_only: false,
+                })
+            }
+        }
+
+        let dir = crate::test_support::ScratchDir::new()?;
+        let mut store = MemoryStore::open(dir.path())?;
+        let base = 1_798_506_000_000u64;
+        for i in 0..4u64 {
+            store.insert_commit(&make_commit(
+                base + i * 3_600_000,
+                Some("甲"),
+                &format!("第{i}段工作记录 {}", "详细进展".repeat(160)),
+            ))?;
+        }
+
+        let mut vault = Vault::in_memory(&Vault::generate_key())?;
+        let mut progress_events = Vec::new();
+        let err = compile_layered_in_range(
+            &store,
+            &mut vault,
+            &AlwaysEmptyBackend,
+            LayeredSummaryOptions {
+                perspective: Perspective::Daily,
+                range: CompileRange::all(),
+                budget: TokenBudget::new(2_000, 300, 100),
+                backend_kind: "external_local",
+                service_identity: Some("strata:test"),
+                model_id: Some("qwen3.5-512k"),
+                tz_offset_ms: Some(0),
+                allow_reuse: false,
+                ..Default::default()
+            },
+            |_| Ok(()),
+            |p| progress_events.push(p),
+        )
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("all layered summary segments failed"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("empty response content"),
+            "expected root segment error reason in message, got: {msg}"
+        );
+        let last = progress_events.last().expect("expected progress events");
+        assert!(last.chunk_total >= 2);
+        assert_eq!(
+            last.chunk_index, last.chunk_total,
+            "final progress must advance to chunk_total instead of stalling at chunk_total - 1"
+        );
+        assert_eq!(
+            last.coverage_gaps.len(),
+            last.chunk_total,
+            "final progress must include every failed segment gap"
         );
         Ok(())
     }

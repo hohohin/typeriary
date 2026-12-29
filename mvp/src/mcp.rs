@@ -535,7 +535,16 @@ fn resolve_mcp_config_backend(data_dir: &Path, config: &GuiConfig) -> Result<Mcp
                 _ => None,
             };
             let resolver = PinnedSocketResolver::new(vec![verified.socket_addr])?;
-            let budget = crate::compile::TokenBudget::for_context(8_192, config.analysis_think);
+            let external_ctx = crate::local_llm::external::probe_external_model_context(
+                &verified.base_url,
+                api_key,
+                &model,
+                Duration::from_secs(3),
+            );
+            let budget = crate::compile::TokenBudget::for_context(
+                external_ctx.unwrap_or(8_192),
+                config.analysis_think,
+            );
             let backend = OpenAiCompatBackend::new_with_resolver(
                 &verified.base_url,
                 api_key,
@@ -561,7 +570,7 @@ fn resolve_mcp_config_backend(data_dir: &Path, config: &GuiConfig) -> Result<Mcp
                     routing_revision,
                     auth_scope: "mcp_config".into(),
                 },
-                ctx_tokens: None,
+                ctx_tokens: external_ctx.and_then(|c| u32::try_from(c).ok()),
                 thinking_enabled: config.analysis_think,
                 _builtin_lease: None,
             })
@@ -1119,7 +1128,7 @@ mod tests {
         })?;
 
         let worker = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..8 {
                 let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(3)) else {
                     break;
                 };
