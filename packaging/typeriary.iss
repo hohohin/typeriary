@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "1.2.3"
+  #define MyAppVersion "1.2.4"
 #endif
 #ifndef MySourceRoot
   #define MySourceRoot ".."
@@ -65,7 +65,6 @@ Name: "{userprograms}\Typeriary"; Filename: "{app}\bin\typeriary-gui.exe"; Worki
 Name: "{userdesktop}\Typeriary"; Filename: "{app}\bin\typeriary-gui.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\bin\typeriary-gui.exe"; Comment: "Typeriary 本地工作记忆与实时翻译控制台"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\bin\typeriary.exe"; Parameters: "rime repair-weasel --no-deploy"; Flags: runhidden waituntilterminated skipifdoesntexist; Check: HasExistingRimePlugin
 Filename: "{app}\bin\typeriary.exe"; Parameters: "rime deploy"; Flags: runhidden waituntilterminated skipifdoesntexist; Check: HasExistingRimePlugin
 Filename: "{app}\bin\typeriary-gui.exe"; Description: "{cm:LaunchApp}"; Flags: postinstall nowait skipifsilent
 Filename: "{app}\bin\typeriary-gui.exe"; Flags: nowait skipifnotsilent; Check: ShouldAutoRelaunch

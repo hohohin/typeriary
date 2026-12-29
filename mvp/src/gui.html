@@ -1466,7 +1466,10 @@
             </dl>
             <div id="rime-version-warning" class="impact-warning-banner rime-version-warning" role="alert" hidden>
               <span id="rime-version-warning-text"></span>
-              <button type="button" id="rime-switch-weasel" class="secondary">切回 0.17.4</button>
+              <div class="row">
+                <button type="button" id="rime-switch-weasel" class="secondary">切回 0.17.4</button>
+                <button type="button" id="rime-signout-windows" class="secondary" hidden>注销 Windows 以生效</button>
+              </div>
             </div>
             <div id="rime-setup-cta-row" class="rime-setup-cta">
               <button type="button" id="rime-setup-all" class="primary" disabled>一键配齐中文输入法</button>
@@ -3413,9 +3416,12 @@
             head.append(btnAct);
           }
           li.append(head, node('p', doctorSummaryMap[check.summary] || check.summary, 'small'));
-          const hint = check.name === 'weasel' && String(check.summary || '').includes('0.18.0')
-            ? '前往「输入法与采集」点击「切回 0.17.4」。'
-            : meta.hint;
+          const summaryText = String(check.summary || '');
+          const hint = check.name === 'weasel' && summaryText.includes('IPC exception') && summaryText.includes('已切换')
+            ? '保存当前工作后，前往「输入法与采集」点击「注销 Windows 以生效」（或重启电脑）。'
+            : check.name === 'weasel' && (summaryText.includes('0.18.0') || summaryText.includes('IPC exception'))
+              ? '前往「输入法与采集」点击「切回 0.17.4」，完成后注销并重新登录 Windows。'
+              : meta.hint;
           if (check.status !== 'ok' && hint) {
             li.append(node('p', `建议 · ${hint}`, 'small muted'));
           }
@@ -3616,22 +3622,32 @@
         rimeJob = job;
       }
       if (!rimeStatus || !rimeJob) return;
-      const { weasel_installed, weasel_version, weasel_version_warning, rime_ice_installed, grammar_installed, grammar_size_bytes, user_dir, patched_schemas, detected_schemas,
+      const busy = rimeStarting || Boolean(rimeJob.running);
+      const { weasel_installed, weasel_version, weasel_version_warning, weasel_ipc_warning, weasel_needs_signout, rime_ice_installed, grammar_installed, grammar_size_bytes, user_dir, patched_schemas, detected_schemas,
         plugin_deployed, pipe_listening, events_received, last_event_ms } = rimeStatus;
+      const hasWeaselWarn = Boolean(weasel_version_warning || weasel_ipc_warning);
       const installed = el('rime-installed');
+      const verSuffix = weasel_needs_signout && !weasel_version_warning ? ' · 待注销生效' : '';
       installed.textContent = weasel_installed
-        ? (weasel_version ? `已安装 (${weasel_version})` : '已安装')
+        ? (weasel_version ? `已安装 (${weasel_version}${verSuffix})` : `已安装${verSuffix}`)
         : '未安装';
-      installed.classList.toggle('good', weasel_installed && !weasel_version_warning);
-      installed.classList.toggle('warn', Boolean(weasel_version_warning));
+      installed.classList.toggle('good', weasel_installed && !hasWeaselWarn);
+      installed.classList.toggle('warn', hasWeaselWarn);
       const verWarnEl = el('rime-version-warning');
-      verWarnEl.hidden = !weasel_version_warning;
-      el('rime-version-warning-text').textContent = weasel_version_warning || '';
+      verWarnEl.hidden = !hasWeaselWarn;
+      el('rime-version-warning-text').textContent = weasel_version_warning || weasel_ipc_warning || '';
       const switchBtn = el('rime-switch-weasel');
+      switchBtn.hidden = !weasel_version_warning;
       switchBtn.disabled = busy;
       switchBtn.textContent = busy && rimeJob.action === 'switch_weasel'
         ? '正在切换…'
-        : '切回 0.17.4';
+        : (weasel_version && weasel_version.startsWith('0.17.4') ? '重新修复 0.17.4' : '切回 0.17.4');
+      const signoutBtn = el('rime-signout-windows');
+      signoutBtn.hidden = Boolean(weasel_version_warning) || !weasel_needs_signout;
+      signoutBtn.disabled = busy || Boolean(signoutBtn.dataset.busy);
+      if (weasel_ipc_warning && !weasel_version_warning && !el('global-message').textContent) {
+        message('global-message', '检测到小狼毫新旧组件冲突（会弹出 IPC exception），请保存工作后前往「输入法与采集」注销并重新登录 Windows。', true);
+      }
       const iceEl = el('rime-ice-status');
       iceEl.textContent = rime_ice_installed ? '已安装' : '未安装';
       iceEl.classList.toggle('good', rime_ice_installed);
@@ -3648,7 +3664,6 @@
       el('rime-events').textContent = `${events_received.toLocaleString('zh-CN')} 次`;
       el('rime-events').title = last_event_ms ? '最近收到  ' + dateFormat.format(last_event_ms) : '';
 
-      const busy = rimeStarting || rimeJob.running;
       const coreReady = weasel_installed && rime_ice_installed && plugin_deployed;
       const allReady = coreReady && grammar_installed;
 
@@ -3816,13 +3831,29 @@
       if (rimeStarting || rimeJob?.running) return;
       const confirmed = await confirmAction({
         title: '切回小狼毫 0.17.4',
-        body: '将自动替换为小狼毫 0.17.4 并重新部署，词库与设置不受影响。',
+        body: '将替换为小狼毫 0.17.4 稳定版并重新部署（词库与设置不受影响）。完成后请注销并重新登录 Windows，避免已打开软件残留旧组件弹出 IPC exception。',
         confirmLabel: '切回 0.17.4',
         danger: false,
         returnFocusTo: el('rime-switch-weasel'),
       });
       if (!confirmed) return;
       return startRimeAction('switch-weasel');
+    });
+    listen('rime-signout-windows', 'click', async () => {
+      const btn = el('rime-signout-windows');
+      if (rimeStarting || rimeJob?.running || btn.disabled) return;
+      const confirmed = await confirmAction({
+        title: '注销并重新登录 Windows',
+        body: '将注销当前 Windows 会话以彻底卸载残留的旧版小狼毫组件、消除 IPC exception 弹窗。继续前请先保存所有未保存的文档与工作。',
+        confirmLabel: '立即注销 Windows',
+        danger: true,
+        returnFocusTo: btn,
+      });
+      if (!confirmed) return;
+      return withButton(btn, 'rime-message', async () => {
+        await api('/api/rime/signout-windows', {});
+        message('rime-message', '正在注销 Windows 会话…');
+      });
     });
     listen('rime-setup-all', 'click', () => {
       const coreReady = Boolean(rimeStatus?.weasel_installed && rimeStatus?.rime_ice_installed && rimeStatus?.plugin_deployed);
@@ -5948,66 +5979,76 @@
       try {
         const data = await api('/api/state');
         if (request !== stateRequest) return;
+        let renderError = null;
+        const runSection = fn => {
+          try { fn(); } catch (err) { if (!renderError) renderError = err; }
+        };
         applyPrivacy(data.privacy_lock);
         const first = !config;
         if (first) {
           loadConfig(data.config);
         } else if (!rimeStarting) {
-          renderFuzzyConfig(data.config.rime_fuzzy);
+          runSection(() => renderFuzzyConfig(data.config.rime_fuzzy));
         }
         if (data.rime && (!rimeStatus || (!rimeStarting && !checkingRime && rimeVer === rimeVersion))) {
-          renderRime(data.rime, data.rime_setup_job);
+          runSection(() => renderRime(data.rime, data.rime_setup_job));
         }
         if (data.voice && (!voiceStatus || (!voiceStarting && !checkingVoice))) {
-          renderVoice(data.voice, data.voice_setup_job);
+          runSection(() => renderVoice(data.voice, data.voice_setup_job));
         }
         if (data.update && (!checkingUpdate && !updateStarting)) {
-          renderUpdate(data.update);
+          runSection(() => renderUpdate(data.update));
         }
         if (Array.isArray(data.translate_cloud_providers)) {
           latestTranslateCloudProviders = data.translate_cloud_providers;
         }
         latestActiveTranslateTarget = data.active_translate_target;
-        renderTranslate(data.config.translate);
-        renderTranslatePause(data.translate_pause);
+        runSection(() => {
+          renderTranslate(data.config.translate);
+          renderTranslatePause(data.translate_pause);
+        });
         if (refreshSetup) {
           setupRefreshPending = false;
           selectedBuiltinPreset = data.config.builtin?.preset || 'qwen3.5-9b';
           el('llm-root').value = data.config.builtin?.llm_root || '';
-          renderConfig(data.config);
+          runSection(() => renderConfig(data.config));
         }
         el('data-dir').textContent = el('data-dir').title = data.data_dir;
-        if (version === headerVersion) renderHeader(data.daemon_running, data.daemon_error);
-        renderLocalLlm(data.local_llm);
-        renderExternalLocal(data.external_local);
-        renderActiveLocalTarget(data.active_local_target);
+        if (version === headerVersion) runSection(() => renderHeader(data.daemon_running, data.daemon_error));
+        runSection(() => {
+          renderLocalLlm(data.local_llm);
+          renderExternalLocal(data.external_local);
+          renderActiveLocalTarget(data.active_local_target);
+        });
         latestDailyReviewImpactWarning = Boolean(data.daily_review_impact_warning);
         if (Array.isArray(data.trace_report_ids)) {
           traceReportIds = new Set(data.trace_report_ids);
         }
-        renderDailyReviewStatus(data.daily_review_status);
-        renderDailyReviewImpactWarning();
+        runSection(() => {
+          renderDailyReviewStatus(data.daily_review_status);
+          renderDailyReviewImpactWarning();
+        });
         if (!privacyLock.locked) {
-          renderDailyReviewConfig(data.config.daily_review);
+          runSection(() => renderDailyReviewConfig(data.config.daily_review));
           const entering = !savedPrompts;
           if (entering) {
             savedPrompts = data.config.prompts;
             defaultPrompts = data.default_prompts;
             el('register-peers').checked = data.config.register_peers;
             loadRetention(data.config.retention_days);
-            renderPrompt();
+            runSection(() => renderPrompt());
             el('prompt-controls').disabled = false;
           }
-          renderStats(data.stats);
+          runSection(() => renderStats(data.stats));
           const report = data.latest_compilation;
           if (report && (!latestReport || report.id > latestReport.id)) latestReport = report;
-          if (!viewingHistory) renderReport(latestReport);
-          if (reportId == null) renderReportPlaceholder();
-          renderCompile(data.compile_job);
+          if (!viewingHistory) runSection(() => renderReport(latestReport));
+          if (reportId == null) runSection(() => renderReportPlaceholder());
+          runSection(() => renderCompile(data.compile_job));
           if (entering && currentTab === 'memory') loadMemoryPane();
         }
         initialStateLoaded = true;
-        renderOnboarding();
+        runSection(() => renderOnboarding());
         if (!initialTabApplied) {
           initialTabApplied = true;
           if (!userSelectedTab) {
@@ -6015,7 +6056,10 @@
           }
         }
         if (data.setup_job && (first || data.setup_job.running || data.setup_job.phase !== setupPhase)) {
-          renderSetup(data.setup_job);
+          runSection(() => renderSetup(data.setup_job));
+        }
+        if (renderError && request === stateRequest) {
+          message('global-message', renderError.message || String(renderError), true);
         }
       } catch (error) { if (request === stateRequest) message('global-message', error.message, true); }
       finally { refreshingState = false; }

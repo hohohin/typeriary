@@ -560,6 +560,12 @@ fn windows_checks(checks: &mut Vec<DoctorCheck>) {
             crate::rime_setup::RECOMMENDED_WEASEL_VERSION
         );
         DoctorCheck::warn("weasel", &warning, &fix)
+    } else if let Some(ipc_warning) = rime.weasel_ipc_warning {
+        DoctorCheck::warn(
+            "weasel",
+            &ipc_warning,
+            "Sign out and sign back in to Windows to reload Weasel TSF DLLs.",
+        )
     } else {
         DoctorCheck::ok("weasel", "Installed.")
     });

@@ -21,7 +21,8 @@ use crate::{
         patch_schema_auto_pair_yaml, patch_schema_cantonese_yaml, patch_schema_context_yaml,
         patch_schema_corrector_yaml, patch_schema_custom_yaml, patch_schema_fuzzy_yaml,
         patch_schema_grammar_yaml, patch_schema_half_shape_yaml, patch_schema_punct_yaml,
-        patch_value_offset, patch_weasel_custom_yaml_with_theme, unpatch_default_ascii_yaml,
+        patch_schema_uppercase_yaml, patch_value_offset, patch_weasel_custom_yaml_with_theme,
+        schema_speller_handles_uppercase, unpatch_default_ascii_yaml,
         unpatch_default_half_shape_yaml, unpatch_schema_custom_yaml, unpatch_weasel_custom_yaml,
         yaml_entry,
     },
@@ -54,6 +55,8 @@ pub struct RimeStatus {
     pub weasel_installed: bool,
     pub weasel_version: Option<String>,
     pub weasel_version_warning: Option<String>,
+    pub weasel_ipc_warning: Option<String>,
+    pub weasel_needs_signout: bool,
     pub rime_ice_installed: bool,
     pub grammar_installed: bool,
     pub grammar_size_bytes: u64,
@@ -65,6 +68,83 @@ pub struct RimeStatus {
     pub pipe_listening: bool,
     pub events_received: u64,
     pub last_event_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WeaselIpcHealth {
+    Healthy,
+    /// `System32\weasel.dll` (or `SysWOW64\weasel.dll`) on disk differs in size from
+    /// `<WeaselRoot>\weaselx64.dll` (`weasel.dll`), meaning a mixed/incomplete installation.
+    DiskDllMismatch,
+    /// Disk binaries match, but one or more running desktop processes (`explorer.exe` or open
+    /// windows) still hold a renamed `.old` or size-mismatched `weasel.dll` in memory from before
+    /// a version switch, causing `IPC exception: boost::archive::archive_exception: input stream error`.
+    PendingSignOut,
+}
+
+pub(crate) fn pe_size_of_image_from_header(buf: &[u8]) -> Option<u32> {
+    if buf.len() < 0x40 || &buf[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(buf[0x3c..0x40].try_into().ok()?) as usize;
+    if pe_off.checked_add(24 + 60)? > buf.len() || &buf[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let opt = pe_off + 24;
+    let magic = u16::from_le_bytes([buf[opt], buf[opt + 1]]);
+    if !matches!(magic, 0x10b | 0x20b) {
+        return None;
+    }
+    let size = u32::from_le_bytes(buf[opt + 56..opt + 60].try_into().ok()?);
+    (size > 0).then_some(size)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn pe_size_of_image(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 1024];
+    let n = file.read(&mut buf).ok()?;
+    pe_size_of_image_from_header(&buf[..n])
+}
+
+pub(crate) fn classify_weasel_ipc_state(
+    root_x64_dll_len: Option<u64>,
+    sys32_dll_len: Option<u64>,
+    root_x86_dll_len: Option<u64>,
+    syswow64_dll_len: Option<u64>,
+    expected_x64_image_size: Option<u32>,
+    loaded_modules: &[(String, u32)],
+) -> WeaselIpcHealth {
+    if let (Some(root_len), Some(sys_len)) = (root_x64_dll_len, sys32_dll_len)
+        && root_len != sys_len
+    {
+        return WeaselIpcHealth::DiskDllMismatch;
+    }
+    if let (Some(root32), Some(wow32)) = (root_x86_dll_len, syswow64_dll_len)
+        && root32 != wow32
+    {
+        return WeaselIpcHealth::DiskDllMismatch;
+    }
+    for (mapped_path, image_size) in loaded_modules {
+        let lower = mapped_path.to_ascii_lowercase();
+        let file_name = lower.rsplit(['\\', '/']).next().unwrap_or(lower.as_str());
+        if !file_name.starts_with("weasel") || file_name.ends_with(".exe") {
+            continue;
+        }
+        if file_name.contains(".old") {
+            return WeaselIpcHealth::PendingSignOut;
+        }
+        if matches!(file_name, "weasel.dll" | "weaselx64.dll")
+            && !lower.contains("\\syswow64\\")
+            && let Some(expected_img) = expected_x64_image_size
+            && *image_size > 0
+            && *image_size != expected_img
+        {
+            return WeaselIpcHealth::PendingSignOut;
+        }
+    }
+    WeaselIpcHealth::Healthy
 }
 
 fn clean_weasel_version(raw: &str) -> Option<String> {
@@ -152,11 +232,36 @@ pub fn detect_rime_status(telemetry: &RimeTelemetry) -> RimeStatus {
     } else {
         None
     };
-    let weasel_version_warning = weasel_version_warning(weasel_version.as_deref());
+    let mut weasel_version_warning = weasel_version_warning(weasel_version.as_deref());
+    let ipc_health = if weasel_installed {
+        windows_setup::detect_weasel_ipc_health(deployer_path.as_deref())
+    } else {
+        WeaselIpcHealth::Healthy
+    };
+    let (weasel_ipc_warning, weasel_needs_signout) = match ipc_health {
+        WeaselIpcHealth::Healthy => (None, false),
+        WeaselIpcHealth::DiskDllMismatch => {
+            if weasel_version_warning.is_none() {
+                weasel_version_warning = Some(format!(
+                    "检测到系统目录中的小狼毫组件与当前服务版本不一致（会弹出 IPC exception），请重新安装 {RECOMMENDED_WEASEL_VERSION} 稳定版并在完成后注销 Windows。"
+                ));
+            }
+            (None, false)
+        }
+        WeaselIpcHealth::PendingSignOut => (
+            Some(
+                "已切换小狼毫版本，但当前已打开的程序仍驻留旧版输入法组件，会反复弹出 IPC exception。请保存工作后注销并重新登录 Windows（或重启电脑）以彻底生效。"
+                    .to_owned(),
+            ),
+            true,
+        ),
+    };
     RimeStatus {
         weasel_installed,
         weasel_version,
         weasel_version_warning,
+        weasel_ipc_warning,
+        weasel_needs_signout,
         rime_ice_installed: user_dir.join("rime_ice.schema.yaml").is_file(),
         grammar_installed: grammar_size_bytes > 0,
         grammar_size_bytes,
@@ -706,12 +811,54 @@ pub fn deploy_plugin_to(
     )
 }
 
-pub fn deploy_plugin_with_fuzzy_to(
+enum CantoneseDictSync {
+    Unchanged,
+    Write,
+    Remove,
+}
+
+struct PreparedDeployment {
+    patches: Vec<(String, PathBuf, String)>,
+    weasel_path: PathBuf,
+    previous_weasel: Option<String>,
+    next_weasel: Option<String>,
+    weasel_changed: bool,
+    default_path: PathBuf,
+    previous_default: Option<String>,
+    next_default: Option<String>,
+    default_changed: bool,
+    lua_updates: Vec<(&'static str, &'static str)>,
+    remove_legacy_guard: bool,
+    cantonese_path: PathBuf,
+    cantonese_sync: CantoneseDictSync,
+}
+
+impl PreparedDeployment {
+    fn has_changes(&self) -> bool {
+        !self.patches.is_empty()
+            || self.weasel_changed
+            || self.default_changed
+            || !self.lua_updates.is_empty()
+            || self.remove_legacy_guard
+            || !matches!(self.cantonese_sync, CantoneseDictSync::Unchanged)
+    }
+}
+
+fn schema_clears_uppercase_recognizer(user_dir: &Path, schema: &str) -> bool {
+    let schema_file = user_dir.join(format!("{schema}.schema.yaml"));
+    if let Ok(Some(schema_yaml)) = read_optional(&schema_file)
+        && let Some(handles_upper) = schema_speller_handles_uppercase(&schema_yaml)
+    {
+        return handles_upper;
+    }
+    matches!(schema, "rime_ice" | "melt_eng")
+}
+
+fn prepare_plugin_deployment(
     user_dir: &Path,
-    deployer: Option<&Path>,
     extra_schemas: &[String],
     fuzzy: &RimeFuzzyConfig,
-) -> Result<RimeActionResult> {
+) -> Result<PreparedDeployment> {
     let mut targets = detected_schemas(user_dir);
     for schema in extra_schemas {
         ensure!(schema_id(schema) == Some(schema), "invalid RIME schema ID");
@@ -741,6 +888,8 @@ pub fn deploy_plugin_with_fuzzy_to(
         let (yaml, _) = patch_schema_context_yaml(&yaml, &schema, fuzzy.context_rerank);
         let (yaml, _) = patch_schema_auto_pair_yaml(&yaml, fuzzy.auto_pair_punct);
         let (yaml, _) = patch_schema_half_shape_yaml(&yaml, fuzzy.lock_half_shape);
+        let clear_uppercase = schema_clears_uppercase_recognizer(user_dir, &schema);
+        let (yaml, _) = patch_schema_uppercase_yaml(&yaml, clear_uppercase);
         if previous.as_deref() != Some(yaml.as_str()) {
             patches.push((schema, path, yaml));
         }
@@ -754,12 +903,13 @@ pub fn deploy_plugin_with_fuzzy_to(
     );
     let default_path = user_dir.join("default.custom.yaml");
     let previous_default = read_optional(&default_path)?;
-    let (next_default, ascii_changed) =
+    let (next_default, _) =
         patch_default_ascii_yaml(previous_default.as_deref(), fuzzy.ascii_commit_code);
-    let (next_default, half_shape_changed) =
+    let (next_default, _) =
         patch_default_half_shape_yaml(next_default.as_deref(), fuzzy.lock_half_shape);
-    let default_changed = ascii_changed || half_shape_changed;
-    let mut lua_changed = false;
+    let default_changed = next_default != previous_default;
+
+    let mut lua_updates = Vec::new();
     for (name, script) in [
         (PLUGIN, RIME_LUA_SCRIPT),
         (ASCII_PLUGIN, RIME_ASCII_LUA_SCRIPT),
@@ -768,56 +918,106 @@ pub fn deploy_plugin_with_fuzzy_to(
     ] {
         let lua = user_dir.join(name);
         if read_optional(&lua)?.as_deref() != Some(script) {
-            atomic_write(&lua, script.as_bytes(), true).with_context(|| format!("write {name}"))?;
-            lua_changed = true;
+            lua_updates.push((name, script));
         }
     }
-    match fs::remove_file(user_dir.join(LEGACY_PREDICT_GUARD_PLUGIN)) {
-        Ok(()) => lua_changed = true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("remove {LEGACY_PREDICT_GUARD_PLUGIN}"));
-        }
-    }
+    let remove_legacy_guard = user_dir.join(LEGACY_PREDICT_GUARD_PLUGIN).exists();
     let cantonese_path = user_dir.join(CANTONESE_DICT_FILE);
-    if fuzzy.cantonese_mix {
+    let cantonese_sync = if fuzzy.cantonese_mix {
         if read_optional(&cantonese_path)?.as_deref() != Some(RIME_CANTONESE_DICT) {
-            atomic_write(&cantonese_path, RIME_CANTONESE_DICT.as_bytes(), true)
+            CantoneseDictSync::Write
+        } else {
+            CantoneseDictSync::Unchanged
+        }
+    } else if cantonese_path.exists() {
+        CantoneseDictSync::Remove
+    } else {
+        CantoneseDictSync::Unchanged
+    };
+
+    Ok(PreparedDeployment {
+        patches,
+        weasel_path,
+        previous_weasel,
+        next_weasel,
+        weasel_changed,
+        default_path,
+        previous_default,
+        next_default,
+        default_changed,
+        lua_updates,
+        remove_legacy_guard,
+        cantonese_path,
+        cantonese_sync,
+    })
+}
+
+pub(crate) fn plugin_needs_sync_in(user_dir: &Path, fuzzy: &RimeFuzzyConfig) -> bool {
+    user_dir.join(PLUGIN).is_file()
+        && prepare_plugin_deployment(user_dir, &[], fuzzy)
+            .is_ok_and(|prepared| prepared.has_changes())
+}
+
+pub fn deploy_plugin_with_fuzzy_to(
+    user_dir: &Path,
+    deployer: Option<&Path>,
+    extra_schemas: &[String],
+    fuzzy: &RimeFuzzyConfig,
+) -> Result<RimeActionResult> {
+    let plan = prepare_plugin_deployment(user_dir, extra_schemas, fuzzy)?;
+    let mut lua_changed = false;
+    for (name, script) in plan.lua_updates {
+        let lua = user_dir.join(name);
+        atomic_write(&lua, script.as_bytes(), true).with_context(|| format!("write {name}"))?;
+        lua_changed = true;
+    }
+    if plan.remove_legacy_guard {
+        match fs::remove_file(user_dir.join(LEGACY_PREDICT_GUARD_PLUGIN)) {
+            Ok(()) => lua_changed = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("remove {LEGACY_PREDICT_GUARD_PLUGIN}"));
+            }
+        }
+    }
+    match plan.cantonese_sync {
+        CantoneseDictSync::Write => {
+            atomic_write(&plan.cantonese_path, RIME_CANTONESE_DICT.as_bytes(), true)
                 .with_context(|| format!("write {CANTONESE_DICT_FILE}"))?;
         }
-    } else {
-        match fs::remove_file(&cantonese_path) {
+        CantoneseDictSync::Remove => match fs::remove_file(&plan.cantonese_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error).with_context(|| format!("remove {CANTONESE_DICT_FILE}"));
             }
-        }
+        },
+        CantoneseDictSync::Unchanged => {}
     }
     let mut updated_schemas = Vec::new();
-    for (schema, path, yaml) in patches {
+    for (schema, path, yaml) in plan.patches {
         atomic_write(&path, yaml.as_bytes(), true)
             .with_context(|| format!("patch {}", path.display()))?;
         updated_schemas.push(schema);
     }
-    if weasel_changed {
-        match next_weasel {
-            Some(yaml) => atomic_write(&weasel_path, yaml.as_bytes(), true)
-                .with_context(|| format!("patch {}", weasel_path.display()))?,
-            None if previous_weasel.is_some() => {
-                fs::remove_file(&weasel_path)
-                    .with_context(|| format!("remove {}", weasel_path.display()))?;
+    if plan.weasel_changed {
+        match plan.next_weasel {
+            Some(yaml) => atomic_write(&plan.weasel_path, yaml.as_bytes(), true)
+                .with_context(|| format!("patch {}", plan.weasel_path.display()))?,
+            None if plan.previous_weasel.is_some() => {
+                fs::remove_file(&plan.weasel_path)
+                    .with_context(|| format!("remove {}", plan.weasel_path.display()))?;
             }
             None => {}
         }
     }
-    if default_changed {
-        match next_default {
-            Some(yaml) => atomic_write(&default_path, yaml.as_bytes(), true)
-                .with_context(|| format!("patch {}", default_path.display()))?,
-            None if previous_default.is_some() => {
-                fs::remove_file(&default_path)
-                    .with_context(|| format!("remove {}", default_path.display()))?;
+    if plan.default_changed {
+        match plan.next_default {
+            Some(yaml) => atomic_write(&plan.default_path, yaml.as_bytes(), true)
+                .with_context(|| format!("patch {}", plan.default_path.display()))?,
+            None if plan.previous_default.is_some() => {
+                fs::remove_file(&plan.default_path)
+                    .with_context(|| format!("remove {}", plan.default_path.display()))?;
             }
             None => {}
         }
@@ -939,8 +1139,8 @@ fn finish_action(
 
 #[cfg(windows)]
 pub use windows_setup::{
-    RimeInstallManager, RimeSetupAction, WeaselRepairResult, deploy_plugin,
-    repair_weasel_if_needed, uninstall_plugin,
+    RimeInstallManager, RimeSetupAction, WeaselRepairResult, deploy_plugin, plugin_needs_sync,
+    repair_weasel_if_needed, signout_windows_session, uninstall_plugin,
 };
 
 #[cfg(windows)]
@@ -964,22 +1164,213 @@ mod windows_setup {
     use typeriary_poc_privacy_gateway::vault::Vault;
     use windows::{
         Win32::{
-            Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0},
+            Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND, LPARAM, WAIT_OBJECT_0},
             System::{
                 Registry::{
                     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS,
                     RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
                     RRF_SUBKEY_WOW6464KEY, RegGetValueW,
                 },
-                Threading::{GetExitCodeProcess, WaitForSingleObject},
+                Threading::{
+                    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+                    WaitForSingleObject,
+                },
             },
             UI::{
                 Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
-                WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL},
+                WindowsAndMessaging::{
+                    EnumWindows, FindWindowW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE,
+                    SW_SHOWNORMAL,
+                },
             },
         },
-        core::{PCWSTR, w},
+        core::{BOOL, PCWSTR, w},
     };
+
+    #[repr(C)]
+    struct RawModuleInfo {
+        base_of_dll: *mut std::ffi::c_void,
+        size_of_image: u32,
+        entry_point: *mut std::ffi::c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32EnumProcessModules(
+            hprocess: isize,
+            lphmodule: *mut isize,
+            cb: u32,
+            lpcbneeded: *mut u32,
+        ) -> i32;
+        fn K32GetMappedFileNameW(
+            hprocess: isize,
+            lpv: *const std::ffi::c_void,
+            lpfilename: *mut u16,
+            nsize: u32,
+        ) -> u32;
+        fn K32GetModuleInformation(
+            hprocess: isize,
+            hmodule: isize,
+            lpmodinfo: *mut RawModuleInfo,
+            cb: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ExitWindowsEx(uflags: u32, dwreason: u32) -> i32;
+    }
+
+    const EWX_LOGOFF: u32 = 0;
+
+    fn file_len(path: &Path) -> Option<u64> {
+        fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)
+            .map(|m| m.len())
+    }
+
+    fn contains_ascii_weasel_utf16(units: &[u16]) -> bool {
+        const NEEDLE: [u8; 6] = *b"weasel";
+        units.windows(NEEDLE.len()).any(|w| {
+            w.iter()
+                .zip(NEEDLE)
+                .all(|(&u, b)| u <= 0x7f && (u as u8).to_ascii_lowercase() == b)
+        })
+    }
+
+    fn collect_session_candidate_pids() -> Vec<u32> {
+        const MAX_PIDS: usize = 24;
+        let self_pid = std::process::id();
+        let mut pids = Vec::with_capacity(MAX_PIDS);
+        if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            && !tray.0.is_null()
+        {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(tray, Some(&mut pid)) };
+            if pid != 0 && pid != self_pid {
+                pids.push(pid);
+            }
+        }
+        struct EnumCtx<'a> {
+            self_pid: u32,
+            pids: &'a mut Vec<u32>,
+        }
+        unsafe extern "system" fn visit_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
+            if ctx.pids.len() >= MAX_PIDS {
+                return BOOL(0);
+            }
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                if pid != 0 && pid != ctx.self_pid && !ctx.pids.contains(&pid) {
+                    ctx.pids.push(pid);
+                }
+            }
+            BOOL(1)
+        }
+        let mut ctx = EnumCtx {
+            self_pid,
+            pids: &mut pids,
+        };
+        let _ = unsafe { EnumWindows(Some(visit_window), LPARAM((&raw mut ctx) as isize)) };
+        pids
+    }
+
+    fn probe_session_weasel_modules() -> Vec<(String, u32)> {
+        let mut found = Vec::new();
+        let mut mods = [0isize; 512];
+        let mut path_buf = [0u16; 512];
+        for pid in collect_session_candidate_pids() {
+            let Ok(raw_handle) =
+                (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) })
+            else {
+                continue;
+            };
+            let proc = OwnedWinHandle(raw_handle);
+            let hproc = proc.0.0 as isize;
+            let mut needed = 0u32;
+            let ok = unsafe {
+                K32EnumProcessModules(
+                    hproc,
+                    mods.as_mut_ptr(),
+                    (mods.len() * size_of::<isize>()) as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 || needed == 0 {
+                continue;
+            }
+            let count = ((needed as usize) / size_of::<isize>()).min(mods.len());
+            for &hmod in &mods[..count] {
+                let len = unsafe {
+                    K32GetMappedFileNameW(
+                        hproc,
+                        hmod as *const std::ffi::c_void,
+                        path_buf.as_mut_ptr(),
+                        path_buf.len() as u32,
+                    )
+                } as usize;
+                if len == 0 || len > path_buf.len() {
+                    continue;
+                }
+                let slice = &path_buf[..len];
+                if !contains_ascii_weasel_utf16(slice) {
+                    continue;
+                }
+                let mapped = std::ffi::OsString::from_wide(slice)
+                    .to_string_lossy()
+                    .into_owned();
+                let mut info = RawModuleInfo {
+                    base_of_dll: std::ptr::null_mut(),
+                    size_of_image: 0,
+                    entry_point: std::ptr::null_mut(),
+                };
+                let _ = unsafe {
+                    K32GetModuleInformation(
+                        hproc,
+                        hmod,
+                        &mut info,
+                        size_of::<RawModuleInfo>() as u32,
+                    )
+                };
+                found.push((mapped, info.size_of_image));
+            }
+        }
+        found
+    }
+
+    pub(super) fn detect_weasel_ipc_health(deployer: Option<&Path>) -> WeaselIpcHealth {
+        let Some(weasel_root) = deployer.and_then(Path::parent) else {
+            return WeaselIpcHealth::Healthy;
+        };
+        let sys_root = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let root_x64 = weasel_root.join("weaselx64.dll");
+        let root_x86 = weasel_root.join("weasel.dll");
+        let sys32_dll = sys_root.join("System32").join("weasel.dll");
+        let syswow64_dll = sys_root.join("SysWOW64").join("weasel.dll");
+        let loaded = probe_session_weasel_modules();
+        classify_weasel_ipc_state(
+            file_len(&root_x64),
+            file_len(&sys32_dll),
+            file_len(&root_x86),
+            file_len(&syswow64_dll),
+            pe_size_of_image(&root_x64),
+            &loaded,
+        )
+    }
+
+    pub fn signout_windows_session() -> Result<()> {
+        let ok = unsafe { ExitWindowsEx(EWX_LOGOFF, 0) };
+        ensure!(
+            ok != 0,
+            "请求注销 Windows 会话失败，请通过开始菜单手动注销并重新登录"
+        );
+        Ok(())
+    }
 
     fn registry_path(root: HKEY, key: PCWSTR, view: REG_ROUTINE_FLAGS) -> Option<PathBuf> {
         let mut buffer = vec![0u16; 32_768];
@@ -1090,6 +1481,11 @@ mod windows_setup {
     ) -> Result<RimeActionResult> {
         let (user_dir, deployer) = locations();
         deploy_plugin_with_fuzzy_to(&user_dir, deployer.as_deref(), extra_schemas, fuzzy)
+    }
+
+    pub fn plugin_needs_sync(fuzzy: &RimeFuzzyConfig) -> bool {
+        let (user_dir, deployer) = locations();
+        deployer.is_some() && plugin_needs_sync_in(&user_dir, fuzzy)
     }
 
     pub fn uninstall_plugin() -> Result<RimeActionResult> {
@@ -3445,5 +3841,186 @@ mod tests {
             Some("0.18.1")
         );
         Ok(())
+    }
+
+    #[test]
+    fn uppercase_english_digit_selection_patch_applies_per_schema_and_detects_upgrade_sync()
+    -> Result<()> {
+        let dir = ScratchDir::new()?;
+        fs::write(
+            dir.path().join("rime_ice.schema.yaml"),
+            "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`\n",
+        )?;
+        fs::write(
+            dir.path().join("double_pinyin_flypy.schema.yaml"),
+            "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`\n",
+        )?;
+        fs::write(
+            dir.path().join("melt_eng.schema.yaml"),
+            "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA\n",
+        )?;
+        fs::write(
+            dir.path().join("radical_pinyin.schema.yaml"),
+            "speller:\n  alphabet: \"abcdefghijklmnopqrstuvwxyz;\"\n",
+        )?;
+        fs::write(
+            dir.path().join("t9.schema.yaml"),
+            "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210=\n",
+        )?;
+        fs::write(
+            dir.path().join("default.yaml"),
+            "schema_list: [{schema: rime_ice}, {schema: luna_pinyin}]\n",
+        )?;
+
+        let fuzzy = RimeFuzzyConfig::default();
+        // Before plugin deployment, plugin_needs_sync_in must stay false so opt-out users are untouched.
+        assert!(!plugin_needs_sync_in(dir.path(), &fuzzy));
+
+        deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &fuzzy)?;
+        assert!(!plugin_needs_sync_in(dir.path(), &fuzzy));
+
+        for should_clear in ["rime_ice", "double_pinyin_flypy", "melt_eng"] {
+            let yaml = fs::read_to_string(dir.path().join(format!("{should_clear}.custom.yaml")))?;
+            assert!(
+                yaml.contains("\"recognizer/patterns/uppercase\": \"\" # typeriary-uppercase"),
+                "{should_clear} should clear uppercase recognizer: {yaml}"
+            );
+        }
+        for keep_default in ["luna_pinyin", "radical_pinyin", "t9"] {
+            let yaml = fs::read_to_string(dir.path().join(format!("{keep_default}.custom.yaml")))?;
+            assert!(
+                !yaml.contains("recognizer/patterns/uppercase"),
+                "{keep_default} must not clear uppercase recognizer: {yaml}"
+            );
+        }
+
+        // Simulate an upgraded client whose existing rime_ice.custom.yaml lacks # typeriary-uppercase.
+        let ice_custom = dir.path().join("rime_ice.custom.yaml");
+        let legacy = fs::read_to_string(&ice_custom)?
+            .lines()
+            .filter(|l| !l.contains("# typeriary-uppercase"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&ice_custom, legacy)?;
+        assert!(plugin_needs_sync_in(dir.path(), &fuzzy));
+
+        let synced = deploy_plugin_with_fuzzy_to(dir.path(), None, &[], &fuzzy)?;
+        assert_eq!(synced.updated_schemas, ["rime_ice"]);
+        assert!(!plugin_needs_sync_in(dir.path(), &fuzzy));
+
+        uninstall_plugin_from(dir.path(), None)?;
+        for id in [
+            "rime_ice",
+            "double_pinyin_flypy",
+            "melt_eng",
+            "luna_pinyin",
+            "radical_pinyin",
+            "t9",
+        ] {
+            assert!(
+                !dir.path().join(format!("{id}.custom.yaml")).exists(),
+                "{id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_weasel_ipc_split_brain_from_disk_and_mapped_modules() {
+        // Minimal synthetic PE32+ header with SizeOfImage = 1_114_112 at opt + 56.
+        let mut pe = vec![0u8; 256];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let opt = 0x80 + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&1_114_112u32.to_le_bytes());
+        assert_eq!(pe_size_of_image_from_header(&pe), Some(1_114_112));
+        assert_eq!(pe_size_of_image_from_header(b"not-a-pe"), None);
+
+        // 1. Healthy matching disk lengths and matching mapped module.
+        assert_eq!(
+            classify_weasel_ipc_state(
+                Some(1_090_048),
+                Some(1_090_048),
+                Some(909_312),
+                Some(909_312),
+                Some(1_114_112),
+                &[
+                    (
+                        r"\Device\HarddiskVolume3\Windows\System32\weasel.dll".into(),
+                        1_114_112,
+                    ),
+                    (
+                        r"\Device\HarddiskVolume3\Program Files\Rime\weasel-0.17.4\WeaselServer.exe"
+                            .into(),
+                        2_300_000,
+                    ),
+                ],
+            ),
+            WeaselIpcHealth::Healthy
+        );
+
+        // 2. Disk System32\weasel.dll size differs from <WeaselRoot>\weaselx64.dll.
+        assert_eq!(
+            classify_weasel_ipc_state(
+                Some(1_090_048),
+                Some(1_150_000),
+                Some(909_312),
+                Some(909_312),
+                Some(1_114_112),
+                &[],
+            ),
+            WeaselIpcHealth::DiskDllMismatch
+        );
+
+        // 3. Running app still maps renamed `weasel.dll.old.0` from before version switch.
+        assert_eq!(
+            classify_weasel_ipc_state(
+                Some(1_090_048),
+                Some(1_090_048),
+                Some(909_312),
+                Some(909_312),
+                Some(1_114_112),
+                &[(
+                    r"\Device\HarddiskVolume3\Windows\System32\weasel.dll.old.0".into(),
+                    1_114_112,
+                )],
+            ),
+            WeaselIpcHealth::PendingSignOut
+        );
+
+        // 4. Running x64 app maps a different SizeOfImage than <WeaselRoot>\weaselx64.dll.
+        assert_eq!(
+            classify_weasel_ipc_state(
+                Some(1_090_048),
+                Some(1_090_048),
+                Some(909_312),
+                Some(909_312),
+                Some(1_114_112),
+                &[(
+                    r"\Device\HarddiskVolume3\Windows\System32\weasel.dll".into(),
+                    1_245_184,
+                )],
+            ),
+            WeaselIpcHealth::PendingSignOut
+        );
+
+        // 5. 32-bit SysWOW64\weasel.dll has a different SizeOfImage than x64 — must not false-positive.
+        assert_eq!(
+            classify_weasel_ipc_state(
+                Some(1_090_048),
+                Some(1_090_048),
+                Some(909_312),
+                Some(909_312),
+                Some(1_114_112),
+                &[(
+                    r"\Device\HarddiskVolume3\Windows\SysWOW64\weasel.dll".into(),
+                    950_272,
+                )],
+            ),
+            WeaselIpcHealth::Healthy
+        );
     }
 }

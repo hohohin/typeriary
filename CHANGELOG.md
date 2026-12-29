@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.4 — 2026-12-29
+
+- **修复中文模式下输入含大写英文后按数字无法选词（数字直接上屏）**：雾凇拼音（`rime_ice`、`melt_eng` 及雾凇 `double_pinyin*`）在 `speller/alphabet` 中原生接管 `A-Z`，但因未覆盖用户全局 `default.yaml` 而继承了小狼毫默认 `recognizer/patterns/uppercase`（`[A-Z][-_+.'0-9A-Za-z]*$`），导致 `recognizer` 先于 `selector` 将数字 `1`–`9` 吞入内嵌预编辑。现新增按方案字母表精准判定（`schema_speller_handles_uppercase` + `patch_schema_uppercase_yaml`），对 `speller/alphabet` 含 `A-Z` 且不含 `0-9` 的方案自动写入 `"recognizer/patterns/uppercase": ""` 补丁（保留原生 `luna_pinyin` 与 `t9` 行为及手工覆盖），并在启动后台采集时通过 `plugin_needs_sync` 自动同步存量插件差异。
+- **修复控制台 `Cannot access 'busy' before initialization` 导致状态与记忆面板停止刷新的问题**：调整 [mvp/src/gui.html](mvp/src/gui.html) `renderRime()` 中 `const busy` 的初始化顺序，为 `refreshState()` 各独立渲染区块补齐 `runSection` 异常隔离（避免单卡渲染错误阻断采集状态灯、记忆列表与软件更新面板），并在 `gui_server_tests.rs` 新增覆盖全部顶层 JS 函数的 `const`/`let` 暂时性死区（TDZ）静态回归测试。
+- **根治小狼毫跨版本切换引发的 `IPC exception`（`boost::archive::archive_exception: input stream error`）弹窗**：移除 [packaging/typeriary.iss](packaging/typeriary.iss) 更新期后台静默热替换小狼毫的步骤，避免在活跃 Windows 会话中造成已打开进程内存驻留旧版 `weasel.dll` 与新版 `WeaselServer.exe` 的 `Boost.Serialization` IPC 冲突；新增 `WeaselIpcHealth` 实时检测（核验 `System32\weasel.dll` 磁盘一致性及当前会话进程是否仍映射 `.old` 或 `SizeOfImage` 错配的旧版 `weasel.dll`），在控制台顶栏、`输入法与采集` 及 `doctor` 明确提示并提供带保存确认的一键**「注销 Windows 以生效」**入口（`POST /api/rime/signout-windows`）。
+
 ## v1.2.3 — 2026-12-29
 
 - **修复应用内更新在 GitHub TLS 抖动下极易失败并统一全链路抗抖动下载器**：新增共享模块 [mvp/src/download.rs](mvp/src/download.rs)，统一应用内自动更新（[updater.rs](mvp/src/updater.rs)）、小狼毫 `0.17.4` 兜底/万象语法模型/雾凇 ZIP（[rime_setup.rs](mvp/src/rime_setup.rs)）、本地 `llama-server` 与 GGUF 权重（[local_llm/install.rs](mvp/src/local_llm/install.rs)）及离线语音模型/运行时（[voice_asr.rs](mvp/src/voice_asr.rs)）的下载管线。逐跳校验代理、HTTPS 防降级与域名白名单，对 TLS 握手重置、连接超时与 `408/429/5xx` 自动退避重试（支持取消即时响应），增设 25 s 单次读取超时防半开连接假死，并落地 RFC 9110 `Range`/`If-Range` 断点续传与增量 SHA-256（支持服务端退回 `200` 或 `416` 安全重置）；自动更新同时优先直接采用 `api.github.com` 返回的 `assets[].digest`（省去 `SHA256SUMS.txt` 的 2 次额外 TLS 握手，缺失时自动回退），并将吞掉的底层错误链转为可读中文诊断（自动剥离 URL 签名查询参数）。

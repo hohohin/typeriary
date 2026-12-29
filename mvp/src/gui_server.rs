@@ -234,6 +234,17 @@ impl GuiServer {
         });
         if start_daemon {
             state.controls.lock().unwrap().start_daemon(&state)?;
+            #[cfg(all(windows, not(test)))]
+            {
+                let rime_fuzzy = state.controls.lock().unwrap().config.rime_fuzzy;
+                if crate::rime_setup::plugin_needs_sync(&rime_fuzzy) {
+                    let _ = state.rime_setup.start(
+                        crate::rime_setup::RimeSetupAction::Deploy,
+                        Vec::new(),
+                        rime_fuzzy,
+                    );
+                }
+            }
         }
         let worker_state = Arc::clone(&state);
         let listener = thread::Builder::new()
@@ -1284,6 +1295,8 @@ impl AppState {
                 weasel_installed: false,
                 weasel_version: None,
                 weasel_version_warning: None,
+                weasel_ipc_warning: None,
+                weasel_needs_signout: false,
                 rime_ice_installed: false,
                 grammar_installed: false,
                 grammar_size_bytes: 0,
@@ -4307,6 +4320,17 @@ fn route(
             let mut job = json!(state.rime_setup.state());
             job["rime"] = state.rime_status();
             Ok(job)
+        }
+        #[cfg(windows)]
+        (&Method::Post, "/api/rime/signout-windows") => {
+            state.check_open()?;
+            if state.rime_setup.state().running {
+                return Err(ApiError::bad_request(anyhow!(
+                    "小狼毫配置任务正在执行，请等待完成后再注销 Windows"
+                )));
+            }
+            crate::rime_setup::signout_windows_session().map_err(ApiError::bad_request)?;
+            Ok(json!({ "ok": true }))
         }
         #[cfg(windows)]
         (

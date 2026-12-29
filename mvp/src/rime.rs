@@ -40,6 +40,7 @@ pub(crate) const CONTEXT_PATCH_MARKER: &str = "# typeriary-context";
 pub(crate) const ASCII_SWITCH_PATCH_MARKER: &str = "# typeriary-ascii";
 pub(crate) const AUTO_PAIR_PATCH_MARKER: &str = "# typeriary-auto-pair";
 pub(crate) const HALF_SHAPE_PATCH_MARKER: &str = "# typeriary-half-shape";
+pub(crate) const UPPERCASE_PATCH_MARKER: &str = "# typeriary-uppercase";
 pub(crate) const PREDICT_PATCH_MARKER: &str = "# typeriary-predict";
 pub const WANXIANG_GRAMMAR_FILE: &str = "wanxiang-lts-zh-hans.gram";
 pub const WANXIANG_GRAMMAR_NAME: &str = "wanxiang-lts-zh-hans";
@@ -1299,6 +1300,95 @@ pub fn patch_schema_half_shape_yaml(existing: &str, enabled: bool) -> (String, b
     (yaml, changed)
 }
 
+fn yaml_scalar_str(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some(&rest[..idx]);
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some(&rest[..end]);
+    }
+    let mut end = raw.len();
+    for (idx, ch) in raw.char_indices() {
+        if ch == '#' && idx > 0 && matches!(raw.as_bytes()[idx - 1], b' ' | b'\t') {
+            end = idx;
+            break;
+        }
+    }
+    let val = raw[..end].trim_end();
+    (!val.is_empty() && !val.starts_with('#')).then_some(val)
+}
+
+/// Returns `Some(true)` when the schema's `speller/alphabet` natively accepts ASCII uppercase
+/// letters (`A-Z`) while reserving digits (`0-9`) for candidate selection (as in `rime_ice`,
+/// `melt_eng`, and `rime-ice` `double_pinyin*`, excluding keypad schemas like `t9`).
+/// In those schemas, Weasel's default `recognizer/patterns/uppercase` (`[A-Z][-_+.'0-9A-Za-z]*$`)
+/// runs before `selector` and hijacks digits `1-9` into raw preedit instead of selecting candidates.
+pub fn schema_speller_handles_uppercase(schema_yaml: &str) -> Option<bool> {
+    let mut speller_indent: Option<usize> = None;
+    for raw_line in schema_yaml.trim_start_matches('\u{feff}').lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if let Some(base) = speller_indent {
+            if indent <= base {
+                speller_indent = None;
+            } else if let Some(("alphabet", value)) = yaml_entry(trimmed)
+                && let Some(alphabet) = yaml_scalar_str(value)
+            {
+                let has_upper = alphabet.bytes().any(|b| b.is_ascii_uppercase());
+                let has_digit = alphabet.bytes().any(|b| b.is_ascii_digit());
+                return Some(has_upper && !has_digit);
+            }
+        }
+        if speller_indent.is_none()
+            && indent == 0
+            && let Some((key, value)) = yaml_entry(trimmed)
+        {
+            if key == "speller" && (value.is_empty() || value.starts_with('#')) {
+                speller_indent = Some(indent);
+            } else if key == "speller/alphabet"
+                && let Some(alphabet) = yaml_scalar_str(value)
+            {
+                let has_upper = alphabet.bytes().any(|b| b.is_ascii_uppercase());
+                let has_digit = alphabet.bytes().any(|b| b.is_ascii_digit());
+                return Some(has_upper && !has_digit);
+            }
+        }
+    }
+    None
+}
+
+pub fn patch_schema_uppercase_yaml(
+    existing: &str,
+    clear_uppercase_recognizer: bool,
+) -> (String, bool) {
+    let mut yaml = remove_patch_lines(existing, &[UPPERCASE_PATCH_MARKER]);
+    if clear_uppercase_recognizer
+        && patch_value_offset(&yaml, "recognizer").is_none()
+        && patch_value_offset(&yaml, "recognizer/patterns").is_none()
+        && patch_value_offset(&yaml, "recognizer/patterns/uppercase").is_none()
+    {
+        let entry = format!("\"recognizer/patterns/uppercase\": \"\" {UPPERCASE_PATCH_MARKER}");
+        yaml = insert_schema_patch(&yaml, &entry, Some("recognizer/patterns/uppercase")).0;
+    }
+    let changed = yaml != existing;
+    (yaml, changed)
+}
+
 pub fn patch_default_half_shape_yaml(
     existing: Option<&str>,
     enabled: bool,
@@ -1566,6 +1656,7 @@ pub fn unpatch_schema_custom_yaml(existing: &str) -> (Option<String>, bool) {
             PREDICT_PATCH_MARKER,
             AUTO_PAIR_PATCH_MARKER,
             HALF_SHAPE_PATCH_MARKER,
+            UPPERCASE_PATCH_MARKER,
         ],
     );
     let changed = yaml.len() != existing.len();
@@ -2850,5 +2941,72 @@ mod tests {
             unpatch_default_half_shape_yaml(&only_hs.unwrap()),
             (None, true)
         );
+    }
+
+    #[test]
+    fn uppercase_recognizer_patch_clears_only_uppercase_speller_schemas_and_preserves_overrides() {
+        assert_eq!(
+            schema_speller_handles_uppercase(
+                "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            schema_speller_handles_uppercase(
+                "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcba # Built for Rime 1.13\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            schema_speller_handles_uppercase(
+                "speller:\n  alphabet: \"abcdefghijklmnopqrstuvwxyz;\" # comment\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            schema_speller_handles_uppercase(
+                "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210=\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            schema_speller_handles_uppercase(
+                "\"speller/alphabet\": 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            schema_speller_handles_uppercase("schema:\n  name: demo\n"),
+            None
+        );
+
+        let base = "patch:\n  menu/page_size: 5\n";
+        let (patched, changed) = patch_schema_uppercase_yaml(base, true);
+        assert!(changed);
+        assert!(patched.contains("\"recognizer/patterns/uppercase\": \"\" # typeriary-uppercase"));
+        assert_eq!(
+            patch_schema_uppercase_yaml(&patched, true),
+            (patched.clone(), false)
+        );
+        assert_eq!(
+            patch_schema_uppercase_yaml(&patched, false),
+            (base.to_owned(), true)
+        );
+        assert_eq!(
+            unpatch_schema_custom_yaml(&patched),
+            (Some(base.to_owned()), true)
+        );
+
+        for manual in [
+            "patch:\n  recognizer:\n    patterns:\n      uppercase: \"^[A-Z]+$\"\n",
+            "patch:\n  recognizer/patterns:\n    uppercase: \"^[A-Z]+$\"\n",
+            "patch:\n  \"recognizer/patterns/uppercase\": \"^[A-Z]+$\"\n",
+        ] {
+            assert_eq!(
+                patch_schema_uppercase_yaml(manual, true),
+                (manual.to_owned(), false),
+                "{manual}"
+            );
+        }
     }
 }

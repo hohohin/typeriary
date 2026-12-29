@@ -2652,3 +2652,281 @@ fn cloud_translate_state_validation_key_reuse_and_redaction() -> Result<()> {
     );
     Ok(())
 }
+
+fn strip_js_strings_and_comments_preserving_len(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = vec![b' '; bytes.len()];
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if b == b'\n' {
+            out[i] = b'\n';
+            in_line_comment = false;
+            i += 1;
+            continue;
+        }
+        if in_line_comment {
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && next == Some(b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && next == Some(b'/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        out[i] = b;
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII masked JS")
+}
+
+fn find_first_tdz_violation_in_function(
+    fn_header_and_body: &str,
+) -> Option<(String, usize, usize)> {
+    let masked = strip_js_strings_and_comments_preserving_len(fn_header_and_body);
+    let bytes = masked.as_bytes();
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+
+    let open_brace = masked.find('{')?;
+    let header = &masked[..open_brace];
+
+    let has_standalone_ident =
+        |haystack: &str, ident: &str, skip_prop_keys: bool| -> Option<usize> {
+            let h = haystack.as_bytes();
+            let needle = ident.as_bytes();
+            let mut idx = 0usize;
+            while idx + needle.len() <= h.len() {
+                if &h[idx..idx + needle.len()] == needle {
+                    let left_ok = idx == 0 || !is_ident_cont(h[idx - 1]);
+                    let right_ok =
+                        idx + needle.len() == h.len() || !is_ident_cont(h[idx + needle.len()]);
+                    if left_ok && right_ok {
+                        // Ignore member access (`obj.busy` or `obj?.busy`).
+                        let prev_non_ws = h[..idx]
+                            .iter()
+                            .rposition(|c| !c.is_ascii_whitespace())
+                            .map(|p| h[p]);
+                        if prev_non_ws == Some(b'.') {
+                            idx += needle.len();
+                            continue;
+                        }
+                        if skip_prop_keys {
+                            let next_non_ws = h[idx + needle.len()..]
+                                .iter()
+                                .position(|c| !c.is_ascii_whitespace())
+                                .map(|p| h[idx + needle.len() + p]);
+                            if next_non_ws == Some(b':') && prev_non_ws != Some(b'?') {
+                                idx += needle.len();
+                                continue;
+                            }
+                        }
+                        return Some(idx);
+                    }
+                }
+                idx += 1;
+            }
+            None
+        };
+
+    // Scan top-level declarations (`brace_depth == 1 && paren_depth == 0` inside the function body) for `const`/`let`.
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut i = open_brace;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            if brace_depth == 0 {
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        if brace_depth == 1
+            && paren_depth == 0
+            && is_ident_start(b)
+            && (i == 0 || !is_ident_cont(bytes[i - 1]))
+        {
+            let start = i;
+            while i < bytes.len() && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            let kw = &masked[start..i];
+            if matches!(kw, "const" | "let") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && is_ident_start(bytes[j]) {
+                    let id_start = j;
+                    while j < bytes.len() && is_ident_cont(bytes[j]) {
+                        j += 1;
+                    }
+                    let var_name = &masked[id_start..j];
+                    let before_body = &masked[open_brace + 1..start];
+                    let declared_in_params =
+                        has_standalone_ident(header, var_name, false).is_some();
+                    let declared_earlier = ["const ", "let ", "var ", "function "]
+                        .iter()
+                        .any(|prefix| before_body.contains(&format!("{prefix}{var_name}")));
+                    if !declared_in_params
+                        && !declared_earlier
+                        && let Some(use_rel) = has_standalone_ident(before_body, var_name, true)
+                    {
+                        let use_line = masked[..open_brace + 1 + use_rel]
+                            .bytes()
+                            .filter(|&c| c == b'\n')
+                            .count()
+                            + 1;
+                        let decl_line = masked[..start].bytes().filter(|&c| c == b'\n').count() + 1;
+                        return Some((var_name.to_owned(), use_line, decl_line));
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[test]
+fn gui_html_has_no_tdz_before_initialization_and_isolates_refresh_sections() {
+    // Self-check: ensure our TDZ detector catches the exact `busy` before initialization pattern.
+    let buggy = "function renderRime(status, job) {\n  switchBtn.disabled = busy;\n  const busy = rimeStarting || job.running;\n}";
+    assert_eq!(
+        find_first_tdz_violation_in_function(buggy),
+        Some(("busy".into(), 2, 3))
+    );
+
+    let html = include_str!("gui.html");
+    let mut search_from = 0usize;
+    let mut audited_functions = 0usize;
+    let mut checked_render_rime = false;
+    let mut checked_refresh_state = false;
+
+    while let Some(rel) = html[search_from..].find("<script") {
+        let script_start = search_from + rel;
+        let js_start = html[script_start..].find('>').unwrap() + script_start + 1;
+        let js_end = html[js_start..].find("</script>").unwrap() + js_start;
+        let js = &html[js_start..js_end];
+        search_from = js_end + "</script>".len();
+
+        let mut cursor = 0usize;
+        while let Some(fn_rel) = js[cursor..].find("function ") {
+            let pos = cursor + fn_rel;
+            let line_start = js[..pos].rfind('\n').map_or(0, |n| n + 1);
+            let prefix = js[line_start..pos].trim();
+            let indent_len = js[line_start..pos]
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .count();
+            let after = &js[pos + "function ".len()..];
+            let name_end = after
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                .unwrap_or(after.len());
+            let name = &after[..name_end];
+            if !name.is_empty()
+                && (prefix.is_empty() || prefix == "async")
+                && indent_len <= 4
+                && let Some(body) = extract_js_function_body(js, name)
+            {
+                let body_end = (body.as_ptr() as usize - js.as_ptr() as usize) + body.len();
+                let full_fn = &js[pos..body_end];
+                if let Some((var_name, use_line, decl_line)) =
+                    find_first_tdz_violation_in_function(full_fn)
+                {
+                    panic!(
+                        "JS TDZ violation in `{name}`: `{var_name}` referenced on relative line {use_line} before declaration on line {decl_line}"
+                    );
+                }
+                if name == "renderRime" {
+                    checked_render_rime = true;
+                    let decl = body
+                        .find("const busy =")
+                        .expect("renderRime must declare const busy");
+                    let first_use = body
+                        .find("switchBtn.disabled = busy")
+                        .expect("renderRime must bind switchBtn.disabled");
+                    assert!(
+                        decl < first_use,
+                        "renderRime must initialize `busy` before `switchBtn.disabled = busy`"
+                    );
+                }
+                if name == "refreshState" {
+                    checked_refresh_state = true;
+                    assert!(
+                        body.contains("const runSection ="),
+                        "refreshState must isolate independent section renders"
+                    );
+                }
+                audited_functions += 1;
+                cursor = body_end;
+                continue;
+            }
+            cursor = pos + "function ".len();
+        }
+    }
+    assert!(
+        audited_functions >= 40,
+        "expected to audit top-level JS functions, got {audited_functions}"
+    );
+    assert!(checked_render_rime, "renderRime not audited");
+    assert!(checked_refresh_state, "refreshState not audited");
+    assert!(
+        html.contains("id=\"rime-signout-windows\"")
+            && html.contains("/api/rime/signout-windows")
+            && html.contains("weasel_ipc_warning"),
+        "gui.html must expose Weasel IPC mismatch warning and one-click Windows sign-out"
+    );
+}
